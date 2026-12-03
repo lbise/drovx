@@ -1,0 +1,299 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Drovx: an agent workspace built on Rex</title>
+<style>
+  :root {
+    --bg: #fbfaf7; --fg: #1d1c1a; --muted: #6b675f; --line: #e2ded5;
+    --card: #ffffff; --accent: #8a4b14; --good: #2f6b3a; --warn: #9a6a00; --bad: #9b2c2c;
+    --code: #f2efe8;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #161514; --fg: #e9e6df; --muted: #a29d93; --line: #33312d;
+      --card: #1e1d1b; --accent: #e0a46a; --good: #8cc79a; --warn: #e0c060; --bad: #ef8f8f;
+      --code: #26241f;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--fg);
+    font: 16px/1.6 system-ui, -apple-system, "Segoe UI", Inter, sans-serif;
+  }
+  main { max-width: 60rem; margin: 0 auto; padding: 3rem 1.5rem 6rem; }
+  header { border-bottom: 1px solid var(--line); padding-bottom: 1.5rem; margin-bottom: 2rem; }
+  h1 { font-size: 2.1rem; line-height: 1.2; margin: 0 0 .5rem; }
+  h2 { font-size: 1.4rem; margin: 3rem 0 .75rem; padding-top: .5rem; border-top: 1px solid var(--line); }
+  h3 { font-size: 1.1rem; margin: 1.75rem 0 .5rem; }
+  p, li { max-width: 70ch; }
+  a { color: var(--accent); }
+  .lede { font-size: 1.15rem; color: var(--muted); margin: 0; }
+  .meta { font-size: .875rem; color: var(--muted); margin-top: .75rem; }
+  nav ol { columns: 2; padding-left: 1.2rem; font-size: .95rem; }
+  code, pre { font-family: ui-monospace, "JetBrains Mono", Menlo, Consolas, monospace; font-size: .875em; }
+  code { background: var(--code); padding: .1em .3em; border-radius: 4px; }
+  pre { background: var(--code); padding: 1rem; border-radius: 8px; overflow-x: auto; line-height: 1.45; }
+  pre code { background: none; padding: 0; }
+  table { border-collapse: collapse; width: 100%; margin: 1rem 0; font-size: .9rem; }
+  th, td { text-align: left; vertical-align: top; padding: .55rem .6rem; border-bottom: 1px solid var(--line); }
+  th { font-weight: 600; color: var(--muted); font-size: .8rem; text-transform: uppercase; letter-spacing: .03em; }
+  .scroll { overflow-x: auto; }
+  .callout { background: var(--card); border: 1px solid var(--line); border-left: 4px solid var(--accent); border-radius: 8px; padding: 1rem 1.25rem; margin: 1.25rem 0; }
+  .callout p:first-child { margin-top: 0; } .callout p:last-child { margin-bottom: 0; }
+  .good { color: var(--good); font-weight: 600; } .warn { color: var(--warn); font-weight: 600; } .bad { color: var(--bad); font-weight: 600; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr)); gap: 1rem; margin: 1rem 0; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 1rem 1.1rem; }
+  .card h3 { margin-top: 0; }
+  .card p { margin: .4rem 0; font-size: .95rem; }
+  .tag { display: inline-block; font-size: .75rem; padding: .05rem .45rem; border-radius: 99px; border: 1px solid var(--line); color: var(--muted); }
+  footer { margin-top: 4rem; font-size: .85rem; color: var(--muted); border-top: 1px solid var(--line); padding-top: 1rem; }
+</style>
+</head>
+<body>
+<main>
+
+<header>
+  <h1>Drovx</h1>
+  <p class="lede">A Linux-first, agent-native workspace on top of Rex: terminals, tabs and remote machines from Rex, a rich chat with your agents, and a UI that you (or your agent) can rebuild from the inside.</p>
+  <p class="meta">Summary of the planning conversation, 2026-12-03. Detailed sources: <a href="rex-agent-workspace-app.md">rex-agent-workspace-app.md</a> in this folder. Items marked <span class="warn">unverified</span> were not tested.</p>
+</header>
+
+<nav aria-label="Contents">
+  <ol>
+    <li><a href="#idea">The idea</a></li>
+    <li><a href="#gap">The gap it fills</a></li>
+    <li><a href="#rex">Rex today</a></li>
+    <li><a href="#constraints">Constraints: Windows at work</a></li>
+    <li><a href="#architecture">Architecture</a></li>
+    <li><a href="#stack">Tech stack</a></li>
+    <li><a href="#reuse">What we can reuse</a></li>
+    <li><a href="#prototype">Prototype plan</a></li>
+    <li><a href="#risks">Risks and open questions</a></li>
+  </ol>
+</nav>
+
+<section id="idea">
+<h2>1. The idea</h2>
+<p>Port what works in Herdr (workspaces, tabs, panes, agent chat, mods) onto Rex, and go further on customization:</p>
+<ul>
+  <li><strong>A full Rex client.</strong> Sessions, tabs, splits and shells on any machine running a Rex server, local or remote, like any Rex app.</li>
+  <li><strong>Agents in a rich chat.</strong> Opens on a chat with your local agent: user prompts, responses, tool calls, diffs, inline images, Mermaid diagrams. Pi first; any agent later through a common protocol.</li>
+  <li><strong>Remote machines made easy.</strong> Connect a host, and the app sets up Rex and the agent tooling there. Agents run next to the code, not on your laptop.</li>
+  <li><strong>Shards instead of mods.</strong> Herdr mods live in side panels. Here the whole UI (sidebar, tab bar, layout, panels) is made of shards the agent can write, reload live and roll back.</li>
+</ul>
+<div class="callout">
+  <p><strong>Why Rex underneath:</strong> it is the multiplexer Leo will use anyway. It already does what Herdr's core does (persistent sessions, remote servers over SSH or Tailscale, program status, resume, Lua) and does multi-machine work better. Drovx should not own any of that.</p>
+</div>
+</section>
+
+<section id="gap">
+<h2>2. The gap it fills</h2>
+<div class="scroll"><table>
+  <thead><tr><th>Tool</th><th>What it does well</th><th>What is missing for this use</th></tr></thead>
+  <tbody>
+    <tr><td>Herdr app</td><td>Workspaces, agent chat (<code>pi-chat</code>), JS mods</td><td>Own core instead of Rex; mods confined to side panels; Rex can't use Herdr's layout ("Our server owns layout")</td></tr>
+    <tr><td>Rex official apps</td><td>Fast, signed, Mac/Windows/iOS; Lua, actions, key modes, program status</td><td>No Linux client in testing; "Custom UI" is only input and pick prompts; no panel, sidebar or plugin UI API; no rich agent chat</td></tr>
+    <tr><td>rex-rune</td><td>Unofficial native Rex client on Rune, Linux binaries</td><td>Terminal client only: no chat, agents or scripting</td></tr>
+    <tr><td>OpenCode-Rune (dev builds)</td><td>Rich agent transcript, native Mermaid, Ghostty terminal tabs</td><td>One agent; not a Rex client</td></tr>
+    <tr><td>Zed</td><td>ACP agents, remote development</td><td>Editor-first; not a multiplexer</td></tr>
+  </tbody>
+</table></div>
+<p>Nothing combines <em>a Rex client</em>, <em>agents as first-class rich chats</em>, and <em>a UI the agent can rebuild</em>. The Rex team has no stated plan to open its apps to that kind of extension (see next section), so the gap is unlikely to close from that side soon.</p>
+</section>
+
+<section id="rex">
+<h2>3. Rex today</h2>
+<h3>What a third-party client gets</h3>
+<ul>
+  <li><strong>A documented, self-describing protocol.</strong> Each server serves its own client protocol at <code>GET /llms.txt</code>: a JSON control WebSocket (<code>/api/control</code>, <code>rex.control.v1</code>) and binary data WebSockets for terminal output. <code>rex api list --json</code> dumps the schema.</li>
+  <li><strong>Versioned compatibility.</strong> Since preview.16 the server translates between API revisions, so older clients keep working. rex-rune supports revisions 0 to 27.</li>
+  <li><strong>Remote access.</strong> SSH is the recommended path (Rex runs your system <code>ssh</code>, finds or starts the personal server). Built-in Tailscale is the alternative. Rex has no authentication of its own yet; access is decided by how you connect.</li>
+  <li><strong>No-sudo install.</strong> <code>install.sh --user</code> into <code>~/.local/bin</code>, then <code>rex server install</code>; <code>loginctl enable-linger</code> keeps sessions across logout.</li>
+</ul>
+
+<h3>Status and roadmap signals</h3>
+<p>There is no public roadmap. From the beta Discord (via Superlogical's Community MCP):</p>
+<div class="scroll"><table>
+  <thead><tr><th>Topic</th><th>Signal</th></tr></thead>
+  <tbody>
+    <tr><td>Release</td><td>Mac and server reached <code>1.0.0-preview.1</code> on 2026-12-02. Windows client is at <code>0.1.1-preview.48</code>. A Linux client exists but "isn't part of testing yet".</td></tr>
+    <tr><td>Planning horizon</td><td>"not in the next 2 weeks, which our back log tries to cover" (mitchellh). Nothing longer is public.</td></tr>
+    <tr><td>New block types</td><td>Browser and file-browser blocks are "planned but not short term", built by Superlogical.</td></tr>
+    <tr><td>Block plugins</td><td>The server has <code>--block-dir</code>; the docs page is a placeholder. "Will the protocol go public and will clients render custom data?" is unanswered.</td></tr>
+    <tr><td>UI extension</td><td>"Plugin API for status bar, sidebar or custom blocks" deferred without comment. "Scriptable UI or Plugins" closed, pointing at Lua.</td></tr>
+    <tr><td>Layout</td><td>"Our server owns layout." Clients render what the server's layout says.</td></tr>
+    <tr><td>Client library / SDK</td><td><span class="warn">None from Superlogical</span>, and none mentioned. Libraries are left to the community: <a href="https://github.com/a10y/rexrs">rexrs</a> (typed Rust API, stale upstream) and rex-rune's patched copy.</td></tr>
+    <tr><td>Windows and WSL</td><td>"we don't have onboarding yet". Several open WSL issues. Leo's <code>AssignProcessToJobObject: Access is denied</code> (BeyondTrust) is open with no fix.</td></tr>
+  </tbody>
+</table></div>
+<div class="callout">
+  <p><strong>Reading:</strong> waiting for Rex to make its official apps extensible has no date. A Herdr-level customizable UI on Rex means a separate client, and that client has to bring its own Rex library (or reuse rex-rune's).</p>
+</div>
+</section>
+
+<section id="constraints">
+<h2>4. Constraints: Windows at work</h2>
+<ul>
+  <li><strong>Unsigned binaries are blocked.</strong> Every native Windows build of a dev app is unsigned. The Rex Windows client now runs, but that does not help Drovx builds. An IT exception is being asked for but is unlikely.</li>
+  <li><strong>The Windows Rex server cannot create terminals</strong> under BeyondTrust (job objects denied).</li>
+  <li><strong>WSL works, and WSLg is on</strong> on the work machine (<code>DISPLAY=:0</code>, <code>WAYLAND_DISPLAY=wayland-0</code>, d3d12 GPU libraries present; Ubuntu 22.04).</li>
+</ul>
+<div class="callout">
+  <p><strong>So: Linux-first.</strong> Build a Linux app. At home it runs natively on Arch. At work it runs inside WSL through WSLg, talking to a Rex server that also runs in WSL. That sidesteps both Windows problems: the app is a Linux ELF binary inside the WSL VM (Windows' binary allowlisting checks Windows executables; <span class="warn">unverified</span> for your IT's policy), and the Linux Rex server does not use Windows job objects.</p>
+  <p>Costs: WSLg windows are drawn through Microsoft's RDP-based compositor, so expect small differences in look, HiDPI, clipboard and input. GPU rendering goes through Mesa's d3d12 driver, which on Ubuntu 22.04 is OpenGL; Vulkan there is <span class="warn">unverified</span>. This matters for Rune, which has no OpenGL backend (Metal, DX12, Vulkan, WebGPU): without a working Vulkan driver it falls back to slow software rendering. <a href="#prototype">Step 0</a> tests this before any code is written.</p>
+</div>
+</section>
+
+<section id="architecture">
+<h2>5. Architecture</h2>
+<pre><code>Linux desktop: Arch at home, WSLg at work
+┌───────────────────────────────────────────────┐
+│ Drovx app                                     │
+│  ├ Rex client ───── unix socket ─────────────────▶ Rex server (local / WSL)
+│  │                └ ssh -L ─────────────────────▶ Rex servers on remotes
+│  ├ Terminal panes (libghostty-vt)             │      ├ terminal blocks: shells, editors
+│  ├ Chat panes ◀──── ACP over forwarded socket ─────  └ block: agent host
+│  │   (markdown, code, diffs, images, mermaid) │          ├ pi-acp → pi
+│  ├ Shard runtime: sidebar, tab bar, layout,   │          ├ claude / codex / gemini adapters
+│  │   panels; hot reload; safe mode            │          └ event log per conversation
+│  └ Host setup: ssh install.sh --user, rex server install
+└───────────────────────────────────────────────┘</code></pre>
+<h3>Key decisions</h3>
+<ul>
+  <li><strong>Rex owns machines, processes, layout and persistence.</strong> Drovx renders and extends; it never invents server layout.</li>
+  <li><strong>Agents run where the code is,</strong> inside a small <em>agent host</em> that lives in a Rex terminal block. Rex keeps it alive across app disconnects and restarts.</li>
+  <li><strong>One agent protocol: ACP</strong> (<a href="https://agentclientprotocol.com">Agent Client Protocol</a>). Pi through <code>pi-acp</code>; Claude Code, Codex, Gemini CLI, OpenCode and goose natively or through adapters. Agent SDKs belong inside adapters on the remote, not in the app.</li>
+  <li><strong>Agent panes are the agent host's block, drawn as chat.</strong> The layout stays server-owned and other Rex clients see a plain terminal. How Drovx recognises that block (program status, a label) is <span class="warn">unverified</span>.</li>
+  <li><strong>Window-level shards</strong> (sidebar, tab bar, dashboards) are client-side and do not need Rex's layout.</li>
+  <li><strong>Customization in layers:</strong> settings data → validated UI cards inside the chat → shard panels → the root window layout as a shard, with a factory safe mode. Agent-written shards live in a git repo and must load cleanly before they replace the running version.</li>
+</ul>
+</section>
+
+<section id="stack">
+<h2>6. Tech stack</h2>
+<p>Requirements, in order: Linux-native and solid under WSLg; a UI that can be <em>loaded and replaced at runtime</em> (the shard model); a fast terminal view; a rich, selectable transcript; Windows and macOS later. Electron and Tauri are excluded. Leo's preference is a native Rust GPU framework (Rune or GPUI) over Qt.</p>
+
+<div class="scroll"><table>
+  <thead><tr><th>Stack</th><th>Maturity</th><th>Runtime UI (shards)</th><th>Terminal</th><th>Transcript</th><th>Under WSLg</th><th>Verdict</th></tr></thead>
+  <tbody>
+    <tr>
+      <td><strong>Qt 6 + QML</strong><br><span class="tag">C++ or Rust via cxx-qt</span></td>
+      <td><span class="good">Very mature</span>; LGPL; every desktop OS</td>
+      <td><span class="good">Native fit</span>: QML files load and compile at runtime (<a href="https://doc.qt.io/qt-6/qqmlcomponent.html">QQmlComponent</a>), with JS logic. <a href="https://quickshell.org">Quickshell</a> is a whole desktop shell built this way. No sandbox.</td>
+      <td>libghostty-vt (C API) drawn in a custom item</td>
+      <td><a href="https://doc.qt.io/qt-6/qtextdocument.html">QTextDocument</a> has Markdown built in; images, selection</td>
+      <td><span class="good">Good</span>: OpenGL and software rendering</td>
+      <td>Safest; fallback if both Rust stacks fail on WSLg</td>
+    </tr>
+    <tr>
+      <td><strong>Rune</strong><br><span class="tag">Rust</span></td>
+      <td><span class="warn">~6 weeks old</span>, no releases, git-pinned. Very active (2,730 commits and 14 contributors since 2026-11-03). OpenCode is rewriting its desktop app on it (<a href="https://github.com/anomalyco/opencode-rune">opencode-rune</a>, 30 dev builds); the shipping OpenCode desktop is still Electron.</td>
+      <td><span class="good">Best on paper</span>: sandboxed Luau with CPU and memory limits, hot reload; headless render so agents can check their UI</td>
+      <td>Proven (OpenCode desktop, rex-rune)</td>
+      <td>Rich and selectable text; <span class="good">native Mermaid</span></td>
+      <td>Vulkan only on Linux; <span class="warn">unverified</span></td>
+      <td><strong>Primary pick</strong>, if it passes the WSLg test</td>
+    </tr>
+    <tr>
+      <td><strong>GPUI</strong> (+ gpui-shell)<br><span class="tag">Rust</span></td>
+      <td>Pre-1.0 but years in Zed; Herdr uses it</td>
+      <td>gpui-shell QuickJS scripts with capability grants (early milestone); Herdr mods are this model</td>
+      <td>Proven (Herdr, Zed)</td>
+      <td>Proven (Leo's <code>pi-chat</code>)</td>
+      <td>Linux renderer is now wgpu; <span class="warn">unverified</span></td>
+      <td>Fallback if Rune fails on WSLg</td>
+    </tr>
+    <tr>
+      <td><strong>GTK 4</strong> + libadwaita<br><span class="tag">Rust gtk4-rs</span></td>
+      <td><span class="good">Very mature</span> on Linux</td>
+      <td><span class="bad">Weak</span>: GtkBuilder loads layout, not logic; would need an embedded scripting layer</td>
+      <td><span class="good">VTE</span> can be fed a remote stream (<a href="https://gnome.pages.gitlab.gnome.org/vte/gtk4/method.Terminal.feed.html">vte_terminal_feed</a>)</td>
+      <td>GtkTextView; workable</td>
+      <td><span class="good">Good</span></td>
+      <td>Great Linux app, poor shard story</td>
+    </tr>
+    <tr>
+      <td><strong>Flutter</strong><br><span class="tag">Dart</span></td>
+      <td>Stable desktop</td>
+      <td>Hot reload is dev-only; <code>rfw</code> loads declarative UI at runtime, no logic</td>
+      <td><a href="https://github.com/TerminalStudio/xterm.dart">xterm.dart</a></td>
+      <td>Good</td>
+      <td><span class="warn">unverified</span></td>
+      <td>No Rex or ACP libraries in Dart</td>
+    </tr>
+  </tbody>
+</table></div>
+
+<div class="callout">
+  <p><strong>Recommendation: Rune, gated on a WSLg test.</strong></p>
+  <ul>
+    <li><strong>Two reference apps for exactly the two halves:</strong> rex-rune is the Rex terminal client and OpenCode-Rune is the agent chat. rex-rune's terminal and pane views can be copied almost directly; on GPUI they would be rewritten.</li>
+    <li><strong>The shard model is built in:</strong> sandboxed Luau with CPU and memory limits and live reload, plus headless rendering so the agent can check the UI it wrote. Mermaid is native.</li>
+    <li><strong>Abandonment is not the risk; churn is.</strong> OpenCode is betting its flagship desktop app on Rune. About 90 framework commits a day means APIs will break. Handle it as rex-rune does: pin one Rune revision and upgrade deliberately.</li>
+  </ul>
+  <p><strong>GPUI is the fallback</strong> if Rune fails under WSLg: battle-tested in Zed and Herdr, and Herdr mods port to it, but it is pre-1.0 and built for Zed's needs, and gpui-shell is at an early milestone. <strong>Qt 6 + QML</strong> stays the safe option if both fail: QML is a runtime-loaded UI language and the root window can be a QML file the user owns, but shards are unsandboxed and Mermaid would need a JS renderer.</p>
+</div>
+
+<h3>Language and toolchain</h3>
+<p>All Rust: Rune, rex-rune's library, and Rust ACP libraries. rex-rune needs Rust 1.96 and Zig 0.17 (for <code>libghostty-vt</code>); the current machine has Rust 1.94.</p>
+</section>
+
+<section id="reuse">
+<h2>7. What we can reuse</h2>
+<div class="grid">
+  <div class="card"><h3>rex-rune library</h3><p>MIT. UI-free <code>src/lib.rs</code>: transport (API 0–27), connection, SSH tunnel and remote install, hosts and Tailscale discovery, server layout → pane geometry, terminal emulation. Pin a git revision.</p></div>
+  <div class="card"><h3>libghostty-vt</h3><p>Terminal state and parsing for macOS, Linux, Windows and WebAssembly. You draw the cells. The API is still changing; needs Zig to build.</p></div>
+  <div class="card"><h3>ACP adapters</h3><p><code>pi-acp</code> for Pi first; Claude Code, Codex, Gemini CLI, OpenCode and goose later. Installed per host.</p></div>
+  <div class="card"><h3>Herdr mods as the spec</h3><p><code>pi-chat</code>, <code>leo-sidebar</code>, <code>leo-tabs</code>, <code>review</code>, <code>tickets</code>, <code>usage</code>, <code>machines</code>, <code>prefix</code> define what the first shards must do. On Rune, shards are Luau, so mods are rewrites rather than ports.</p></div>
+</div>
+</section>
+
+<section id="prototype">
+<h2>8. Prototype plan</h2>
+<p>Linux only. Same binary at home (Arch) and at work (WSL + WSLg). Each step ends in a go/no-go check.</p>
+<div class="scroll"><table>
+  <thead><tr><th>Step</th><th>Scope</th><th>Done when</th></tr></thead>
+  <tbody>
+    <tr><td><strong>0. WSLg test</strong><br>1 hour, no code</td><td>Install the <a href="https://github.com/anomalyco/opencode-rune">OpenCode-Rune</a> Linux dev build (AppImage or <code>.deb</code>) in WSL and on Arch, and use it: scrolling, typing, HiDPI, clipboard. Run <code>vulkaninfo --summary</code> in WSL to see which Vulkan driver it gets. Run Zed's Linux build in WSL as the GPUI comparison. (rex-rune's binaries need glibc 2.39; Ubuntu 22.04 has 2.35.)</td><td>Rune smooth: go Rune. Only GPUI smooth: go GPUI. Neither: Rune at home and Herdr at work, or reconsider Qt.</td></tr>
+    <tr><td><strong>0b. Ground</strong><br>2 days</td><td>New repo, rex-rune's library pinned to one git revision, Rust 1.96 and Zig 0.17. Rex server in WSL (systemd, linger).</td><td>A Rune window connects to the WSL Rex server and lists its sessions.</td></tr>
+    <tr><td><strong>1. Terminal client</strong><br>1 week</td><td>Connect to the local Rex server over its Unix socket. Sidebar of sessions, tab bar, splits from the server's layout, terminal panes.</td><td>Daily shell use is comfortable: latency, scrollback, selection.</td></tr>
+    <tr><td><strong>2. Agent chat</strong><br>1 week</td><td>Agent host in a Rex block running <code>pi-acp</code>. Chat pane: markdown, code, tool calls, diffs, images.</td><td>A full Pi session with tool calls reads better than <code>pi-chat</code> and survives closing the app.</td></tr>
+    <tr><td><strong>3. Shards</strong><br>1 week</td><td>Sidebar and tab bar as Luau shards in a git repo, hot reloaded; safe-mode layout. Ask the agent to change the sidebar.</td><td>The agent reshapes the UI live; a broken shard falls back cleanly.</td></tr>
+    <tr><td><strong>Decision gate</strong></td><td colspan="2">Keep going (remotes over <code>ssh -L</code>, Mermaid, more agents, porting Herdr mods), switch stack, or stop. About four weeks of work at stake, not months.</td></tr>
+  </tbody>
+</table></div>
+</section>
+
+<section id="risks">
+<h2>9. Risks and open questions</h2>
+<div class="scroll"><table>
+  <thead><tr><th>Risk</th><th>Why</th><th>Mitigation</th></tr></thead>
+  <tbody>
+    <tr><td>Rex is a closed beta</td><td>Protocol and features move; no published licence or terms for third-party clients</td><td>Pin API revisions; reuse rex-rune's tracking; ask Superlogical before sharing the app</td></tr>
+    <tr><td>Rex ships the same thing</td><td>Agent inbox and mobile push are planned; a Linux client exists internally</td><td>The edge is the rich chat and the rebuildable UI, not status lists or a plain Linux client</td></tr>
+    <tr><td>WSLg quality</td><td>RDP-based windows; Rune needs Vulkan, which goes through Mesa's d3d12 driver</td><td>Step 0 tests it with an existing Rune app before any code</td></tr>
+    <tr><td>Rune churn</td><td>No releases; about 90 commits a day</td><td>Pin one revision; upgrade deliberately; keep app code behind a few modules; GPUI as fallback</td></tr>
+    <tr><td>Agent-written shards</td><td>Shards change the running UI</td><td>Luau sandbox limits, git history, load check before swap, safe mode</td></tr>
+    <tr><td>Solo maintenance</td><td>Several fast-moving upstreams</td><td>Own as little as possible: Rex owns the core, ACP owns agents, rex-rune owns the protocol</td></tr>
+  </tbody>
+</table></div>
+<h3>Open questions</h3>
+<ol>
+  <li>Does WSLg feel good enough at work for an all-day tool? (Step 0.)</li>
+  <li>Will Superlogical publish block plugins that clients can render, or a client SDK? Worth asking directly in Discord.</li>
+  <li>Which Pi features beyond ACP matter (session tree and forks, extension dialogs, subagent views)?</li>
+  <li>Does Rune render smoothly under WSLg, or does it fall back to software Vulkan? (Step 0.)</li>
+  <li>Personal tool only, or something to share? That decides how urgent Rex's licence question is.</li>
+</ol>
+</section>
+
+
+<footer>
+  <p>Sources: <a href="https://www.superlogical.com/rex/docs">Rex docs</a>; the Rex beta Discord through the Community MCP (beta membership needed); <a href="https://github.com/shuv1337/rex-rune">shuv1337/rex-rune</a>; <a href="https://github.com/ghostty-org/ghostty">Ghostty</a>; <a href="https://github.com/anomalyco/rune">anomalyco/rune</a>; <a href="https://agentclientprotocol.com">ACP</a>; Qt, VTE and WSL documentation linked inline. Full citations: <a href="rex-agent-workspace-app.md">rex-agent-workspace-app.md</a>.</p>
+</footer>
+
+</main>
+</body>
+</html>
