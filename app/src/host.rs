@@ -24,7 +24,28 @@ pub static MOCKS: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::ne
 /// Commands started and not finished, across shards: `drovx check` waits for them before its snapshot.
 pub static PENDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-pub fn install(host: &mut Host<'_>, dir: &Path) -> JsResult<()> {
+/// `require("@drovx/theme")`: what a shard may want to know about the look, beyond colour names.
+pub struct ThemeInfo(String);
+
+impl ThemeInfo {
+    pub fn new(looks: &crate::theme::Looks, settings: &crate::theme::Settings, dark: bool) -> ThemeInfo {
+        let sizes: serde_json::Map<String, serde_json::Value> = settings.sizes().iter().map(|(k, v)| (k.to_string(), serde_json::json!(v))).collect();
+        ThemeInfo(
+            serde_json::json!({
+                "name": looks.for_dark(dark).name,
+                "dark": dark,
+                "fontSize": settings.font_size,
+                "size": sizes,
+                "colors": crate::theme::TOKENS,
+            })
+            .to_string(),
+        )
+    }
+}
+
+pub fn install(host: &mut Host<'_>, dir: &Path, theme: &ThemeInfo) -> JsResult<()> {
+    let info = host.ctx().parse_json(&theme.0).map_err(|_| rune_psychoscript::JsError::runtime("theme info"))?;
+    host.register_module("@drovx/theme", info);
     let run_dir = dir.to_path_buf();
     let run = host.async_function("run", move |ctx, args, done| {
         match parse_run(ctx, &args) {

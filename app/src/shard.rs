@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Mutex;
 
-use rune_psychoscript::{LogLevel, Script, ScriptOptions, Sources};
+use rune_psychoscript::{Data, LogLevel, Script, ScriptOptions, Sources};
+
+use crate::theme::{Looks, Settings};
 
 /// `shard.json`. Every field is optional.
 #[derive(Default, Clone)]
@@ -60,20 +62,23 @@ pub struct Shard {
 }
 
 impl Shard {
-    pub fn open(name: &str, dir: &Path, log_dir: &Path) -> Shard {
+    pub fn open(name: &str, dir: &Path, log_dir: &Path, looks: &Looks, settings: &Settings, dark: bool) -> Shard {
         let log = Rc::new(RefCell::new(Log::new(log_dir.join(format!("{name}.log")))));
-        let sink = log.clone();
-        let host_dir = dir.to_path_buf();
-        let options = ScriptOptions::new()
-            .shadows(Rc::new(shadows))
-            .setup(move |host| crate::host::install(host, &host_dir))
-            .on_log(move |level, line| sink.borrow_mut().push(level, line));
-        let sources = Sources::from_dir(dir).unwrap_or_else(|_| Sources::new());
-        let script = Script::with_options(name, sources, options);
-        if let Err(e) = script.watch(dir) {
-            log.borrow_mut().push(LogLevel::Error, &format!("not watching {}: {e}", dir.display()));
-        }
+        let script = start(name, dir, &log, looks, settings, dark);
         Shard { name: name.to_owned(), dir: dir.to_path_buf(), manifest: Manifest::read(dir), script, logged_error: None, log }
+    }
+
+    /// A new VM with the new theme and sizes (which a VM takes at its start), carrying the old
+    /// one's `saveHotState()` into `loadHotState`, as a hot reload does.
+    pub fn restyle(&mut self, looks: &Looks, settings: &Settings, dark: bool, waker: Option<&rune::Waker>) {
+        let hot = self.script.query("saveHotState", []).ok();
+        self.script = start(&self.name, &self.dir, &self.log, looks, settings, dark);
+        if let Some(w) = waker {
+            self.script.set_waker(w.clone());
+        }
+        if let Some(hot) = hot.filter(|h| !matches!(h, Data::Nil)) {
+            let _ = self.script.query("loadHotState", [hot]);
+        }
     }
 
     /// Logs a newly failed script once (a reload failure is logged by PsychoScript itself).
@@ -88,15 +93,34 @@ impl Shard {
     }
 }
 
+fn start(name: &str, dir: &Path, log: &Rc<RefCell<Log>>, looks: &Looks, settings: &Settings, dark: bool) -> Script {
+    let sink = log.clone();
+    let host_dir = dir.to_path_buf();
+    let theme = crate::host::ThemeInfo::new(looks, settings, dark);
+    let base = rune::TextStyle::new(settings.font_size, 400.);
+    let options = ScriptOptions::new()
+        .palette(looks.palette(dark))
+        .text(base, [400., 500., 600., 700.])
+        .shadows(Rc::new(shadows))
+        .setup(move |host| crate::host::install(host, &host_dir, &theme))
+        .on_log(move |level, line| sink.borrow_mut().push(level, line));
+    let sources = Sources::from_dir(dir).unwrap_or_else(|_| Sources::new());
+    let script = Script::with_options(name, sources, options);
+    if let Err(e) = script.watch(dir) {
+        log.borrow_mut().push(LogLevel::Error, &format!("not watching {}: {e}", dir.display()));
+    }
+    script
+}
+
 /// `shadow: "sm" | "md" | "lg"`: a soft ambient shadow plus a tighter key shadow.
 fn shadows(name: &str, dark: bool) -> Option<Vec<rune::Shadow>> {
-    let (y, blur, alpha) = match name {
-        "sm" => (1., 3., 0.18),
-        "md" => (4., 12., 0.22),
-        "lg" => (12., 32., 0.28),
+    let (y, blur, light, dark_alpha) = match name {
+        "sm" => (1., 3., 0.06, 0.30),
+        "md" => (4., 12., 0.08, 0.40),
+        "lg" => (12., 32., 0.12, 0.50),
         _ => return None,
     };
-    let alpha = if dark { alpha * 2. } else { alpha };
+    let alpha = if dark { dark_alpha } else { light };
     let black = |a: f32| rune::Color { r: 0., g: 0., b: 0., a };
     Some(vec![
         rune::Shadow { x: 0., y, blur, spread: 0., color: black(alpha), inset: false },
@@ -141,6 +165,38 @@ impl Log {
             }
         }
     }
+}
+
+/// Hard-coded colours in a shard's scripts (`"#rrggbb"` strings, `ui.hex(`): each a warning, since
+/// such a shard does not follow the theme.
+pub fn hex_warnings(dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "js")).collect();
+    files.sort();
+    for file in files {
+        let Ok(text) = std::fs::read_to_string(&file) else { continue };
+        let name = file.file_name().and_then(|n| n.to_str()).unwrap_or("?").to_owned();
+        for (i, line) in text.lines().enumerate() {
+            let code = line.split("//").next().unwrap_or("");
+            let hexes: Vec<&str> = code
+                .match_indices("\"#")
+                .chain(code.match_indices("'#"))
+                .filter_map(|(at, _)| {
+                    let rest = &code[at + 2..];
+                    let n = rest.chars().take_while(|c| c.is_ascii_hexdigit()).count();
+                    let quote = &code[at..at + 1];
+                    (matches!(n, 3 | 4 | 6 | 8) && rest[n..].starts_with(quote)).then(|| &code[at + 1..at + 2 + n])
+                })
+                .collect();
+            for hex in hexes {
+                out.push(format!("{name}:{}: hard-coded colour {hex}: use a colour name (accent, success, warning, danger, info, muted, ...; with -bg for a tint) so the shard follows the theme", i + 1));
+            }
+            if code.contains("ui.hex(") {
+                out.push(format!("{name}:{}: ui.hex(...) hard-codes a colour: use a colour name so the shard follows the theme", i + 1));
+            }
+        }
+    }
+    out
 }
 
 /// The shard folders (those with an `init.js`) in `root`, by name.

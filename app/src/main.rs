@@ -14,26 +14,47 @@
 
 mod frame;
 mod host;
+mod settings;
 mod shard;
+mod theme;
 
+use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use rune::{AppSpec, Cx, El, Transition, Tx, Waker, col, row, text};
-use rune_kit::Kit;
+use rune::{AppSpec, Cx, El, KeyEvent, Transition, Tx, Waker, col, row, text};
 use shard::{Manifest, Shard};
+use theme::{Looks, Settings, Theme};
 
-struct State {
-    kit: Kit,
+pub struct State {
     root: PathBuf,
     log_dir: PathBuf,
     /// `drovx check`: only this shard, and no watching for new ones.
     only: Option<String>,
     shards: Vec<Shard>,
-    /// The scanner's latest view of the folder: shard names and a stamp of their `shard.json`s.
+    /// The scanner's latest view of the folders: shard names, and a stamp that moves when a shard
+    /// comes or goes, a `shard.json` changes, or the settings or user themes do.
     found: Arc<Mutex<(Vec<String>, u64)>>,
     seen: u64,
     waker: Option<Waker>,
+    pub settings: Settings,
+    pub themes: BTreeMap<String, Theme>,
+    looks: Looks,
+    /// The mode the shards were started in, and the one the view last saw (they differ for a
+    /// moment when `system` mode follows the OS).
+    dark: bool,
+    want_dark: Cell<bool>,
+    pub settings_open: bool,
+    /// Whether the settings' fonts are installed (else Inter and the system monospace stand in).
+    pub fonts_found: (bool, bool),
+}
+
+impl State {
+    /// The theme in use.
+    pub fn theme(&self) -> &Theme {
+        self.looks.for_dark(self.dark)
+    }
 }
 
 /// Running in WSL (its kernel), however this process was started.
@@ -51,18 +72,23 @@ fn own_frame() -> bool {
     wsl() && !checking()
 }
 
-/// Modules shared by shards' helper scripts (on their `PYTHONPATH`): `$DROVX_LIB`, else
-/// `~/.config/drovx/lib`.
-pub fn lib_dir() -> PathBuf {
-    std::env::var_os("DROVX_LIB").map(PathBuf::from).unwrap_or_else(|| home().join(".config/drovx/lib"))
-}
-
 fn home() -> PathBuf {
     std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp"))
 }
 
+/// `~/.config/drovx`: settings, themes, shards, lib.
+pub fn config_dir() -> PathBuf {
+    home().join(".config/drovx")
+}
+
+/// Modules shared by shards' helper scripts (on their `PYTHONPATH`): `$DROVX_LIB`, else
+/// `~/.config/drovx/lib`.
+pub fn lib_dir() -> PathBuf {
+    std::env::var_os("DROVX_LIB").map(PathBuf::from).unwrap_or_else(|| config_dir().join("lib"))
+}
+
 fn shards_root() -> PathBuf {
-    std::env::var_os("DROVX_SHARDS").map(PathBuf::from).unwrap_or_else(|| home().join(".config/drovx/shards"))
+    std::env::var_os("DROVX_SHARDS").map(PathBuf::from).unwrap_or_else(|| config_dir().join("shards"))
 }
 
 fn log_dir() -> PathBuf {
@@ -71,16 +97,30 @@ fn log_dir() -> PathBuf {
 
 /// What `drovx check` asked for, read by `init` (which takes no arguments).
 static ONLY: Mutex<Option<String>> = Mutex::new(None);
+/// `drovx check --mode`: the mode to render in (else the settings').
+static CHECK_DARK: Mutex<Option<bool>> = Mutex::new(None);
 /// `drovx check`: until when (real time) to wait for the shard's commands. Rune's headless clock is
 /// simulated, so without this the snapshot would be taken before any command returned.
 static CHECK_DEADLINE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+/// Whether `family` is installed (fontconfig matches it by name, not a stand-in).
+fn font_installed(family: &str) -> bool {
+    std::process::Command::new("fc-match")
+        .args(["-f", "%{family}", family])
+        .output()
+        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).split(',').any(|f| f.trim().eq_ignore_ascii_case(family)))
+}
 
 fn init() -> State {
     let root = shards_root();
     let _ = std::fs::create_dir_all(&root);
     let only = ONLY.lock().unwrap().clone();
+    let settings = Settings::read();
+    let themes = theme::all();
+    let looks = Looks::pick(&settings, &themes);
+    let dark = CHECK_DARK.lock().unwrap().unwrap_or(settings.mode != "light");
+    let fonts_found = (font_installed(&settings.ui_font), font_installed(&settings.mono_font));
     let mut s = State {
-        kit: Kit::neutral(true),
         log_dir: log_dir(),
         found: Arc::new(Mutex::new((Vec::new(), 0))),
         seen: 0,
@@ -88,6 +128,13 @@ fn init() -> State {
         root,
         only,
         shards: Vec::new(),
+        settings,
+        themes,
+        looks,
+        dark,
+        want_dark: Cell::new(dark),
+        settings_open: std::env::var_os("DROVX_OPEN_SETTINGS").is_some(),
+        fonts_found,
     };
     let names = match &s.only {
         Some(name) => vec![name.clone()],
@@ -105,21 +152,69 @@ fn sync(s: &mut State, names: Vec<String>) {
             Some(sh) => sh.manifest = Manifest::read(&sh.dir),
             None => {
                 let dir = s.root.join(&name);
-                s.shards.push(Shard::open(&name, &dir, &s.log_dir));
+                let mut sh = Shard::open(&name, &dir, &s.log_dir, &s.looks, &s.settings, s.dark);
+                if let Some(w) = &s.waker {
+                    sh.script.set_waker(w.clone());
+                }
+                sh.manifest = Manifest::read(&dir);
+                s.shards.push(sh);
             }
         }
     }
     s.shards.sort_by(|a, b| (a.manifest.order, &a.name).cmp(&(b.manifest.order, &b.name)));
 }
 
-/// A stamp that changes when a shard appears, goes, or edits its `shard.json`.
+/// Applies changed settings or themes: the window's mode, and the shards' look (each shard
+/// restarts with its state kept).
+pub fn apply(s: &mut State, settings: Settings, themes: BTreeMap<String, Theme>, tx: &mut Tx) {
+    let mode_changed = settings.mode != s.settings.mode;
+    if mode_changed && settings.mode != "system" {
+        s.want_dark.set(settings.mode == "dark");
+    }
+    if mode_changed {
+        tx.set_color_scheme(settings.scheme());
+    }
+    let looks = Looks::pick(&settings, &themes);
+    let restyle = looks != s.looks || settings.font_size != s.settings.font_size;
+    s.settings = settings;
+    s.themes = themes;
+    s.looks = looks;
+    if restyle {
+        restyle_all(s);
+    }
+}
+
+fn restyle_all(s: &mut State) {
+    for sh in &mut s.shards {
+        sh.restyle(&s.looks, &s.settings, s.dark, s.waker.as_ref());
+    }
+}
+
+/// Saves the settings the menu changed and applies them at once.
+pub fn change_settings(s: &mut State, tx: &mut Tx, edit: impl FnOnce(&mut Settings)) {
+    let mut next = s.settings.clone();
+    edit(&mut next);
+    if let Err(e) = next.write() {
+        eprintln!("cannot save {}: {e}", Settings::path().display());
+    }
+    let themes = s.themes.clone();
+    apply(s, next, themes, tx);
+}
+
+/// A stamp that changes when a shard appears, goes, or edits its `shard.json`, or the settings or
+/// a user theme change.
 fn stamp(root: &std::path::Path, names: &[String]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
+    let modified = |p: PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();
     for name in names {
         name.hash(&mut h);
-        let modified = std::fs::metadata(root.join(name).join("shard.json")).and_then(|m| m.modified()).ok();
-        modified.hash(&mut h);
+        modified(root.join(name).join("shard.json")).hash(&mut h);
+    }
+    modified(Settings::path()).hash(&mut h);
+    for entry in std::fs::read_dir(theme::themes_dir()).into_iter().flatten().flatten() {
+        entry.file_name().hash(&mut h);
+        modified(entry.path()).hash(&mut h);
     }
     h.finish()
 }
@@ -132,7 +227,7 @@ fn setup(s: &mut State, waker: Waker) {
     if s.only.is_some() {
         return;
     }
-    // Watch the folder for shards coming and going: a scan a second, waking the UI only on change.
+    // Watch the folders: a scan a second, waking the UI only on change.
     let (root, found) = (s.root.clone(), s.found.clone());
     std::thread::spawn(move || {
         let mut last = 0;
@@ -153,14 +248,18 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
     let (names, stamp) = s.found.lock().unwrap().clone();
     if stamp != s.seen && s.only.is_none() {
+        let first = s.seen == 0;
         s.seen = stamp;
-        let before: Vec<String> = s.shards.iter().map(|sh| sh.name.clone()).collect();
         sync(s, names);
-        if let Some(waker) = s.waker.clone() {
-            for sh in s.shards.iter().filter(|sh| !before.contains(&sh.name)) {
-                sh.script.set_waker(waker.clone());
-            }
+        if !first {
+            apply(s, Settings::read(), theme::all(), tx);
         }
+        changed = true;
+    }
+    // `system` mode: the view saw the OS switch appearance.
+    if s.want_dark.get() != s.dark {
+        s.dark = s.want_dark.get();
+        restyle_all(s);
         changed = true;
     }
     if let Some(deadline) = *CHECK_DEADLINE.lock().unwrap() {
@@ -180,24 +279,36 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
 }
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let body = panels(s, cx);
-    if own_frame() { frame::wrap(body, &s.kit, cx) } else { body }
+    if s.settings.mode == "system" && s.only.is_none() {
+        s.want_dark.set(cx.system_dark());
+    }
+    let t = s.theme();
+    cx.foreground(t.c("text"));
+    let mut body = panels(s, cx);
+    if s.settings_open {
+        body = col().w_full().h_full().child(body).child(settings::view(s));
+    }
+    if s.only.is_some() { body } else { frame::wrap(body, s, own_frame(), cx) }
 }
 
 fn panels(s: &State, cx: &mut Cx<State>) -> El {
+    let t = s.theme();
     if s.shards.is_empty() {
         return col()
             .w_full()
             .h_full()
             .center()
             .gap(8.)
-            .fill(s.kit.c.page)
-            .child(text("No shards yet").font(s.kit.ty.caption()))
-            .child(text(format!("Ask your agent to make one in {}", s.root.display())).color(s.kit.c.text_muted));
+            .fill(t.c("canvas"))
+            .child(text("No shards yet").font(rune::TextStyle::new(s.settings.font_size + 2., 600.)).color(t.c("text")))
+            .child(text(format!("Ask your agent to make one in {}", s.root.display())).color(t.c("muted")));
     }
-    let mut panels = row().w_full().h_full().gap(1.).fill(s.kit.c.border_muted);
-    for sh in &s.shards {
-        let mut panel = col().key(sh.name.as_str()).h_full().min_w(0.).min_h(0.).clip_rounded(0.).fill(s.kit.c.page);
+    let mut panels = row().w_full().h_full().fill(t.c("canvas"));
+    for (i, sh) in s.shards.iter().enumerate() {
+        if i > 0 {
+            panels = panels.child(col().w(1.).h_full().fill(t.c("border")));
+        }
+        let mut panel = col().key(sh.name.as_str()).h_full().min_w(0.).min_h(0.).clip_rounded(0.).fill(t.c("canvas"));
         panel = match sh.manifest.width {
             Some(w) => panel.w(w),
             None => panel.grow(1.),
@@ -213,15 +324,32 @@ fn panels(s: &State, cx: &mut Cx<State>) -> El {
     panels
 }
 
+/// Ctrl+, opens the settings; Escape closes them.
+fn on_key(s: &mut State, ev: &KeyEvent, _: &mut Tx) -> bool {
+    match &ev.key {
+        rune::Key::Text(t) if t == "," && (ev.mods.ctrl || ev.mods.cmd) => {
+            s.settings_open = !s.settings_open;
+            true
+        }
+        rune::Key::Escape if s.settings_open => {
+            s.settings_open = false;
+            true
+        }
+        _ => false,
+    }
+}
+
 struct Check {
     name: String,
     out: PathBuf,
     wait: String,
     size: String,
     mocks: Vec<(String, String)>,
+    mode: Option<String>,
 }
 
-const CHECK_USAGE: &str = "usage: drovx check <shard> [--mock KEY=ANSWER]... [--out x.png] [--wait seconds] [--size WxH]
+const CHECK_USAGE: &str = "usage: drovx check <shard> [--mock KEY=ANSWER]... [--mode dark|light] [--out x.png] [--wait seconds] [--size WxH]
+  --mode             render in the dark or the light theme (default: the settings' mode)
   --mock KEY=ANSWER  a command with an argument equal to KEY is not run and answers instead:
                      exit:<code>:<stderr>  stdout:<text>  @<file> (its stdout)  hang (never answers: loading)
                      e.g. --mock fetch.py=exit:1:boom   --mock 'fetch.py=stdout:{\"items\": []}'";
@@ -229,7 +357,7 @@ const CHECK_USAGE: &str = "usage: drovx check <shard> [--mock KEY=ANSWER]... [--
 fn parse_check(args: &[String]) -> Result<Check, String> {
     let name = args.first().filter(|n| !n.starts_with('-')).ok_or(CHECK_USAGE)?;
     let width = Manifest::read(&shards_root().join(name)).width.unwrap_or(520.);
-    let mut check = Check { name: name.clone(), out: PathBuf::new(), wait: "3".into(), size: format!("{}x800", width as u32), mocks: Vec::new() };
+    let mut check = Check { name: name.clone(), out: PathBuf::new(), wait: "3".into(), size: format!("{}x800", width as u32), mocks: Vec::new(), mode: None };
     let mut rest = args[1..].iter();
     while let Some(flag) = rest.next() {
         let value = rest.next().ok_or(format!("{flag} needs a value\n{CHECK_USAGE}"))?.clone();
@@ -237,6 +365,8 @@ fn parse_check(args: &[String]) -> Result<Check, String> {
             "--out" => check.out = PathBuf::from(value),
             "--wait" => check.wait = value,
             "--size" => check.size = value,
+            "--mode" if value == "dark" || value == "light" => check.mode = Some(value),
+            "--mode" => return Err(format!("--mode takes dark or light, got {value:?}")),
             "--mock" => {
                 let (key, answer) = value.split_once('=').ok_or(format!("--mock takes KEY=ANSWER, got {value:?}"))?;
                 check.mocks.push((key.to_owned(), answer.to_owned()));
@@ -268,6 +398,10 @@ fn check_outer(mut c: Check) -> ! {
     for (key, answer) in &c.mocks {
         args.push("--mock".into());
         args.push(format!("{key}={answer}"));
+    }
+    if let Some(mode) = &c.mode {
+        args.push("--mode".into());
+        args.push(mode.clone());
     }
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("drovx"));
     let child = std::process::Command::new(exe)
@@ -313,20 +447,33 @@ fn main() {
         Some(c) => {
             *ONLY.lock().unwrap() = Some(c.name.clone());
             *host::MOCKS.lock().unwrap() = c.mocks.clone();
+            *CHECK_DARK.lock().unwrap() = c.mode.as_deref().map(|m| m == "dark");
             *CHECK_DEADLINE.lock().unwrap() = Some(std::time::Instant::now() + std::time::Duration::from_secs(30));
             vec!["--snap".into(), c.out.display().to_string(), "--size".into(), c.size.clone(), "--at".into(), c.wait.clone()]
         }
         None => args,
     };
-    let spec = AppSpec { setup: Some(setup), poll: Some(poll), ..AppSpec::new("drovx", (1280., 800.), init, view) };
+    // Fonts are the settings' when installed, else the bundled Inter and the system monospace.
+    // Rune takes families once, at start: a font change applies on restart.
+    let settings = Settings::read();
+    let css = |f: &str| format!("'{}'", f.replace('\\', "").replace('\'', ""));
+    let families: (&'static str, &'static str) = (
+        Box::leak(format!("{}, 'Inter'", css(&settings.ui_font)).into_boxed_str()),
+        Box::leak(format!("{}, ui-monospace", css(&settings.mono_font)).into_boxed_str()),
+    );
+    let spec = AppSpec { setup: Some(setup), poll: Some(poll), on_key: Some(on_key), families, ..AppSpec::new("drovx", (1280., 800.), init, view) };
     // Under WSLg, Rune's window loses its Wayland connection right after it maps ("Broken pipe")
     // unless it is borderless, so there drovx draws its own frame (frame.rs). (Through X11 the
     // normal frame works, but WSLg hides the mouse pointer over the window.)
     rune::App::new(spec)
         .args(rune_args)
+        .color_scheme(settings.scheme())
         .window_options(rune::WindowOptions { borderless: own_frame(), ..Default::default() })
         .run();
     if let Some(c) = check {
+        for warning in shard::hex_warnings(&shards_root().join(&c.name)) {
+            shard::CHECK_LOG.lock().unwrap().push(format!("check Warn: {warning}"));
+        }
         let log = shard::CHECK_LOG.lock().unwrap();
         let errors = log.iter().filter(|l| l.contains(" Error: ") || l.contains(" Warn: ")).count();
         let (calls, time, renders) = *CHECK_METRICS.lock().unwrap();
