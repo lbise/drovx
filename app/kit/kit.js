@@ -3,6 +3,11 @@
 //
 // It may use only colour names (the theme decides the colours) and @drovx/theme's sizes, so that
 // every panel built from it looks like the same app in every theme, dark or light.
+//
+// The look (the settings sheet's): two text sizes, body (S.md) and small (S.xs), rank carried by
+// weight, case and colour; depth by ground tone (canvas, card, surface, raised), never shadow;
+// hairline borders and rules; dense rows; the accent only on what is picked or can be acted on;
+// no bounce (nothing scales when pressed).
 // Live copy: ~/.config/drovx/kit/kit.js (written from drovx's built-in one when missing).
 
 const ui = require("@rune/ui");
@@ -88,7 +93,7 @@ function status(r) {
 
 // ---- Text ------------------------------------------------------------------------------------
 
-const title = (words, props) => ui.text(words, Object.assign({ size: S.lg, weight: "semibold", color: "text" }, props));
+const title = (words, props) => ui.text(words, Object.assign({ size: S.md, weight: "semibold", color: "text", noWrap: true }, props));
 const body = (words, props) => ui.text(words, Object.assign({ size: S.md, color: "text" }, props));
 const meta = (words, props) => ui.text(words, Object.assign({ size: S.xs, color: "muted", tabular: true, noWrap: true }, props));
 /** A small capitalised label above a group: "MINE", "REVIEW REQUESTED". */
@@ -104,7 +109,7 @@ function chip(words, tone, props) {
   const t = TONES.includes(tone) ? tone : "neutral";
   const fill = t === "neutral" ? "raised" : `${t}-bg`;
   const ink = t === "neutral" ? "muted" : t;
-  return ui.box(Object.assign({ fill, radius: 6, px: 7, py: 2 }, props), [
+  return ui.box(Object.assign({ fill, radius: 4, px: 6, py: 1 }, props), [
     ui.text(String(words), { size: S.xs, weight: "medium", color: ink, noWrap: true, tabular: true }),
   ]);
 }
@@ -120,15 +125,15 @@ function button(words, onPress, options) {
   const danger = o.tone === "danger";
   const props = {
     key: o.key,
-    px: 10,
-    py: 5,
+    h: CONTROL,
+    px: 12,
+    center: true,
     radius: 6,
     fill: primary ? "accent" : "surface",
     border: primary ? "accent" : "border",
     borderWidth: 1,
     hover: primary ? "accent" : "raised",
     press: primary ? "accent" : "selected",
-    pressScale: 0.97,
     cursor: "pointer",
     disabled: busy || !!o.disabled,
     opacity: busy || o.disabled ? 0.6 : 1,
@@ -136,7 +141,7 @@ function button(words, onPress, options) {
   };
   const shown = busy ? (typeof o.busy === "string" ? o.busy : `${words}…`) : words;
   return ui.box(props, [
-    ui.text(shown, { size: S.sm, weight: "medium", color: primary ? "accent-text" : danger ? "danger" : "text", noWrap: true }),
+    ui.text(shown, { size: S.md, weight: "medium", color: primary ? "accent-text" : danger ? "danger" : "text", noWrap: true }),
   ]);
 }
 
@@ -155,13 +160,15 @@ const icon = (name, props) => ui.icon(name, Object.assign({ size: S.md, color: "
 
 /**
  * A square button holding an icon. options: { help (its tooltip: say what it does, and its key),
- * active (on: filled icon in text colour), size, key }.
+ * active (on: filled icon in text colour), busy (the icon spins, presses do nothing), size, key }.
  */
 function iconButton(name, onPress, options) {
   const o = options || {};
   const side = o.size || CONTROL;
-  return ui.box({ key: o.key, w: side, h: side, center: true, radius: 6, hover: "raised", press: "selected", cursor: "pointer", help: o.help, onPress }, [
-    icon(name, { color: o.active ? "text" : "muted", weight: o.active ? "fill" : "regular" }),
+  const glyph = icon(name, { color: o.active ? "text" : "muted", weight: o.active ? "fill" : "regular" });
+  return ui.box(Object.assign({ key: o.key, w: side, h: side, center: true, radius: 6, help: o.help },
+    !o.busy && { hover: "raised", press: "selected", cursor: "pointer", onPress }), [
+    o.busy ? ui.box({ center: true, loop: "spin:1" }, [glyph]) : glyph,
   ]);
 }
 
@@ -235,17 +242,17 @@ function card(props, children) {
   const clickable = !!p.onPress;
   const base = {
     w: "full",
-    gap: 6,
-    pad: 12,
+    gap: 4,
+    px: 12,
+    py: 10,
     fill: "card",
     border: "border",
     borderWidth: 1,
-    radius: 10,
-    shadow: "sm",
-    enter: "fade slide-up",
+    radius: 6,
+    enter: "fade",
     layout: true,
   };
-  if (clickable) Object.assign(base, { hover: "hover", press: "selected", pressScale: 0.99, cursor: "pointer" });
+  if (clickable) Object.assign(base, { hover: "hover", press: "selected", cursor: "pointer" });
   return ui.col(Object.assign(base, p), children);
 }
 
@@ -254,7 +261,7 @@ function section(name, count, children, emptyText) {
   const none = !children || children.length === 0;
   return ui.col({ w: "full", gap: 8 }, [
     ui.row({ gap: 8, align: "center" }, [label(name), count != null && meta(String(count))]),
-    none ? body(emptyText || "Nothing here.", { size: S.sm, color: "muted" }) : ui.col({ w: "full", gap: 8 }, children),
+    none ? body(emptyText || "Nothing here.", { color: "dim" }) : ui.col({ w: "full", gap: 6 }, children),
   ]);
 }
 
@@ -262,22 +269,22 @@ function section(name, count, children, emptyText) {
 function skeleton(count, height) {
   const n = count || 3;
   return ui.col({ w: "full", gap: 8 }, Array.from({ length: n }, (_, i) =>
-    ui.box({ key: `skeleton-${i}`, w: "full", h: height || 58, radius: 10, fill: "surface", loop: "blink:1.2:0.45" }, [])));
+    ui.box({ key: `skeleton-${i}`, w: "full", h: height || 58, radius: 6, fill: "card", loop: "blink:1.2:0.45" }, [])));
 }
 
 /** Nothing to show: a title and a quiet hint. */
 function empty(words, hint) {
   return ui.col({ w: "full", gap: 4, py: 24, align: "center" }, [
     body(words, { weight: "medium", color: "muted" }),
-    hint && body(hint, { size: S.sm, color: "dim", textAlign: "center" }),
+    hint && meta(hint, { color: "dim", textAlign: "center", noWrap: false }),
   ]);
 }
 
 /** A failure: what failed, the message, and Retry (when onRetry is given). */
 function failure(words, message, onRetry, busy) {
-  return card({ gap: 10, shadow: null, enter: "fade" }, [
+  return card({ gap: 8, enter: "fade" }, [
     body(words, { weight: "semibold", color: "danger" }),
-    message && body(message, { size: S.sm, color: "muted", selectable: true, maxLines: 6, w: "full" }),
+    message && body(message, { color: "muted", selectable: true, maxLines: 6, w: "full" }),
     onRetry && ui.row({}, [button("Retry", onRetry, { busy })]),
   ]);
 }
@@ -295,28 +302,36 @@ function states(r, render, options) {
   return render(r.data);
 }
 
-/** A panel's header: title, a count chip, a status line, and actions on the right. */
+/**
+ * A panel's header, one row as the settings sheet's: title, count, a status line ("updated 2 min
+ * ago"; its full text in a tooltip when cut), actions on the right; a hairline under it.
+ */
 function header(o) {
   const line = o.status || (o.resource && status(o.resource));
-  return ui.row({ w: "full", justify: "between", align: "center", gap: 12, px: 16, pt: 16, pb: 12 }, [
-    ui.col({ gap: 2, grow: 1, minW: 0 }, [
-      ui.row({ gap: 8, align: "center" }, [title(o.title), o.count != null && chip(o.count, "accent")]),
-      line && meta(line.text, { color: line.tone || "muted", truncate: true, noWrap: false, w: "full" }),
+  return ui.col({ w: "full" }, [
+    ui.row({ w: "full", h: ROW + 12, pl: PAD, pr: PAD - 6, gap: 8, align: "center" }, [
+      title(o.title),
+      o.count != null && meta(String(o.count), { size: S.md, color: "dim" }),
+      ui.row({ grow: 1, minW: 0, justify: "end", help: line && line.text }, [
+        line && meta(line.text, { color: line.tone || "muted", truncate: true }),
+      ]),
+      o.actions && ui.row({ gap: 2, align: "center" }, o.actions),
     ]),
-    o.actions && ui.row({ gap: 6, align: "center" }, o.actions),
+    rule(),
   ]);
 }
 
 /**
  * A whole panel: header (as `header`) over a scrolling body.
- *   kit.panel({ title: "Pull requests", count: 7, resource: prs, actions: [kit.button(...)] }, [ ...body ])
- * With `resource` and no `actions`, a Refresh button is added.
+ *   kit.panel({ title: "Pull requests", count: 7, resource: prs, actions: [kit.iconButton(...)] }, [ ...body ])
+ * With `resource` and no `actions`, a refresh button is added (it spins while loading).
  */
 function panel(o, children) {
-  const actions = o.actions || (o.resource ? [button("Refresh", () => o.resource.reload(), { busy: o.resource.loading && (o.resource.loadedAt ? "Refreshing…" : "Loading…") })] : null);
+  const r = o.resource;
+  const actions = o.actions || (r ? [iconButton("arrow-clockwise", () => r.reload(), { key: "refresh", busy: r.loading, help: "Refresh" })] : null);
   return ui.col({ grow: 1, fill: "canvas" }, [
     header(Object.assign({}, o, { actions })),
-    ui.col({ grow: 1, minH: 0, scrollY: true, px: 16, pb: 16, gap: 20 }, children),
+    ui.col({ grow: 1, minH: 0, scrollY: true, px: PAD, pt: 12, pb: PAD, gap: 16 }, children),
   ]);
 }
 

@@ -97,7 +97,7 @@ Layout and states:
 
 | Call | Draws |
 | --- | --- |
-| `kit.panel({ title, count, resource, status, actions }, children)` | The whole panel: header over a scrolling body. With `resource` and no `actions`, a Refresh button. |
+| `kit.panel({ title, count, resource, status, actions }, children)` | The whole panel: a one-row header (title, count, status line, actions; a hairline under it) over a scrolling body. With `resource` and no `actions`, a refresh icon button that spins while loading. Actions are usually `kit.iconButton`s. |
 | `kit.header({ title, count, resource, status, actions })` | Just the header, for a panel laid out differently. |
 | `kit.states(resource, render, { failed, empty, hint, isEmpty, rows })` | The failure card (with Retry), skeleton bars while loading, the empty state (an empty array by default, or `isEmpty(data)`), else `render(data)`. |
 | `kit.section(label, count, children, emptyText)` | A labelled group of items. |
@@ -106,7 +106,7 @@ Layout and states:
 | `kit.button(label, onPress, { tone, busy, disabled, key })` | A button. Tones: `default`, `primary`, `danger`. `busy`: true or the label while busy. |
 | `kit.skeleton(n, height)`, `kit.empty(title, hint)`, `kit.failure(title, message, onRetry)` | The states on their own. |
 | `kit.icon(name, { size, color, weight })` | A Phosphor icon by its name at https://phosphoricons.com (`"gear-six"`, `"git-pull-request"`, `"warning-circle"`). Weights: `regular` (default), `light`, `bold`, `fill` (for a picked or active state). Colour default `muted`. |
-| `kit.iconButton(name, onPress, { help, active, size, key })` | A square button holding an icon. Always give `help` (what it does, and its key). |
+| `kit.iconButton(name, onPress, { help, active, busy, size, key })` | A square button holding an icon. Always give `help` (what it does, and its key). `busy`: the icon spins and presses do nothing. |
 | `kit.item({ key, picked, onPress, help }, children)` | A full-width list row (`kit.ROW` high) that is picked or opened: hover, and a picked one is raised with an accent band on its left edge. Children sit in a row. |
 | `kit.field(name, control)` | A setting: its name on the left, its control on the right. |
 | `kit.segmented(choices, value, onChange)` | Picks one of a few: `choices` are strings or `{ value, label }`. |
@@ -149,7 +149,7 @@ Nodes: `ui.col(props, children)`, `ui.row(props, children)`, `ui.box(props, chil
 
 **Layout** (flexbox): `w`, `h` (points, `"full"`, or `"40%"`), `minW` `maxW` `minH` `maxH`, `grow`, `shrink`, `pad`, `px` `py` `pt` `pr` `pb` `pl`, `m` `mx` `my` `mt` `mr` `mb` `ml`, `gap`, `align` (`start` `center` `end` `stretch`: cross axis), `justify` (`start` `center` `end` `between`), `center: true`, `wrap: true`, `cols: n` (equal-column grid on a box), `aspect`, `scrollY: true` / `scrollX: true` (give the scroller a bounded size: `grow: 1` and `minH: 0` inside a column that has a height), `stickBottom`.
 
-**Paint**: `fill`, `border` + `borderWidth`, `radius`, `outline` + `outlineWidth`, `opacity`, `shadow` (`"sm"`, `"md"`, `"lg"`), `gradient` (2 to 16 colour names) with `angle` / `radial`, `clip: radius`.
+**Paint**: `fill`, `border` + `borderWidth`, `radius`, `outline` + `outlineWidth`, `opacity`, `shadow` (exists, but drovx does not use shadows), `gradient` (2 to 16 colour names) with `angle` / `radial`, `clip: radius`.
 
 **Text** (`ui.text` props): `size` (prefer `kit.size.*`), `weight` (`"regular"` `"medium"` `"semibold"` `"bold"` or a number), `color`, `mono`, `tabular` (aligned digits), `lineHeight`, `tracking`, `noWrap`, `truncate: true` (one line with an ellipsis; give it `w: "full"` or `grow: 1`), `maxLines`, `selectable`, `textAlign`. `ui.rich([...])` mixes runs in one line: strings or `{ text, color, bold, weight, italic, mono, size, underline, strike, href }`.
 
@@ -169,11 +169,13 @@ An unknown prop or a wrong value is an error naming the prop and line (`unknown 
 
 The kit carries most of the design; these are the rules it follows, for anything you build beside it:
 
-- **Space:** a 4-point scale (4, 8, 12, 16, 24, 32). Panel padding 16; gaps between cards 8; inside a card 12.
-- **Type:** sizes only from `kit.size` (they follow Leo's text size setting; `check` warns on numbers), at most three per panel; fonts are Leo's choice, never the shard's; numbers, IDs and times `tabular` (and `mono` for IDs).
-- **Colour means something:** neutral grounds for structure; colour only for meaning (`success`, `warning`, `danger`, `info`, `accent` for the one main action), as chips on the matching `-bg` tint.
+- **Type:** two sizes, body (`kit.size.md`) and small (`kit.size.xs`); rank by weight (semibold for titles, medium for item titles), case (small capitals for group labels) and colour (`text`, `muted`, `dim`), not by bigger text. Sizes only from `kit.size` (they follow Leo's text size setting; `check` warns on numbers); fonts are Leo's choice, never the shard's. Numbers, IDs and times `tabular` (and `mono` for IDs).
+- **Depth by ground tone, never shadow:** `canvas` (the panel) under `card` under `surface` under `raised`; edges are 1-point `border` hairlines; corners 6 (4 on small chips).
+- **Dense:** rows `kit.ROW` high, controls `kit.CONTROL`; side padding `kit.PAD` (16); gaps 4, 6, 8, 12, 16. No big headers, no empty air.
+- **Colour means something:** neutral grounds for structure; the accent only on what is picked (with an accent band, as `kit.item`) or the one main action; state colours (`success`, `warning`, `danger`, `info`) only for state, as chips on the matching `-bg` tint.
+- **Icons, not words, for small actions:** `kit.iconButton` with a `help` tooltip (Phosphor names).
 - **Every state is designed:** loading, empty, error with Retry; and when the data was loaded, with a way to refresh.
-- **Motion is quiet:** list items keyed (cards enter with a fade and slide, lists animate their layout); nothing loops except a loading indicator.
+- **Motion is quiet:** list items keyed, fading in, lists animate their layout; nothing bounces or scales when pressed; nothing loops except a loading indicator.
 - **Long text never breaks the layout:** `truncate` or `maxLines`; the flexible part of a row `grow: 1` with `minW: 0`.
 - **Clicks go somewhere:** an item that has a web page opens it with `host.open(url)`.
 
