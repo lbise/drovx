@@ -17,8 +17,9 @@ pub struct Manifest {
     pub width: Option<f32>,
     /// Panels are ordered by `order`, then by folder name.
     pub order: i64,
-    /// Programs `run` may start.
-    pub commands: Vec<String>,
+    /// What `run` may start: each entry is a command line's start, `"python3"` (any python3
+    /// command) or `["python3", "fetch.py"]` (only that script).
+    pub commands: Vec<Vec<String>>,
 }
 
 impl Manifest {
@@ -30,7 +31,16 @@ impl Manifest {
             order: json["order"].as_i64().unwrap_or(0),
             commands: json["commands"]
                 .as_array()
-                .map(|a| a.iter().filter_map(|c| c.as_str().map(str::to_owned)).collect())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|c| match c {
+                            serde_json::Value::String(s) => Some(vec![s.clone()]),
+                            serde_json::Value::Array(parts) => parts.iter().map(|p| p.as_str().map(str::to_owned)).collect(),
+                            _ => None,
+                        })
+                        .filter(|c: &Vec<String>| !c.is_empty())
+                        .collect()
+                })
                 .unwrap_or_default(),
         }
     }
@@ -110,7 +120,9 @@ impl Log {
     fn push(&mut self, level: LogLevel, line: &str) {
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         let line = format!("{stamp} {level:?}: {line}");
-        eprintln!("{} {line}", self.path.file_stem().and_then(|s| s.to_str()).unwrap_or("?"));
+        if !crate::checking() {
+            eprintln!("{} {line}", self.path.file_stem().and_then(|s| s.to_str()).unwrap_or("?"));
+        }
         CHECK_LOG.lock().unwrap().push(line.clone());
         self.lines.push_back(line);
         while self.lines.len() > 200 {

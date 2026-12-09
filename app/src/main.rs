@@ -5,10 +5,10 @@
 //!
 //! ```sh
 //! drovx                                  # the window
-//! drovx check <shard> [--out x.png] [--wait 3] [--size 520x800]
+//! drovx check <shard> [--mock KEY=ANSWER]... [--out x.png] [--wait 3] [--size 520x800]
 //!                                        # render one shard headless, print its log; exit 1 on errors.
 //!                                        # --wait is the shard's own (simulated) time; commands it
-//!                                        # runs are awaited for real, up to 30 s.
+//!                                        # runs are awaited for real, up to 30 s. --mock fakes them.
 //! ```
 //! Other arguments go to Rune's tooling (`--snap`, `--tree`, `--size`, `--at`, ...).
 
@@ -41,9 +41,20 @@ pub fn wsl() -> bool {
     std::fs::read_to_string("/proc/sys/kernel/osrelease").is_ok_and(|r| r.to_lowercase().contains("microsoft"))
 }
 
+/// In `drovx check` (one shard, headless).
+pub fn checking() -> bool {
+    ONLY.lock().unwrap().is_some()
+}
+
 /// drovx draws its own frame (borderless window): under WSLg, and never in a headless check.
 fn own_frame() -> bool {
-    wsl() && ONLY.lock().unwrap().is_none()
+    wsl() && !checking()
+}
+
+/// Modules shared by shards' helper scripts (on their `PYTHONPATH`): `$DROVX_LIB`, else
+/// `~/.config/drovx/lib`.
+pub fn lib_dir() -> PathBuf {
+    std::env::var_os("DROVX_LIB").map(PathBuf::from).unwrap_or_else(|| home().join(".config/drovx/lib"))
 }
 
 fn home() -> PathBuf {
@@ -160,6 +171,10 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     for sh in &mut s.shards {
         changed |= sh.script.poll(now, tx);
         sh.note_error();
+        if s.only.is_some() {
+            let m = sh.script.metrics();
+            *CHECK_METRICS.lock().unwrap() = (m.vm_calls, m.vm_time, m.renders);
+        }
     }
     changed
 }
@@ -203,26 +218,30 @@ struct Check {
     out: PathBuf,
     wait: String,
     size: String,
+    mocks: Vec<(String, String)>,
 }
 
-/// `drovx check <shard> [--out x.png] [--wait 3] [--size 520x800]`.
+const CHECK_USAGE: &str = "usage: drovx check <shard> [--mock KEY=ANSWER]... [--out x.png] [--wait seconds] [--size WxH]
+  --mock KEY=ANSWER  a command with an argument equal to KEY is not run and answers instead:
+                     exit:<code>:<stderr>  stdout:<text>  @<file> (its stdout)  hang (never answers: loading)
+                     e.g. --mock fetch.py=exit:1:boom   --mock 'fetch.py=stdout:{\"items\": []}'";
+
 fn parse_check(args: &[String]) -> Result<Check, String> {
-    let name = args.first().filter(|n| !n.starts_with('-')).ok_or("usage: drovx check <shard> [--out x.png] [--wait seconds] [--size WxH]")?;
+    let name = args.first().filter(|n| !n.starts_with('-')).ok_or(CHECK_USAGE)?;
     let width = Manifest::read(&shards_root().join(name)).width.unwrap_or(520.);
-    let mut check = Check {
-        name: name.clone(),
-        out: std::env::temp_dir().join(format!("drovx-check-{name}.png")),
-        wait: "3".into(),
-        size: format!("{}x800", width as u32),
-    };
+    let mut check = Check { name: name.clone(), out: PathBuf::new(), wait: "3".into(), size: format!("{}x800", width as u32), mocks: Vec::new() };
     let mut rest = args[1..].iter();
     while let Some(flag) = rest.next() {
-        let value = rest.next().ok_or(format!("{flag} needs a value"))?.clone();
+        let value = rest.next().ok_or(format!("{flag} needs a value\n{CHECK_USAGE}"))?.clone();
         match flag.as_str() {
             "--out" => check.out = PathBuf::from(value),
             "--wait" => check.wait = value,
             "--size" => check.size = value,
-            _ => return Err(format!("unknown flag {flag}")),
+            "--mock" => {
+                let (key, answer) = value.split_once('=').ok_or(format!("--mock takes KEY=ANSWER, got {value:?}"))?;
+                check.mocks.push((key.to_owned(), answer.to_owned()));
+            }
+            _ => return Err(format!("unknown flag {flag}\n{CHECK_USAGE}")),
         }
     }
     if !shards_root().join(name).join("init.js").is_file() {
@@ -231,10 +250,57 @@ fn parse_check(args: &[String]) -> Result<Check, String> {
     Ok(check)
 }
 
+/// `drovx check`, the outer process: picks a fresh PNG name (so no viewer shows a stale one), runs
+/// the render in a child, and passes on only what concerns the shard (not Rune's frame stats).
+fn check_outer(mut c: Check) -> ! {
+    if c.out.as_os_str().is_empty() {
+        let tmp = std::env::temp_dir();
+        let prefix = format!("drovx-check-{}-", c.name);
+        for old in std::fs::read_dir(&tmp).into_iter().flatten().flatten() {
+            if old.file_name().to_string_lossy().starts_with(&prefix) {
+                let _ = std::fs::remove_file(old.path());
+            }
+        }
+        let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+        c.out = tmp.join(format!("{prefix}{ms}.png"));
+    }
+    let mut args = vec!["check".to_owned(), c.name.clone(), "--out".into(), c.out.display().to_string(), "--wait".into(), c.wait.clone(), "--size".into(), c.size.clone()];
+    for (key, answer) in &c.mocks {
+        args.push("--mock".into());
+        args.push(format!("{key}={answer}"));
+    }
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("drovx"));
+    let child = std::process::Command::new(exe)
+        .args(args)
+        .env("DROVX_CHECK_CHILD", "1")
+        .env("RUNE_PERF_WARN", "0")
+        .stderr(std::process::Stdio::piped())
+        .spawn();
+    let mut child = match child {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("cannot run the check: {e}");
+            std::process::exit(2);
+        }
+    };
+    use std::io::BufRead;
+    for line in std::io::BufReader::new(child.stderr.take().expect("piped")).lines().map_while(Result::ok) {
+        if !line.starts_with("rune: ") {
+            eprintln!("{line}");
+        }
+    }
+    let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(2);
+    std::process::exit(code);
+}
+
+/// The shard's JavaScript time during a check: (calls, total, renders), for the report.
+static CHECK_METRICS: Mutex<(u64, std::time::Duration, u64)> = Mutex::new((0, std::time::Duration::ZERO, 0));
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let check = match args.first().map(String::as_str) {
         Some("check") => match parse_check(&args[1..]) {
+            Ok(c) if std::env::var_os("DROVX_CHECK_CHILD").is_none() => check_outer(c),
             Ok(c) => Some(c),
             Err(e) => {
                 eprintln!("{e}");
@@ -246,6 +312,7 @@ fn main() {
     let rune_args = match &check {
         Some(c) => {
             *ONLY.lock().unwrap() = Some(c.name.clone());
+            *host::MOCKS.lock().unwrap() = c.mocks.clone();
             *CHECK_DEADLINE.lock().unwrap() = Some(std::time::Instant::now() + std::time::Duration::from_secs(30));
             vec!["--snap".into(), c.out.display().to_string(), "--size".into(), c.size.clone(), "--at".into(), c.wait.clone()]
         }
@@ -262,7 +329,10 @@ fn main() {
     if let Some(c) = check {
         let log = shard::CHECK_LOG.lock().unwrap();
         let errors = log.iter().filter(|l| l.contains(" Error: ") || l.contains(" Warn: ")).count();
+        let (calls, time, renders) = *CHECK_METRICS.lock().unwrap();
+        let mean = if calls > 0 { time.as_secs_f64() * 1000. / calls as f64 } else { 0. };
         println!("render: {}", c.out.display());
+        println!("javascript: {calls} calls ({renders} renders), {:.1} ms in all, {mean:.2} ms a call (budget 250 ms a call)", time.as_secs_f64() * 1000.);
         println!("log ({} lines, {errors} errors or warnings):", log.len());
         for line in log.iter() {
             println!("  {line}");

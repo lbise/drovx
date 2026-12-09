@@ -16,19 +16,26 @@ drovx is a native window (Rust, Rune) that shows **shards**: panels written in J
     shard.json                   optional: { "width": 480, "order": 10, "commands": ["python3"] }
     *.js                         more modules: require("./cards.js")
     *.py, *.sh                   helper scripts that fetch data (run through @drovx/host)
+~/.config/drovx/lib/             Python modules shared by every shard's helpers (on their PYTHONPATH)
 ~/.local/state/drovx/logs/<name>.log    the shard's live log: console.log, errors, reload failures
 ```
 
-`shard.json`: `width` in points (without it, panels share the free width), `order` (panels sort by it, then by name), `commands` (the programs `run` may start; anything else is refused).
+`shard.json`: `width` in points (without it, panels share the free width), `order` (panels sort by it, then by name), `commands`: what `run` may start, each entry the start of a command line. Prefer exact entries, `["python3", "fetch.py"]` (only that script); a bare `"python3"` allows any Python code. Anything else is refused.
 
 ## The loop
 
 1. Write or edit the files. A new folder with an `init.js` appears in the window on its own (within a second).
-2. Run `drovx check <name>`. It renders the shard headless, waits for its commands to finish (up to 30 s), writes a PNG, and prints the shard's log. Exit code 1 means errors or warnings: fix them.
-3. **Look at the PNG** (read it as an image) and judge it as a designer would: alignment, spacing, hierarchy, truncation, empty space. Fix and check again.
-4. Repeat until it is clean and looks good. Then tell Leo it is in the window.
+2. Run `drovx check <name>`. It renders the shard headless, waits for its commands to finish (up to 30 s), writes a PNG (a new file each run: read the path it prints), and prints the shard's JavaScript time and its log. Exit code 1 means errors or warnings: fix them.
+3. **Look at the PNG** (read it as an image) and judge it as a designer would: alignment, spacing, hierarchy, truncation, empty space, and any character drawn as an empty box. Fix and check again.
+4. Check every state with `--mock` (below), without editing the shard to provoke them.
+5. Repeat until it is clean and looks good. Then tell Leo it is in the window.
 
-`drovx check <name> [--out file.png] [--size 520x800] [--wait 3]` (`--wait`: seconds of the shard's own time, for timers and animations; the default size is the shard's `width` × 800). Images are at 2× scale.
+```
+drovx check <name> [--mock KEY=ANSWER]... [--out file.png] [--size 520x800] [--wait 3]
+```
+
+- `--mock KEY=ANSWER`: a `run` whose arguments include `KEY` does not run; it answers instead. `exit:<code>:<stderr>` (a failure), `stdout:<text>` or `@<file>` (that output, exit 0), `hang` (never answers: the loading state). For example `--mock fetch.py=exit:1:boom`, `--mock 'fetch.py=stdout:{"items": []}'`, `--mock fetch.py=hang`.
+- `--wait`: seconds of the shard's own time, for timers and animations (commands are awaited for real regardless). The default size is the shard's `width` × 800. Images are at 2× scale.
 
 A save that does not compile keeps the previous version running in the window; only the log and `check` tell you. Always check.
 
@@ -43,8 +50,11 @@ const host = require("@drovx/host");
 let items = null;      // null: loading
 let error = null;
 let loadedAt = 0;
+let loading = false;
 
 async function load() {
+  if (loading) return;  // a second Refresh press while fetching starts nothing
+  loading = true;
   try {
     const r = await host.run(["python3", "fetch.py"]);
     if (r.code !== 0) throw new Error(r.stderr.trim() || `fetch.py exited ${r.code}`);
@@ -53,11 +63,14 @@ async function load() {
     loadedAt = Date.now();
   } catch (e) {
     error = String(e.message || e);
+  } finally {
+    loading = false;
   }
 }
 
 load();
 setInterval(load, 5 * 60 * 1000);
+setInterval(() => {}, 30 * 1000);   // redraw every 30 s so "updated 2 min ago" stays true
 
 module.exports = {
   render(view) {
@@ -72,6 +85,8 @@ module.exports = {
 
 Module code reruns on every reload, so `load()` above refetches in the background while the carried-over data stays on screen.
 
+**When the panel redraws:** whenever any of its code runs: a handler, a timer callback, a finished promise. Nothing else redraws it, so text that depends on the clock needs a timer, even an empty one, as above.
+
 ## `@drovx/host`
 
 | Call | Does |
@@ -81,7 +96,7 @@ Module code reruns on every reload, so `load()` above refetches in the backgroun
 
 That is all a shard can reach: no file system, no network, no `fetch`. Data comes from a helper script in the shard's folder that prints JSON on stdout: Python with the standard library only, or a shell script. Errors go to stderr with a non-zero exit, and the shard shows them.
 
-**Credentials:** the helper reads them at run time (environment, a credential file, a vault). Never write a token into a shard file, and never print one to stdout or stderr. If Leo already has a script that talks to the service (for example in `~/gitrepo/leo_dotfiles/dot/.config/herdr-app/mods/`), copy its credential code rather than inventing a new way.
+**Shared code and credentials:** code more than one shard needs (logging in to a service, reading a token from the vault) goes in `~/.config/drovx/lib/` as a Python module, and helpers `import` it: that folder is on their `PYTHONPATH` (`$DROVX_LIB` names it). Look there before writing any, and move code there rather than copying it into a second shard. If nothing exists yet for a service, start from Leo's existing scripts (for example in `~/gitrepo/leo_dotfiles/dot/.config/herdr-app/mods/`). Never write a token into a file, and never print one to stdout or stderr.
 
 ## `@rune/ui`
 
@@ -98,6 +113,8 @@ There are no ready-made widgets (no button, chip or card). Compose them from the
 **Interaction**: `onPress(event)` (may be `async`), `onHover`, `hover: colour` (fill on hover), `press: colour`, `pressScale: 0.98`, `cursor: "pointer"`, `help: "tooltip text"`, `disabled`, `selected`, `revealOnHover`, `hoverGroup`.
 
 **Motion**: `key` (stable identity: required on list items for any animation to make sense), `enter` / `exit` (`"fade"`, `"scale"`, `"blur"`, `"slide-up"` `"slide-down"` `"slide-left"` `"slide-right"`, combined with spaces: `"fade slide-up"`, optional `"spring:0.4:0.2"`), `layout: true` (animates position and size changes when the list reorders or grows), `matched: "id"` (shared-element flight between two places), `loop` (`"spin:<s>"`, `"blink:<s>:<low>"`) for loading indicators (a spinning shape must be asymmetric to look like it spins, such as a ring with one coloured side; `"blink:1.2:0.4"` on skeleton bars is simpler).
+
+**Symbols**: there is no emoji font; emoji draw as empty boxes. Geometric and typographic symbols work: `▲ ▼ ◀ ▶ ● ○ ◆ ◇ ■ □ ✓ ✔ ✗ ✘ × ✕ ★ ☆ ⚠ ⚡ ↑ ↓ ← → ↻ ⟳ ↗ … · • – — ° ± ≈ ≠ ≤ ≥ ∞ ✦ ❯ › ‹ » « ⌘ ⏎ ⌫ ⇧ ☰ ⊕ ⊖ ⊘ ◉ ◎ ⬤ ⬆ ⬇`. Anything else: check that it renders.
 
 **Colours**: palette names that follow the dark or light theme: `bg`, `card`, `card-border`, `text`, `text-secondary`, `separator`, `hover`, `press`, `control-off`, `control-track`, `indicator`; or hex strings `"#rrggbb"` / `"#rrggbbaa"`.
 
@@ -126,6 +143,6 @@ An unknown prop or a wrong value is an error naming the prop and line (`unknown 
 ## Done means
 
 - `drovx check <name>` exits 0, and you looked at the PNG.
-- Loading, empty and error states exist (try the error path once, for example with a wrong argument).
+- One check per state, each looked at: the real data, `--mock …=hang` (loading), an empty answer, and `--mock …=exit:1:…` (error).
 - Nothing secret in the files, the log or the output.
 - You tell Leo what the panel shows, where its data comes from, and how it refreshes.

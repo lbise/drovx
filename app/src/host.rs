@@ -2,7 +2,8 @@
 //! settles a Promise, so a slow command never freezes the window.
 //!
 //! - `run(argv, { timeout? })` → `{ code, stdout, stderr }`: runs a command in the shard's folder.
-//!   `argv[0]` must be listed in the shard's `shard.json` `commands` (read at each call).
+//!   Its start must be listed in the shard's `shard.json` `commands` (read at each call). Python
+//!   helpers find shared modules in the lib folder (`~/.config/drovx/lib`, on `PYTHONPATH`).
 //! - `open(url)`: opens an http(s) URL in the browser (Windows' browser under WSL).
 
 use std::collections::BTreeMap;
@@ -15,6 +16,11 @@ use rune_psychoscript::{Completer, Data, Host, HostCtx, JsResult, Val, spawn_blo
 
 const DEFAULT_TIMEOUT: f64 = 60.;
 
+/// `drovx check --mock KEY=SPEC`: a command with an argument equal to `KEY` is not run; it answers
+/// per `SPEC`: `exit:<code>:<stderr>`, `stdout:<text>`, `@<file>` (stdout from a file, exit 0) or
+/// `hang` (never answers: the loading state).
+pub static MOCKS: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
 /// Commands started and not finished, across shards: `drovx check` waits for them before its snapshot.
 pub static PENDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -23,8 +29,9 @@ pub fn install(host: &mut Host<'_>, dir: &Path) -> JsResult<()> {
     let run = host.async_function("run", move |ctx, args, done| {
         match parse_run(ctx, &args) {
             Err(message) => done.reject(message),
-            Ok((argv, timeout)) => match allowed(&run_dir, &argv[0]) {
+            Ok((argv, timeout)) => match allowed(&run_dir, &argv) {
                 Err(message) => done.reject(message),
+                Ok(()) if mocked(&argv).is_some() => answer_mock(&mocked(&argv).unwrap_or_default(), done),
                 Ok(()) => {
                     let dir = run_dir.clone();
                     PENDING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -72,20 +79,58 @@ fn parse_run(ctx: &mut HostCtx<'_>, args: &[Val]) -> Result<(Vec<String>, f64), 
     Ok((argv, timeout))
 }
 
-/// `program` is in `shard.json`'s `commands`.
-fn allowed(dir: &Path, program: &str) -> Result<(), String> {
+/// `argv` starts with one of `shard.json`'s `commands`.
+fn allowed(dir: &Path, argv: &[String]) -> Result<(), String> {
     let manifest = crate::shard::Manifest::read(dir);
-    if manifest.commands.iter().any(|c| c == program) {
+    if manifest.commands.iter().any(|c| argv.starts_with(c)) {
         Ok(())
     } else {
-        Err(format!("`{program}` is not in shard.json's \"commands\" ({:?})", manifest.commands))
+        Err(format!("`{}` is not allowed by shard.json's \"commands\" ({:?})", argv.join(" "), manifest.commands))
+    }
+}
+
+fn mocked(argv: &[String]) -> Option<String> {
+    let mocks = MOCKS.lock().unwrap();
+    mocks.iter().find(|(key, _)| argv.iter().any(|a| a == key)).map(|(_, spec)| spec.clone())
+}
+
+fn answer_mock(spec: &str, done: Completer) {
+    let ok = |stdout: String, code: i64, stderr: String| {
+        let mut result = BTreeMap::new();
+        result.insert("code".to_owned(), Data::Integer(code));
+        result.insert("stdout".to_owned(), Data::String(stdout));
+        result.insert("stderr".to_owned(), Data::String(stderr));
+        Data::Map(result)
+    };
+    if spec == "hang" {
+        // Never settles: dropping a Completer would resolve the Promise with null.
+        std::mem::forget(done);
+    } else if let Some(text) = spec.strip_prefix("stdout:") {
+        done.complete(ok(text.to_owned(), 0, String::new()));
+    } else if let Some(file) = spec.strip_prefix('@') {
+        match std::fs::read_to_string(file) {
+            Ok(text) => done.complete(ok(text, 0, String::new())),
+            Err(e) => done.reject(format!("--mock: cannot read {file}: {e}")),
+        }
+    } else if let Some(rest) = spec.strip_prefix("exit:") {
+        let (code, stderr) = rest.split_once(':').unwrap_or((rest, ""));
+        done.complete(ok(String::new(), code.parse().unwrap_or(1), stderr.to_owned()));
+    } else {
+        done.reject(format!("--mock: unknown answer {spec:?} (exit:<code>:<stderr>, stdout:<text>, @<file>, hang)"));
     }
 }
 
 fn run_command(dir: &PathBuf, argv: Vec<String>, timeout: f64, done: Completer) {
+    let lib = crate::lib_dir();
+    let python_path = match std::env::var_os("PYTHONPATH") {
+        Some(p) if !p.is_empty() => std::env::join_paths(std::iter::once(lib.clone()).chain(std::env::split_paths(&p))).unwrap_or(lib.clone().into()),
+        _ => lib.clone().into(),
+    };
     let child = Command::new(&argv[0])
         .args(&argv[1..])
         .current_dir(dir)
+        .env("PYTHONPATH", python_path)
+        .env("DROVX_LIB", &lib)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
