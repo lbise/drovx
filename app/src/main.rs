@@ -48,6 +48,8 @@ pub struct State {
     pub settings_open: bool,
     /// Whether the settings' fonts are installed (else Inter and the system monospace stand in).
     pub fonts_found: (bool, bool),
+    /// `@drovx/kit`'s source, as the shards' VMs loaded it.
+    kit: std::rc::Rc<str>,
 }
 
 impl State {
@@ -79,6 +81,28 @@ fn home() -> PathBuf {
 /// `~/.config/drovx`: settings, themes, shards, lib.
 pub fn config_dir() -> PathBuf {
     home().join(".config/drovx")
+}
+
+/// The kit's built-in source, copied to `~/.config/drovx/kit/kit.js` when that is missing.
+const KIT: &str = include_str!("../kit/kit.js");
+
+pub fn kit_path() -> PathBuf {
+    config_dir().join("kit/kit.js")
+}
+
+/// The kit's source: the user's copy (written from the built-in one when missing).
+fn read_kit() -> String {
+    let path = kit_path();
+    match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(_) => {
+            if !checking() {
+                let _ = std::fs::create_dir_all(path.parent().expect("kit folder"));
+                let _ = std::fs::write(&path, KIT);
+            }
+            KIT.to_owned()
+        }
+    }
 }
 
 /// Modules shared by shards' helper scripts (on their `PYTHONPATH`): `$DROVX_LIB`, else
@@ -135,6 +159,7 @@ fn init() -> State {
         want_dark: Cell::new(dark),
         settings_open: std::env::var_os("DROVX_OPEN_SETTINGS").is_some(),
         fonts_found,
+        kit: read_kit().into(),
     };
     let names = match &s.only {
         Some(name) => vec![name.clone()],
@@ -152,7 +177,7 @@ fn sync(s: &mut State, names: Vec<String>) {
             Some(sh) => sh.manifest = Manifest::read(&sh.dir),
             None => {
                 let dir = s.root.join(&name);
-                let mut sh = Shard::open(&name, &dir, &s.log_dir, &s.looks, &s.settings, s.dark);
+                let mut sh = Shard::open(&name, &dir, &s.log_dir, &s.looks, &s.settings, s.dark, &s.kit);
                 if let Some(w) = &s.waker {
                     sh.script.set_waker(w.clone());
                 }
@@ -184,9 +209,26 @@ pub fn apply(s: &mut State, settings: Settings, themes: BTreeMap<String, Theme>,
     }
 }
 
+/// A changed kit restyles every panel, unless it does not compile: then the panels keep the
+/// previous one, and each panel's log says why.
+fn reload_kit(s: &mut State) {
+    let text = read_kit();
+    if *text == *s.kit {
+        return;
+    }
+    if let Err(e) = rune_psychoscript::precompile_module("kit.js", &text) {
+        for sh in &s.shards {
+            sh.log(rune_psychoscript::LogLevel::Error, &format!("kit.js not loaded (panels keep the previous one): {e}"));
+        }
+        return;
+    }
+    s.kit = text.into();
+    restyle_all(s);
+}
+
 fn restyle_all(s: &mut State) {
     for sh in &mut s.shards {
-        sh.restyle(&s.looks, &s.settings, s.dark, s.waker.as_ref());
+        sh.restyle(&s.looks, &s.settings, s.dark, &s.kit, s.waker.as_ref());
     }
 }
 
@@ -212,6 +254,7 @@ fn stamp(root: &std::path::Path, names: &[String]) -> u64 {
         modified(root.join(name).join("shard.json")).hash(&mut h);
     }
     modified(Settings::path()).hash(&mut h);
+    modified(kit_path()).hash(&mut h);
     for entry in std::fs::read_dir(theme::themes_dir()).into_iter().flatten().flatten() {
         entry.file_name().hash(&mut h);
         modified(entry.path()).hash(&mut h);
@@ -253,6 +296,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         sync(s, names);
         if !first {
             apply(s, Settings::read(), theme::all(), tx);
+            reload_kit(s);
         }
         changed = true;
     }

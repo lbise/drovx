@@ -10,6 +10,9 @@ drovx                                                                        # t
 drovx check <shard>                                                          # headless PNG + log
 ```
 
+- Look: `~/.config/drovx/settings.json` (mode dark/light/system, `theme_dark`, `theme_light`, `ui_font`, `mono_font`, `font_size`), edited from the Settings sheet (top bar, or Ctrl+,). Themes ship in `app/themes/` (Leo's Herdr themes, graphite-jade and graphite-jade-light by default); more in `~/.config/drovx/themes/`. Shards use colour names (`theme.rs` `TOKENS`); `drovx check` warns on hex.
+- Kit: `@drovx/kit` (`app/kit/kit.js`, copied to `~/.config/drovx/kit/kit.js` on first start and loaded from there): the shared components every shard builds from. Editing it restyles every panel.
+- Fonts: Mona Sans and JetBrains Mono when installed (else the bundled Inter and the system monospace).
 - Shards: `~/.config/drovx/shards/<name>/init.js` (`DROVX_SHARDS` overrides). New folders appear within a second; edits reload in about a millisecond, and a broken save keeps the running version.
 - `shard.json`: `width`, `order`, `commands` (what `@drovx/host`'s `run` may start).
 - `@drovx/host`: `run(argv)` runs a command in the shard's folder off the UI thread; `open(url)` opens the browser.

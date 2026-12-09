@@ -24,11 +24,12 @@ pub static MOCKS: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::ne
 /// Commands started and not finished, across shards: `drovx check` waits for them before its snapshot.
 pub static PENDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// `require("@drovx/theme")`: what a shard may want to know about the look, beyond colour names.
-pub struct ThemeInfo(String);
+/// `require("@drovx/theme")`: what a shard may want to know about the look, beyond colour names;
+/// and the source of `@drovx/kit`, which each new VM loads.
+pub struct ThemeInfo(String, std::rc::Rc<str>);
 
 impl ThemeInfo {
-    pub fn new(looks: &crate::theme::Looks, settings: &crate::theme::Settings, dark: bool) -> ThemeInfo {
+    pub fn new(looks: &crate::theme::Looks, settings: &crate::theme::Settings, dark: bool, kit: std::rc::Rc<str>) -> ThemeInfo {
         let sizes: serde_json::Map<String, serde_json::Value> = settings.sizes().iter().map(|(k, v)| (k.to_string(), serde_json::json!(v))).collect();
         ThemeInfo(
             serde_json::json!({
@@ -39,8 +40,42 @@ impl ThemeInfo {
                 "colors": crate::theme::TOKENS,
             })
             .to_string(),
+            kit,
         )
     }
+}
+
+/// Runs kit.js as a CommonJS module that may require only `@rune/ui`, `@drovx/theme` and
+/// `@drovx/host`, and registers its exports as `@drovx/kit`.
+fn install_kit(host: &mut Host<'_>, source: &str) -> JsResult<()> {
+    use rune_psychoscript::JsError;
+    let mut allowed = Vec::new();
+    for name in ["@rune/ui", "@drovx/theme", "@drovx/host"] {
+        if let Some(v) = host.get_module(name) {
+            allowed.push((name, host.ctx().pin_val(v)));
+        }
+    }
+    // Compiled as the module loader compiles a shard's files: a CommonJS factory.
+    let bytes = rune_psychoscript::precompile_module("kit.js", source).map_err(|e| JsError::runtime(e.to_string()))?;
+    let compiled = rune_psychoscript::psychoscript::CompiledModule::from_bytes(&bytes).map_err(|e| JsError::runtime(format!("kit.js: {e}")))?;
+    let ctx = host.ctx();
+    let factory = ctx.eval_compiled(&compiled).map_err(|e| JsError::runtime(format!("kit.js: {}", ctx.format_val(e))))?;
+    let require = ctx.new_local_fn("require", move |ctx, args| {
+        let spec = ctx.as_str(args.get(0)).unwrap_or_default();
+        match allowed.iter().find(|(name, _)| *name == spec) {
+            Some((_, handle)) => Ok(ctx.get_val(*handle)),
+            None => Err(ctx.error(&format!("kit.js may require only @rune/ui, @drovx/theme and @drovx/host, not {spec:?}"))),
+        }
+    });
+    let key = ctx.key("exports");
+    let exports = ctx.new_object(24);
+    let module = ctx.new_object_with(&[(key, exports)]);
+    let returned = ctx
+        .call_fn_val(factory, Val::UNDEFINED, &[require, module, exports])
+        .map_err(|e| JsError::runtime(format!("kit.js: {}", ctx.format_val(e))))?;
+    let kit = if returned.is_undefined() { ctx.obj_get(module, key).unwrap_or(exports) } else { returned };
+    host.register_module("@drovx/kit", kit);
+    Ok(())
 }
 
 pub fn install(host: &mut Host<'_>, dir: &Path, theme: &ThemeInfo) -> JsResult<()> {
@@ -81,7 +116,7 @@ pub fn install(host: &mut Host<'_>, dir: &Path, theme: &ThemeInfo) -> JsResult<(
     host.ctx().obj_set_str(module, "run", run);
     host.ctx().obj_set_str(module, "open", open);
     host.register_module("@drovx/host", module);
-    Ok(())
+    install_kit(host, &theme.1)
 }
 
 fn parse_run(ctx: &mut HostCtx<'_>, args: &[Val]) -> Result<(Vec<String>, f64), String> {

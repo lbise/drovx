@@ -62,23 +62,27 @@ pub struct Shard {
 }
 
 impl Shard {
-    pub fn open(name: &str, dir: &Path, log_dir: &Path, looks: &Looks, settings: &Settings, dark: bool) -> Shard {
+    pub fn open(name: &str, dir: &Path, log_dir: &Path, looks: &Looks, settings: &Settings, dark: bool, kit: &Rc<str>) -> Shard {
         let log = Rc::new(RefCell::new(Log::new(log_dir.join(format!("{name}.log")))));
-        let script = start(name, dir, &log, looks, settings, dark);
+        let script = start(name, dir, &log, looks, settings, dark, kit);
         Shard { name: name.to_owned(), dir: dir.to_path_buf(), manifest: Manifest::read(dir), script, logged_error: None, log }
     }
 
     /// A new VM with the new theme and sizes (which a VM takes at its start), carrying the old
     /// one's `saveHotState()` into `loadHotState`, as a hot reload does.
-    pub fn restyle(&mut self, looks: &Looks, settings: &Settings, dark: bool, waker: Option<&rune::Waker>) {
+    pub fn restyle(&mut self, looks: &Looks, settings: &Settings, dark: bool, kit: &Rc<str>, waker: Option<&rune::Waker>) {
         let hot = self.script.query("saveHotState", []).ok();
-        self.script = start(&self.name, &self.dir, &self.log, looks, settings, dark);
+        self.script = start(&self.name, &self.dir, &self.log, looks, settings, dark, kit);
         if let Some(w) = waker {
             self.script.set_waker(w.clone());
         }
         if let Some(hot) = hot.filter(|h| !matches!(h, Data::Nil)) {
             let _ = self.script.query("loadHotState", [hot]);
         }
+    }
+
+    pub fn log(&self, level: LogLevel, line: &str) {
+        self.log.borrow_mut().push(level, line);
     }
 
     /// Logs a newly failed script once (a reload failure is logged by PsychoScript itself).
@@ -93,10 +97,10 @@ impl Shard {
     }
 }
 
-fn start(name: &str, dir: &Path, log: &Rc<RefCell<Log>>, looks: &Looks, settings: &Settings, dark: bool) -> Script {
+fn start(name: &str, dir: &Path, log: &Rc<RefCell<Log>>, looks: &Looks, settings: &Settings, dark: bool, kit: &Rc<str>) -> Script {
     let sink = log.clone();
     let host_dir = dir.to_path_buf();
-    let theme = crate::host::ThemeInfo::new(looks, settings, dark);
+    let theme = crate::host::ThemeInfo::new(looks, settings, dark, kit.clone());
     let base = rune::TextStyle::new(settings.font_size, 400.);
     let options = ScriptOptions::new()
         .palette(looks.palette(dark))
