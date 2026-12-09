@@ -134,9 +134,13 @@ fn run_command(dir: &PathBuf, argv: Vec<String>, timeout: f64, done: Completer) 
 }
 
 fn open_url(url: &str) -> std::io::Result<()> {
-    let wsl = std::env::var_os("WSL_DISTRO_NAME").is_some();
-    let mut command = if wsl {
-        let mut c = Command::new("explorer.exe");
+    let mut command = if crate::wsl() {
+        // Windows' browser. explorer.exe is not on PATH in every WSL shell (appendWindowsPath).
+        let explorer = ["explorer.exe", "/mnt/c/Windows/explorer.exe", "/mnt/c/WINDOWS/explorer.exe"]
+            .into_iter()
+            .find(|p| !p.starts_with('/') && which(p) || Path::new(p).exists())
+            .unwrap_or("explorer.exe");
+        let mut c = Command::new(explorer);
         c.arg(url);
         c
     } else {
@@ -148,4 +152,8 @@ fn open_url(url: &str) -> std::io::Result<()> {
     let mut child = command.stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
     std::thread::spawn(move || child.wait());
     Ok(())
+}
+
+fn which(program: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|paths| std::env::split_paths(&paths).any(|d| d.join(program).is_file()))
 }

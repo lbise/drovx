@@ -12,6 +12,7 @@
 //! ```
 //! Other arguments go to Rune's tooling (`--snap`, `--tree`, `--size`, `--at`, ...).
 
+mod frame;
 mod host;
 mod shard;
 
@@ -33,6 +34,16 @@ struct State {
     found: Arc<Mutex<(Vec<String>, u64)>>,
     seen: u64,
     waker: Option<Waker>,
+}
+
+/// Running in WSL (its kernel), however this process was started.
+pub fn wsl() -> bool {
+    std::fs::read_to_string("/proc/sys/kernel/osrelease").is_ok_and(|r| r.to_lowercase().contains("microsoft"))
+}
+
+/// drovx draws its own frame (borderless window): under WSLg, and never in a headless check.
+fn own_frame() -> bool {
+    wsl() && ONLY.lock().unwrap().is_none()
 }
 
 fn home() -> PathBuf {
@@ -154,6 +165,11 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
 }
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
+    let body = panels(s, cx);
+    if own_frame() { frame::wrap(body, &s.kit, cx) } else { body }
+}
+
+fn panels(s: &State, cx: &mut Cx<State>) -> El {
     if s.shards.is_empty() {
         return col()
             .w_full()
@@ -236,12 +252,12 @@ fn main() {
         None => args,
     };
     let spec = AppSpec { setup: Some(setup), poll: Some(poll), ..AppSpec::new("drovx", (1280., 800.), init, view) };
-    // Under WSLg, Rune's default frame loses the Wayland connection right after the window maps
-    // ("Broken pipe"); a borderless window does not. Elsewhere, the system's frame.
-    let wslg = std::path::Path::new("/mnt/wslg").exists();
+    // Under WSLg, Rune's window loses its Wayland connection right after it maps ("Broken pipe")
+    // unless it is borderless, so there drovx draws its own frame (frame.rs). (Through X11 the
+    // normal frame works, but WSLg hides the mouse pointer over the window.)
     rune::App::new(spec)
         .args(rune_args)
-        .window_options(rune::WindowOptions { borderless: wslg, ..Default::default() })
+        .window_options(rune::WindowOptions { borderless: own_frame(), ..Default::default() })
         .run();
     if let Some(c) = check {
         let log = shard::CHECK_LOG.lock().unwrap();
