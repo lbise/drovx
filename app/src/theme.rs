@@ -188,19 +188,27 @@ impl Settings {
         crate::config_dir().join("settings.json")
     }
 
+    /// The settings file's settings (defaults when it is missing). A file that does not parse (a
+    /// typo, or an editor half-way through saving it) gives the last settings read, so the window
+    /// never flips to the defaults while one edits it by hand.
     pub fn read() -> Settings {
+        static LAST: std::sync::Mutex<Option<Settings>> = std::sync::Mutex::new(None);
         let d = Settings::default();
         let Ok(text) = std::fs::read_to_string(Settings::path()) else { return d };
-        let Ok(j) = serde_json::from_str::<serde_json::Value>(&text) else { return d };
+        let Ok(j) = serde_json::from_str::<serde_json::Value>(&text) else {
+            return LAST.lock().unwrap().clone().unwrap_or(d);
+        };
         let s = |k: &str, d: &str| j[k].as_str().filter(|v| !v.is_empty()).unwrap_or(d).to_owned();
-        Settings {
+        let read = Settings {
             mode: s("mode", &d.mode),
             theme_dark: s("theme_dark", &d.theme_dark),
             theme_light: s("theme_light", &d.theme_light),
             ui_font: s("ui_font", &d.ui_font),
             mono_font: s("mono_font", &d.mono_font),
             font_size: j["font_size"].as_f64().map(|v| (v as f32).clamp(9., 24.)).unwrap_or(d.font_size),
-        }
+        };
+        *LAST.lock().unwrap() = Some(read.clone());
+        read
     }
 
     pub fn write(&self) -> std::io::Result<()> {

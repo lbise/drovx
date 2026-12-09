@@ -58,8 +58,8 @@ pub struct Shard {
     pub script: Script,
     /// The last error written to the log, so each new one is logged once.
     pub logged_error: Option<String>,
-    /// How many times the VM was restarted (`restyle`).
-    generation: u32,
+    /// How far the VM's memo salt was moved (see `restyle`).
+    salt: u32,
     log: Rc<RefCell<Log>>,
 }
 
@@ -67,7 +67,7 @@ impl Shard {
     pub fn open(name: &str, dir: &Path, log_dir: &Path, looks: &Looks, settings: &Settings, dark: bool, kit: &Rc<str>) -> Shard {
         let log = Rc::new(RefCell::new(Log::new(log_dir.join(format!("{name}.log")))));
         let script = start(name, dir, &log, looks, settings, dark, kit);
-        Shard { name: name.to_owned(), dir: dir.to_path_buf(), manifest: Manifest::read(dir), script, logged_error: None, generation: 0, log }
+        Shard { name: name.to_owned(), dir: dir.to_path_buf(), manifest: Manifest::read(dir), script, logged_error: None, salt: 0, log }
     }
 
     /// A new VM with the new theme and sizes (which a VM takes at its start), carrying the old
@@ -75,12 +75,12 @@ impl Shard {
     pub fn restyle(&mut self, looks: &Looks, settings: &Settings, dark: bool, kit: &Rc<str>, waker: Option<&rune::Waker>) {
         let hot = self.script.query("saveHotState", []).ok();
         self.script = start(&self.name, &self.dir, &self.log, looks, settings, dark, kit);
-        // Rune memoizes a script's view by its name and render count, which a new VM starts over:
-        // without this, the first renders of the new VM would show the old VM's cached views (in
-        // the old theme). Each `set_palette` moves the memo salt one step; each generation's VMs
-        // step one further than the last's, so no old view matches.
-        self.generation += 1;
-        for _ in 0..self.generation {
+        // Rune memoizes a script's view by its name, render count and a salt, and a new VM starts
+        // the first two over: without this, the new VM's first renders would show the old VM's
+        // cached views (in the old theme). Each `set_palette` moves the salt one step; the new VM's
+        // salt goes past the old one's, so no old view matches.
+        self.salt += 1;
+        for _ in 0..self.salt {
             self.script.set_palette(looks.palette(dark));
         }
         if let Some(w) = waker {
@@ -89,6 +89,12 @@ impl Shard {
         if let Some(hot) = hot.filter(|h| !matches!(h, Data::Nil)) {
             let _ = self.script.query("loadHotState", [hot]);
         }
+    }
+
+    /// Redraws the shard though its own state did not change (what it reads from the app did).
+    pub fn refresh(&mut self, looks: &Looks, dark: bool) {
+        self.salt += 1;
+        self.script.set_palette(looks.palette(dark));
     }
 
     pub fn log(&self, level: LogLevel, line: &str) {

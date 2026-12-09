@@ -113,32 +113,46 @@ pub fn state_dir() -> PathBuf {
     std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".local/state")).join("drovx")
 }
 
-/// The installed font families (fontconfig's, read at start), for the font pickers: interface
-/// (proportional, plus the bundled Inter) and code (monospace), each sorted.
+/// The installed font families (fontconfig's), for the font pickers: interface (proportional,
+/// plus the bundled Inter) and code (monospace), each sorted; and each family's files. The watcher
+/// re-reads them every few seconds, so a font installed while drovx runs can be picked at once.
+#[derive(PartialEq)]
 pub struct Fonts {
     pub interface: Vec<String>,
     pub code: Vec<String>,
+    files: BTreeMap<String, Vec<PathBuf>>,
 }
 
-pub fn fonts() -> &'static Fonts {
-    static FONTS: std::sync::OnceLock<Fonts> = std::sync::OnceLock::new();
-    FONTS.get_or_init(|| {
-        let out = std::process::Command::new("fc-list").args([":", "family", "spacing"]).output().map(|o| o.stdout).unwrap_or_default();
-        let (mut interface, mut code) = (vec!["Inter".to_owned()], Vec::new());
-        for line in String::from_utf8_lossy(&out).lines() {
-            // `Family[,Other name][:spacing=N]`: 90 (dual), 100 (mono) and 110 (charcell) are fixed width.
-            let (names, spacing) = line.split_once(":spacing=").unwrap_or((line, "0"));
-            let Some(family) = names.split(',').next().map(str::trim).filter(|f| !f.is_empty()) else { continue };
-            let list = if spacing.trim().parse::<u32>().unwrap_or(0) >= 90 { &mut code } else { &mut interface };
-            list.push(family.to_owned());
-        }
-        for list in [&mut interface, &mut code] {
-            list.sort_by_key(|f| f.to_lowercase());
-            list.dedup();
-        }
-        code.retain(|f| !interface.contains(f));
-        Fonts { interface, code }
-    })
+static FONTS: Mutex<Option<Arc<Fonts>>> = Mutex::new(None);
+/// Fonts the watcher found since: the new list, and the files of families Rune had not loaded.
+static NEW_FONTS: Mutex<Option<(Arc<Fonts>, Vec<Vec<u8>>)>> = Mutex::new(None);
+
+pub fn fonts() -> Arc<Fonts> {
+    FONTS.lock().unwrap().get_or_insert_with(|| Arc::new(list_fonts())).clone()
+}
+
+/// fontconfig's families (`fc-list`, a few milliseconds: it reads fontconfig's cache).
+fn list_fonts() -> Fonts {
+    let out = std::process::Command::new("fc-list").args([":", "family", "spacing", "file"]).output().map(|o| o.stdout).unwrap_or_default();
+    let (mut interface, mut code, mut files) = (vec!["Inter".to_owned()], Vec::new(), BTreeMap::<String, Vec<PathBuf>>::new());
+    for line in String::from_utf8_lossy(&out).lines() {
+        // `path: Family[,Other name][:spacing=N]`: 90 (dual), 100 (mono) and 110 (charcell) are fixed width.
+        let Some((file, rest)) = line.split_once(": ") else { continue };
+        let (names, spacing) = rest.split_once(":spacing=").unwrap_or((rest, "0"));
+        let Some(family) = names.split(',').next().map(str::trim).filter(|f| !f.is_empty()) else { continue };
+        let list = if spacing.trim().parse::<u32>().unwrap_or(0) >= 90 { &mut code } else { &mut interface };
+        list.push(family.to_owned());
+        files.entry(family.to_owned()).or_default().push(PathBuf::from(file));
+    }
+    for list in [&mut interface, &mut code] {
+        list.sort_by_key(|f| f.to_lowercase());
+        list.dedup();
+    }
+    code.retain(|f| !interface.contains(f));
+    for paths in files.values_mut() {
+        paths.sort();
+    }
+    Fonts { interface, code, files }
 }
 
 /// Whether `family` is installed (or bundled: Inter); else a stand-in draws.
@@ -273,6 +287,8 @@ pub fn apply(s: &mut State, settings: Settings, themes: BTreeMap<String, Theme>,
     if restyle {
         restyle_all(s);
     }
+    // A theme added or removed, or a mode or font change, which restyles no panel.
+    refresh_settings(s);
 }
 
 /// A changed kit restyles every panel, unless it does not compile: then the panels keep the
@@ -290,6 +306,13 @@ fn reload_kit(s: &mut State) {
     }
     s.kit = text.into();
     restyle_all(s);
+}
+
+/// Redraws the settings sheet, which reads the settings, themes and fonts as it draws.
+fn refresh_settings(s: &mut State) {
+    if let Some(sh) = &mut s.settings_shard {
+        sh.refresh(&s.looks, s.dark);
+    }
 }
 
 fn restyle_all(s: &mut State) {
@@ -337,11 +360,14 @@ fn setup(s: &mut State, waker: Waker) {
     if s.only.is_some() {
         return;
     }
-    // Watch the folders: a scan a second, waking the UI only on change.
+    // Watch the folders and files (shards, settings, themes, kit) four times a second, and the
+    // installed fonts every 2 s, waking the UI only on a change. Statting a few files costs
+    // microseconds; a new font's files are read here, off the UI thread.
     let (root, found) = (s.root.clone(), s.found.clone());
     std::thread::spawn(move || {
         let mut last = 0;
-        loop {
+        let mut loaded: std::collections::HashSet<String> = fonts().files.keys().cloned().collect();
+        for tick in 0u64.. {
             let names = shard::scan(&root);
             let now = stamp(&root, &names);
             if now != last {
@@ -349,7 +375,20 @@ fn setup(s: &mut State, waker: Waker) {
                 *found.lock().unwrap() = (names, now);
                 waker();
             }
-            std::thread::sleep(std::time::Duration::from_secs(1));
+            if tick % 8 == 7 {
+                let next = list_fonts();
+                if next != *fonts() && NEW_FONTS.lock().unwrap().is_none() {
+                    let mut bytes = Vec::new();
+                    for (family, files) in &next.files {
+                        if loaded.insert(family.clone()) {
+                            bytes.extend(files.iter().filter_map(|f| std::fs::read(f).ok()));
+                        }
+                    }
+                    *NEW_FONTS.lock().unwrap() = Some((Arc::new(next), bytes));
+                    waker();
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
         }
     });
 }
@@ -362,6 +401,15 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             Request::Apply => apply(s, Settings::read(), theme::all(), tx),
             Request::Close => s.settings_open = false,
         }
+        changed = true;
+    }
+    let new_fonts = NEW_FONTS.lock().unwrap().take();
+    if let Some((list, files)) = new_fonts {
+        for bytes in files {
+            tx.add_font(bytes);
+        }
+        *FONTS.lock().unwrap() = Some(list);
+        refresh_settings(s);
         changed = true;
     }
     let (names, stamp) = s.found.lock().unwrap().clone();
