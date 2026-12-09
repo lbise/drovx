@@ -125,7 +125,8 @@ pub struct Fonts {
 
 static FONTS: Mutex<Option<Arc<Fonts>>> = Mutex::new(None);
 /// Fonts the watcher found since: the new list, and the files of families Rune had not loaded.
-static NEW_FONTS: Mutex<Option<(Arc<Fonts>, Vec<Vec<u8>>)>> = Mutex::new(None);
+static NEW_FONTS: Mutex<Option<NewFonts>> = Mutex::new(None);
+type NewFonts = (Arc<Fonts>, Vec<Vec<u8>>);
 
 pub fn fonts() -> Arc<Fonts> {
     FONTS.lock().unwrap().get_or_insert_with(|| Arc::new(list_fonts())).clone()
@@ -367,7 +368,9 @@ fn setup(s: &mut State, waker: Waker) {
     std::thread::spawn(move || {
         let mut last = 0;
         let mut loaded: std::collections::HashSet<String> = fonts().files.keys().cloned().collect();
-        for tick in 0u64.. {
+        let mut tick = 0u64;
+        loop {
+            tick += 1;
             let names = shard::scan(&root);
             let now = stamp(&root, &names);
             if now != last {
@@ -375,7 +378,7 @@ fn setup(s: &mut State, waker: Waker) {
                 *found.lock().unwrap() = (names, now);
                 waker();
             }
-            if tick % 8 == 7 {
+            if tick % 8 == 0 {
                 let next = list_fonts();
                 if next != *fonts() && NEW_FONTS.lock().unwrap().is_none() {
                     let mut bytes = Vec::new();
