@@ -378,7 +378,7 @@ fn setup(s: &mut State, waker: Waker) {
                 *found.lock().unwrap() = (names, now);
                 waker();
             }
-            if tick % 8 == 0 {
+            if tick.is_multiple_of(8) {
                 let next = list_fonts();
                 if next != *fonts() && NEW_FONTS.lock().unwrap().is_none() {
                     let mut bytes = Vec::new();
