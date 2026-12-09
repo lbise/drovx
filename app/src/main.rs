@@ -3,14 +3,9 @@
 //! The shards folder is `$DROVX_SHARDS`, else `~/.config/drovx/shards`: each folder in it with an
 //! `init.js` is a panel. Logs go to `~/.local/state/drovx/logs/<shard>.log`.
 //!
-//! ```sh
-//! drovx                                  # the window
-//! drovx check <shard> [--mock KEY=ANSWER]... [--out x.png] [--wait 3] [--size 520x800]
-//!                                        # render one shard headless, print its log; exit 1 on errors.
-//!                                        # --wait is the shard's own (simulated) time; commands it
-//!                                        # runs are awaited for real, up to 30 s. --mock fakes them.
-//! ```
-//! Other arguments go to Rune's tooling (`--snap`, `--tree`, `--size`, `--at`, ...).
+//! The command line is [`USAGE`]: the window, `check` (one shard headless: its `--wait` is the
+//! shard's own simulated time; commands it runs are awaited for real, up to 30 s, or faked with
+//! `--mock`), `--skill`, and `dev`, which hands its arguments to Rune's developer tools.
 
 mod frame;
 mod host;
@@ -523,6 +518,12 @@ struct Check {
 }
 
 const CHECK_USAGE: &str = "usage: drovx check <shard> [--mock KEY=ANSWER]... [--mode dark|light] [--out x.png] [--wait seconds] [--size WxH]
+Renders the shard headless (no window) to a PNG, prints its JavaScript time and log; exits 1 on
+errors or warnings (hard-coded colours and sizes among them). A built-in shard (settings) works too.
+  --wait             the shard's own time before the snapshot, in seconds (default 3); commands it
+                     starts are awaited for real, up to 30 s
+  --out              the PNG (default: a new file in /tmp each run)
+  --size             the panel's size in points (default: its shard.json width x 800)
   --mode             render in the dark or the light theme (default: the settings' mode)
   --mock KEY=ANSWER  a command with an argument equal to KEY is not run and answers instead:
                      exit:<code>:<stderr>  stdout:<text>  @<file> (its stdout)  hang (never answers: loading)
@@ -605,9 +606,36 @@ fn check_outer(mut c: Check) -> ! {
 /// The shard's JavaScript time during a check: (calls, total, renders), for the report.
 static CHECK_METRICS: Mutex<(u64, std::time::Duration, u64)> = Mutex::new((0, std::time::Duration::ZERO, 0));
 
+const USAGE: &str = "drovx: a window of panels (shards) that your agent writes in JavaScript.
+
+usage:
+  drovx                      open the window
+  drovx check <shard> [...]  render one shard headless, print its log (drovx check --help)
+  drovx --skill              print the agent skill for building shards (Markdown)
+  drovx dev <flags>          Rune's developer tools: --snap, --script, --tree, ... (drovx dev --help)
+  drovx --help               this help
+
+Files: ~/.config/drovx/ (settings.json, shards/, themes/, kit/, lib/); logs in ~/.local/state/drovx/logs/.";
+
+/// The agent skill: how to build shards (`drovx --skill`), the repository's `skills/drovx-ui`.
+const SKILL: &str = include_str!("../../skills/drovx-ui/SKILL.md");
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let check = match args.first().map(String::as_str) {
+        None | Some("dev") => None,
+        Some("--help" | "-h" | "help") => {
+            println!("{USAGE}");
+            std::process::exit(0);
+        }
+        Some("--skill") => {
+            print!("{SKILL}");
+            std::process::exit(0);
+        }
+        Some("check") if args.get(1).is_some_and(|a| a == "--help" || a == "-h") => {
+            println!("{CHECK_USAGE}");
+            std::process::exit(0);
+        }
         Some("check") => match parse_check(&args[1..]) {
             Ok(c) if std::env::var_os("DROVX_CHECK_CHILD").is_none() => check_outer(c),
             Ok(c) => Some(c),
@@ -616,7 +644,10 @@ fn main() {
                 std::process::exit(2);
             }
         },
-        _ => None,
+        Some(other) => {
+            eprintln!("drovx: unknown command {other:?}\n\n{USAGE}");
+            std::process::exit(2);
+        }
     };
     let rune_args = match &check {
         Some(c) => {
@@ -626,7 +657,7 @@ fn main() {
             *CHECK_DEADLINE.lock().unwrap() = Some(std::time::Instant::now() + std::time::Duration::from_secs(30));
             vec!["--snap".into(), c.out.display().to_string(), "--size".into(), c.size.clone(), "--at".into(), c.wait.clone()]
         }
-        None => args,
+        None => args.into_iter().skip(1).collect(),
     };
     // Fonts are the settings' when installed, else the bundled Inter and the system monospace;
     // a change applies at once (`apply`).
