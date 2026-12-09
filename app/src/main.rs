@@ -1,4 +1,5 @@
-//! drovx: a window of shards, panels an agent writes in JavaScript and the window hot-reloads.
+//! drovx: the agent (Pi in a Rex terminal block, `agent.rs`) beside shards, panels the agent writes
+//! in JavaScript and the window hot-reloads.
 //!
 //! The shards folder is `$DROVX_SHARDS`, else `~/.config/drovx/shards`: each folder in it with an
 //! `init.js` is a panel. Logs go to `~/.local/state/drovx/logs/<shard>.log`.
@@ -7,9 +8,11 @@
 //! shard's own simulated time; commands it runs are awaited for real, up to 30 s, or faked with
 //! `--mock`), `--skill`, and `dev`, which hands its arguments to Rune's developer tools.
 
+mod agent;
 mod frame;
 mod host;
 mod icons;
+mod keys;
 mod settings;
 mod shard;
 mod theme;
@@ -19,7 +22,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use rune::{AppSpec, Cx, El, KeyEvent, Transition, Tx, Waker, col, row, text};
+use rune::{AppSpec, Cx, El, KeyEvent, Transition, Tx, Waker, col, row};
 use shard::{Manifest, Shard};
 use theme::{Looks, Settings, Theme};
 
@@ -46,6 +49,9 @@ pub struct State {
     pub settings_shard: Option<Shard>,
     /// `@drovx/kit`'s source, as the shards' VMs loaded it.
     kit: std::rc::Rc<str>,
+    /// The agent's terminal (not in `drovx check`).
+    agent: agent::Agent,
+    symbols_loaded: bool,
 }
 
 impl State {
@@ -161,8 +167,13 @@ pub fn font_installed(family: &str) -> bool {
 /// system monospace when missing.
 fn families(settings: &Settings) -> (String, String) {
     let css = |f: &str| format!("'{}'", f.replace(['\\', '\''], ""));
-    (format!("{}, 'Inter'", css(&settings.ui_font)), format!("{}, ui-monospace", css(&settings.mono_font)))
+    (format!("{}, 'Inter'", css(&settings.ui_font)), format!("{}, '{SYMBOLS_FAMILY}', ui-monospace", css(&settings.mono_font)))
 }
+
+/// Nerd Fonts' symbols (from rex-rune, MIT: `fonts/SymbolsNerdFont-LICENSE`), after the code font,
+/// so a status line drawn for a Nerd Font shows its icons whatever the code font is.
+const SYMBOLS: &[u8] = include_bytes!("../fonts/SymbolsNerdFont-Regular.ttf");
+const SYMBOLS_FAMILY: &str = "Symbols Nerd Font";
 
 /// What a built-in shard asks of the app (`@drovx/app`), done on the UI thread's next poll.
 pub enum Request {
@@ -228,7 +239,10 @@ fn init() -> State {
         settings_open: std::env::var_os("DROVX_OPEN_SETTINGS").is_some(),
         settings_shard: None,
         kit: read_kit().into(),
+        agent: agent::Agent::new(14.),
+        symbols_loaded: false,
     };
+    s.agent.restyle(s.settings.font_size, s.looks.for_dark(s.dark));
     if s.only.is_none() {
         let dir = shard::dir(&s.root, "settings");
         s.settings_shard = Some(Shard::open("settings", &dir, &s.log_dir, &s.looks, &s.settings, s.dark, &s.kit));
@@ -312,6 +326,7 @@ fn refresh_settings(s: &mut State) {
 }
 
 fn restyle_all(s: &mut State) {
+    s.agent.restyle(s.settings.font_size, s.looks.for_dark(s.dark));
     for sh in s.shards.iter_mut().chain(s.settings_shard.as_mut()) {
         sh.restyle(&s.looks, &s.settings, s.dark, &s.kit, s.waker.as_ref());
     }
@@ -356,6 +371,7 @@ fn setup(s: &mut State, waker: Waker) {
     if s.only.is_some() {
         return;
     }
+    s.agent.start(s.settings.agent.clone(), waker.clone());
     // Watch the folders and files (shards, settings, themes, kit) four times a second, and the
     // installed fonts every 2 s, waking the UI only on a change. Statting a few files costs
     // microseconds; a new font's files are read here, off the UI thread.
@@ -392,7 +408,11 @@ fn setup(s: &mut State, waker: Waker) {
 }
 
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
-    let mut changed = false;
+    if !s.symbols_loaded {
+        s.symbols_loaded = true;
+        tx.add_font(SYMBOLS.to_vec());
+    }
+    let mut changed = s.agent.poll();
     let requests = std::mem::take(&mut *REQUESTS.lock().unwrap());
     for r in requests {
         match r {
@@ -457,24 +477,38 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     if s.settings_open {
         body = col().w_full().h_full().child(body).child(settings::sheet(s, cx));
     }
-    if s.only.is_some() { body } else { frame::wrap(body, s, own_frame(), cx) }
+    if s.only.is_some() {
+        return body;
+    }
+    // A paste no text field takes goes to the agent.
+    frame::wrap(body, s, own_frame(), cx).on_paste(|s: &mut State, text: &str, _: &mut Tx| s.agent.paste(text))
+}
+
+/// The agent's terminal: wheel scrolls (or goes to the program), a drag selects, a click hands the
+/// keyboard back to it.
+fn agent_pane(s: &State) -> El {
+    let t = s.theme();
+    let grid = s
+        .agent
+        .view(t)
+        .on_layout(|s: &mut State, rect| s.agent.rect = rect)
+        .on_wheel(|s: &mut State, ev: rune::WheelEvent, _: &mut Tx| {
+            s.agent.wheel(ev.dy, ev.x, ev.y);
+            true
+        })
+        .on_drag(|s: &mut State, d: &mut rune::Drag, _: &mut Tx| s.agent.select(d.phase, d.x, d.y))
+        .on_press_tx(|_: &mut State, tx: &mut Tx| tx.blur());
+    col().key("agent").grow(1.).min_w(360.).h_full().min_h(0.).px(12.).py(8.).fill(t.c("canvas")).child(grid)
 }
 
 fn panels(s: &State, cx: &mut Cx<State>) -> El {
     let t = s.theme();
-    if s.shards.is_empty() {
-        return col()
-            .w_full()
-            .h_full()
-            .center()
-            .gap(8.)
-            .fill(t.c("canvas"))
-            .child(text("No shards yet").font(rune::TextStyle::new(s.settings.font_size + 2., 600.)).color(t.c("text")))
-            .child(text(format!("Ask your agent to make one in {}", s.root.display())).color(t.c("muted")));
-    }
     let mut panels = row().w_full().h_full().fill(t.c("canvas"));
+    if s.only.is_none() {
+        panels = panels.child(agent_pane(s));
+    }
     for (i, sh) in s.shards.iter().enumerate() {
-        if i > 0 {
+        if i > 0 || s.only.is_none() {
             panels = panels.child(col().w(1.).h_full().fill(t.c("border")));
         }
         let mut panel = col().key(sh.name.as_str()).h_full().min_w(0.).min_h(0.).clip_rounded(0.).fill(t.c("canvas"));
@@ -493,8 +527,8 @@ fn panels(s: &State, cx: &mut Cx<State>) -> El {
     panels
 }
 
-/// Ctrl+, opens the settings; Escape closes them.
-fn on_key(s: &mut State, ev: &KeyEvent, _: &mut Tx) -> bool {
+/// Ctrl+, opens the settings; Escape closes them; other keys go to the agent.
+fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     match &ev.key {
         rune::Key::Text(t) if t == "," && (ev.mods.ctrl || ev.mods.cmd) => {
             s.settings_open = !s.settings_open;
@@ -504,7 +538,8 @@ fn on_key(s: &mut State, ev: &KeyEvent, _: &mut Tx) -> bool {
             s.settings_open = false;
             true
         }
-        _ => false,
+        // Everything else nothing took is the agent's.
+        _ => s.agent.key(ev, tx, &s.settings.agent),
     }
 }
 
