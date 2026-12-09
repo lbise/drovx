@@ -1,0 +1,61 @@
+# Product
+
+<!-- impeccable:product-schema 1 -->
+
+## Platform
+
+web
+
+## Users
+
+Leo, a firmware developer (Sonova, Andromeda codebase), is the first and for now only user. drovx is his main workspace for the day: full screen, where he tracks work and drives his coding agents. He works keyboard-first and spends the rest of his day in terminals and Pi.
+
+Long term drovx is meant to be shared with other developers. Until then it is tuned to Leo's workflow, but nothing in it should depend on knowledge only Leo has: a developer installing it later must be able to understand and use it.
+
+## Product Purpose
+
+drovx is a desktop window whose UI the user's agent writes. Leo asks Pi for any panel ("show my open pull requests") and it appears in the window within seconds, then changes live as he asks for changes. It replaces fixed dashboards and the custom mods he wrote by hand for Herdr.
+
+Success: Leo asks for a panel and gets one that looks finished and consistent with every other panel the first time, without telling the agent how it should look; and the window stays fast and smooth (no freezing, no flashes) while panels load data and reload code.
+
+## Positioning
+
+The interface is not shipped; it is grown. Each panel (a *shard*) is a small sandboxed JavaScript module the agent writes and the window hot-reloads in about a millisecond, keeping its state. The app supplies the sandbox, the data access, the theme and a shared component kit, so whatever an agent builds already belongs to the same app.
+
+## Operating Context
+
+- Panels cover work tracking (Gitea pull requests, Redmine tickets, review requests), builds and tests (buildbot, sanity runs), agents (Pi sessions, their status and chat; the chat pane returns later), machines (WSL and remote hosts), and one-off panels for whatever Leo needs that day.
+- Data comes from helper scripts beside each panel (Python or shell) that call services with Leo's own credentials (a Vault agent token at work).
+- Leo uses it at work in WSL (Ubuntu 24.04, WSLg, software rendering) and at home on Arch (GPU). Agents run in terminals next to it, and later inside it through Rex.
+- The agent's own loop: write the shard, run `drovx check` (headless render plus log), look at the PNG, fix, repeat.
+
+## Capabilities and Constraints
+
+- Native Linux desktop app, Rust on the Rune UI framework, custom-drawn: no OS-native widgets, its own design language. Runs on Arch and in WSL; no Windows or macOS build, no mobile.
+- Under WSLg the window is borderless and drovx draws its own title bar, window buttons and resize edges.
+- Shards are PsychoScript (JavaScript) with a 250 ms budget per call and 64 MB heap, no file system or network; they reach the world only through `@drovx/host` (allowed commands, opening URLs).
+- Shards use theme colour names, never hard-coded colours, and build from `@drovx/kit` (`~/.config/drovx/kit/kit.js`), which every panel shares and which an agent may extend.
+- Settings: dark, light or system mode, a dark and a light theme, interface and code fonts, base text size.
+- Not yet available to shards: text input, images, Markdown or code views, charts.
+- Keyboard-first: everything Leo does often must be reachable without the mouse. Today only Ctrl+, (settings) and Escape exist; keyboard navigation of panels is undecided.
+- Undecided: how panels are arranged beyond a row of columns (layouts, tabs, focus), and how the Rex terminal and Pi chat return.
+
+## Brand Commitments
+
+- Name: drovx (lowercase).
+- Leo's requirement: the UI must be slick. Nothing freezes, nothing flashes, changes land smoothly.
+- drovx ships its own copies of Leo's Herdr themes; graphite-jade and graphite-jade-light are the defaults. Fonts chosen by Leo: Mona Sans (interface) and JetBrains Mono (code), as in Herdr. Herdr's `DESIGN.md` (`leo_dotfiles/dot/.config/herdr-app/DESIGN.md`) is a reference, not an authority: drovx is a new app.
+
+## Evidence on Hand
+
+- One real shard: `~/.config/drovx/shards/gitea-prs/` (Leo's open Gitea PRs and review requests), written by Pi.
+- Herdr's themes and mods (tickets, machines, pi-chat) in `~/gitrepo/leo_dotfiles/dot/.config/herdr-app/`, as references for what panels will show.
+- No logo, no other users, no screenshots or published material yet. Do not invent any.
+
+## Product Principles
+
+1. **The agent builds, the app guarantees.** Every quality that must hold across panels (theme, type, spacing, states, motion) lives in the app or the kit, not in each agent's judgement.
+2. **Never block, never flash.** Slow work happens off the UI thread; reloads and theme changes keep state and land in place.
+3. **One app, not a collage.** Any two panels, written by different agents on different days, must look like they were designed together.
+4. **Keyboard first, glance second.** It is a workspace for long sessions: dense enough to work in, calm enough to live in.
+5. **Understandable to a stranger.** Personal today, shared tomorrow: no behaviour that only makes sense to Leo.
