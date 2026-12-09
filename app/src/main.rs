@@ -466,6 +466,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed
 }
 
+
 fn view(s: &State, cx: &mut Cx<State>) -> El {
     if s.settings.mode == "system" && s.only.is_none() {
         s.want_dark.set(cx.system_dark());
@@ -512,7 +513,8 @@ fn panels(s: &State, cx: &mut Cx<State>) -> El {
 /// Ctrl+, opens the settings; Escape closes them; other keys go to the Rex client.
 fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     match &ev.key {
-        rune::Key::Text(t) if t == "," && (ev.mods.ctrl || ev.mods.cmd) => {
+        // A real Ctrl+, arrives as `Key::Command(',')`, a script's as `Key::Text`.
+        _ if rex::client::chord_char(ev) == Some(',') && (ev.mods.ctrl || ev.mods.cmd) && !ev.mods.shift && !ev.mods.alt => {
             s.settings_open = !s.settings_open;
             true
         }
@@ -689,6 +691,10 @@ fn main() {
         .args(rune_args)
         .color_scheme(settings.scheme())
         .window_options(rune::WindowOptions { borderless: own_frame(), ..Default::default() })
+        // WSLg's GPU is a software one (llvmpipe): Rune would stay on its CPU painter and hand
+        // over to the GPU on the first frame that needs it, and that path never redraws only
+        // what changed. Opening on the GPU, a keystroke repaints a cell, not the window.
+        .cpu_first(if wsl() { rune::CpuFirst::Off } else { rune::CpuFirst::default() })
         .run();
     if let Some(c) = check {
         for warning in shard::hex_warnings(&shard::dir(&shards_root(), &c.name)) {

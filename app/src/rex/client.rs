@@ -283,49 +283,32 @@ impl Client {
             }
             return true;
         }
-        let m = ev.mods;
-        let letter = |c: &str| matches!(&ev.key, Key::Text(t) if t.eq_ignore_ascii_case(c));
-        let (ctrl_shift, ctrl_alt) = (m.ctrl && m.shift && !m.alt, m.ctrl && m.alt && !m.shift);
-        if ctrl_shift && letter("n") {
-            self.new_workspace();
-        } else if ctrl_shift && letter("t") {
-            self.new_tab();
-        } else if ctrl_shift && letter("d") {
-            self.split(true);
-        } else if ctrl_alt && letter("d") {
-            self.split(false);
-        } else if ctrl_shift && letter("w") {
-            self.ask_close_pane();
-        } else if ctrl_shift && ev.key == Key::Enter {
-            if let Some(block) = self.focused() {
-                self.request("session.zoom_block", json!({"block_id": block}));
+        let Some(shortcut) = shortcut(ev) else { return self.type_key(ev, tx) };
+        match shortcut {
+            Shortcut::NewWorkspace => self.new_workspace(),
+            Shortcut::NewTab => self.new_tab(),
+            Shortcut::Split { right } => self.split(right),
+            Shortcut::ClosePane => self.ask_close_pane(),
+            Shortcut::Zoom => {
+                if let Some(block) = self.focused() {
+                    self.request("session.zoom_block", json!({"block_id": block}));
+                }
             }
-        } else if ctrl_alt && matches!(ev.key, Key::Left | Key::Right | Key::Up | Key::Down) {
-            let direction = match ev.key {
-                Key::Left => "left",
-                Key::Right => "right",
-                Key::Up => "up",
-                _ => "down",
-            };
-            self.request("session.focus_direction", json!({"direction": direction}));
-        } else if m.ctrl && !m.alt && ev.key == Key::Tab {
-            self.step_tab(!m.shift);
-        } else if m.ctrl && !m.shift && matches!(ev.key, Key::PageUp | Key::PageDown) {
-            self.step_tab(ev.key == Key::PageDown);
-        } else if ctrl_shift && letter("c") {
-            if let Some(text) = self.focused().and_then(|b| self.terms.get(&b)).and_then(Term::copy_text) {
-                tx.copy(text);
+            Shortcut::Focus(direction) => self.request("session.focus_direction", json!({"direction": direction})),
+            Shortcut::Tab { forward } => self.step_tab(forward),
+            Shortcut::Copy => {
+                if let Some(text) = self.focused().and_then(|b| self.terms.get(&b)).and_then(Term::copy_text) {
+                    tx.copy(text);
+                }
             }
-        } else if ctrl_shift && letter("v") {
-            tx.request_paste();
-        } else if m.shift && !m.ctrl && matches!(ev.key, Key::PageUp | Key::PageDown) {
-            let cell = self.metrics.cell;
-            if let Some(t) = self.focused().and_then(|b| self.terms.get_mut(&b)) {
-                let page = t.visible_rows(cell).saturating_sub(1).max(1) as isize;
-                t.send(Command::Scroll(if ev.key == Key::PageUp { -page } else { page }));
+            Shortcut::Paste => tx.request_paste(),
+            Shortcut::Page { up } => {
+                let cell = self.metrics.cell;
+                if let Some(t) = self.focused().and_then(|b| self.terms.get_mut(&b)) {
+                    let page = t.visible_rows(cell).saturating_sub(1).max(1) as isize;
+                    t.send(Command::Scroll(if up { -page } else { page }));
+                }
             }
-        } else {
-            return self.type_key(ev, tx);
         }
         true
     }
@@ -334,6 +317,12 @@ impl Client {
         let Some(t) = self.focused().and_then(|b| self.terms.get_mut(&b)) else { return false };
         // The physical key and its unshifted character name keys Rex has no text name for (`!`).
         let Some(payload) = keys::payload(ev, tx.physical_key(), tx.key_base(), keys::Action::Press) else { return false };
+        // Sending a key changes nothing on screen until the program's echo arrives (a poll):
+        // say so, or Rune redraws for the key and the echo waits behind that frame. Clearing a
+        // selection does change the screen.
+        if t.selection.is_none() && !t.selecting {
+            tx.live_only();
+        }
         t.clear_selection();
         t.send(Command::Key(payload));
         true
@@ -358,6 +347,89 @@ impl Client {
                 }),
             });
         }
+    }
+}
+
+/// What a key chord asks of the client (rex-rune's default shortcuts).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Shortcut {
+    NewWorkspace,
+    NewTab,
+    Split { right: bool },
+    ClosePane,
+    Zoom,
+    Focus(&'static str),
+    Tab { forward: bool },
+    Copy,
+    Paste,
+    Page { up: bool },
+}
+
+/// The character a chord is on, however it arrives: a real keyboard's Ctrl+letter comes as
+/// `Key::Command('n')` (lowercase, `cmd` and `ctrl` set on Linux), a script's as `Key::Text`.
+pub fn chord_char(ev: &KeyEvent) -> Option<char> {
+    match &ev.key {
+        Key::Command(c) => Some(c.to_ascii_lowercase()),
+        Key::Text(t) if t.chars().count() == 1 => t.chars().next().map(|c| c.to_ascii_lowercase()),
+        _ => None,
+    }
+}
+
+/// The shortcut `ev` is, if any; every other key goes to the focused pane.
+pub fn shortcut(ev: &KeyEvent) -> Option<Shortcut> {
+    let m = ev.mods;
+    let (ctrl_shift, ctrl_alt) = (m.ctrl && m.shift && !m.alt, m.ctrl && m.alt && !m.shift);
+    let c = chord_char(ev);
+    Some(match (&ev.key, c) {
+        (_, Some('n')) if ctrl_shift => Shortcut::NewWorkspace,
+        (_, Some('t')) if ctrl_shift => Shortcut::NewTab,
+        (_, Some('d')) if ctrl_shift => Shortcut::Split { right: true },
+        (_, Some('d')) if ctrl_alt => Shortcut::Split { right: false },
+        (_, Some('w')) if ctrl_shift => Shortcut::ClosePane,
+        (_, Some('c')) if ctrl_shift => Shortcut::Copy,
+        (_, Some('v')) if ctrl_shift => Shortcut::Paste,
+        (Key::Enter, _) if ctrl_shift => Shortcut::Zoom,
+        (Key::Left, _) if ctrl_alt => Shortcut::Focus("left"),
+        (Key::Right, _) if ctrl_alt => Shortcut::Focus("right"),
+        (Key::Up, _) if ctrl_alt => Shortcut::Focus("up"),
+        (Key::Down, _) if ctrl_alt => Shortcut::Focus("down"),
+        (Key::Tab, _) if m.ctrl && !m.alt => Shortcut::Tab { forward: !m.shift },
+        (Key::PageUp | Key::PageDown, _) if m.ctrl && !m.shift && !m.alt => Shortcut::Tab { forward: ev.key == Key::PageDown },
+        (Key::PageUp | Key::PageDown, _) if m.shift && !m.ctrl && !m.alt => Shortcut::Page { up: ev.key == Key::PageUp },
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A chord as a real Linux keyboard sends it through Rune: Ctrl sets `ctrl` and `cmd`, and a
+    /// letter arrives as `Key::Command` (lowercase).
+    fn linux(key: Key, shift: bool, alt: bool) -> KeyEvent {
+        KeyEvent { key, mods: Mods { ctrl: true, cmd: true, shift, alt, ..Mods::default() } }
+    }
+
+    #[test]
+    fn real_keyboard_chords_are_shortcuts() {
+        assert_eq!(shortcut(&linux(Key::Command('n'), true, false)), Some(Shortcut::NewWorkspace));
+        assert_eq!(shortcut(&linux(Key::Command('t'), true, false)), Some(Shortcut::NewTab));
+        assert_eq!(shortcut(&linux(Key::Command('d'), true, false)), Some(Shortcut::Split { right: true }));
+        assert_eq!(shortcut(&linux(Key::Command('d'), false, true)), Some(Shortcut::Split { right: false }));
+        assert_eq!(shortcut(&linux(Key::Command('w'), true, false)), Some(Shortcut::ClosePane));
+        assert_eq!(shortcut(&linux(Key::Command('c'), true, false)), Some(Shortcut::Copy));
+        assert_eq!(shortcut(&linux(Key::Command('v'), true, false)), Some(Shortcut::Paste));
+        assert_eq!(shortcut(&linux(Key::Left, false, true)), Some(Shortcut::Focus("left")));
+        assert_eq!(shortcut(&linux(Key::Enter, true, false)), Some(Shortcut::Zoom));
+    }
+
+    #[test]
+    fn scripted_chords_and_plain_keys() {
+        let script = KeyEvent { key: Key::Text("n".into()), mods: Mods { ctrl: true, shift: true, ..Mods::default() } };
+        assert_eq!(shortcut(&script), Some(Shortcut::NewWorkspace));
+        // Ctrl+C alone (no Shift) is the program's interrupt, not Copy.
+        assert_eq!(shortcut(&linux(Key::Command('c'), false, false)), None);
+        assert_eq!(shortcut(&KeyEvent { key: Key::Text("n".into()), mods: Mods::default() }), None);
     }
 }
 

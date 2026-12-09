@@ -86,9 +86,10 @@ fn bar(s: &State, own_frame: bool, maximized: bool) -> El {
             hover,
             |tx| tx.toggle_maximized(),
         );
-        let cross = |turn: f32| el().pin(Some(-1.), Some(5.5), None, None).size(13., 1.).fill(icon).rotate(turn);
+        // An icon, not two turned bars: a turned element makes Rune redraw the whole window
+        // every frame instead of only what changed.
         let close = button(
-            el().size(11., 11.).child(cross(std::f32::consts::FRAC_PI_4)).child(cross(-std::f32::consts::FRAC_PI_4)),
+            rune::icon(crate::icons::get("x", "light").expect("bundled icon"), 15.).color(icon),
             Color { r: 0.56, g: 0.03, b: 0.01, a: 1. },
             |tx| tx.close_window(),
         );
