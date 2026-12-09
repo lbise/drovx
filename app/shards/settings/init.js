@@ -6,6 +6,9 @@ const app = require("@drovx/app");
 
 const S = kit.size;
 
+// The page shown: the settings, or a font picker ("ui" or "mono").
+let page = null;
+
 /** A titled block of rows. */
 function block(name, rows) {
   return ui.col({ w: "full", pt: 20 }, [ui.box({ px: kit.PAD, pb: 8 }, [kit.label(name)]), ...rows]);
@@ -32,45 +35,73 @@ function themeList(themes, dark, picked) {
   });
 }
 
-function font(family, found, mono) {
-  return ui.row({ gap: 8, align: "center", minW: 0 }, [
-    ui.box({ w: 6, h: 6, radius: 3, fill: found ? "success" : "warning" }, []),
-    ui.text(family, { size: S.md, mono, color: found ? "text" : "warning", truncate: true }),
+/** A font setting: its name, the family in its own face, and a way into the picker. */
+function fontRow(name, family, found, which) {
+  return kit.item({ key: which, onPress: () => { page = which; } }, [
+    ui.text(name, { size: S.md, color: "muted", grow: 1, minW: 0 }),
+    !found && ui.box({ w: 6, h: 6, radius: 3, fill: "warning", help: `${family} is not installed` }, []),
+    ui.fontText(family, { family, size: S.md, color: found ? "text" : "warning" }),
+    kit.icon("caret-right", { size: S.sm, color: "dim" }),
   ]);
 }
 
+/** The settings page. */
+function settingsPage(s) {
+  const themes = app.themes();
+  const notes = [];
+  if (!s.fontsFound.ui) notes.push(`${s.uiFont} is not installed: Inter stands in.`);
+  if (!s.fontsFound.mono) notes.push(`${s.monoFont} is not installed: the system monospace stands in.`);
+  return [
+    block("Appearance", [
+      kit.field("Mode", kit.segmented(
+        [{ value: "dark", label: "Dark" }, { value: "light", label: "Light" }, { value: "system", label: "System" }],
+        s.mode, (mode) => app.set({ mode }))),
+      kit.field("Text size", kit.stepper(s.fontSize, (fontSize) => app.set({ fontSize }), { min: 10, max: 20 })),
+    ]),
+    block("Dark theme", themeList(themes, true, s.themeDark)),
+    block("Light theme", themeList(themes, false, s.themeLight)),
+    block("Fonts", [
+      fontRow("Interface", s.uiFont, s.fontsFound.ui, "ui"),
+      fontRow("Code", s.monoFont, s.fontsFound.mono, "mono"),
+      notes.length > 0 && ui.text(notes.join("\n"), { size: S.xs, color: "dim", w: "full", px: kit.PAD, pt: 6 }),
+    ]),
+  ];
+}
+
+/** A font picker: every installed family, each in its own face; picking applies at once. */
+function fontPage(s, which) {
+  const key = which === "ui" ? "uiFont" : "monoFont";
+  const current = s[key];
+  const families = app.fonts()[which === "ui" ? "interface" : "code"].slice();
+  if (!families.includes(current)) families.unshift(current);
+  return [
+    ui.col({ w: "full", pt: 8 }, families.map((family) => {
+      const on = family === current;
+      return kit.item({ key: family, picked: on, onPress: () => app.set({ [key]: family }) }, [
+        ui.row({ grow: 1, minW: 0 }, [
+          ui.fontText(family, { family, size: S.md, weight: on ? "semibold" : "regular", color: on ? "text" : "muted" }),
+        ]),
+        on && kit.icon("check", { color: "accent", weight: "bold" }),
+      ]);
+    })),
+  ];
+}
+
 module.exports = {
-  // Nothing to keep over a restyle: everything shown is read from the app.
-  saveHotState() { return null; },
+  // Everything else shown is read from the app.
+  saveHotState() { return { page }; },
+  loadHotState(saved) { page = (saved && saved.page) || null; },
   render() {
     const s = app.settings();
-    const themes = app.themes();
-    const notes = [];
-    if (!s.fontsFound.ui) notes.push(`${s.uiFont} is not installed: Inter stands in.`);
-    if (!s.fontsFound.mono) notes.push(`${s.monoFont} is not installed: the system monospace stands in.`);
-    notes.push("Change fonts in settings.json; they apply on restart.");
-
+    const title = page === "ui" ? "Interface font" : page === "mono" ? "Code font" : "Settings";
     return ui.col({ grow: 1, h: "full" }, [
-      ui.row({ w: "full", h: kit.ROW + 12, pl: kit.PAD, pr: kit.PAD - 6, gap: 8, align: "center" }, [
-        ui.text("Settings", { size: S.md, weight: "semibold", grow: 1 }),
-        kit.iconButton("x", () => app.close(), { help: "Close (Esc)" }),
+      ui.row({ w: "full", h: kit.ROW + 12, pl: page ? kit.PAD - 6 : kit.PAD, pr: kit.PAD - 6, gap: 4, align: "center" }, [
+        page && kit.iconButton("caret-left", () => { page = null; }, { help: "Back to settings", key: "back" }),
+        ui.text(title, { key: "title", size: S.md, weight: "semibold", grow: 1 }),
+        kit.iconButton("x", () => app.close(), { help: "Close (Esc)", key: "close" }),
       ]),
       kit.rule(),
-      ui.col({ w: "full", grow: 1, minH: 0, scrollY: true, pb: 20 }, [
-        block("Appearance", [
-          kit.field("Mode", kit.segmented(
-            [{ value: "dark", label: "Dark" }, { value: "light", label: "Light" }, { value: "system", label: "System" }],
-            s.mode, (mode) => app.set({ mode }))),
-          kit.field("Text size", kit.stepper(s.fontSize, (fontSize) => app.set({ fontSize }), { min: 10, max: 20 })),
-        ]),
-        block("Dark theme", themeList(themes, true, s.themeDark)),
-        block("Light theme", themeList(themes, false, s.themeLight)),
-        block("Fonts", [
-          kit.field("Interface", font(s.uiFont, s.fontsFound.ui, false)),
-          kit.field("Code", font(s.monoFont, s.fontsFound.mono, true)),
-          ui.text(notes.join("\n"), { size: S.xs, color: "dim", w: "full", px: kit.PAD, pt: 6 }),
-        ]),
-      ]),
+      ui.col({ key: page || "settings", w: "full", grow: 1, minH: 0, scrollY: true, pb: 20 }, page ? fontPage(s, page) : settingsPage(s)),
     ]);
   },
 };

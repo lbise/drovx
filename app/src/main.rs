@@ -113,9 +113,46 @@ pub fn state_dir() -> PathBuf {
     std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".local/state")).join("drovx")
 }
 
-/// Whether the settings' fonts are installed (interface, code): else Inter and the system
-/// monospace stand in. Found at start, as Rune takes its fonts then.
-pub static FONTS_FOUND: Mutex<(bool, bool)> = Mutex::new((true, true));
+/// The installed font families (fontconfig's, read at start), for the font pickers: interface
+/// (proportional, plus the bundled Inter) and code (monospace), each sorted.
+pub struct Fonts {
+    pub interface: Vec<String>,
+    pub code: Vec<String>,
+}
+
+pub fn fonts() -> &'static Fonts {
+    static FONTS: std::sync::OnceLock<Fonts> = std::sync::OnceLock::new();
+    FONTS.get_or_init(|| {
+        let out = std::process::Command::new("fc-list").args([":", "family", "spacing"]).output().map(|o| o.stdout).unwrap_or_default();
+        let (mut interface, mut code) = (vec!["Inter".to_owned()], Vec::new());
+        for line in String::from_utf8_lossy(&out).lines() {
+            // `Family[,Other name][:spacing=N]`: 90 (dual), 100 (mono) and 110 (charcell) are fixed width.
+            let (names, spacing) = line.split_once(":spacing=").unwrap_or((line, "0"));
+            let Some(family) = names.split(',').next().map(str::trim).filter(|f| !f.is_empty()) else { continue };
+            let list = if spacing.trim().parse::<u32>().unwrap_or(0) >= 90 { &mut code } else { &mut interface };
+            list.push(family.to_owned());
+        }
+        for list in [&mut interface, &mut code] {
+            list.sort_by_key(|f| f.to_lowercase());
+            list.dedup();
+        }
+        code.retain(|f| !interface.contains(f));
+        Fonts { interface, code }
+    })
+}
+
+/// Whether `family` is installed (or bundled: Inter); else a stand-in draws.
+pub fn font_installed(family: &str) -> bool {
+    let f = fonts();
+    f.interface.iter().chain(&f.code).any(|x| x.eq_ignore_ascii_case(family))
+}
+
+/// The settings' fonts as Rune's sans and mono slots: each falls back to the bundled Inter and the
+/// system monospace when missing.
+fn families(settings: &Settings) -> (String, String) {
+    let css = |f: &str| format!("'{}'", f.replace(['\\', '\''], ""));
+    (format!("{}, 'Inter'", css(&settings.ui_font)), format!("{}, ui-monospace", css(&settings.mono_font)))
+}
 
 /// What a built-in shard asks of the app (`@drovx/app`), done on the UI thread's next poll.
 pub enum Request {
@@ -157,14 +194,6 @@ static CHECK_DARK: Mutex<Option<bool>> = Mutex::new(None);
 /// simulated, so without this the snapshot would be taken before any command returned.
 static CHECK_DEADLINE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 
-/// Whether `family` is installed (fontconfig matches it by name, not a stand-in).
-fn font_installed(family: &str) -> bool {
-    std::process::Command::new("fc-match")
-        .args(["-f", "%{family}", family])
-        .output()
-        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).split(',').any(|f| f.trim().eq_ignore_ascii_case(family)))
-}
-
 fn init() -> State {
     let root = shards_root();
     let _ = std::fs::create_dir_all(&root);
@@ -173,7 +202,6 @@ fn init() -> State {
     let themes = theme::all();
     let looks = Looks::pick(&settings, &themes);
     let dark = CHECK_DARK.lock().unwrap().unwrap_or(settings.mode != "light");
-    *FONTS_FOUND.lock().unwrap() = (font_installed(&settings.ui_font), font_installed(&settings.mono_font));
     let mut s = State {
         log_dir: log_dir(),
         found: Arc::new(Mutex::new((Vec::new(), 0))),
@@ -232,6 +260,10 @@ pub fn apply(s: &mut State, settings: Settings, themes: BTreeMap<String, Theme>,
     }
     if mode_changed {
         tx.set_color_scheme(settings.scheme());
+    }
+    if (&settings.ui_font, &settings.mono_font) != (&s.settings.ui_font, &s.settings.mono_font) {
+        let (sans, mono) = families(&settings);
+        tx.set_font_families(sans, mono);
     }
     let looks = Looks::pick(&settings, &themes);
     let restyle = looks != s.looks || settings.font_size != s.settings.font_size;
@@ -545,14 +577,11 @@ fn main() {
         }
         None => args,
     };
-    // Fonts are the settings' when installed, else the bundled Inter and the system monospace.
-    // Rune takes families once, at start: a font change applies on restart.
+    // Fonts are the settings' when installed, else the bundled Inter and the system monospace;
+    // a change applies at once (`apply`).
     let settings = Settings::read();
-    let css = |f: &str| format!("'{}'", f.replace('\\', "").replace('\'', ""));
-    let families: (&'static str, &'static str) = (
-        Box::leak(format!("{}, 'Inter'", css(&settings.ui_font)).into_boxed_str()),
-        Box::leak(format!("{}, ui-monospace", css(&settings.mono_font)).into_boxed_str()),
-    );
+    let (sans, mono) = families(&settings);
+    let families: (&'static str, &'static str) = (Box::leak(sans.into_boxed_str()), Box::leak(mono.into_boxed_str()));
     let spec = AppSpec { setup: Some(setup), poll: Some(poll), on_key: Some(on_key), families, ..AppSpec::new("drovx", (1280., 800.), init, view) };
     // Under WSLg, Rune's window loses its Wayland connection right after it maps ("Broken pipe")
     // unless it is borderless, so there drovx draws its own frame (frame.rs). (Through X11 the

@@ -10,7 +10,10 @@
 //! - `settings()` → `{ mode, themeDark, themeLight, fontSize, uiFont, monoFont, fontsFound: { ui, mono }, path }`
 //! - `themes()` → `[{ name, dark, colors: { canvas, border, accent, success, warning, danger, info } }]`
 //!   (colours as `#rrggbb`, to preview a theme other than the current one)
-//! - `set({ mode?, themeDark?, themeLight?, fontSize? })`: saves the settings and applies them
+//! - `fonts()` → `{ interface: [family], code: [family] }`: the installed families
+//! - `set({ mode?, themeDark?, themeLight?, fontSize?, uiFont?, monoFont? })`: saves the settings and
+//!   applies them
+//! - `ui.fontText(text, { family, size, color, weight })`: text in a named family (a font sample)
 //! - `close()`: closes the sheet the shard is shown in
 
 use std::collections::BTreeMap;
@@ -91,7 +94,7 @@ fn install_app(host: &mut Host<'_>) -> JsResult<()> {
     let ctx = host.ctx();
     let settings = ctx.new_local_fn("settings", move |ctx, _| {
         let s = Settings::read();
-        let (ui, mono) = *crate::FONTS_FOUND.lock().unwrap();
+        let (ui, mono) = (crate::font_installed(&s.ui_font), crate::font_installed(&s.mono_font));
         json(ctx, serde_json::json!({
             "mode": s.mode, "themeDark": s.theme_dark, "themeLight": s.theme_light, "fontSize": s.font_size,
             "uiFont": s.ui_font, "monoFont": s.mono_font, "fontsFound": { "ui": ui, "mono": mono },
@@ -121,7 +124,9 @@ fn install_app(host: &mut Host<'_>) -> JsResult<()> {
                 ("themeLight", Data::String(t)) => s.theme_light = t,
                 ("fontSize", Data::Integer(n)) => s.font_size = (n as f32).clamp(10., 20.),
                 ("fontSize", Data::Number(n)) => s.font_size = (n as f32).clamp(10., 20.),
-                (_, value) => return Err(ctx.error(&format!("set: bad {key}: {value:?} (mode: dark|light|system, themeDark, themeLight: names, fontSize: 10..20)"))),
+                ("uiFont", Data::String(f)) if !f.trim().is_empty() => s.ui_font = f,
+                ("monoFont", Data::String(f)) if !f.trim().is_empty() => s.mono_font = f,
+                (_, value) => return Err(ctx.error(&format!("set: bad {key}: {value:?} (mode: dark|light|system, themeDark, themeLight, uiFont, monoFont: names, fontSize: 10..20)"))),
             }
         }
         if let Err(e) = s.write() {
@@ -130,16 +135,52 @@ fn install_app(host: &mut Host<'_>) -> JsResult<()> {
         crate::request(crate::Request::Apply);
         Ok(Val::UNDEFINED)
     });
+    let fonts = ctx.new_local_fn("fonts", move |ctx, _| {
+        let f = crate::fonts();
+        json(ctx, serde_json::json!({ "interface": f.interface, "code": f.code }))
+    });
     let close = ctx.new_local_fn("close", move |_, _| {
         crate::request(crate::Request::Close);
         Ok(Val::UNDEFINED)
     });
-    let module = ctx.new_object(4);
-    for (name, f) in [("settings", settings), ("themes", themes), ("set", set), ("close", close)] {
+    let module = ctx.new_object(5);
+    for (name, f) in [("settings", settings), ("themes", themes), ("fonts", fonts), ("set", set), ("close", close)] {
         ctx.obj_set_str(module, name, f);
     }
     host.register_module("@drovx/app", module);
     Ok(())
+}
+
+/// `ui.fontText(text, { family, size, color, weight })`, for built-in shards: text in a named font
+/// family (a font picker's samples). Other shards draw in the settings' fonts only.
+pub fn font_text_node(default_size: f32) -> rune_psychoscript::HostNode {
+    rune_psychoscript::HostNode::new("fontText", move |a| {
+        // Rune takes `&'static str` family names: each distinct one is kept once.
+        static NAMES: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+        let family = a.string("family").unwrap_or("").to_owned();
+        let family: &'static str = {
+            let mut names = NAMES.lock().unwrap();
+            match names.iter().find(|n| **n == family) {
+                Some(n) => n,
+                None => {
+                    let leaked: &'static str = Box::leak(family.into_boxed_str());
+                    names.push(leaked);
+                    leaked
+                }
+            }
+        };
+        let weight = match a.string("weight") {
+            Some("medium") => 500.,
+            Some("semibold") => 600.,
+            Some("bold") => 700.,
+            _ => a.number("weight").map(|w| w as f32).unwrap_or(400.),
+        };
+        let size = a.number("size").map(|s| s as f32).unwrap_or(default_size);
+        let style = rune::TextStyle::new(size, weight).family(rune::Family::Named(family));
+        let color = a.color("color").or_else(|| a.palette("text")).unwrap_or(rune::Color::WHITE);
+        Ok(rune::text(a.content().unwrap_or("").to_owned()).font(style).color(color).truncate())
+    })
+    .props(|p| matches!(p, "family" | "size" | "color" | "weight" | "key"))
 }
 
 /// `app`: the shard is built in and gets `@drovx/app`.

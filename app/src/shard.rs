@@ -113,11 +113,15 @@ fn start(name: &str, dir: &Path, log: &Rc<RefCell<Log>>, looks: &Looks, settings
     let theme = crate::host::ThemeInfo::new(looks, settings, dark, kit.clone());
     let base = rune::TextStyle::new(settings.font_size, 400.);
     let app = BUILTIN.iter().any(|(n, _)| *n == name);
-    let options = ScriptOptions::new()
+    let mut options = ScriptOptions::new()
         .palette(looks.palette(dark))
         .text(base, [400., 500., 600., 700.])
         .shadows(Rc::new(shadows))
-        .node(crate::icons::node(settings.font_size))
+        .node(crate::icons::node(settings.font_size));
+    if app {
+        options = options.node(crate::host::font_text_node(settings.font_size));
+    }
+    let options = options
         .setup(move |host| crate::host::install(host, &host_dir, &theme, app))
         .on_log(move |level, line| sink.borrow_mut().push(level, line));
     let sources = Sources::from_dir(dir).unwrap_or_else(|_| Sources::new());
@@ -183,8 +187,8 @@ impl Log {
     }
 }
 
-/// Hard-coded colours in a shard's scripts (`"#rrggbb"` strings, `ui.hex(`): each a warning, since
-/// such a shard does not follow the theme.
+/// Hard-coded colours (`"#rrggbb"` strings, `ui.hex(`) and text sizes (`size: 12`) in a shard's
+/// scripts: each a warning, since such a shard does not follow the theme or the text size.
 pub fn hex_warnings(dir: &Path) -> Vec<String> {
     let mut out = Vec::new();
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "js")).collect();
@@ -206,6 +210,14 @@ pub fn hex_warnings(dir: &Path) -> Vec<String> {
                 .collect();
             for hex in hexes {
                 out.push(format!("{name}:{}: hard-coded colour {hex}: use a colour name (accent, success, warning, danger, info, muted, ...; with -bg for a tint) so the shard follows the theme", i + 1));
+            }
+            for (at, _) in code.match_indices("size:") {
+                let rest = code[at + 5..].trim_start();
+                let n: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+                let word_start = at == 0 || !code[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_');
+                if word_start && !n.is_empty() {
+                    out.push(format!("{name}:{}: hard-coded size {n}: use kit.size.xs / sm / md / lg / xl so the shard follows the text size setting", i + 1));
+                }
             }
             if code.contains("ui.hex(") {
                 out.push(format!("{name}:{}: ui.hex(...) hard-codes a colour: use a colour name so the shard follows the theme", i + 1));

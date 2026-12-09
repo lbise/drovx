@@ -163,7 +163,7 @@ pub struct Settings {
     pub theme_dark: String,
     pub theme_light: String,
     /// Interface and code families: used when installed, else the bundled Inter and the
-    /// system monospace. Read at start: a change applies on restart.
+    /// system monospace.
     pub ui_font: String,
     pub mono_font: String,
     /// The base text size in points; shards' sizes scale from it (`@drovx/theme`).

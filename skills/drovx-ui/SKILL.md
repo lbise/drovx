@@ -30,7 +30,7 @@ Every panel must look like part of the same app, in every theme, dark and light.
 ## The loop
 
 1. Write or edit the files. A new folder with an `init.js` appears in the window on its own (within a second).
-2. Run `drovx check <name>`. It renders the shard headless, waits for its commands to finish (up to 30 s), writes a PNG (a new file each run: read the path it prints), and prints the shard's JavaScript time and its log. Exit code 1 means errors or warnings, including hard-coded colours: fix them.
+2. Run `drovx check <name>`. It renders the shard headless, waits for its commands to finish (up to 30 s), writes a PNG (a new file each run: read the path it prints), and prints the shard's JavaScript time and its log. Exit code 1 means errors or warnings, including hard-coded colours and text sizes: fix them.
 3. **Look at the PNG** (read it as an image) and judge it as a designer would: alignment, spacing, hierarchy, truncation, empty space, and any character drawn as an empty box. Fix and check again.
 4. Check every state with `--mock` (below), and the light theme with `--mode light`, without editing the shard to provoke them.
 5. Repeat until it is clean and looks good. Then tell Leo it is in the window.
@@ -170,7 +170,7 @@ An unknown prop or a wrong value is an error naming the prop and line (`unknown 
 The kit carries most of the design; these are the rules it follows, for anything you build beside it:
 
 - **Space:** a 4-point scale (4, 8, 12, 16, 24, 32). Panel padding 16; gaps between cards 8; inside a card 12.
-- **Type:** at most three of the theme's sizes per panel; numbers, IDs and times `tabular` (and `mono` for IDs).
+- **Type:** sizes only from `kit.size` (they follow Leo's text size setting; `check` warns on numbers), at most three per panel; fonts are Leo's choice, never the shard's; numbers, IDs and times `tabular` (and `mono` for IDs).
 - **Colour means something:** neutral grounds for structure; colour only for meaning (`success`, `warning`, `danger`, `info`, `accent` for the one main action), as chips on the matching `-bg` tint.
 - **Every state is designed:** loading, empty, error with Retry; and when the data was loaded, with a way to refresh.
 - **Motion is quiet:** list items keyed (cards enter with a fade and slide, lists animate their layout); nothing loops except a loading indicator.
@@ -185,7 +185,7 @@ The kit carries most of the design; these are the rules it follows, for anything
 
 ## Done means
 
-- `drovx check <name>` exits 0 (no hard-coded colours, no unknown props, no errors), and you looked at the PNG.
+- `drovx check <name>` exits 0 (no hard-coded colours or sizes, no unknown props, no errors), and you looked at the PNG.
 - One check per state, each looked at: the real data, `--mock …=hang` (loading), an empty answer, `--mock …=exit:1:…` (error); and one with `--mode light`.
 - Nothing secret in the files, the log or the output.
 - You tell Leo what the panel shows, where its data comes from, and how it refreshes.
