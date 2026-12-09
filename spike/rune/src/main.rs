@@ -144,7 +144,8 @@ fn main() {
         on_key: Some(on_key),
         ..AppSpec::new("drovx spike", (1440., 860.), init, view)
     };
-    // Borderless, as rex-rune on Linux: with Rune's default frame, WSLg's compositor drops the
-    // Wayland connection right after the window maps (client-side decorations).
-    rune::App::new(spec).window_options(rune::WindowOptions { borderless: true, ..Default::default() }).run();
+    // Under WSLg, Rune's default frame loses the Wayland connection right after the window maps
+    // ("Broken pipe"); a borderless window does not. Elsewhere, the system's frame.
+    let wslg = std::path::Path::new("/mnt/wslg").exists();
+    rune::App::new(spec).window_options(rune::WindowOptions { borderless: wslg, ..Default::default() }).run();
 }

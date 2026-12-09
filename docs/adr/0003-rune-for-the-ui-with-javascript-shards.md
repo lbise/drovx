@@ -10,6 +10,6 @@ The app is a native Rust app on [Rune](https://github.com/anomalyco/rune), built
 ## Consequences
 
 - Rune is pre-release and pinned by git revision; the app follows the revision rex-rune pins and repeats its `[patch]` table.
-- On Linux the window is borderless and the app draws its own frame and resize edges: under WSLg, Rune's default (client-side decorated) window loses its Wayland connection.
+- Under WSLg the window is borderless (Rune's default frame loses its Wayland connection there), so the app needs its own drag and resize handling for WSL; elsewhere it keeps the system's frame.
 - Building needs Rust 1.99 and Zig 0.17 (Ghostty's VT library); a cold build takes about 15 minutes.
 - Herdr's JavaScript mods are a design reference; their UI calls (gpui-kit) do not carry over, their logic largely can.
