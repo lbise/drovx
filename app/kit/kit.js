@@ -140,6 +140,90 @@ function button(words, onPress, options) {
   ]);
 }
 
+/** Row and control heights, from the text size: a list row, a control (switch, stepper). */
+const ROW = Math.round(S.md * 2.4);
+const CONTROL = Math.round(S.md * 1.9);
+/** The side padding of panels, rows and headers. */
+const PAD = 16;
+
+/**
+ * A Phosphor icon (https://phosphoricons.com), by its name there: "gear-six", "git-pull-request".
+ * props: size (default: body text), color (a colour name, default muted), weight: "regular"
+ * (default), "light", "bold" or "fill" (fill marks a picked or active state).
+ */
+const icon = (name, props) => ui.icon(name, Object.assign({ size: S.md, color: "muted" }, props));
+
+/**
+ * A square button holding an icon. options: { help (its tooltip: say what it does, and its key),
+ * active (on: filled icon in text colour), size, key }.
+ */
+function iconButton(name, onPress, options) {
+  const o = options || {};
+  const side = o.size || CONTROL;
+  return ui.box({ key: o.key, w: side, h: side, center: true, radius: 6, hover: "raised", press: "selected", cursor: "pointer", help: o.help, onPress }, [
+    icon(name, { color: o.active ? "text" : "muted", weight: o.active ? "fill" : "regular" }),
+  ]);
+}
+
+/**
+ * Picks one of a few: an inset track, the picked one raised. choices: [{ value, label }] or
+ * strings; onChange(value).
+ */
+function segmented(choices, value, onChange) {
+  return ui.row({ h: CONTROL, gap: 2, pad: 2, radius: 6, fill: "canvas", border: "border", borderWidth: 1 },
+    choices.map((c) => {
+      const v = typeof c === "string" ? c : c.value;
+      const words = typeof c === "string" ? c : c.label;
+      const on = v === value;
+      return ui.row(Object.assign({
+        key: `seg-${v}`, h: "full", px: 12, center: true, radius: 4, cursor: "pointer",
+        hover: on ? "raised" : "surface", onPress: () => onChange(v),
+      }, on && { fill: "raised" }), [ui.text(words, { size: S.md, weight: on ? "semibold" : "regular", color: on ? "text" : "muted", noWrap: true })]);
+    }));
+}
+
+/** − value +, one joined control. options: { min, max, step (default 1) }; onChange(next). */
+function stepper(value, onChange, options) {
+  const o = Object.assign({ min: -Infinity, max: Infinity, step: 1 }, options);
+  const side = (name, next, enabled) => ui.box(Object.assign({ key: name, w: CONTROL, h: "full", center: true },
+    enabled && { hover: "surface", cursor: "pointer", onPress: () => onChange(next) }), [icon(name, { color: enabled ? "text" : "dim" })]);
+  const bar = (key) => ui.box({ key, w: 1, h: "full", fill: "border" }, []);
+  return ui.row({ h: CONTROL, align: "center", radius: 6, clip: true, fill: "canvas", border: "border", borderWidth: 1 }, [
+    side("minus", value - o.step, value - o.step >= o.min),
+    bar("bar-a"),
+    ui.box({ w: CONTROL + 8, center: true }, [ui.text(String(value), { size: S.md, weight: "semibold", tabular: true })]),
+    bar("bar-b"),
+    side("plus", value + o.step, value + o.step <= o.max),
+  ]);
+}
+
+/** A setting: its name on the left, its control on the right. */
+function field(name, control, props) {
+  return ui.row(Object.assign({ w: "full", h: ROW, px: PAD, gap: 12, align: "center" }, props), [
+    ui.text(name, { size: S.md, color: "muted", grow: 1, minW: 0, truncate: true }),
+    control,
+  ]);
+}
+
+/**
+ * One row of a list you pick from or open: full width, ROW high, hover. A picked one is raised and
+ * carries the accent band on its left edge. props: { picked, onPress, key, help }.
+ */
+function item(props, children) {
+  const p = props || {};
+  return ui.row(Object.assign(
+    { key: p.key, w: "full", h: ROW, align: "center", help: p.help, hover: p.picked ? "surface" : "hover" },
+    p.picked && { fill: "surface" },
+    p.onPress && { cursor: "pointer", onPress: p.onPress },
+  ), [
+    ui.box(Object.assign({ w: 3, h: "full" }, p.picked && { fill: "accent" }), []),
+    ui.row({ grow: 1, minW: 0, h: "full", pl: PAD - 3, pr: PAD, gap: 12, align: "center" }, children),
+  ]);
+}
+
+/** A hairline across (or, with { vertical: true }, down) its container. */
+const rule = (props) => ui.box(props && props.vertical ? { w: 1, h: "full", fill: "border" } : { w: "full", h: 1, fill: "border" }, []);
+
 // ---- Surfaces ---------------------------------------------------------------------------------
 
 /**
@@ -239,7 +323,7 @@ function panel(o, children) {
 module.exports = {
   ago, runJSON, resource, status,
   title, body, meta, label,
-  chip, button,
+  chip, button, icon, iconButton, segmented, stepper, field, item, rule,
   card, section, skeleton, empty, failure, states, header, panel,
-  size: S,
+  size: S, ROW, CONTROL, PAD,
 };

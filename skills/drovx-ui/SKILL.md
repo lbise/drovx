@@ -105,8 +105,16 @@ Layout and states:
 | `kit.chip(text, tone)` | A status pill. Tones: `neutral`, `accent`, `success`, `warning`, `danger`, `info`. |
 | `kit.button(label, onPress, { tone, busy, disabled, key })` | A button. Tones: `default`, `primary`, `danger`. `busy`: true or the label while busy. |
 | `kit.skeleton(n, height)`, `kit.empty(title, hint)`, `kit.failure(title, message, onRetry)` | The states on their own. |
+| `kit.icon(name, { size, color, weight })` | A Phosphor icon by its name at https://phosphoricons.com (`"gear-six"`, `"git-pull-request"`, `"warning-circle"`). Weights: `regular` (default), `light`, `bold`, `fill` (for a picked or active state). Colour default `muted`. |
+| `kit.iconButton(name, onPress, { help, active, size, key })` | A square button holding an icon. Always give `help` (what it does, and its key). |
+| `kit.item({ key, picked, onPress, help }, children)` | A full-width list row (`kit.ROW` high) that is picked or opened: hover, and a picked one is raised with an accent band on its left edge. Children sit in a row. |
+| `kit.field(name, control)` | A setting: its name on the left, its control on the right. |
+| `kit.segmented(choices, value, onChange)` | Picks one of a few: `choices` are strings or `{ value, label }`. |
+| `kit.stepper(value, onChange, { min, max, step })` | − value +. |
+| `kit.rule({ vertical })` | A hairline. |
 | `kit.title(text, props)`, `kit.body(...)`, `kit.meta(...)`, `kit.label(...)` | Text at the theme's sizes: panel title, body, small muted metadata, small capitalised group label. |
 | `kit.size` | The theme's text sizes `{ xs, sm, md, lg, xl }`, for text the helpers do not cover. |
+| `kit.ROW`, `kit.CONTROL`, `kit.PAD` | A list row's and a control's height, and the side padding of panels and rows. |
 
 **Use the kit first.** When a panel needs something the kit lacks, build it from `@rune/ui` in the shard. If it is generally useful (a second panel would want it too), add it to `~/.config/drovx/kit/kit.js` instead, with a doc comment like the others. Rules for the kit: colour names and `kit.size` only; never break an existing call's arguments; after editing it, `drovx check` every shard in `~/.config/drovx/shards/`, since every panel restyles with it. A kit that does not compile is not loaded (panels keep the previous one) and every shard's log says why.
 
@@ -148,6 +156,8 @@ Nodes: `ui.col(props, children)`, `ui.row(props, children)`, `ui.box(props, chil
 **Interaction**: `onPress(event)` (may be `async`), `onHover`, `hover: colour` (fill on hover), `press: colour`, `pressScale: 0.98`, `cursor: "pointer"`, `help: "tooltip text"`, `disabled`, `selected`, `revealOnHover`, `hoverGroup`.
 
 **Motion**: `key` (stable identity: required on list items for any animation to make sense), `enter` / `exit` (`"fade"`, `"scale"`, `"blur"`, `"slide-up"` `"slide-down"` `"slide-left"` `"slide-right"`, combined with spaces: `"fade slide-up"`, optional `"spring:0.4:0.2"`), `layout: true` (animates position and size changes when the list reorders or grows), `matched: "id"` (shared-element flight between two places), `loop` (`"spin:<s>"`, `"blink:<s>:<low>"`).
+
+**Icons**: `ui.icon(name, { size, color, weight })` (or `kit.icon`) draws any Phosphor icon; an unknown name is an error that lists close names. Prefer an icon to a symbol character.
 
 **Symbols**: there is no emoji font; emoji draw as empty boxes. Geometric and typographic symbols work: `▲ ▼ ◀ ▶ ● ○ ◆ ◇ ■ □ ✓ ✔ ✗ ✘ × ✕ ★ ☆ ⚠ ⚡ ↑ ↓ ← → ↻ ⟳ ↗ … · • – — ° ± ≈ ≠ ≤ ≥ ∞ ✦ ❯ › ‹ » « ⌘ ⏎ ⌫ ⇧ ☰ ⊕ ⊖ ⊘ ◉ ◎ ⬤ ⬆ ⬇`. Anything else: check that it renders.
 

@@ -58,6 +58,8 @@ pub struct Shard {
     pub script: Script,
     /// The last error written to the log, so each new one is logged once.
     pub logged_error: Option<String>,
+    /// How many times the VM was restarted (`restyle`).
+    generation: u32,
     log: Rc<RefCell<Log>>,
 }
 
@@ -65,7 +67,7 @@ impl Shard {
     pub fn open(name: &str, dir: &Path, log_dir: &Path, looks: &Looks, settings: &Settings, dark: bool, kit: &Rc<str>) -> Shard {
         let log = Rc::new(RefCell::new(Log::new(log_dir.join(format!("{name}.log")))));
         let script = start(name, dir, &log, looks, settings, dark, kit);
-        Shard { name: name.to_owned(), dir: dir.to_path_buf(), manifest: Manifest::read(dir), script, logged_error: None, log }
+        Shard { name: name.to_owned(), dir: dir.to_path_buf(), manifest: Manifest::read(dir), script, logged_error: None, generation: 0, log }
     }
 
     /// A new VM with the new theme and sizes (which a VM takes at its start), carrying the old
@@ -73,6 +75,14 @@ impl Shard {
     pub fn restyle(&mut self, looks: &Looks, settings: &Settings, dark: bool, kit: &Rc<str>, waker: Option<&rune::Waker>) {
         let hot = self.script.query("saveHotState", []).ok();
         self.script = start(&self.name, &self.dir, &self.log, looks, settings, dark, kit);
+        // Rune memoizes a script's view by its name and render count, which a new VM starts over:
+        // without this, the first renders of the new VM would show the old VM's cached views (in
+        // the old theme). Each `set_palette` moves the memo salt one step; each generation's VMs
+        // step one further than the last's, so no old view matches.
+        self.generation += 1;
+        for _ in 0..self.generation {
+            self.script.set_palette(looks.palette(dark));
+        }
         if let Some(w) = waker {
             self.script.set_waker(w.clone());
         }
@@ -102,11 +112,13 @@ fn start(name: &str, dir: &Path, log: &Rc<RefCell<Log>>, looks: &Looks, settings
     let host_dir = dir.to_path_buf();
     let theme = crate::host::ThemeInfo::new(looks, settings, dark, kit.clone());
     let base = rune::TextStyle::new(settings.font_size, 400.);
+    let app = BUILTIN.iter().any(|(n, _)| *n == name);
     let options = ScriptOptions::new()
         .palette(looks.palette(dark))
         .text(base, [400., 500., 600., 700.])
         .shadows(Rc::new(shadows))
-        .setup(move |host| crate::host::install(host, &host_dir, &theme))
+        .node(crate::icons::node(settings.font_size))
+        .setup(move |host| crate::host::install(host, &host_dir, &theme, app))
         .on_log(move |level, line| sink.borrow_mut().push(level, line));
     let sources = Sources::from_dir(dir).unwrap_or_else(|_| Sources::new());
     let script = Script::with_options(name, sources, options);
@@ -203,7 +215,38 @@ pub fn hex_warnings(dir: &Path) -> Vec<String> {
     out
 }
 
-/// The shard folders (those with an `init.js`) in `root`, by name.
+/// The built-in shards, which drovx's own UI is made of, and their files. A folder of the same
+/// name in the shards folder replaces one.
+pub const BUILTIN: &[(&str, &[(&str, &str)])] = &[(
+    "settings",
+    &[("init.js", include_str!("../shards/settings/init.js")), ("shard.json", include_str!("../shards/settings/shard.json"))],
+)];
+
+/// Where the shard `name` runs from: its folder in `root`; else, for a built-in one, the source in
+/// drovx's repository in a debug build (so editing it hot-reloads), or its bundled files written to
+/// `<state>/drovx/builtin/<name>`.
+pub fn dir(root: &Path, name: &str) -> PathBuf {
+    let own = root.join(name);
+    let Some((_, files)) = BUILTIN.iter().find(|(n, _)| *n == name) else { return own };
+    if own.join("init.js").is_file() {
+        return own;
+    }
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("shards").join(name);
+    if cfg!(debug_assertions) && repo.join("init.js").is_file() {
+        return repo;
+    }
+    let dir = crate::state_dir().join("builtin").join(name);
+    let _ = std::fs::create_dir_all(&dir);
+    for (file, text) in *files {
+        let path = dir.join(file);
+        if std::fs::read_to_string(&path).ok().as_deref() != Some(*text) {
+            let _ = std::fs::write(&path, text);
+        }
+    }
+    dir
+}
+
+/// The shard folders (those with an `init.js`) in `root`, by name, but for built-in shards' names.
 pub fn scan(root: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(root)
         .into_iter()
@@ -211,7 +254,7 @@ pub fn scan(root: &Path) -> Vec<String> {
         .flatten()
         .filter(|e| e.path().join("init.js").is_file())
         .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|n| !n.starts_with('.'))
+        .filter(|n| !n.starts_with('.') && !BUILTIN.iter().any(|(b, _)| b == n))
         .collect();
     names.sort();
     names

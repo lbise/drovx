@@ -111,6 +111,14 @@ impl Theme {
         self.colors.get(token).copied()
     }
 
+    /// A colour as `#rrggbb` (sRGB), for a shard previewing this theme.
+    pub fn hex(&self, token: &str) -> String {
+        let e = |v: f32| if v <= 0.0031308 { v * 12.92 } else { 1.055 * v.powf(1. / 2.4) - 0.055 };
+        let c = self.c(token);
+        let b = |v: f32| (e(v).clamp(0., 1.) * 255.).round() as u8;
+        format!("#{:02x}{:02x}{:02x}", b(c.r), b(c.g), b(c.b))
+    }
+
     /// For colours a token cannot express (the frame drawn in Rust): never fails.
     pub fn c(&self, token: &str) -> Color {
         self.color(token).unwrap_or(Color { r: 1., g: 0., b: 1., a: 1. })

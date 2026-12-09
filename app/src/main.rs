@@ -14,6 +14,7 @@
 
 mod frame;
 mod host;
+mod icons;
 mod settings;
 mod shard;
 mod theme;
@@ -46,8 +47,8 @@ pub struct State {
     dark: bool,
     want_dark: Cell<bool>,
     pub settings_open: bool,
-    /// Whether the settings' fonts are installed (else Inter and the system monospace stand in).
-    pub fonts_found: (bool, bool),
+    /// The settings sheet: the built-in `settings` shard (not in `drovx check`).
+    pub settings_shard: Option<Shard>,
     /// `@drovx/kit`'s source, as the shards' VMs loaded it.
     kit: std::rc::Rc<str>,
 }
@@ -90,18 +91,47 @@ pub fn kit_path() -> PathBuf {
     config_dir().join("kit/kit.js")
 }
 
-/// The kit's source: the user's copy (written from the built-in one when missing).
+/// The kit's source: the user's copy. drovx writes it from the built-in one when it is missing, or
+/// when it is still the built-in kit drovx last wrote (`.builtin.js` beside it) and drovx's kit has
+/// changed since; a copy the user or an agent edited is kept.
 fn read_kit() -> String {
     let path = kit_path();
-    match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(_) => {
-            if !checking() {
-                let _ = std::fs::create_dir_all(path.parent().expect("kit folder"));
-                let _ = std::fs::write(&path, KIT);
-            }
-            KIT.to_owned()
-        }
+    let record = path.with_file_name(".builtin.js");
+    let live = std::fs::read_to_string(&path).ok();
+    let untouched = live.is_none() || live == std::fs::read_to_string(&record).ok();
+    if untouched && live.as_deref() != Some(KIT) && !checking() {
+        let _ = std::fs::create_dir_all(path.parent().expect("kit folder"));
+        let _ = std::fs::write(&path, KIT);
+        let _ = std::fs::write(&record, KIT);
+        return KIT.to_owned();
+    }
+    live.unwrap_or_else(|| KIT.to_owned())
+}
+
+/// `<state>/drovx` (`$XDG_STATE_HOME`, else `~/.local/state`): logs, built-in shards' files.
+pub fn state_dir() -> PathBuf {
+    std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".local/state")).join("drovx")
+}
+
+/// Whether the settings' fonts are installed (interface, code): else Inter and the system
+/// monospace stand in. Found at start, as Rune takes its fonts then.
+pub static FONTS_FOUND: Mutex<(bool, bool)> = Mutex::new((true, true));
+
+/// What a built-in shard asks of the app (`@drovx/app`), done on the UI thread's next poll.
+pub enum Request {
+    /// Apply the settings just saved.
+    Apply,
+    /// Close the settings sheet.
+    Close,
+}
+
+static REQUESTS: Mutex<Vec<Request>> = Mutex::new(Vec::new());
+static WAKER: Mutex<Option<Waker>> = Mutex::new(None);
+
+pub fn request(r: Request) {
+    REQUESTS.lock().unwrap().push(r);
+    if let Some(w) = WAKER.lock().unwrap().as_ref() {
+        w();
     }
 }
 
@@ -116,7 +146,7 @@ fn shards_root() -> PathBuf {
 }
 
 fn log_dir() -> PathBuf {
-    std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".local/state")).join("drovx/logs")
+    state_dir().join("logs")
 }
 
 /// What `drovx check` asked for, read by `init` (which takes no arguments).
@@ -143,7 +173,7 @@ fn init() -> State {
     let themes = theme::all();
     let looks = Looks::pick(&settings, &themes);
     let dark = CHECK_DARK.lock().unwrap().unwrap_or(settings.mode != "light");
-    let fonts_found = (font_installed(&settings.ui_font), font_installed(&settings.mono_font));
+    *FONTS_FOUND.lock().unwrap() = (font_installed(&settings.ui_font), font_installed(&settings.mono_font));
     let mut s = State {
         log_dir: log_dir(),
         found: Arc::new(Mutex::new((Vec::new(), 0))),
@@ -158,9 +188,13 @@ fn init() -> State {
         dark,
         want_dark: Cell::new(dark),
         settings_open: std::env::var_os("DROVX_OPEN_SETTINGS").is_some(),
-        fonts_found,
+        settings_shard: None,
         kit: read_kit().into(),
     };
+    if s.only.is_none() {
+        let dir = shard::dir(&s.root, "settings");
+        s.settings_shard = Some(Shard::open("settings", &dir, &s.log_dir, &s.looks, &s.settings, s.dark, &s.kit));
+    }
     let names = match &s.only {
         Some(name) => vec![name.clone()],
         None => shard::scan(&s.root),
@@ -176,7 +210,7 @@ fn sync(s: &mut State, names: Vec<String>) {
         match s.shards.iter_mut().find(|sh| sh.name == name) {
             Some(sh) => sh.manifest = Manifest::read(&sh.dir),
             None => {
-                let dir = s.root.join(&name);
+                let dir = shard::dir(&s.root, &name);
                 let mut sh = Shard::open(&name, &dir, &s.log_dir, &s.looks, &s.settings, s.dark, &s.kit);
                 if let Some(w) = &s.waker {
                     sh.script.set_waker(w.clone());
@@ -217,7 +251,7 @@ fn reload_kit(s: &mut State) {
         return;
     }
     if let Err(e) = rune_psychoscript::precompile_module("kit.js", &text) {
-        for sh in &s.shards {
+        for sh in s.shards.iter().chain(s.settings_shard.as_ref()) {
             sh.log(rune_psychoscript::LogLevel::Error, &format!("kit.js not loaded (panels keep the previous one): {e}"));
         }
         return;
@@ -227,7 +261,7 @@ fn reload_kit(s: &mut State) {
 }
 
 fn restyle_all(s: &mut State) {
-    for sh in &mut s.shards {
+    for sh in s.shards.iter_mut().chain(s.settings_shard.as_mut()) {
         sh.restyle(&s.looks, &s.settings, s.dark, &s.kit, s.waker.as_ref());
     }
 }
@@ -263,10 +297,11 @@ fn stamp(root: &std::path::Path, names: &[String]) -> u64 {
 }
 
 fn setup(s: &mut State, waker: Waker) {
-    for sh in &s.shards {
+    for sh in s.shards.iter().chain(s.settings_shard.as_ref()) {
         sh.script.set_waker(waker.clone());
     }
     s.waker = Some(waker.clone());
+    *WAKER.lock().unwrap() = Some(waker.clone());
     if s.only.is_some() {
         return;
     }
@@ -289,6 +324,14 @@ fn setup(s: &mut State, waker: Waker) {
 
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
+    let requests = std::mem::take(&mut *REQUESTS.lock().unwrap());
+    for r in requests {
+        match r {
+            Request::Apply => apply(s, Settings::read(), theme::all(), tx),
+            Request::Close => s.settings_open = false,
+        }
+        changed = true;
+    }
     let (names, stamp) = s.found.lock().unwrap().clone();
     if stamp != s.seen && s.only.is_none() {
         let first = s.seen == 0;
@@ -311,6 +354,10 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
     }
+    if let Some(sh) = &mut s.settings_shard {
+        changed |= sh.script.poll(now, tx);
+        sh.note_error();
+    }
     for sh in &mut s.shards {
         changed |= sh.script.poll(now, tx);
         sh.note_error();
@@ -330,7 +377,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     cx.foreground(t.c("text"));
     let mut body = panels(s, cx);
     if s.settings_open {
-        body = col().w_full().h_full().child(body).child(settings::view(s));
+        body = col().w_full().h_full().child(body).child(settings::sheet(s, cx));
     }
     if s.only.is_some() { body } else { frame::wrap(body, s, own_frame(), cx) }
 }
@@ -400,7 +447,7 @@ const CHECK_USAGE: &str = "usage: drovx check <shard> [--mock KEY=ANSWER]... [--
 
 fn parse_check(args: &[String]) -> Result<Check, String> {
     let name = args.first().filter(|n| !n.starts_with('-')).ok_or(CHECK_USAGE)?;
-    let width = Manifest::read(&shards_root().join(name)).width.unwrap_or(520.);
+    let width = Manifest::read(&shard::dir(&shards_root(), name)).width.unwrap_or(520.);
     let mut check = Check { name: name.clone(), out: PathBuf::new(), wait: "3".into(), size: format!("{}x800", width as u32), mocks: Vec::new(), mode: None };
     let mut rest = args[1..].iter();
     while let Some(flag) = rest.next() {
@@ -418,8 +465,9 @@ fn parse_check(args: &[String]) -> Result<Check, String> {
             _ => return Err(format!("unknown flag {flag}\n{CHECK_USAGE}")),
         }
     }
-    if !shards_root().join(name).join("init.js").is_file() {
-        return Err(format!("no shard {name}: {} has no init.js", shards_root().join(name).display()));
+    let dir = shard::dir(&shards_root(), name);
+    if !dir.join("init.js").is_file() {
+        return Err(format!("no shard {name}: {} has no init.js", dir.display()));
     }
     Ok(check)
 }
@@ -515,7 +563,7 @@ fn main() {
         .window_options(rune::WindowOptions { borderless: own_frame(), ..Default::default() })
         .run();
     if let Some(c) = check {
-        for warning in shard::hex_warnings(&shards_root().join(&c.name)) {
+        for warning in shard::hex_warnings(&shard::dir(&shards_root(), &c.name)) {
             shard::CHECK_LOG.lock().unwrap().push(format!("check Warn: {warning}"));
         }
         let log = shard::CHECK_LOG.lock().unwrap();

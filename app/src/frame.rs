@@ -51,15 +51,16 @@ fn edges() -> [(ResizeEdge, Option<f32>, Option<f32>, Option<f32>, Option<f32>, 
 fn bar(s: &State, own_frame: bool, maximized: bool) -> El {
     let t = s.theme();
     let (icon, hover) = (t.c("muted"), t.c("hover"));
-    let small = rune::TextStyle::new((s.settings.font_size * 0.8).round(), 500.);
     let clear = Color { r: 0., g: 0., b: 0., a: 0. };
+    let gear_icon = crate::icons::get("gear-six", "regular").expect("bundled icon");
     // Open, it is marked as picked things are: an accent band (here along its bottom edge).
     let gear = row()
         .h(TITLE_H)
-        .px(14.)
+        .w(BUTTON_W)
         .center()
         .hover(hover)
-        .child(text("Settings").font(small).color(if s.settings_open { t.c("text") } else { icon }))
+        .help("Settings (Ctrl+,)")
+        .child(rune::icon(gear_icon, 16.).color(if s.settings_open { t.c("text") } else { icon }))
         .child(el().pin(Some(10.), None, Some(10.), Some(0.)).h(2.).radius(1.).fill(if s.settings_open { t.c("accent") } else { clear }))
         .on_press_tx(|s: &mut State, _: &mut Tx| s.settings_open = !s.settings_open);
     let mut bar = row()

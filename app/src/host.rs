@@ -5,6 +5,13 @@
 //!   Its start must be listed in the shard's `shard.json` `commands` (read at each call). Python
 //!   helpers find shared modules in the lib folder (`~/.config/drovx/lib`, on `PYTHONPATH`).
 //! - `open(url)`: opens an http(s) URL in the browser (Windows' browser under WSL).
+//!
+//! `@drovx/app`, for built-in shards only (the settings sheet): the app's own settings.
+//! - `settings()` → `{ mode, themeDark, themeLight, fontSize, uiFont, monoFont, fontsFound: { ui, mono }, path }`
+//! - `themes()` → `[{ name, dark, colors: { canvas, border, accent, success, warning, danger, info } }]`
+//!   (colours as `#rrggbb`, to preview a theme other than the current one)
+//! - `set({ mode?, themeDark?, themeLight?, fontSize? })`: saves the settings and applies them
+//! - `close()`: closes the sheet the shard is shown in
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -78,7 +85,68 @@ fn install_kit(host: &mut Host<'_>, source: &str) -> JsResult<()> {
     Ok(())
 }
 
-pub fn install(host: &mut Host<'_>, dir: &Path, theme: &ThemeInfo) -> JsResult<()> {
+fn install_app(host: &mut Host<'_>) -> JsResult<()> {
+    use crate::theme::Settings;
+    let json = |ctx: &mut HostCtx<'_>, value: serde_json::Value| ctx.parse_json(&value.to_string());
+    let ctx = host.ctx();
+    let settings = ctx.new_local_fn("settings", move |ctx, _| {
+        let s = Settings::read();
+        let (ui, mono) = *crate::FONTS_FOUND.lock().unwrap();
+        json(ctx, serde_json::json!({
+            "mode": s.mode, "themeDark": s.theme_dark, "themeLight": s.theme_light, "fontSize": s.font_size,
+            "uiFont": s.ui_font, "monoFont": s.mono_font, "fontsFound": { "ui": ui, "mono": mono },
+            "path": Settings::path().display().to_string(),
+        }))
+    });
+    let themes = ctx.new_local_fn("themes", move |ctx, _| {
+        let list: Vec<serde_json::Value> = crate::theme::all()
+            .values()
+            .map(|t| {
+                let colors: serde_json::Map<String, serde_json::Value> =
+                    ["canvas", "border", "accent", "success", "warning", "danger", "info"].iter().map(|k| (k.to_string(), t.hex(k).into())).collect();
+                serde_json::json!({ "name": t.name, "dark": t.dark, "colors": colors })
+            })
+            .collect();
+        json(ctx, serde_json::Value::Array(list))
+    });
+    let set = ctx.new_local_fn("set", move |ctx, args| {
+        let Data::Map(patch) = Data::from_val(ctx, args.get(0)) else {
+            return Err(ctx.error("set({ mode?, themeDark?, themeLight?, fontSize? }) takes an object"));
+        };
+        let mut s = Settings::read();
+        for (key, value) in patch {
+            match (key.as_str(), value) {
+                ("mode", Data::String(m)) if ["dark", "light", "system"].contains(&m.as_str()) => s.mode = m,
+                ("themeDark", Data::String(t)) => s.theme_dark = t,
+                ("themeLight", Data::String(t)) => s.theme_light = t,
+                ("fontSize", Data::Integer(n)) => s.font_size = (n as f32).clamp(10., 20.),
+                ("fontSize", Data::Number(n)) => s.font_size = (n as f32).clamp(10., 20.),
+                (_, value) => return Err(ctx.error(&format!("set: bad {key}: {value:?} (mode: dark|light|system, themeDark, themeLight: names, fontSize: 10..20)"))),
+            }
+        }
+        if let Err(e) = s.write() {
+            return Err(ctx.error(&format!("cannot save {}: {e}", Settings::path().display())));
+        }
+        crate::request(crate::Request::Apply);
+        Ok(Val::UNDEFINED)
+    });
+    let close = ctx.new_local_fn("close", move |_, _| {
+        crate::request(crate::Request::Close);
+        Ok(Val::UNDEFINED)
+    });
+    let module = ctx.new_object(4);
+    for (name, f) in [("settings", settings), ("themes", themes), ("set", set), ("close", close)] {
+        ctx.obj_set_str(module, name, f);
+    }
+    host.register_module("@drovx/app", module);
+    Ok(())
+}
+
+/// `app`: the shard is built in and gets `@drovx/app`.
+pub fn install(host: &mut Host<'_>, dir: &Path, theme: &ThemeInfo, app: bool) -> JsResult<()> {
+    if app {
+        install_app(host)?;
+    }
     let info = host.ctx().parse_json(&theme.0).map_err(|_| rune_psychoscript::JsError::runtime("theme info"))?;
     host.register_module("@drovx/theme", info);
     let run_dir = dir.to_path_buf();
