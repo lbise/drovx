@@ -29,7 +29,7 @@ rex-rune `59d37c34` (0.16.5) without its `ui` feature; Rune, rune-kit and rune-p
 | Shard sandbox | **Pass.** Endless loop stopped at 250 ms, 64 MB heap cap, `require("fs")` not found, `require` outside the shard folder refused. A shard that fails to start falls back to the Rust "safe mode" sidebar; one that fails while drawing shows PsychoScript's error card with Reload. |
 | Headless render and tree | **Pass.** `--snap` PNG and `--tree` JSON (223 elements with role, rect, colours, text) with no display. |
 | Runs under WSLg | **Pass, borderless only.** With Rune's default window frame, WSLg's compositor drops the Wayland connection right after the window maps ("Broken pipe"); X11 works. A borderless window (as rex-rune uses on Linux) works, so the app draws its own frame and resize bands. Idle CPU 0 %; Leo found scrolling and typing smooth enough. |
-| Runs on Arch | **Not tested.** |
+| Runs on Arch | **Pass** (Leo, 2026-12-08). Builds; native Wayland window on the RTX 3080 through Vulkan; Pi's TUI live in the terminal pane. The chat pane stayed at "not running", most likely setup: that Rex predates `--submit` (and maybe `REX_BLOCK`), or `leo_dotfiles` was not pulled. Not checked further: the chat path is Node and files, the same as on Ubuntu. |
 | Over SSH | **Not tested** (no sshd in WSL). |
 
 ## Findings
