@@ -51,21 +51,24 @@ fn edges() -> [(ResizeEdge, Option<f32>, Option<f32>, Option<f32>, Option<f32>, 
 fn bar(s: &State, own_frame: bool, maximized: bool) -> El {
     let t = s.theme();
     let (icon, hover) = (t.c("muted"), t.c("hover"));
-    let small = rune::TextStyle::new((s.settings.font_size * 0.9).round(), 500.);
+    let small = rune::TextStyle::new((s.settings.font_size * 0.8).round(), 500.);
+    let clear = Color { r: 0., g: 0., b: 0., a: 0. };
+    // Open, it is marked as picked things are: an accent band (here along its bottom edge).
     let gear = row()
         .h(TITLE_H)
-        .px(12.)
+        .px(14.)
         .center()
         .hover(hover)
-        .fill(if s.settings_open { t.c("selected") } else { Color { r: 0., g: 0., b: 0., a: 0. } })
         .child(text("Settings").font(small).color(if s.settings_open { t.c("text") } else { icon }))
+        .child(el().pin(Some(10.), None, Some(10.), Some(0.)).h(2.).radius(1.).fill(if s.settings_open { t.c("accent") } else { clear }))
         .on_press_tx(|s: &mut State, _: &mut Tx| s.settings_open = !s.settings_open);
     let mut bar = row()
         .w_full()
         .h(TITLE_H)
         .items_center()
         .fill(t.c("chrome"))
-        .child(el().pl(14.).child(text("drovx").font(rune::TextStyle::new((s.settings.font_size * 0.9).round(), 600.)).color(icon)))
+        .border_sides([0., 0., 1., 0.], t.c("border"))
+        .child(el().pl(14.).child(text("drovx").font(rune::TextStyle::new((s.settings.font_size * 0.8).round(), 600.)).color(icon)))
         .child(el().grow(1.))
         .child(gear);
     if own_frame {
