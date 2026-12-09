@@ -1,5 +1,5 @@
-//! drovx: the agent (Pi in a Rex terminal block, `agent.rs`) beside shards, panels the agent writes
-//! in JavaScript and the window hot-reloads.
+//! drovx: a Rex client (workspaces, tabs and terminal panes, `rex/`) beside shards, panels an
+//! agent writes in JavaScript and the window hot-reloads.
 //!
 //! The shards folder is `$DROVX_SHARDS`, else `~/.config/drovx/shards`: each folder in it with an
 //! `init.js` is a panel. Logs go to `~/.local/state/drovx/logs/<shard>.log`.
@@ -8,11 +8,10 @@
 //! shard's own simulated time; commands it runs are awaited for real, up to 30 s, or faked with
 //! `--mock`), `--skill`, and `dev`, which hands its arguments to Rune's developer tools.
 
-mod agent;
 mod frame;
 mod host;
 mod icons;
-mod keys;
+mod rex;
 mod settings;
 mod shard;
 mod theme;
@@ -49,8 +48,8 @@ pub struct State {
     pub settings_shard: Option<Shard>,
     /// `@drovx/kit`'s source, as the shards' VMs loaded it.
     kit: std::rc::Rc<str>,
-    /// The agent's terminal (not in `drovx check`).
-    agent: agent::Agent,
+    /// The Rex client: workspaces and their panes (not connected in `drovx check`).
+    pub rex: rex::client::Client,
     symbols_loaded: bool,
 }
 
@@ -239,10 +238,10 @@ fn init() -> State {
         settings_open: std::env::var_os("DROVX_OPEN_SETTINGS").is_some(),
         settings_shard: None,
         kit: read_kit().into(),
-        agent: agent::Agent::new(14.),
+        rex: rex::client::Client::new(),
         symbols_loaded: false,
     };
-    s.agent.restyle(s.settings.font_size, s.looks.for_dark(s.dark));
+    s.rex.restyle(s.settings.font_size, s.looks.for_dark(s.dark));
     if s.only.is_none() {
         let dir = shard::dir(&s.root, "settings");
         s.settings_shard = Some(Shard::open("settings", &dir, &s.log_dir, &s.looks, &s.settings, s.dark, &s.kit));
@@ -326,7 +325,7 @@ fn refresh_settings(s: &mut State) {
 }
 
 fn restyle_all(s: &mut State) {
-    s.agent.restyle(s.settings.font_size, s.looks.for_dark(s.dark));
+    s.rex.restyle(s.settings.font_size, s.looks.for_dark(s.dark));
     for sh in s.shards.iter_mut().chain(s.settings_shard.as_mut()) {
         sh.restyle(&s.looks, &s.settings, s.dark, &s.kit, s.waker.as_ref());
     }
@@ -371,7 +370,7 @@ fn setup(s: &mut State, waker: Waker) {
     if s.only.is_some() {
         return;
     }
-    s.agent.start(s.settings.agent.clone(), waker.clone());
+    s.rex.connect(waker.clone());
     // Watch the folders and files (shards, settings, themes, kit) four times a second, and the
     // installed fonts every 2 s, waking the UI only on a change. Statting a few files costs
     // microseconds; a new font's files are read here, off the UI thread.
@@ -412,7 +411,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         s.symbols_loaded = true;
         tx.add_font(SYMBOLS.to_vec());
     }
-    let mut changed = s.agent.poll();
+    let mut changed = s.rex.poll();
     let requests = std::mem::take(&mut *REQUESTS.lock().unwrap());
     for r in requests {
         match r {
@@ -480,32 +479,15 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     if s.only.is_some() {
         return body;
     }
-    // A paste no text field takes goes to the agent.
-    frame::wrap(body, s, own_frame(), cx).on_paste(|s: &mut State, text: &str, _: &mut Tx| s.agent.paste(text))
-}
-
-/// The agent's terminal: wheel scrolls (or goes to the program), a drag selects, a click hands the
-/// keyboard back to it.
-fn agent_pane(s: &State) -> El {
-    let t = s.theme();
-    let grid = s
-        .agent
-        .view(t)
-        .on_layout(|s: &mut State, rect| s.agent.rect = rect)
-        .on_wheel(|s: &mut State, ev: rune::WheelEvent, _: &mut Tx| {
-            s.agent.wheel(ev.dy, ev.x, ev.y);
-            true
-        })
-        .on_drag(|s: &mut State, d: &mut rune::Drag, _: &mut Tx| s.agent.select(d.phase, d.x, d.y))
-        .on_press_tx(|_: &mut State, tx: &mut Tx| tx.blur());
-    col().key("agent").grow(1.).min_w(360.).h_full().min_h(0.).px(12.).py(8.).fill(t.c("canvas")).child(grid)
+    // A paste no text field takes goes to the focused pane.
+    frame::wrap(body, s, own_frame(), cx).on_paste(|s: &mut State, text: &str, _: &mut Tx| s.rex.paste(text))
 }
 
 fn panels(s: &State, cx: &mut Cx<State>) -> El {
     let t = s.theme();
     let mut panels = row().w_full().h_full().fill(t.c("canvas"));
     if s.only.is_none() {
-        panels = panels.child(agent_pane(s));
+        panels = panels.child(col().grow(1.).min_w(360.).h_full().min_h(0.).child(rex::client::view(s)));
     }
     for (i, sh) in s.shards.iter().enumerate() {
         if i > 0 || s.only.is_none() {
@@ -527,7 +509,7 @@ fn panels(s: &State, cx: &mut Cx<State>) -> El {
     panels
 }
 
-/// Ctrl+, opens the settings; Escape closes them; other keys go to the agent.
+/// Ctrl+, opens the settings; Escape closes them; other keys go to the Rex client.
 fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     match &ev.key {
         rune::Key::Text(t) if t == "," && (ev.mods.ctrl || ev.mods.cmd) => {
@@ -538,8 +520,8 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.settings_open = false;
             true
         }
-        // Everything else nothing took is the agent's.
-        _ => s.agent.key(ev, tx, &s.settings.agent),
+        // Everything else nothing took is the Rex client's: its shortcuts, else the focused pane.
+        _ => s.rex.key(ev, tx),
     }
 }
 

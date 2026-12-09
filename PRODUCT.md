@@ -26,7 +26,7 @@ The interface is not shipped; it is grown. Each panel (a *shard*) is a small san
 
 - Panels cover work tracking (Gitea pull requests, Redmine tickets, review requests), builds and tests (buildbot, sanity runs), agents (Pi sessions, their status and chat; the chat pane returns later), machines (WSL and remote hosts), and one-off panels for whatever Leo needs that day.
 - Data comes from helper scripts beside each panel (Python or shell) that call services with Leo's own credentials (a Vault agent token at work).
-- Leo uses it at work in WSL (Ubuntu 24.04, WSLg, software rendering) and at home on Arch (GPU). The agent (Pi) runs inside it, in its own terminal UI in a Rex terminal block (the `drovx` session), so Rex keeps it alive and any Rex client can open it too.
+- Leo uses it at work in WSL (Ubuntu 24.04, WSLg, software rendering) and at home on Arch (GPU). drovx is a Rex client: workspaces (Rex sessions), tabs and terminal panes, built on rex-rune's library, aiming at what rex-rune does. Agents such as Pi are run by Leo in those panes; nothing is started for him.
 - The agent's own loop: write the shard, run `drovx check` (headless render plus log), look at the PNG, fix, repeat.
 
 ## Capabilities and Constraints

@@ -40,7 +40,7 @@ pub struct Theme {
     pub name: String,
     pub dark: bool,
     colors: BTreeMap<String, Color>,
-    /// The agent terminal's cursor and 16 ANSI colours, as the theme gives them (`#rrggbb`).
+    /// The terminals' cursor and 16 ANSI colours, as the theme gives them (`#rrggbb`).
     pub cursor: Option<String>,
     pub ansi: Vec<String>,
 }
@@ -173,8 +173,6 @@ pub struct Settings {
     pub mono_font: String,
     /// The base text size in points; shards' sizes scale from it (`@drovx/theme`).
     pub font_size: f32,
-    /// The agent's command, run in drovx's Rex session the first time (`["pi"]`).
-    pub agent: Vec<String>,
 }
 
 impl Default for Settings {
@@ -186,7 +184,6 @@ impl Default for Settings {
             ui_font: "Mona Sans".into(),
             mono_font: "JetBrains Mono".into(),
             font_size: 14.,
-            agent: vec!["pi".into()],
         }
     }
 }
@@ -214,11 +211,6 @@ impl Settings {
             ui_font: s("ui_font", &d.ui_font),
             mono_font: s("mono_font", &d.mono_font),
             font_size: j["font_size"].as_f64().map(|v| (v as f32).clamp(9., 24.)).unwrap_or(d.font_size),
-            agent: j["agent"]
-                .as_array()
-                .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect::<Vec<_>>())
-                .filter(|a| !a.is_empty())
-                .unwrap_or(d.agent),
         };
         *LAST.lock().unwrap() = Some(read.clone());
         read
@@ -232,7 +224,6 @@ impl Settings {
             "ui_font": self.ui_font,
             "mono_font": self.mono_font,
             "font_size": self.font_size,
-            "agent": self.agent,
         });
         std::fs::create_dir_all(crate::config_dir())?;
         std::fs::write(Settings::path(), serde_json::to_string_pretty(&json).unwrap_or_default() + "\n")

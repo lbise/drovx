@@ -1,5 +1,4 @@
 // Copied from rex-rune 0.16.5 (src/app/keys.rs, commit 59d37c34), MIT License, Copyright (c) 2026 shuv.
-#![allow(dead_code)]
 //! Rune key events → Rex `client.key` payloads (Ghostty key names).
 use rune::{Key, KeyEvent, Mods, PhysicalKeyCode};
 use serde_json::{Value, json};
@@ -95,8 +94,7 @@ fn char_name(c: char) -> Option<String> {
 }
 
 pub fn mods(m: Mods) -> String {
-    // rex-rune maps Command to Control on macOS here (platform::keys::control); Linux only.
-    let ctrl = m.ctrl;
+    let ctrl = super::platform::keys::control(m);
     [
         (m.shift, "shift"),
         (ctrl, "ctrl"),

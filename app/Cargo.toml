@@ -9,6 +9,8 @@ publish = false
 [dependencies]
 serde_json = "1"
 # Rex's protocol, connection and terminal library (no rex-rune UI): the agent's terminal block.
+# Its terminal state (patched to rex-rune's copy in the workspace).
+ghostty-vt = { version = "=0.8.0", features = ["png"] }
 rex-rune = { git = "https://github.com/shuv1337/rex-rune.git", rev = "59d37c34ede864c5adce9afb396779a99c30e5fa", default-features = false }
 rune = { git = "https://github.com/anomalyco/rune.git", rev = "80b1b01f040d9eecff14b1ac6c0bc0853de57bd5", default-features = false, features = ["accessibility", "dbus", "embedded-fonts", "png", "svg", "tooling", "x11"] }
 
