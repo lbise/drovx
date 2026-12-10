@@ -16,7 +16,7 @@ use rex_rune::layout::{self, Divider, Placement};
 use rex_rune::settings::typography::Typography;
 use rex_rune::terminal::selection::Phase as SelectionPhase;
 use rex_rune::terminal_theme::TerminalTheme;
-use rune::{Color, Cursor, El, Key, KeyEvent, Mods, Phase, PointerButton, TextStyle, Tx, Waker, col, el, row, text};
+use rune::{Cursor, Cx, El, Key, KeyEvent, Mods, Phase, PointerButton, TextStyle, Tx, Waker, col, el, row, text};
 use serde_json::{Value, json};
 
 use super::keys;
@@ -25,7 +25,11 @@ use super::theme::{Palette, STILL};
 use crate::State;
 use crate::theme::Theme;
 
-/// The workspace list's width, in points.
+/// The client's state for the built-in shards (`Client::snapshot`), which `@drovx/app`'s `rex()`
+/// reads; the UI thread updates it when it changes.
+pub static SNAPSHOT: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// The workspace list's width, in points, when its shard.json has none.
 const SIDEBAR_W: f32 = 220.;
 /// Space between a pane's edge and its grid.
 const PAD: f32 = 8.;
@@ -272,6 +276,48 @@ impl Client {
         });
     }
 
+    /// What the built-in `workspaces` and `tabs` shards draw (`@drovx/app`'s `rex()`), as JSON:
+    /// `{ connected, status, workspaces: [{ id, label, picked }], tabs: [{ id, label, picked }] }`
+    /// (`label` is null for a tab Rex names by default).
+    pub fn snapshot(&self) -> String {
+        let m = &self.model;
+        let workspaces: Vec<Value> = m
+            .sessions
+            .iter()
+            .map(|w| json!({ "id": w.session_id, "label": w.label, "picked": m.selected.as_deref() == Some(w.session_id.as_str()) }))
+            .collect();
+        let current = m.window().and_then(|w| w.window_id.clone());
+        let tabs: Vec<Value> = m
+            .view()
+            .map(|v| v.windows.as_slice())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|w| {
+                let id = w.window_id.clone()?;
+                let label = w.label.clone().filter(|l| !l.is_empty() && l != DEFAULT_TAB_LABEL);
+                Some(json!({ "id": id, "label": label, "picked": current.as_ref() == Some(&id) }))
+            })
+            .collect();
+        // Before the worker connects, `connected` is false and the status says why.
+        let status = if self.host.is_some() && !m.connected { m.status.clone() } else { String::new() };
+        json!({ "connected": m.connected, "status": status, "workspaces": workspaces, "tabs": tabs }).to_string()
+    }
+
+    /// Does what a built-in shard asked.
+    pub fn act(&mut self, action: Action) {
+        match action {
+            Action::ShowWorkspace(id) => self.show(id, None),
+            Action::ShowTab(id) => {
+                if let Some(session) = self.model.selected.clone() {
+                    self.show(session, Some(id));
+                }
+            }
+            Action::NewWorkspace => self.new_workspace(),
+            Action::NewTab => self.new_tab(),
+            Action::CloseWorkspace(id) => self.ask_close_workspace(id),
+        }
+    }
+
     /// Rex's default shortcuts (rex-rune's `docs/shortcuts.md`); every other key goes to the
     /// focused pane. A pending confirmation takes Enter and Escape.
     pub fn key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -348,6 +394,17 @@ impl Client {
             });
         }
     }
+}
+
+/// What the built-in shards ask of the client (`@drovx/app`).
+#[derive(Clone, Debug)]
+pub enum Action {
+    ShowWorkspace(String),
+    ShowTab(String),
+    NewWorkspace,
+    NewTab,
+    /// Asks first: every program in it ends.
+    CloseWorkspace(String),
 }
 
 /// What a key chord asks of the client (rex-rune's default shortcuts).
@@ -433,10 +490,6 @@ mod tests {
     }
 }
 
-fn clear() -> Color {
-    Color { r: 0., g: 0., b: 0., a: 0. }
-}
-
 fn small(s: &State) -> TextStyle {
     TextStyle::new((s.settings.font_size * 0.8).round(), 500.)
 }
@@ -445,27 +498,12 @@ fn body(s: &State, weight: f32) -> TextStyle {
     TextStyle::new(s.settings.font_size, weight)
 }
 
-fn icon(name: &str, size: f32, color: Color) -> El {
-    rune::icon(crate::icons::get(name, "regular").expect("bundled icon"), size).color(color)
-}
-
-/// A square icon button, as the kit's `iconButton`.
-fn icon_button(s: &State, name: &str, help: &str, press: impl Fn(&mut State, &mut Tx) + 'static) -> El {
-    let t = s.theme();
-    row().size(26., 26.).center().radius(4.).hover(t.c("hover")).help(help).child(icon(name, 15., t.c("muted"))).on_press_tx(press)
-}
-
-/// The window's Rex part: the workspace list beside the tab on screen.
-pub fn view(s: &State) -> El {
+/// The window's Rex part: the workspace list (the built-in `workspaces` shard) beside the tab bar
+/// (the `tabs` shard) over the tab on screen. The panes stay here, in Rust.
+pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let t = s.theme();
     let c = &s.rex;
-    let mut main = col().grow(1.).min_w(0.).h_full().min_h(0.);
-    if let Some(view) = c.model.view()
-        && view.windows.len() > 1
-    {
-        main = main.child(tabs(s));
-    }
-    main = main.child(panes(s));
+    let mut main = col().grow(1.).min_w(0.).h_full().min_h(0.).child(tabs(s, cx)).child(panes(s));
     if let Some(confirm) = &c.confirm {
         main = main.child(
             row()
@@ -481,95 +519,78 @@ pub fn view(s: &State) -> El {
                 .child(text("Enter closes · Esc keeps").font(small(s)).color(t.c("muted"))),
         );
     }
-    row().w_full().h_full().min_h(0.).child(sidebar(s)).child(main)
+    row().w_full().h_full().min_h(0.).child(sidebar(s, cx)).child(main)
 }
 
-/// The workspaces: one row each, the one on screen marked with the accent band; + makes one.
-fn sidebar(s: &State) -> El {
+/// The workspace list: the `workspaces` shard, at its `shard.json` width.
+fn sidebar(s: &State, cx: &mut Cx<State>) -> El {
     let t = s.theme();
-    let c = &s.rex;
-    let header = row()
-        .w_full()
-        .h(40.)
-        .pl(16.)
-        .pr(8.)
-        .items_center()
-        .child(text("WORKSPACES").font(TextStyle::new((s.settings.font_size * 0.8).round(), 600.)).color(t.c("muted")))
-        .child(el().grow(1.))
-        .child(icon_button(s, "plus", "New workspace (Ctrl+Shift+N)", |s, _| s.rex.new_workspace()));
-    let mut list = col().w_full().grow(1.).min_h(0.).scroll(rune::ScrollSpec::default());
-    for session in &c.model.sessions {
-        let picked = c.model.selected.as_deref() == Some(session.session_id.as_str());
-        let id = session.session_id.clone();
-        let close_id = id.clone();
-        let mut r = row()
-            .key(format!("ws:{id}"))
-            .w_full()
-            .h(32.)
-            .pl(16.)
-            .pr(6.)
-            .gap(8.)
-            .items_center()
-            .hover(t.c("hover"))
-            .child(
-                text(session.label.clone())
-                    .font(body(s, if picked { 600. } else { 400. }))
-                    .color(if picked { t.c("text") } else { t.c("muted") })
-                    .nowrap()
-                    .grow(1.)
-                    .min_w(0.),
-            )
-            .on_press_tx(move |s: &mut State, _: &mut Tx| s.rex.show(id.clone(), None));
-        if picked {
-            r = r
-                .fill(t.c("selected"))
-                .child(el().pin(Some(0.), Some(6.), None, Some(6.)).w(2.).radius(1.).fill(t.c("accent")))
-                .child(icon_button(s, "x", "Close workspace", move |s, _| s.rex.ask_close_workspace(close_id.clone())));
+    let sh = s.builtin("workspaces");
+    let width = sh.and_then(|sh| sh.manifest.width).unwrap_or(SIDEBAR_W);
+    let bar = col().key("workspaces").w(width).h_full().min_h(0.).fill(t.c("chrome")).border_sides([0., 1., 0., 0.], t.c("border"));
+    match sh {
+        Some(sh) if sh.failure().is_none() => bar.child(sh.script.view(cx)),
+        other => {
+            let list = s.rex.model.sessions.iter().map(|w| {
+                let id = w.session_id.clone();
+                let picked = s.rex.model.selected.as_deref() == Some(id.as_str());
+                (w.label.clone(), picked, Action::ShowWorkspace(id))
+            });
+            bar.child(fallback(s, "Workspaces", other, list.collect()).col())
         }
-        list = list.child(r);
     }
-    let footer = match (c.host.is_some(), c.model.connected) {
-        (true, false) => Some(c.model.status.clone()),
-        _ => None,
-    };
-    let mut bar = col()
-        .w(SIDEBAR_W)
-        .h_full()
-        .min_h(0.)
-        .fill(t.c("chrome"))
-        .border_sides([0., 1., 0., 0.], t.c("border"))
-        .child(header)
-        .child(list);
-    if let Some(status) = footer.filter(|f| !f.is_empty()) {
-        bar = bar.child(el().w_full().px(16.).py(10.).child(text(status).font(small(s)).color(t.c("warning"))));
-    }
-    bar
 }
 
-/// The workspace's tabs, when it has more than one.
-fn tabs(s: &State) -> El {
+/// The tab bar: the `tabs` shard, as high as it draws itself (nothing with one tab).
+fn tabs(s: &State, cx: &mut Cx<State>) -> El {
+    match s.builtin("tabs") {
+        Some(sh) if sh.failure().is_none() => col().key("tabs").w_full().child(sh.script.view(cx)),
+        other => {
+            let current = s.rex.model.window().and_then(|w| w.window_id.clone());
+            let windows = s.rex.model.view().map(|v| v.windows.as_slice()).unwrap_or_default();
+            let list = windows.iter().enumerate().filter_map(|(i, w)| {
+                let id = w.window_id.clone()?;
+                let label = w.label.clone().filter(|l| !l.is_empty()).unwrap_or_else(|| format!("Tab {}", i + 1));
+                Some((label, current.as_ref() == Some(&id), Action::ShowTab(id)))
+            });
+            fallback(s, "Tabs", other, list.collect()).row()
+        }
+    }
+}
+
+/// What stands in for a failed built-in shard: why, and its items as plain words to press, so a
+/// broken shard never leaves you without a way to switch. Shortcuts work either way.
+struct Fallback(Vec<El>);
+
+impl Fallback {
+    fn col(self) -> El {
+        col().w_full().grow(1.).min_h(0.).padding(12.).gap(6.).children(self.0)
+    }
+
+    fn row(self) -> El {
+        row().w_full().px(12.).py(6.).gap(12.).items_center().children(self.0)
+    }
+}
+
+fn fallback(s: &State, what: &str, sh: Option<&crate::shard::Shard>, items: Vec<(String, bool, Action)>) -> Fallback {
     let t = s.theme();
-    let c = &s.rex;
-    let mut bar = row().w_full().h(34.).pl(8.).pr(8.).gap(2.).items_center().fill(t.c("chrome")).border_sides([0., 0., 1., 0.], t.c("border"));
-    let current = c.model.window().and_then(|w| w.window_id.clone());
-    for (i, w) in c.model.view().map(|v| v.windows.as_slice()).unwrap_or_default().iter().enumerate() {
-        let Some(id) = w.window_id.clone() else { continue };
-        let picked = current.as_ref() == Some(&id);
-        let label = w.label.clone().filter(|l| !l.is_empty()).unwrap_or_else(|| format!("Tab {}", i + 1));
-        let session = c.model.selected.clone().unwrap_or_default();
-        bar = bar.child(
-            row()
-                .key(format!("tab:{id}"))
-                .h(34.)
-                .px(12.)
-                .items_center()
-                .hover(t.c("hover"))
-                .child(text(label).font(body(s, if picked { 600. } else { 400. })).color(if picked { t.c("text") } else { t.c("muted") }))
-                .child(el().pin(Some(8.), None, Some(8.), Some(0.)).h(2.).radius(1.).fill(if picked { t.c("accent") } else { clear() }))
-                .on_press_tx(move |s: &mut State, _: &mut Tx| s.rex.show(session.clone(), Some(id.clone()))),
+    let why = sh.and_then(|sh| sh.failure()).unwrap_or_else(|| "not loaded".into());
+    let mut out = vec![text(format!("{what} panel failed: {why}")).font(small(s)).color(t.c("danger")).max_w(480.).wrap_anywhere()];
+    for (label, picked, action) in items {
+        let action = std::cell::RefCell::new(Some(action));
+        out.push(
+            text(label)
+                .font(body(s, if picked { 600. } else { 400. }))
+                .color(if picked { t.c("text") } else { t.c("muted") })
+                .cursor(Cursor::Pointer)
+                .on_press_tx(move |s: &mut State, _: &mut Tx| {
+                    if let Some(a) = action.borrow().clone() {
+                        s.rex.act(a);
+                    }
+                }),
         );
     }
-    bar.child(el().grow(1.)).child(icon_button(s, "plus", "New tab (Ctrl+Shift+T)", |s, _| s.rex.new_tab()))
+    Fallback(out)
 }
 
 /// What the pane area says when there is nothing to show.

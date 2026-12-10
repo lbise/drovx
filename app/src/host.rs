@@ -15,6 +15,9 @@
 //!   applies them
 //! - `ui.fontText(text, { family, size, color, weight })`: text in a named family (a font sample)
 //! - `close()`: closes the sheet the shard is shown in
+//! - `rex()` → `{ connected, status, workspaces: [{ id, label, picked }], tabs: [{ id, label|null, picked }] }`:
+//!   the Rex client's workspaces and the tabs of the one on screen; the shard redraws when it changes
+//! - `showWorkspace(id)`, `showTab(id)`, `newWorkspace()`, `newTab()`, `closeWorkspace(id)` (asks first)
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -143,8 +146,27 @@ fn install_app(host: &mut Host<'_>) -> JsResult<()> {
         crate::request(crate::Request::Close);
         Ok(Val::UNDEFINED)
     });
-    let module = ctx.new_object(5);
-    for (name, f) in [("settings", settings), ("themes", themes), ("fonts", fonts), ("set", set), ("close", close)] {
+    use crate::rex::client::Action;
+    let rex = ctx.new_local_fn("rex", move |ctx, _| {
+        let snapshot = crate::rex::client::SNAPSHOT.lock().unwrap().clone();
+        let snapshot = if snapshot.is_empty() { r#"{"connected":false,"status":"","workspaces":[],"tabs":[]}"#.to_owned() } else { snapshot };
+        ctx.parse_json(&snapshot)
+    });
+    let ask = |action: Action| {
+        crate::request(crate::Request::Rex(action));
+        Ok(Val::UNDEFINED)
+    };
+    let id = |ctx: &mut HostCtx<'_>, arg: Val, name: &str| ctx.as_str(arg).ok_or_else(|| ctx.error(&format!("{name}(id) takes an id string")));
+    let show_workspace = ctx.new_local_fn("showWorkspace", move |ctx, args| ask(Action::ShowWorkspace(id(ctx, args.get(0), "showWorkspace")?)));
+    let show_tab = ctx.new_local_fn("showTab", move |ctx, args| ask(Action::ShowTab(id(ctx, args.get(0), "showTab")?)));
+    let close_workspace = ctx.new_local_fn("closeWorkspace", move |ctx, args| ask(Action::CloseWorkspace(id(ctx, args.get(0), "closeWorkspace")?)));
+    let new_workspace = ctx.new_local_fn("newWorkspace", move |_, _| ask(Action::NewWorkspace));
+    let new_tab = ctx.new_local_fn("newTab", move |_, _| ask(Action::NewTab));
+    let module = ctx.new_object(11);
+    for (name, f) in [
+        ("settings", settings), ("themes", themes), ("fonts", fonts), ("set", set), ("close", close), ("rex", rex),
+        ("showWorkspace", show_workspace), ("showTab", show_tab), ("newWorkspace", new_workspace), ("newTab", new_tab), ("closeWorkspace", close_workspace),
+    ] {
         ctx.obj_set_str(module, name, f);
     }
     host.register_module("@drovx/app", module);

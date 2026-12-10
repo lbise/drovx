@@ -1,0 +1,26 @@
+// The workspace list: a built-in shard beside the panes. Workspaces are Rex sessions; the app
+// reads them for us (@drovx/app's rex()) and redraws this shard when they change.
+const ui = require("@rune/ui");
+const kit = require("@drovx/kit");
+const app = require("@drovx/app");
+
+function row(w) {
+  return kit.item({ key: w.id, picked: w.picked, onPress: () => app.showWorkspace(w.id) }, [
+    ui.text(w.label, { size: kit.size.md, weight: w.picked ? "semibold" : "regular", color: w.picked ? "text" : "muted", grow: 1, minW: 0, truncate: true }),
+    w.picked && kit.iconButton("x", () => app.closeWorkspace(w.id), { key: "close", size: kit.CONTROL - 4, help: "Close workspace" }),
+  ]);
+}
+
+module.exports = {
+  render() {
+    const rex = app.rex();
+    return ui.col({ grow: 1, h: "full" }, [
+      ui.row({ w: "full", h: kit.ROW + 12, pl: kit.PAD, pr: kit.PAD - 10, align: "center" }, [
+        kit.label("Workspaces", { grow: 1 }),
+        kit.iconButton("plus", () => app.newWorkspace(), { key: "new", help: "New workspace (Ctrl+Shift+N)" }),
+      ]),
+      ui.col({ key: "list", w: "full", grow: 1, minH: 0, scrollY: true }, rex.workspaces.map(row)),
+      rex.status && ui.box({ key: "status", w: "full", px: kit.PAD, py: 10 }, [kit.meta(rex.status, { color: "warning", noWrap: false })]),
+    ]);
+  },
+};

@@ -61,20 +61,48 @@ pub struct Shard {
     /// How far the VM's memo salt was moved (see `restyle`).
     salt: u32,
     log: Rc<RefCell<Log>>,
+    /// An error was logged since `probe` last looked (set by the log sink).
+    errored: Rc<std::cell::Cell<bool>>,
+    /// Why `render` throws, as `probe` last found: PsychoScript shows a render error as its own
+    /// card and keeps `script.error()` empty, so a built-in shard's fallback needs this.
+    render_error: Option<String>,
 }
 
 impl Shard {
     pub fn open(name: &str, dir: &Path, log_dir: &Path, looks: &Looks, settings: &Settings, dark: bool, kit: &Rc<str>) -> Shard {
         let log = Rc::new(RefCell::new(Log::new(log_dir.join(format!("{name}.log")))));
-        let script = start(name, dir, &log, looks, settings, dark, kit);
-        Shard { name: name.to_owned(), dir: dir.to_path_buf(), manifest: Manifest::read(dir), script, logged_error: None, salt: 0, log }
+        let errored = Rc::new(std::cell::Cell::new(false));
+        let script = start(name, dir, &log, &errored, looks, settings, dark, kit);
+        Shard { name: name.to_owned(), dir: dir.to_path_buf(), manifest: Manifest::read(dir), script, logged_error: None, salt: 0, log, errored, render_error: None }
+    }
+
+    /// Why the shard shows no working view: it did not load, or its `render` throws.
+    pub fn failure(&self) -> Option<String> {
+        self.script.error().map(|e| e.to_string()).or_else(|| self.render_error.clone())
+    }
+
+    /// For a built-in shard, whose failure shows a fallback: after an error was logged, or while
+    /// `render` is known to throw and the script may have changed (`changed`), renders once
+    /// outside the view to learn whether `render` throws. Costs nothing while all is well.
+    pub fn probe(&mut self, changed: bool, dark: bool) {
+        if !self.errored.take() && !(changed && self.render_error.is_some()) {
+            return;
+        }
+        let render = self.script.module().and_then(|m| self.script.with_ctx(|ctx| m.get_fn(ctx, "render")).flatten());
+        self.render_error = match render {
+            // Not loaded: `script.error()` says why.
+            None => None,
+            Some(f) => self.script.try_render_fn::<crate::State>(dark, &f, &[]).err().map(|e| e.message),
+        };
+        // The probe's own failure is logged too; it is not news.
+        self.errored.set(false);
     }
 
     /// A new VM with the new theme and sizes (which a VM takes at its start), carrying the old
     /// one's `saveHotState()` into `loadHotState`, as a hot reload does.
     pub fn restyle(&mut self, looks: &Looks, settings: &Settings, dark: bool, kit: &Rc<str>, waker: Option<&rune::Waker>) {
         let hot = self.script.query("saveHotState", []).ok();
-        self.script = start(&self.name, &self.dir, &self.log, looks, settings, dark, kit);
+        self.script = start(&self.name, &self.dir, &self.log, &self.errored, looks, settings, dark, kit);
         // Rune memoizes a script's view by its name, render count and a salt, and a new VM starts
         // the first two over: without this, the new VM's first renders would show the old VM's
         // cached views (in the old theme). Each `set_palette` moves the salt one step; the new VM's
@@ -113,8 +141,9 @@ impl Shard {
     }
 }
 
-fn start(name: &str, dir: &Path, log: &Rc<RefCell<Log>>, looks: &Looks, settings: &Settings, dark: bool, kit: &Rc<str>) -> Script {
-    let sink = log.clone();
+#[allow(clippy::too_many_arguments)]
+fn start(name: &str, dir: &Path, log: &Rc<RefCell<Log>>, errored: &Rc<std::cell::Cell<bool>>, looks: &Looks, settings: &Settings, dark: bool, kit: &Rc<str>) -> Script {
+    let (sink, errored) = (log.clone(), errored.clone());
     let host_dir = dir.to_path_buf();
     let theme = crate::host::ThemeInfo::new(looks, settings, dark, kit.clone());
     let base = rune::TextStyle::new(settings.font_size, 400.);
@@ -129,7 +158,12 @@ fn start(name: &str, dir: &Path, log: &Rc<RefCell<Log>>, looks: &Looks, settings
     }
     let options = options
         .setup(move |host| crate::host::install(host, &host_dir, &theme, app))
-        .on_log(move |level, line| sink.borrow_mut().push(level, line));
+        .on_log(move |level, line| {
+            if level == LogLevel::Error {
+                errored.set(true);
+            }
+            sink.borrow_mut().push(level, line)
+        });
     let sources = Sources::from_dir(dir).unwrap_or_else(|_| Sources::new());
     let script = Script::with_options(name, sources, options);
     if let Err(e) = script.watch(dir) {
@@ -235,10 +269,11 @@ pub fn hex_warnings(dir: &Path) -> Vec<String> {
 
 /// The built-in shards, which drovx's own UI is made of, and their files. A folder of the same
 /// name in the shards folder replaces one.
-pub const BUILTIN: &[(&str, &[(&str, &str)])] = &[(
-    "settings",
-    &[("init.js", include_str!("../shards/settings/init.js")), ("shard.json", include_str!("../shards/settings/shard.json"))],
-)];
+pub const BUILTIN: &[(&str, &[(&str, &str)])] = &[
+    ("settings", &[("init.js", include_str!("../shards/settings/init.js")), ("shard.json", include_str!("../shards/settings/shard.json"))]),
+    ("workspaces", &[("init.js", include_str!("../shards/workspaces/init.js")), ("shard.json", include_str!("../shards/workspaces/shard.json"))]),
+    ("tabs", &[("init.js", include_str!("../shards/tabs/init.js")), ("shard.json", include_str!("../shards/tabs/shard.json"))]),
+];
 
 /// Where the shard `name` runs from: its folder in `root`; else, for a built-in one, the source in
 /// drovx's repository in a debug build (so editing it hot-reloads), or its bundled files written to

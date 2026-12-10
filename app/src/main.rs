@@ -44,8 +44,11 @@ pub struct State {
     dark: bool,
     want_dark: Cell<bool>,
     pub settings_open: bool,
-    /// The settings sheet: the built-in `settings` shard (not in `drovx check`).
-    pub settings_shard: Option<Shard>,
+    /// drovx's own UI, built-in shards (`shard::BUILTIN`): the settings sheet, the workspace list
+    /// and the tab bar (none in `drovx check`).
+    pub builtins: Vec<Shard>,
+    /// The Rex client's state as the `workspaces` and `tabs` shards last read it.
+    rex_seen: String,
     /// `@drovx/kit`'s source, as the shards' VMs loaded it.
     kit: std::rc::Rc<str>,
     /// The Rex client: workspaces and their panes (not connected in `drovx check`).
@@ -57,6 +60,16 @@ impl State {
     /// The theme in use.
     pub fn theme(&self) -> &Theme {
         self.looks.for_dark(self.dark)
+    }
+
+    /// The built-in shard `name`, when open.
+    pub fn builtin(&self, name: &str) -> Option<&Shard> {
+        self.builtins.iter().find(|sh| sh.name == name)
+    }
+
+    /// Every open shard: the user's and drovx's own.
+    fn all_shards(&mut self) -> impl Iterator<Item = &mut Shard> {
+        self.shards.iter_mut().chain(self.builtins.iter_mut())
     }
 }
 
@@ -180,6 +193,8 @@ pub enum Request {
     Apply,
     /// Close the settings sheet.
     Close,
+    /// Something of the Rex client's: show or make a workspace or tab.
+    Rex(rex::client::Action),
 }
 
 static REQUESTS: Mutex<Vec<Request>> = Mutex::new(Vec::new());
@@ -236,15 +251,19 @@ fn init() -> State {
         dark,
         want_dark: Cell::new(dark),
         settings_open: std::env::var_os("DROVX_OPEN_SETTINGS").is_some(),
-        settings_shard: None,
+        builtins: Vec::new(),
+        rex_seen: String::new(),
         kit: read_kit().into(),
         rex: rex::client::Client::new(),
         symbols_loaded: false,
     };
     s.rex.restyle(s.settings.font_size, s.looks.for_dark(s.dark));
     if s.only.is_none() {
-        let dir = shard::dir(&s.root, "settings");
-        s.settings_shard = Some(Shard::open("settings", &dir, &s.log_dir, &s.looks, &s.settings, s.dark, &s.kit));
+        for (name, _) in shard::BUILTIN {
+            let dir = shard::dir(&s.root, name);
+            let sh = Shard::open(name, &dir, &s.log_dir, &s.looks, &s.settings, s.dark, &s.kit);
+            s.builtins.push(sh);
+        }
     }
     let names = match &s.only {
         Some(name) => vec![name.clone()],
@@ -308,7 +327,7 @@ fn reload_kit(s: &mut State) {
         return;
     }
     if let Err(e) = rune_psychoscript::precompile_module("kit.js", &text) {
-        for sh in s.shards.iter().chain(s.settings_shard.as_ref()) {
+        for sh in s.all_shards() {
             sh.log(rune_psychoscript::LogLevel::Error, &format!("kit.js not loaded (panels keep the previous one): {e}"));
         }
         return;
@@ -319,15 +338,22 @@ fn reload_kit(s: &mut State) {
 
 /// Redraws the settings sheet, which reads the settings, themes and fonts as it draws.
 fn refresh_settings(s: &mut State) {
-    if let Some(sh) = &mut s.settings_shard {
-        sh.refresh(&s.looks, s.dark);
+    refresh(s, &["settings"]);
+}
+
+/// Redraws built-in shards whose state is the app's (read through `@drovx/app` as they draw).
+fn refresh(s: &mut State, names: &[&str]) {
+    let (looks, dark) = (s.looks.clone(), s.dark);
+    for sh in s.builtins.iter_mut().filter(|sh| names.contains(&sh.name.as_str())) {
+        sh.refresh(&looks, dark);
     }
 }
 
 fn restyle_all(s: &mut State) {
     s.rex.restyle(s.settings.font_size, s.looks.for_dark(s.dark));
-    for sh in s.shards.iter_mut().chain(s.settings_shard.as_mut()) {
-        sh.restyle(&s.looks, &s.settings, s.dark, &s.kit, s.waker.as_ref());
+    let (looks, settings, dark, kit, waker) = (s.looks.clone(), s.settings.clone(), s.dark, s.kit.clone(), s.waker.clone());
+    for sh in s.all_shards() {
+        sh.restyle(&looks, &settings, dark, &kit, waker.as_ref());
     }
 }
 
@@ -362,7 +388,7 @@ fn stamp(root: &std::path::Path, names: &[String]) -> u64 {
 }
 
 fn setup(s: &mut State, waker: Waker) {
-    for sh in s.shards.iter().chain(s.settings_shard.as_ref()) {
+    for sh in s.all_shards() {
         sh.script.set_waker(waker.clone());
     }
     s.waker = Some(waker.clone());
@@ -412,11 +438,21 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         tx.add_font(SYMBOLS.to_vec());
     }
     let mut changed = s.rex.poll();
+    // The workspace list and tab bar redraw when what they show changed, not for terminal output.
+    if changed {
+        let now = s.rex.snapshot();
+        if now != s.rex_seen {
+            *rex::client::SNAPSHOT.lock().unwrap() = now.clone();
+            s.rex_seen = now;
+            refresh(s, &["workspaces", "tabs"]);
+        }
+    }
     let requests = std::mem::take(&mut *REQUESTS.lock().unwrap());
     for r in requests {
         match r {
             Request::Apply => apply(s, Settings::read(), theme::all(), tx),
             Request::Close => s.settings_open = false,
+            Request::Rex(action) => s.rex.act(action),
         }
         changed = true;
     }
@@ -451,8 +487,10 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
     }
-    if let Some(sh) = &mut s.settings_shard {
-        changed |= sh.script.poll(now, tx);
+    for sh in &mut s.builtins {
+        let news = sh.script.poll(now, tx);
+        sh.probe(news, s.dark);
+        changed |= news;
         sh.note_error();
     }
     for sh in &mut s.shards {
@@ -488,7 +526,7 @@ fn panels(s: &State, cx: &mut Cx<State>) -> El {
     let t = s.theme();
     let mut panels = row().w_full().h_full().fill(t.c("canvas"));
     if s.only.is_none() {
-        panels = panels.child(col().grow(1.).min_w(360.).h_full().min_h(0.).child(rex::client::view(s)));
+        panels = panels.child(col().grow(1.).min_w(360.).h_full().min_h(0.).child(rex::client::view(s, cx)));
     }
     for (i, sh) in s.shards.iter().enumerate() {
         if i > 0 || s.only.is_none() {

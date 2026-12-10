@@ -17,12 +17,12 @@ const WIDTH: f32 = 400.;
 
 pub fn sheet(s: &State, cx: &mut Cx<State>) -> El {
     let t = s.theme();
-    let content = match &s.settings_shard {
-        Some(sh) if sh.script.error().is_none() => col().w_full().h_full().child(sh.script.view(cx)),
+    let content = match s.builtin("settings") {
+        Some(sh) if sh.failure().is_none() => col().w_full().h_full().child(sh.script.view(cx)),
         other => {
             let size = s.settings.font_size;
             let small = TextStyle::new((size * 0.8).round(), 400.);
-            let error = other.as_ref().and_then(|sh| sh.script.error().map(|e| e.to_string())).unwrap_or_default();
+            let error = other.and_then(|sh| sh.failure()).unwrap_or_default();
             col()
                 .w_full()
                 .padding(16.)
@@ -38,7 +38,7 @@ pub fn sheet(s: &State, cx: &mut Cx<State>) -> El {
                 )
         }
     };
-    let width = s.settings_shard.as_ref().and_then(|sh| sh.manifest.width).unwrap_or(WIDTH);
+    let width = s.builtin("settings").and_then(|sh| sh.manifest.width).unwrap_or(WIDTH);
     col()
         .key("settings")
         .pin(None, Some(0.), Some(0.), Some(0.))
