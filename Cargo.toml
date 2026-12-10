@@ -1,5 +1,5 @@
 [workspace]
-members = ["app", "spike/rune"]
+members = ["app", "agent-host", "spike/rune"]
 resolver = "3"
 
 # rex-rune at the 0.16.5 release, and the Rune revision it pins. Rex-rune's own [patch] table only

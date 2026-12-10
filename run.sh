@@ -1,4 +1,4 @@
 #!/usr/bin/env bash
 cd ~/gitrepo/drovx
 export PATH="$HOME/.cargo/bin:$PATH"
-cargo run -p drovx
+cargo build -p drovx-agent-host && cargo run -p drovx

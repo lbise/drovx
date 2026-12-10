@@ -24,9 +24,9 @@ The interface is not shipped; it is grown. Each panel (a *shard*) is a small san
 
 ## Operating Context
 
-- Panels cover work tracking (Gitea pull requests, Redmine tickets, review requests), builds and tests (buildbot, sanity runs), agents (Pi sessions, their status and chat; the chat pane returns later), machines (WSL and remote hosts), and one-off panels for whatever Leo needs that day.
+- Panels cover work tracking (Gitea pull requests, Redmine tickets, review requests), builds and tests (buildbot, sanity runs), agents (Pi conversations, their status and chat), machines (WSL and remote hosts), and one-off panels for whatever Leo needs that day.
 - Data comes from helper scripts beside each panel (Python or shell) that call services with Leo's own credentials (a Vault agent token at work).
-- Leo uses it at work in WSL (Ubuntu 24.04, WSLg, software rendering) and at home on Arch (GPU). drovx is a Rex client: workspaces (Rex sessions), tabs and terminal panes, built on rex-rune's library, aiming at what rex-rune does. Agents such as Pi are run by Leo in those panes; nothing is started for him.
+- Leo uses it at work in WSL (Ubuntu 24.04, WSLg, software rendering) and at home on Arch (GPU). drovx is a Rex client: workspaces (Rex sessions), tabs and terminal panes, built on rex-rune's library, aiming at what rex-rune does. drovx also starts agents: Ctrl+Shift+A opens an **agent pane** beside the focused pane, in its folder, whose Rex block runs drovx's agent host; the host runs Pi headless (`pi --mode rpc`, with Leo's own Pi setup) and serves the conversation over AHP, and drovx shows it as the **chat** (ADR 0004). Other Rex clients see the host's status log. Nothing else is started for him.
 - The agent's own loop: write the shard, run `drovx check` (headless render plus log), look at the PNG, fix, repeat.
 
 ## Capabilities and Constraints
@@ -36,9 +36,10 @@ The interface is not shipped; it is grown. Each panel (a *shard*) is a small san
 - Shards are PsychoScript (JavaScript) with a 250 ms budget per call and 64 MB heap, no file system or network; they reach the world only through `@drovx/host` (allowed commands, opening URLs).
 - Shards use theme colour names, never hard-coded colours, and build from `@drovx/kit` (`~/.config/drovx/kit/kit.js`), which every panel shares and which an agent may extend.
 - Settings: dark, light or system mode, a dark and a light theme, interface and code fonts, base text size.
-- Not yet available to shards: text input, images, Markdown or code views, charts.
-- Keyboard-first: everything Leo does often must be reachable without the mouse. Today only Ctrl+, (settings) and Escape exist; keyboard navigation of panels is undecided.
-- Undecided: how panels are arranged beyond a row of columns (layouts, tabs, focus), and the structured chat view over the same Pi session (ADR 0001's extension side channel).
+- Shards can draw Markdown (`ui.markdown`: code, diffs, Mermaid, tables) and take text (`ui.input`, multi-line). Not yet available: images, charts.
+- The chat is decided (ADR 0004): drovx's own view of an agent pane, a built-in shard over the agent host's AHP conversation. Today it shows user messages and streamed Markdown answers with a composer (Enter sends, Shift+Enter breaks the line); tool steps, thinking, questions and handoff to the TUI come next.
+- Keyboard-first: everything Leo does often must be reachable without the mouse. Shortcuts are named actions, rebindable in `settings.json` (Ctrl+Shift+A for an agent pane is fixed for now); keyboard navigation of shards is undecided.
+- Undecided: how panels are arranged beyond a row of columns (layouts, tabs, focus).
 
 ## Brand Commitments
 

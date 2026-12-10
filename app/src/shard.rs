@@ -60,6 +60,8 @@ pub struct Shard {
     pub logged_error: Option<String>,
     /// How far the VM's memo salt was moved (see `restyle`).
     salt: u32,
+    /// The chat shard's conversation (`@drovx/chat`): an agent pane's block, or `check`.
+    pub chat: Option<String>,
     log: Rc<RefCell<Log>>,
     /// An error was logged since `probe` last looked (set by the log sink).
     errored: Rc<std::cell::Cell<bool>>,
@@ -70,10 +72,17 @@ pub struct Shard {
 
 impl Shard {
     pub fn open(name: &str, dir: &Path, log_dir: &Path, looks: &Looks, settings: &Settings, dark: bool, kit: &Rc<str>) -> Shard {
+        Shard::open_for(name, None, dir, log_dir, looks, settings, dark, kit)
+    }
+
+    /// The shard `name`, showing the conversation `chat` when it is the chat.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_for(name: &str, chat: Option<&str>, dir: &Path, log_dir: &Path, looks: &Looks, settings: &Settings, dark: bool, kit: &Rc<str>) -> Shard {
         let log = Rc::new(RefCell::new(Log::new(log_dir.join(format!("{name}.log")))));
         let errored = Rc::new(std::cell::Cell::new(false));
-        let script = start(name, dir, &log, &errored, looks, settings, dark, kit);
-        Shard { name: name.to_owned(), dir: dir.to_path_buf(), manifest: Manifest::read(dir), script, logged_error: None, salt: 0, log, errored, render_error: None }
+        let chat = chat.map(str::to_owned);
+        let script = start(name, chat.as_deref(), dir, &log, &errored, looks, settings, dark, kit);
+        Shard { name: name.to_owned(), dir: dir.to_path_buf(), manifest: Manifest::read(dir), script, logged_error: None, salt: 0, chat, log, errored, render_error: None }
     }
 
     /// Why the shard shows no working view: it did not load, or its `render` throws.
@@ -102,7 +111,7 @@ impl Shard {
     /// one's `saveHotState()` into `loadHotState`, as a hot reload does.
     pub fn restyle(&mut self, looks: &Looks, settings: &Settings, dark: bool, kit: &Rc<str>, waker: Option<&rune::Waker>) {
         let hot = self.script.query("saveHotState", []).ok();
-        self.script = start(&self.name, &self.dir, &self.log, &self.errored, looks, settings, dark, kit);
+        self.script = start(&self.name, self.chat.as_deref(), &self.dir, &self.log, &self.errored, looks, settings, dark, kit);
         // Rune memoizes a script's view by its name, render count and a salt, and a new VM starts
         // the first two over: without this, the new VM's first renders would show the old VM's
         // cached views (in the old theme). Each `set_palette` moves the salt one step; the new VM's
@@ -142,7 +151,7 @@ impl Shard {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn start(name: &str, dir: &Path, log: &Rc<RefCell<Log>>, errored: &Rc<std::cell::Cell<bool>>, looks: &Looks, settings: &Settings, dark: bool, kit: &Rc<str>) -> Script {
+fn start(name: &str, chat: Option<&str>, dir: &Path, log: &Rc<RefCell<Log>>, errored: &Rc<std::cell::Cell<bool>>, looks: &Looks, settings: &Settings, dark: bool, kit: &Rc<str>) -> Script {
     let (sink, errored) = (log.clone(), errored.clone());
     let host_dir = dir.to_path_buf();
     let theme = crate::host::ThemeInfo::new(looks, settings, dark, kit.clone());
@@ -152,12 +161,15 @@ fn start(name: &str, dir: &Path, log: &Rc<RefCell<Log>>, errored: &Rc<std::cell:
         .palette(looks.palette(dark))
         .text(base, [400., 500., 600., 700.])
         .shadows(Rc::new(shadows))
-        .node(crate::icons::node(settings.font_size));
+        .node(crate::icons::node(settings.font_size))
+        .node(crate::nodes::markdown(settings.font_size))
+        .node(crate::nodes::input(settings.font_size));
     if app {
         options = options.node(crate::host::font_text_node(settings.font_size));
     }
+    let (chat, chat_id) = (chat.map(str::to_owned), chat.map(str::to_owned));
     let options = options
-        .setup(move |host| crate::host::install(host, &host_dir, &theme, app))
+        .setup(move |host| crate::host::install(host, &host_dir, &theme, app, chat.as_deref()))
         .on_log(move |level, line| {
             if level == LogLevel::Error {
                 errored.set(true);
@@ -165,7 +177,12 @@ fn start(name: &str, dir: &Path, log: &Rc<RefCell<Log>>, errored: &Rc<std::cell:
             sink.borrow_mut().push(level, line)
         });
     let sources = Sources::from_dir(dir).unwrap_or_else(|_| Sources::new());
-    let script = Script::with_options(name, sources, options);
+    // Rune memoizes a script's view by its name: each agent pane's chat needs its own.
+    let script_name = match &chat_id {
+        Some(id) => format!("{name}:{id}"),
+        None => name.to_owned(),
+    };
+    let script = Script::with_options(&script_name, sources, options);
     if let Err(e) = script.watch(dir) {
         log.borrow_mut().push(LogLevel::Error, &format!("not watching {}: {e}", dir.display()));
     }
@@ -273,7 +290,11 @@ pub const BUILTIN: &[(&str, &[(&str, &str)])] = &[
     ("settings", &[("init.js", include_str!("../shards/settings/init.js")), ("shard.json", include_str!("../shards/settings/shard.json"))]),
     ("workspaces", &[("init.js", include_str!("../shards/workspaces/init.js")), ("shard.json", include_str!("../shards/workspaces/shard.json"))]),
     ("tabs", &[("init.js", include_str!("../shards/tabs/init.js")), ("shard.json", include_str!("../shards/tabs/shard.json"))]),
+    ("chat", &[("init.js", include_str!("../shards/chat/init.js")), ("shard.json", include_str!("../shards/chat/shard.json"))]),
 ];
+
+/// The built-in shard each agent pane shows (one per pane), not opened at the start.
+pub const CHAT: &str = "chat";
 
 /// Where the shard `name` runs from: its folder in `root`; else, for a built-in one, the source in
 /// drovx's repository in a debug build (so editing it hot-reloads), or its bundled files written to

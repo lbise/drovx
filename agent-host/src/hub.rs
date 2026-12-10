@@ -1,0 +1,158 @@
+//! The conversation as AHP serves it: the root and chat channels' state, the server sequence, a
+//! replay buffer for `reconnect`, and the connected clients. Every change goes through
+//! [`Hub::emit`], which runs the shared `ahp` reducer on the state the host serves, numbers the
+//! action and sends it to the clients subscribed to its channel; so a snapshot plus the actions
+//! after it always equals the live state.
+//!
+//! drovx's own additions travel as namespaced actions other AHP clients ignore (their reducers
+//! treat unknown actions as no-ops): `drovx/agent` says whether the agent runs (also kept in the
+//! chat's `_meta`, so snapshots carry it).
+
+use std::collections::{HashSet, VecDeque};
+use std::sync::mpsc::Sender;
+
+use ahp_types::actions::{ActionEnvelope, ActionOrigin, StateAction};
+use ahp_types::state::{ChatState, RootState, Snapshot, SnapshotState};
+use serde_json::{Value, json};
+
+/// How many actions the host keeps for clients that reconnect, by default; a client further behind
+/// gets fresh snapshots instead.
+pub const REPLAY: usize = 20_000;
+
+/// The `_meta` key (on the chat) and the action type of drovx's agent report.
+pub const AGENT_META: &str = "drovx/agent";
+
+pub struct Client {
+    pub id: u64,
+    pub client_id: String,
+    pub subscriptions: HashSet<String>,
+    /// Lines to write to the client, in order (a writer thread drains it).
+    pub out: Sender<String>,
+}
+
+pub struct Hub {
+    pub chat_uri: String,
+    pub root: RootState,
+    pub chat: ChatState,
+    seq: u64,
+    buffer: VecDeque<ActionEnvelope>,
+    replay_cap: usize,
+    pub clients: Vec<Client>,
+    next_client: u64,
+}
+
+pub fn now() -> String {
+    jiff::Timestamp::now().to_string()
+}
+
+impl Hub {
+    pub fn new(chat_uri: &str, title: &str, replay_cap: usize) -> Hub {
+        let root: RootState = serde_json::from_value(json!({
+            "agents": [{ "provider": "pi", "displayName": "Pi", "description": "Pi, run headless (pi --mode rpc)", "models": [] }]
+        }))
+        .expect("root state");
+        let chat: ChatState = serde_json::from_value(json!({
+            "resource": chat_uri, "title": title, "status": 1, "modifiedAt": now(), "turns": [],
+            "_meta": { AGENT_META: { "state": "starting" } },
+        }))
+        .expect("chat state");
+        Hub { chat_uri: chat_uri.to_owned(), root, chat, seq: 0, buffer: VecDeque::new(), replay_cap, clients: Vec::new(), next_client: 1 }
+    }
+
+    pub fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    /// Applies `action` to the chat (on the chat channel), numbers it and sends it to the
+    /// subscribers of `channel`. Returns its server sequence.
+    pub fn emit(&mut self, channel: &str, action: StateAction, origin: Option<ActionOrigin>) -> u64 {
+        if channel == self.chat_uri {
+            let _ = ahp::reducers::apply_action_to_chat(&mut self.chat, &action);
+            if let StateAction::Unknown(raw) = &action
+                && raw["type"] == AGENT_META
+            {
+                let meta = self.chat.meta.get_or_insert_with(Default::default);
+                meta.insert(AGENT_META.into(), json!({ "state": raw["state"], "message": raw["message"] }));
+            }
+        } else if channel == ahp_types::ROOT_RESOURCE_URI {
+            let _ = ahp::reducers::apply_action_to_root(&mut self.root, &action);
+        }
+        self.publish(ActionEnvelope { channel: channel.to_owned(), action, server_seq: 0, origin, rejection_reason: None })
+    }
+
+    /// Echoes a client's action unapplied, saying why it was refused.
+    pub fn reject(&mut self, channel: &str, action: StateAction, origin: Option<ActionOrigin>, reason: &str) -> u64 {
+        self.publish(ActionEnvelope { channel: channel.to_owned(), action, server_seq: 0, origin, rejection_reason: Some(reason.to_owned()) })
+    }
+
+    fn publish(&mut self, mut envelope: ActionEnvelope) -> u64 {
+        self.seq += 1;
+        envelope.server_seq = self.seq;
+        let line = notification("action", serde_json::to_value(&envelope).unwrap_or(Value::Null));
+        self.clients.retain(|c| !c.subscriptions.contains(&envelope.channel) || c.out.send(line.clone()).is_ok());
+        self.buffer.push_back(envelope);
+        while self.buffer.len() > self.replay_cap {
+            self.buffer.pop_front();
+        }
+        self.seq
+    }
+
+    /// The agent's state for drovx (`starting`, `running`, `exited`, `failed`) and a message.
+    pub fn agent(&mut self, state: &str, message: &str) {
+        let chat = self.chat_uri.clone();
+        let action = StateAction::Unknown(json!({ "type": AGENT_META, "state": state, "message": message }));
+        self.emit(&chat, action, None);
+    }
+
+    pub fn snapshot(&self, resource: &str) -> Option<Snapshot> {
+        let state = if resource == self.chat_uri {
+            SnapshotState::Chat(Box::new(self.chat.clone()))
+        } else if resource == ahp_types::ROOT_RESOURCE_URI {
+            SnapshotState::Root(Box::new(self.root.clone()))
+        } else {
+            return None;
+        };
+        Some(Snapshot { resource: resource.to_owned(), state, from_seq: self.seq as i64 })
+    }
+
+    /// The actions after `last_seen` on `channels`, or `None` when the buffer no longer reaches
+    /// back that far.
+    pub fn replay(&self, last_seen: u64, channels: &HashSet<String>) -> Option<Vec<ActionEnvelope>> {
+        let oldest = self.buffer.front().map_or(self.seq + 1, |e| e.server_seq);
+        if last_seen + 1 < oldest || last_seen > self.seq {
+            return None;
+        }
+        Some(self.buffer.iter().filter(|e| e.server_seq > last_seen && channels.contains(&e.channel)).cloned().collect())
+    }
+
+    pub fn add_client(&mut self, client_id: String, subscriptions: HashSet<String>, out: Sender<String>) -> u64 {
+        let id = self.next_client;
+        self.next_client += 1;
+        self.clients.retain(|c| c.client_id != client_id);
+        self.clients.push(Client { id, client_id, subscriptions, out });
+        id
+    }
+
+    pub fn client(&mut self, id: u64) -> Option<&mut Client> {
+        self.clients.iter_mut().find(|c| c.id == id)
+    }
+
+    pub fn drop_client(&mut self, id: u64) {
+        self.clients.retain(|c| c.id != id);
+    }
+}
+
+/// A JSON-RPC notification, as one line.
+pub fn notification(method: &str, params: Value) -> String {
+    json!({ "jsonrpc": "2.0", "method": method, "params": params }).to_string()
+}
+
+/// A JSON-RPC result, as one line.
+pub fn result(id: &Value, result: Value) -> String {
+    json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string()
+}
+
+/// A JSON-RPC error, as one line.
+pub fn error(id: &Value, code: i64, message: &str) -> String {
+    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } }).to_string()
+}

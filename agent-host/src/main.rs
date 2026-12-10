@@ -1,0 +1,297 @@
+//! drovx's agent host: the program an agent pane's Rex block runs. It starts one agent headless
+//! as its child (`pi --mode rpc` for Pi) and serves the agent's conversation over Microsoft's
+//! Agent Host Protocol (AHP) on a Unix socket, for drovx (ADR 0004). Its terminal shows a short
+//! status log for other Rex clients.
+//!
+//! The socket is `<state>/drovx/agents/<block>.sock` (`$XDG_STATE_HOME`, else `~/.local/state`;
+//! the folder is the user's only, mode 700), named by the block's ID (`$REX_BLOCK`) so drovx
+//! finds it from the pane. The wire is AHP's JSON-RPC, one message per line. The host serves the
+//! root channel and one chat (its URI is in `initialize`'s `_meta["drovx/chat"]`), keeps a replay
+//! buffer for `reconnect`, and takes `chat/turnStarted` (a prompt) and `chat/turnCancelled`
+//! (abort) from clients; other actions are refused with a reason.
+//!
+//! The agent is started with the user's own setup, in the pane's folder: Pi loads its
+//! extensions, skills, prompts, AGENTS.md and settings as its TUI does.
+
+mod hub;
+mod pi;
+
+use std::collections::HashSet;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::channel;
+use std::sync::{Arc, Mutex};
+
+use ahp_types::actions::{ActionOrigin, StateAction};
+use hub::{Hub, error, result};
+use serde_json::{Value, json};
+
+pub struct Host {
+    pub hub: Hub,
+    pub agent: pi::Agent,
+}
+
+pub type Shared = Arc<Mutex<Host>>;
+
+/// One line of the status log, on the host's terminal.
+pub fn log(line: &str) {
+    let now = jiff::Zoned::now();
+    eprintln!("{} {line}", now.strftime("%H:%M:%S"));
+}
+
+const USAGE: &str = "usage: drovx-agent-host [--socket PATH] [--cwd DIR] [--title TITLE] [-- AGENT [ARGS]...]
+Runs AGENT (default: pi --mode rpc) headless and serves its conversation over AHP on a Unix socket
+(default: <state>/drovx/agents/<$REX_BLOCK>.sock).";
+
+struct Args {
+    socket: PathBuf,
+    cwd: PathBuf,
+    title: String,
+    agent: Vec<String>,
+    replay: usize,
+}
+
+/// `<state>/drovx/agents`: the sockets' folder.
+fn agents_dir() -> PathBuf {
+    let state = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/tmp".into())).join(".local/state"));
+    state.join("drovx/agents")
+}
+
+fn parse_args() -> Result<Args, String> {
+    let mut args = std::env::args().skip(1);
+    let (mut socket, mut cwd, mut title, mut agent, mut replay) = (None, None, None, Vec::new(), hub::REPLAY);
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--socket" => socket = args.next().map(PathBuf::from),
+            "--cwd" => cwd = args.next().map(PathBuf::from),
+            "--title" => title = args.next(),
+            // How many actions to keep for `reconnect` (tests use a small one).
+            "--replay" => replay = args.next().and_then(|n| n.parse().ok()).unwrap_or(hub::REPLAY),
+            "--version" => {
+                println!("drovx-agent-host {}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
+            }
+            "--help" | "-h" => {
+                println!("{USAGE}");
+                std::process::exit(0);
+            }
+            "--" => {
+                agent = args.by_ref().collect();
+                break;
+            }
+            other => return Err(format!("unknown argument {other:?}\n{USAGE}")),
+        }
+    }
+    let socket = match socket {
+        Some(s) => s,
+        None => {
+            let block = std::env::var("REX_BLOCK").map_err(|_| format!("not in a Rex block ($REX_BLOCK unset): give --socket\n{USAGE}"))?;
+            agents_dir().join(format!("{}.sock", block.trim_start_matches("block:")))
+        }
+    };
+    let cwd = cwd.or_else(|| std::env::current_dir().ok()).unwrap_or_else(|| PathBuf::from("/"));
+    if agent.is_empty() {
+        agent = vec!["pi".into(), "--mode".into(), "rpc".into()];
+    }
+    let title = title.unwrap_or_else(|| cwd.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Pi".into()));
+    Ok(Args { socket, cwd, title, agent, replay })
+}
+
+/// Makes the socket's folder (only the user may enter it) and removes sockets nobody serves.
+fn prepare(socket: &Path) -> std::io::Result<()> {
+    let dir = socket.parent().unwrap_or(Path::new("."));
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    for entry in std::fs::read_dir(dir)?.flatten() {
+        let path = entry.path();
+        if path.extension().is_some_and(|e| e == "sock") && (path == socket || UnixStream::connect(&path).is_err()) {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    Ok(())
+}
+
+fn main() {
+    let args = match parse_args() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+    };
+    if let Err(e) = prepare(&args.socket) {
+        eprintln!("cannot prepare {}: {e}", args.socket.display());
+        std::process::exit(1);
+    }
+    let listener = match UnixListener::bind(&args.socket) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("cannot listen on {}: {e}", args.socket.display());
+            std::process::exit(1);
+        }
+    };
+    let chat = format!("ahp-chat:/{}", args.socket.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "main".into()));
+    let shared: Shared = Arc::new(Mutex::new(Host { hub: Hub::new(&chat, &args.title, args.replay), agent: pi::Agent::default() }));
+    log(&format!("drovx agent host {}: `{}` in {}", env!("CARGO_PKG_VERSION"), args.agent.join(" "), args.cwd.display()));
+    log("this is an agent pane: drovx shows it as a chat");
+    pi::start(&shared, &args.agent, &args.cwd);
+    for stream in listener.incoming().flatten() {
+        let shared = shared.clone();
+        std::thread::spawn(move || serve(shared, stream));
+    }
+}
+
+/// One client connection: JSON-RPC requests and notifications in, results and actions out.
+fn serve(shared: Shared, stream: UnixStream) {
+    let Ok(mut writer) = stream.try_clone() else { return };
+    let (tx, rx) = channel::<String>();
+    std::thread::spawn(move || {
+        for line in rx {
+            if writer.write_all(line.as_bytes()).and_then(|_| writer.write_all(b"\n")).is_err() {
+                break;
+            }
+        }
+        let _ = writer.shutdown(std::net::Shutdown::Both);
+    });
+    let mut client: Option<(u64, String)> = None;
+    let mut reader = BufReader::new(stream);
+    let mut buf = Vec::new();
+    while reader.read_until(b'\n', &mut buf).map(|n| n > 0).unwrap_or(false) {
+        let line = String::from_utf8_lossy(&buf).into_owned();
+        buf.clear();
+        let Ok(msg) = serde_json::from_str::<Value>(line.trim_end()) else {
+            let _ = tx.send(error(&Value::Null, -32700, "parse error"));
+            continue;
+        };
+        let (id, method, params) = (msg.get("id").cloned(), msg["method"].as_str().unwrap_or(""), &msg["params"]);
+        // The reply is queued under the lock, so it reaches the client before any action
+        // published after the snapshot it carries.
+        let mut h = shared.lock().unwrap();
+        let reply = handle(&mut h, &mut client, &tx, method, params);
+        if let Some(id) = id {
+            let _ = tx.send(match reply {
+                Ok(value) => result(&id, value),
+                Err((code, message)) => error(&id, code, &message),
+            });
+        }
+        drop(h);
+    }
+    if let Some((id, _)) = client {
+        shared.lock().unwrap().hub.drop_client(id);
+    }
+}
+
+type Reply = Result<Value, (i64, String)>;
+
+fn handle(h: &mut Host, client: &mut Option<(u64, String)>, tx: &std::sync::mpsc::Sender<String>, method: &str, params: &Value) -> Reply {
+    match method {
+        "ping" => Ok(json!({})),
+        "initialize" => {
+            let offered: Vec<String> = params["protocolVersions"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()).unwrap_or_default();
+            let Some(version) = offered.iter().find(|v| v.starts_with("1.")).cloned() else {
+                return Err((-32005, format!("unsupported protocol versions {offered:?}: this host speaks {}", ahp_types::PROTOCOL_VERSION)));
+            };
+            let client_id = params["clientId"].as_str().unwrap_or("anonymous").to_owned();
+            let subs: HashSet<String> = params["initialSubscriptions"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()).unwrap_or_default();
+            let snapshots: Vec<Value> = subs.iter().filter_map(|s| h.hub.snapshot(s)).map(|s| serde_json::to_value(s).unwrap_or(Value::Null)).collect();
+            let value = json!({
+                "protocolVersion": version,
+                "serverSeq": h.hub.seq(),
+                "serverInfo": { "name": "drovx-agent-host", "version": env!("CARGO_PKG_VERSION") },
+                "_meta": { "drovx/chat": h.hub.chat_uri },
+                "snapshots": snapshots,
+            });
+            register(h, client, tx, client_id, subs, value)
+        }
+        "reconnect" => {
+            let client_id = params["clientId"].as_str().unwrap_or("anonymous").to_owned();
+            let last = params["lastSeenServerSeq"].as_i64().unwrap_or(0).max(0) as u64;
+            let wanted: HashSet<String> = params["subscriptions"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()).unwrap_or_default();
+            let (subs, missing): (HashSet<String>, Vec<String>) = {
+                let known: HashSet<String> = wanted.iter().filter(|s| h.hub.snapshot(s).is_some()).cloned().collect();
+                let missing = wanted.iter().filter(|s| !known.contains(*s)).cloned().collect();
+                (known, missing)
+            };
+            let value = match h.hub.replay(last, &subs) {
+                Some(actions) => json!({ "type": "replay", "actions": actions, "missing": missing }),
+                None => {
+                    let snapshots: Vec<Value> = subs.iter().filter_map(|s| h.hub.snapshot(s)).map(|s| serde_json::to_value(s).unwrap_or(Value::Null)).collect();
+                    json!({ "type": "snapshot", "snapshots": snapshots })
+                }
+            };
+            register(h, client, tx, client_id, subs, value)
+        }
+        "subscribe" => {
+            let channel = params["channel"].as_str().unwrap_or("").to_owned();
+            let Some((id, _)) = client.clone() else { return Err((-32002, "initialize first".into())) };
+            let Some(snapshot) = h.hub.snapshot(&channel) else { return Err((-32004, format!("no channel {channel}"))) };
+            if let Some(c) = h.hub.client(id) {
+                c.subscriptions.insert(channel);
+            }
+            Ok(json!({ "snapshot": snapshot }))
+        }
+        "unsubscribe" => {
+            let channel = params["channel"].as_str().unwrap_or("");
+            if let Some(c) = client.as_ref().and_then(|(id, _)| h.hub.client(*id)) {
+                c.subscriptions.remove(channel);
+            }
+            Ok(Value::Null)
+        }
+        "dispatchAction" => {
+            let Some((_, client_id)) = client.clone() else { return Err((-32002, "initialize first".into())) };
+            dispatch(h, &client_id, params);
+            Ok(Value::Null)
+        }
+        other => Err((-32601, format!("method not found: {other}"))),
+    }
+}
+
+/// Registers the client (replacing an earlier registration of this connection); `value` is the
+/// reply.
+fn register(h: &mut Host, client: &mut Option<(u64, String)>, tx: &std::sync::mpsc::Sender<String>, client_id: String, subs: HashSet<String>, value: Value) -> Reply {
+    if let Some((old, _)) = client.take() {
+        h.hub.drop_client(old);
+    }
+    let id = h.hub.add_client(client_id.clone(), subs, tx.clone());
+    *client = Some((id, client_id));
+    Ok(value)
+}
+
+/// A client's action: a new turn (a prompt) or a cancel (abort); anything else is refused.
+fn dispatch(h: &mut Host, client_id: &str, params: &Value) {
+    let channel = params["channel"].as_str().unwrap_or("").to_owned();
+    let origin = Some(ActionOrigin { client_id: client_id.to_owned(), client_seq: params["clientSeq"].as_i64().unwrap_or(0) });
+    let action: StateAction = serde_json::from_value(params["action"].clone()).unwrap_or_else(|_| StateAction::Unknown(params["action"].clone()));
+    if channel != h.hub.chat_uri {
+        h.hub.reject(&channel, action, origin, "this host serves one chat");
+        return;
+    }
+    match &action {
+        StateAction::ChatTurnStarted(a) => match h.agent.refuse_turn() {
+            Some(why) => {
+                h.hub.reject(&channel, action, origin, &why);
+            }
+            None => {
+                let (turn, text) = (a.turn_id.clone(), a.message.text.clone());
+                h.hub.emit(&channel, action, origin);
+                h.agent.prompt(&turn, &text);
+            }
+        },
+        StateAction::ChatTurnCancelled(a) => match h.agent.cancel(&a.turn_id) {
+            Some(duration) => {
+                let action = pi::act(json!({ "type": "chat/turnCancelled", "turnId": a.turn_id, "duration": duration }));
+                h.hub.emit(&channel, action, origin);
+            }
+            None => {
+                h.hub.reject(&channel, action, origin, "No turn is running");
+            }
+        },
+        _ => {
+            h.hub.reject(&channel, action, origin, "drovx's agent host does not take this action yet");
+        }
+    }
+}

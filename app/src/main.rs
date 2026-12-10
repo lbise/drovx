@@ -8,10 +8,12 @@
 //! shard's own simulated time; commands it runs are awaited for real, up to 30 s, or faked with
 //! `--mock`), `--skill`, and `dev`, which hands its arguments to Rune's developer tools.
 
+mod agent;
 mod frame;
 mod host;
 mod icons;
 mod keymap;
+mod nodes;
 mod rex;
 mod settings;
 mod shard;
@@ -57,6 +59,18 @@ pub struct State {
     /// The shortcuts, from the settings' `keys` section.
     pub keymap: keymap::Keymap,
     symbols_loaded: bool,
+    /// Text fields' edits (`ui.input`), by key: what Rune edits (`nodes.rs`).
+    pub inputs: std::collections::HashMap<String, rune::TextEdit>,
+    /// Agent panes, by block: each one's conversation and the chat shard showing it.
+    pub agents: BTreeMap<String, AgentPane>,
+    /// The text field (`ui.input`) that has the keyboard focus, if one has.
+    pub input_focus: Option<String>,
+}
+
+/// An agent pane: its conversation with the agent host, and the chat (a built-in shard).
+pub struct AgentPane {
+    pub conversation: Arc<agent::Conversation>,
+    pub shard: Shard,
 }
 
 impl State {
@@ -70,9 +84,9 @@ impl State {
         self.builtins.iter().find(|sh| sh.name == name)
     }
 
-    /// Every open shard: the user's and drovx's own.
+    /// Every open shard: the user's and drovx's own (agent panes' chats among them).
     fn all_shards(&mut self) -> impl Iterator<Item = &mut Shard> {
-        self.shards.iter_mut().chain(self.builtins.iter_mut())
+        self.shards.iter_mut().chain(self.builtins.iter_mut()).chain(self.agents.values_mut().map(|p| &mut p.shard))
     }
 }
 
@@ -261,10 +275,13 @@ fn init() -> State {
         rex: rex::client::Client::new(),
         keymap,
         symbols_loaded: false,
+        inputs: Default::default(),
+        agents: BTreeMap::new(),
+        input_focus: None,
     };
     s.rex.restyle(s.settings.font_size, s.looks.for_dark(s.dark));
     if s.only.is_none() {
-        for (name, _) in shard::BUILTIN {
+        for (name, _) in shard::BUILTIN.iter().filter(|(n, _)| *n != shard::CHAT) {
             let dir = shard::dir(&s.root, name);
             let sh = Shard::open(name, &dir, &s.log_dir, &s.looks, &s.settings, s.dark, &s.kit);
             s.builtins.push(sh);
@@ -287,7 +304,9 @@ fn sync(s: &mut State, names: Vec<String>) {
             Some(sh) => sh.manifest = Manifest::read(&sh.dir),
             None => {
                 let dir = shard::dir(&s.root, &name);
-                let mut sh = Shard::open(&name, &dir, &s.log_dir, &s.looks, &s.settings, s.dark, &s.kit);
+                // `drovx check chat` shows the recorded conversation.
+                let chat = (name == shard::CHAT).then_some("check");
+                let mut sh = Shard::open_for(&name, chat, &dir, &s.log_dir, &s.looks, &s.settings, s.dark, &s.kit);
                 if let Some(w) = &s.waker {
                     sh.script.set_waker(w.clone());
                 }
@@ -469,6 +488,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             refresh(s, &["workspaces", "tabs"]);
         }
     }
+    changed |= sync_agents(s, tx);
     let requests = std::mem::take(&mut *REQUESTS.lock().unwrap());
     for r in requests {
         match r {
@@ -515,6 +535,10 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         changed |= news;
         sh.note_error();
     }
+    for p in s.agents.values_mut() {
+        changed |= p.shard.script.poll(now, tx);
+        p.shard.note_error();
+    }
     for sh in &mut s.shards {
         changed |= sh.script.poll(now, tx);
         sh.note_error();
@@ -526,6 +550,46 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed
 }
 
+/// Agent panes come and go with their blocks: a block with an agent host's socket is one (its
+/// conversation opens and the chat shows it), and one whose block is gone closes. The chat
+/// redraws when its conversation has news; the focused agent pane's composer takes the keys.
+fn sync_agents(s: &mut State, tx: &mut Tx) -> bool {
+    let mut changed = false;
+    let blocks = &s.rex.terms;
+    s.agents.retain(|block, p| {
+        let keep = blocks.contains_key(block);
+        if !keep {
+            p.conversation.close();
+            changed = true;
+        }
+        keep
+    });
+    let new: Vec<String> = blocks.keys().filter(|b| !s.agents.contains_key(*b) && agent::socket_for(b).exists()).cloned().collect();
+    for block in new {
+        let Some(waker) = s.waker.clone() else { break };
+        let conversation = agent::Conversation::open(&block, move || waker());
+        let dir = shard::dir(&s.root, shard::CHAT);
+        let sh = Shard::open_for(shard::CHAT, Some(&block), &dir, &s.log_dir, &s.looks, &s.settings, s.dark, &s.kit);
+        sh.script.set_waker(s.waker.clone().expect("checked above"));
+        s.agents.insert(block, AgentPane { conversation, shard: sh });
+        changed = true;
+    }
+    let (looks, dark) = (s.looks.clone(), s.dark);
+    for p in s.agents.values_mut() {
+        if p.conversation.news.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            p.shard.refresh(&looks, dark);
+            changed = true;
+        }
+    }
+    // The focused pane is an agent pane and no text field has the keys: its composer takes them.
+    if let Some(block) = s.rex.focused().filter(|b| s.agents.contains_key(b))
+        && s.input_focus.is_none()
+        && !s.settings_open
+    {
+        tx.focus_when_shown(agent::composer_key(&block), false);
+    }
+    changed
+}
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
     if s.settings.mode == "system" && s.only.is_none() {
@@ -584,6 +648,9 @@ pub fn toggle_settings(s: &mut State) {
     }
 }
 
+/// Ctrl+Shift+A: a new agent pane.
+static AGENT_CHORD: std::sync::LazyLock<rex_rune::keymap::Chord> = std::sync::LazyLock::new(|| rex_rune::keymap::Chord::parse("ctrl+shift+a").expect("chord"));
+
 /// Keys nothing in the window took: a key the settings sheet is recording; the keymap's actions
 /// (the settings, else the Rex client's); Escape closes the settings; the rest goes to the Rex
 /// client (a pending confirmation, else the focused pane).
@@ -591,6 +658,11 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let input = keymap::Input { event: ev, code: tx.physical_key(), base: tx.key_base() };
     if let Some(action) = keymap::recording() {
         record_key(s, action, &input, tx);
+        return true;
+    }
+    // Hard-coded for now (it moves into the keymap later): an agent pane beside the focused one.
+    if keymap::matches(&AGENT_CHORD, &input) {
+        s.rex.split_agent();
         return true;
     }
     match s.keymap.action(&input) {
@@ -635,9 +707,15 @@ struct Check {
     size: String,
     mocks: Vec<(String, String)>,
     mode: Option<String>,
+    /// `chat`: the recorded conversation to show.
+    recording: Option<PathBuf>,
+    /// Rune's input script to replay, and where to write the element tree.
+    script: Option<PathBuf>,
+    tree: Option<PathBuf>,
 }
 
-const CHECK_USAGE: &str = "usage: drovx check <shard> [--mock KEY=ANSWER]... [--mode dark|light] [--out x.png] [--wait seconds] [--size WxH]
+const CHECK_USAGE: &str = "usage: drovx check <shard> [--mock KEY=ANSWER]... [--mode dark|light] [--out x.png] [--wait seconds] [--size WxH] [--script in.json] [--tree out.json]
+       drovx check chat --recording conversation.jsonl [...]
 Renders the shard headless (no window) to a PNG, prints its JavaScript time and log; exits 1 on
 errors or warnings (hard-coded colours and sizes among them). A built-in shard (settings) works too.
   --wait             the shard's own time before the snapshot, in seconds (default 3); commands it
@@ -647,12 +725,17 @@ errors or warnings (hard-coded colours and sizes among them). A built-in shard (
   --mode             render in the dark or the light theme (default: the settings' mode)
   --mock KEY=ANSWER  a command with an argument equal to KEY is not run and answers instead:
                      exit:<code>:<stderr>  stdout:<text>  @<file> (its stdout)  hang (never answers: loading)
-                     e.g. --mock fetch.py=exit:1:boom   --mock 'fetch.py=stdout:{\"items\": []}'";
+                     e.g. --mock fetch.py=exit:1:boom   --mock 'fetch.py=stdout:{\"items\": []}'
+  --script           replay input (clicks, typing, keys) from a Rune input script (drovx dev --help)
+  --tree             write the element tree (JSON)
+  --recording        the chat only: a recorded AHP conversation to show, the messages an agent host
+                     sent, one JSON message per line (a snapshot, then actions); what the chat sends
+                     (prompts, cancels) is printed in the log as `chat sends: ...`";
 
 fn parse_check(args: &[String]) -> Result<Check, String> {
     let name = args.first().filter(|n| !n.starts_with('-')).ok_or(CHECK_USAGE)?;
     let width = Manifest::read(&shard::dir(&shards_root(), name)).width.unwrap_or(520.);
-    let mut check = Check { name: name.clone(), out: PathBuf::new(), wait: "3".into(), size: format!("{}x800", width as u32), mocks: Vec::new(), mode: None };
+    let mut check = Check { name: name.clone(), out: PathBuf::new(), wait: "3".into(), size: format!("{}x800", width as u32), mocks: Vec::new(), mode: None, recording: None, script: None, tree: None };
     let mut rest = args[1..].iter();
     while let Some(flag) = rest.next() {
         let value = rest.next().ok_or(format!("{flag} needs a value\n{CHECK_USAGE}"))?.clone();
@@ -660,6 +743,10 @@ fn parse_check(args: &[String]) -> Result<Check, String> {
             "--out" => check.out = PathBuf::from(value),
             "--wait" => check.wait = value,
             "--size" => check.size = value,
+            "--recording" if name == shard::CHAT => check.recording = Some(PathBuf::from(value)),
+            "--recording" => return Err("--recording is for the chat only (drovx check chat)".into()),
+            "--script" => check.script = Some(PathBuf::from(value)),
+            "--tree" => check.tree = Some(PathBuf::from(value)),
             "--mode" if value == "dark" || value == "light" => check.mode = Some(value),
             "--mode" => return Err(format!("--mode takes dark or light, got {value:?}")),
             "--mock" => {
@@ -698,6 +785,12 @@ fn check_outer(mut c: Check) -> ! {
     if let Some(mode) = &c.mode {
         args.push("--mode".into());
         args.push(mode.clone());
+    }
+    for (flag, path) in [("--recording", &c.recording), ("--script", &c.script), ("--tree", &c.tree)] {
+        if let Some(path) = path {
+            args.push(flag.into());
+            args.push(path.display().to_string());
+        }
     }
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("drovx"));
     let child = std::process::Command::new(exe)
@@ -775,7 +868,27 @@ fn main() {
             *host::MOCKS.lock().unwrap() = c.mocks.clone();
             *CHECK_DARK.lock().unwrap() = c.mode.as_deref().map(|m| m == "dark");
             *CHECK_DEADLINE.lock().unwrap() = Some(std::time::Instant::now() + std::time::Duration::from_secs(30));
-            vec!["--snap".into(), c.out.display().to_string(), "--size".into(), c.size.clone(), "--at".into(), c.wait.clone()]
+            if c.name == shard::CHAT {
+                let lines = match &c.recording {
+                    Some(path) => std::fs::read_to_string(path).unwrap_or_else(|e| {
+                        eprintln!("cannot read {}: {e}", path.display());
+                        std::process::exit(2);
+                    }),
+                    None => String::new(),
+                };
+                if let Err(e) = agent::Conversation::recorded("check", &lines) {
+                    eprintln!("{}: {e}", c.recording.as_ref().map(|p| p.display().to_string()).unwrap_or_default());
+                    std::process::exit(2);
+                }
+            }
+            let mut rune = vec!["--snap".into(), c.out.display().to_string(), "--size".into(), c.size.clone(), "--at".into(), c.wait.clone()];
+            for (flag, path) in [("--script", &c.script), ("--tree", &c.tree)] {
+                if let Some(path) = path {
+                    rune.push(flag.into());
+                    rune.push(path.display().to_string());
+                }
+            }
+            rune
         }
         None => args.into_iter().skip(1).collect(),
     };

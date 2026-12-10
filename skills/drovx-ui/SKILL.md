@@ -158,6 +158,17 @@ Nodes: `ui.col(props, children)`, `ui.row(props, children)`, `ui.box(props, chil
 
 **Motion**: `key` (stable identity: required on list items for any animation to make sense), `enter` / `exit` (`"fade"`, `"scale"`, `"blur"`, `"slide-up"` `"slide-down"` `"slide-left"` `"slide-right"`, combined with spaces: `"fade slide-up"`, optional `"spring:0.4:0.2"`), `layout: true` (animates position and size changes when the list reorders or grows), `matched: "id"` (shared-element flight between two places), `loop` (`"spin:<s>"`, `"blink:<s>:<low>"`).
 
+**Markdown**: `ui.markdown(source, { streaming, selectable })` draws Markdown in the theme and Leo's fonts and text size: headings, lists, tables, links, code fences with highlighting, ```` ```diff ```` fences, and ```` ```mermaid ```` diagrams. Text is selectable unless `selectable: false`. Pass `streaming: true` while the source is still arriving (an unfinished table row or fence draws as what it is about to become). Give it `key` in a list.
+
+**Text input**: `ui.input({ key, value, placeholder, label, onChange, onSubmit, disabled })` is a multi-line text field, controlled: it shows `value`; each edit calls `onChange(e)` with the text in `e.value` (keep it in your state, or the field snaps back); Enter calls `onSubmit(e)`, Shift+Enter breaks the line. `key` is required and must be unique in the window (prefix it with your shard's name). `label` names it for screen readers (default: the placeholder). It has no frame: wrap it in a `ui.box` with `fill: "surface"`, a `border` and padding. Keep the field's ancestors keyed when siblings above it come and go, or it loses the focus.
+
+```js
+let draft = "";
+ui.box({ key: "field", w: "full", fill: "surface", border: "border", borderWidth: 1, radius: 6, px: 10, py: 8 }, [
+  ui.input({ key: "notes:draft", value: draft, placeholder: "Add a note", onChange: (e) => { draft = e.value; }, onSubmit: (e) => { save(e.value); draft = ""; } }),
+]);
+```
+
 **Icons**: `ui.icon(name, { size, color, weight })` (or `kit.icon`) draws any Phosphor icon; an unknown name is an error that lists close names. Prefer an icon to a symbol character.
 
 **Symbols**: there is no emoji font; emoji draw as empty boxes. Geometric and typographic symbols work: `▲ ▼ ◀ ▶ ● ○ ◆ ◇ ■ □ ✓ ✔ ✗ ✘ × ✕ ★ ☆ ⚠ ⚡ ↑ ↓ ← → ↻ ⟳ ↗ … · • – — ° ± ≈ ≠ ≤ ≥ ∞ ✦ ❯ › ‹ » « ⌘ ⏎ ⌫ ⇧ ☰ ⊕ ⊖ ⊘ ◉ ◎ ⬤ ⬆ ⬇`. Anything else: check that it renders.
@@ -183,7 +194,7 @@ The kit carries most of the design; these are the rules it follows, for anything
 ## Limits
 
 - `render` and handlers have a 250 ms budget and the shard 64 MB; heavy work belongs in the helper script.
-- Not available to shards yet: **text input, images, Markdown or code views, charts**. If a request needs one, say so and propose the closest thing possible today, rather than faking it (no drawn "text fields").
+- Not available to shards yet: **images and charts**. If a request needs one, say so and propose the closest thing possible today, rather than faking it.
 - One shard is one panel. Several related panels are several shards.
 
 ## Done means

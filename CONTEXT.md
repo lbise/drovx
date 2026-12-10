@@ -14,7 +14,7 @@ _Avoid_: Session (it means a conversation too)
 A Rex window inside a workspace, holding a layout of panes.
 
 **Pane**:
-One block shown in a tab's layout; today always a terminal.
+One block shown in a tab's layout: a terminal, or an agent pane.
 _Avoid_: Block (Rex's word, fine in code talking to Rex)
 
 ### Agents
@@ -52,7 +52,7 @@ A panel of the window written in JavaScript and hot-reloaded in place, usually b
 _Avoid_: Mod, plugin, widget
 
 **Built-in shard**:
-A shard that ships with drovx (settings, workspace list, tab bar) and may use the app's own module.
+A shard that ships with drovx (settings, workspace list, tab bar, the chat) and may use the app's own modules.
 
 **Kit**:
 The shared components every shard builds from, so panels by different agents look like one app.

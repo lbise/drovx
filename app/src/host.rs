@@ -245,10 +245,48 @@ pub fn font_text_node(default_size: f32) -> rune_psychoscript::HostNode {
     .props(|p| matches!(p, "family" | "size" | "color" | "weight" | "key"))
 }
 
-/// `app`: the shard is built in and gets `@drovx/app`.
-pub fn install(host: &mut Host<'_>, dir: &Path, theme: &ThemeInfo, app: bool) -> JsResult<()> {
+/// `@drovx/chat`, for the chat shard of an agent pane: its conversation (`agent.rs`).
+/// - `state()` → `{ id, title, connected, status, loaded, agent: { state, message }, notice, working,
+///   turns: [{ id, user, state, parts: [{ kind: "markdown" | "error", id, text }] }] }`; turn
+///   states: `sending`, `running`, `complete`, `cancelled`, `error`
+/// - `send(text)` → null, or why it was not sent; `cancel()` → null, or why not
+fn install_chat(host: &mut Host<'_>, id: &str) -> JsResult<()> {
+    let ctx = host.ctx();
+    let (a, b, c) = (id.to_owned(), id.to_owned(), id.to_owned());
+    let missing = |id: &str| format!("no conversation {id}");
+    let state = ctx.new_local_fn("state", move |ctx, _| {
+        let value = crate::agent::get(&a).map(|c| c.describe()).unwrap_or_else(|| serde_json::json!({ "id": a, "loaded": false, "connected": false, "status": missing(&a), "turns": [] }));
+        ctx.parse_json(&value.to_string())
+    });
+    let answer = |ctx: &mut HostCtx<'_>, r: Result<(), String>| match r {
+        Ok(()) => Ok(Val::NULL),
+        Err(why) => Ok(ctx.new_str(&why)),
+    };
+    let send = ctx.new_local_fn("send", move |ctx, args| {
+        let text = ctx.as_str(args.get(0)).unwrap_or_default();
+        let r = crate::agent::get(&b).ok_or_else(|| missing(&b)).and_then(|c| c.send(&text));
+        answer(ctx, r)
+    });
+    let cancel = ctx.new_local_fn("cancel", move |ctx, _| {
+        let r = crate::agent::get(&c).ok_or_else(|| missing(&c)).and_then(|c| c.cancel());
+        answer(ctx, r)
+    });
+    let module = ctx.new_object(3);
+    for (name, f) in [("state", state), ("send", send), ("cancel", cancel)] {
+        ctx.obj_set_str(module, name, f);
+    }
+    host.register_module("@drovx/chat", module);
+    Ok(())
+}
+
+/// `app`: the shard is built in and gets `@drovx/app`; `chat`: it shows that conversation
+/// (`@drovx/chat`).
+pub fn install(host: &mut Host<'_>, dir: &Path, theme: &ThemeInfo, app: bool, chat: Option<&str>) -> JsResult<()> {
     if app {
         install_app(host)?;
+    }
+    if let Some(id) = chat {
+        install_chat(host, id)?;
     }
     let info = host.ctx().parse_json(&theme.0).map_err(|_| rune_psychoscript::JsError::runtime("theme info"))?;
     host.register_module("@drovx/theme", info);

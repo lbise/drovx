@@ -1,0 +1,18 @@
+[package]
+name = "drovx-agent-host"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+publish = false
+description = "drovx's agent host: runs one agent headless in its pane's Rex block and serves its conversation over AHP on a Unix socket."
+
+# No Rune, no Ghostty: a small binary drovx copies to a machine as it is. Release builds for
+# machines are static: `cargo build -p drovx-agent-host --release --target x86_64-unknown-linux-musl`.
+[dependencies]
+# AHP's wire types and reducers, pinned: the same state rules as drovx's client.
+ahp = "=1.1.0"
+ahp-types = "=1.1.0"
+# Times for AHP (UTC) and the status log (local, from the system's zoneinfo).
+jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
+serde_json = "1"

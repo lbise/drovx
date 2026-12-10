@@ -204,7 +204,7 @@ impl Client {
         self.send(HostCommand::Claim { session, blocks });
     }
 
-    fn focused(&self) -> Option<String> {
+    pub fn focused(&self) -> Option<String> {
         self.model.focused().map(str::to_owned)
     }
 
@@ -241,6 +241,17 @@ impl Client {
 
     pub fn new_tab(&self) {
         self.open_terminal("session.new_window", json!({"window_label": DEFAULT_TAB_LABEL, "layout": self.new_terminal(), "focus": true}));
+    }
+
+    /// An agent pane beside the focused pane, in its folder: the block runs drovx's agent host
+    /// (`agent.rs`), which starts Pi in it; the pane shows the chat once the host is up.
+    pub fn split_agent(&self) {
+        let mut layout = self.new_terminal();
+        layout["block"]["options"]["command"] = json!([crate::agent::host_program()]);
+        match self.focused() {
+            Some(block) => self.open_terminal("session.new_split", json!({"anchor_id": block, "direction": "horizontal", "side": "after", "layout": layout, "focus": true})),
+            None => self.open_terminal("session.new_window", json!({"window_label": DEFAULT_TAB_LABEL, "layout": layout, "focus": true})),
+        }
     }
 
     /// Splits the focused pane: `right` beside it, else below it.
@@ -373,6 +384,11 @@ impl Client {
     }
 
     fn type_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        // An agent pane's keys are its composer's: one that reaches here gives it the focus.
+        if let Some(block) = self.focused().filter(|b| crate::agent::get(b).is_some()) {
+            tx.focus(crate::agent::composer_key(&block), false);
+            return true;
+        }
         let Some(t) = self.focused().and_then(|b| self.terms.get_mut(&b)) else { return false };
         // The physical key and its unshifted character name keys Rex has no text name for (`!`).
         let Some(payload) = keys::payload(ev, tx.physical_key(), tx.key_base(), keys::Action::Press) else { return false };
@@ -388,6 +404,9 @@ impl Client {
     }
 
     pub fn paste(&mut self, text: &str) {
+        if self.focused().is_some_and(|b| crate::agent::get(&b).is_some()) {
+            return;
+        }
         if let Some(t) = self.focused().and_then(|b| self.terms.get_mut(&b)) {
             t.send(Command::Paste(text.to_owned()));
         }
@@ -433,7 +452,7 @@ fn body(s: &State, weight: f32) -> TextStyle {
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let t = s.theme();
     let c = &s.rex;
-    let mut main = col().grow(1.).min_w(0.).h_full().min_h(0.).child(tabs(s, cx)).child(panes(s));
+    let mut main = col().grow(1.).min_w(0.).h_full().min_h(0.).child(tabs(s, cx)).child(panes(s, cx));
     if let Some(confirm) = &c.confirm {
         main = main.child(
             row()
@@ -537,7 +556,7 @@ fn empty(s: &State, line: &str, hint: &str) -> El {
 
 /// The tab on screen: each pane at its place, a hairline between panes, the focused one outlined
 /// in the accent when there are several; dividers drag to resize.
-fn panes(s: &State) -> El {
+fn panes(s: &State, cx: &mut Cx<State>) -> El {
     let t = s.theme();
     let c = &s.rex;
     let area = el().key("rex-area").grow(1.).w_full().min_h(0.).fill(t.c("canvas")).clip_soft(0.).on_layout(|s: &mut State, r| s.rex.area = r);
@@ -560,12 +579,42 @@ fn panes(s: &State) -> El {
     let several = placements.len() > 1;
     let mut area = area;
     for p in &placements {
-        area = area.child(pane(s, p, aw, ah, several && focused.as_deref() == Some(p.block.as_str())));
+        let outlined = several && focused.as_deref() == Some(p.block.as_str());
+        area = area.child(match s.agents.get(&p.block) {
+            Some(agent) => agent_pane(s, p, aw, ah, outlined, agent, cx),
+            None => pane(s, p, aw, ah, outlined),
+        });
     }
     for d in &dividers {
         area = area.child(divider(s, d, aw, ah));
     }
     area
+}
+
+/// An agent pane: the chat (its shard) in the pane's place; a press in it focuses the pane.
+fn agent_pane(s: &State, p: &Placement, aw: f32, ah: f32, outlined: bool, agent: &crate::AgentPane, cx: &mut Cx<State>) -> El {
+    let t = s.theme();
+    let [x, y, w, h] = p.rect.map(|v| v as f32);
+    let block = p.block.clone();
+    let mut card = col()
+        .key(format!("pane:{}", p.block))
+        .absolute(x * aw, y * ah)
+        .size(w * aw, h * ah)
+        .min_h(0.)
+        .clip_soft(0.)
+        .fill(t.c("canvas"))
+        .on_press_tx(move |s: &mut State, _: &mut Tx| {
+            if s.rex.focused().as_deref() != Some(block.as_str())
+                && let Some(term) = s.rex.terms.get(&block)
+            {
+                let _ = term.connection.commands.focus();
+            }
+        })
+        .child(agent.shard.script.view(cx));
+    if outlined {
+        card = card.outline(1., -1., t.c("accent").alpha(0.7));
+    }
+    card
 }
 
 fn pane(s: &State, p: &Placement, aw: f32, ah: f32, outlined: bool) -> El {
