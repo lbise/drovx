@@ -1,0 +1,58 @@
+# drovx
+
+A desktop window whose UI the user's agents write, and a client of Rex terminal servers. This glossary names what Leo and the code talk about.
+
+## Language
+
+### Rex
+
+**Workspace**:
+A Rex session as drovx shows it: a named group of tabs on one Rex server.
+_Avoid_: Session (it means a conversation too)
+
+**Tab**:
+A Rex window inside a workspace, holding a layout of panes.
+
+**Pane**:
+One block shown in a tab's layout; today always a terminal.
+_Avoid_: Block (Rex's word, fine in code talking to Rex)
+
+### Agents
+
+**Agent**:
+A coding agent program, such as Pi or Claude Code. Not tied to Pi.
+_Avoid_: Pi (when any agent is meant), assistant
+
+**Agent pane**:
+A pane whose block runs an agent host; drovx shows it as a chat, other Rex clients as a status log.
+
+**Agent host**:
+drovx's process in an agent pane that runs one agent headless and serves its conversation to drovx.
+_Avoid_: Daemon, server, launcher
+
+**Conversation**:
+An agent's saved, resumable history: what Pi and Claude Code call a session.
+_Avoid_: Session (Rex's word for a workspace), thread, chat
+
+**Agent status**:
+What an agent is doing, as its pane reports it to Rex: **Idle**, **Working**, **Needs you** (waiting on a question, permission or login), **Done** (finished a turn you have not seen yet), or **Error**.
+_Avoid_: Busy (say Working), blocked (Rex's word for Needs you, fine in code)
+
+**Handoff**:
+Moving a conversation between its agent host and the agent's own TUI; only one of them works on it at a time.
+
+**Chat**:
+drovx's view of an agent pane: the conversation as messages, with the agent's work inspectable, and a box to write to it.
+_Avoid_: Chat pane, transcript (the transcript is what the chat shows)
+
+### UI
+
+**Shard**:
+A panel of the window written in JavaScript and hot-reloaded in place, usually by an agent.
+_Avoid_: Mod, plugin, widget
+
+**Built-in shard**:
+A shard that ships with drovx (settings, workspace list, tab bar) and may use the app's own module.
+
+**Kit**:
+The shared components every shard builds from, so panels by different agents look like one app.
