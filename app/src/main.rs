@@ -11,6 +11,7 @@
 mod frame;
 mod host;
 mod icons;
+mod keymap;
 mod rex;
 mod settings;
 mod shard;
@@ -53,6 +54,8 @@ pub struct State {
     kit: std::rc::Rc<str>,
     /// The Rex client: workspaces and their panes (not connected in `drovx check`).
     pub rex: rex::client::Client,
+    /// The shortcuts, from the settings' `keys` section.
+    pub keymap: keymap::Keymap,
     symbols_loaded: bool,
 }
 
@@ -237,6 +240,7 @@ fn init() -> State {
     let themes = theme::all();
     let looks = Looks::pick(&settings, &themes);
     let dark = CHECK_DARK.lock().unwrap().unwrap_or(settings.mode != "light");
+    let keymap = keymap::Keymap::build(&settings.keys);
     let mut s = State {
         log_dir: log_dir(),
         found: Arc::new(Mutex::new((Vec::new(), 0))),
@@ -255,6 +259,7 @@ fn init() -> State {
         rex_seen: String::new(),
         kit: read_kit().into(),
         rex: rex::client::Client::new(),
+        keymap,
         symbols_loaded: false,
     };
     s.rex.restyle(s.settings.font_size, s.looks.for_dark(s.dark));
@@ -264,6 +269,7 @@ fn init() -> State {
             let sh = Shard::open(name, &dir, &s.log_dir, &s.looks, &s.settings, s.dark, &s.kit);
             s.builtins.push(sh);
         }
+        log_key_problems(&s);
     }
     let names = match &s.only {
         Some(name) => vec![name.clone()],
@@ -309,7 +315,12 @@ pub fn apply(s: &mut State, settings: Settings, themes: BTreeMap<String, Theme>,
     }
     let looks = Looks::pick(&settings, &themes);
     let restyle = looks != s.looks || settings.font_size != s.settings.font_size;
+    let rekey = settings.keys != s.settings.keys;
     s.settings = settings;
+    if rekey {
+        s.keymap = keymap::Keymap::build(&s.settings.keys);
+        log_key_problems(s);
+    }
     s.themes = themes;
     s.looks = looks;
     if restyle {
@@ -317,6 +328,17 @@ pub fn apply(s: &mut State, settings: Settings, themes: BTreeMap<String, Theme>,
     }
     // A theme added or removed, or a mode or font change, which restyles no panel.
     refresh_settings(s);
+}
+
+/// Says what in the settings' `keys` section cannot be used: on stderr and in the settings
+/// sheet's log (the sheet shows it too).
+fn log_key_problems(s: &State) {
+    for p in &s.keymap.problems {
+        eprintln!("drovx: {}: keys: {}", Settings::path().display(), p.message);
+        if let Some(sh) = s.builtin("settings") {
+            sh.log(rune_psychoscript::LogLevel::Warn, &format!("settings.json keys: {}", p.message));
+        }
+    }
 }
 
 /// A changed kit restyles every panel, unless it does not compile: then the panels keep the
@@ -451,7 +473,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     for r in requests {
         match r {
             Request::Apply => apply(s, Settings::read(), theme::all(), tx),
-            Request::Close => s.settings_open = false,
+            Request::Close => close_settings(s),
             Request::Rex(action) => s.rex.act(action),
         }
         changed = true;
@@ -548,21 +570,62 @@ fn panels(s: &State, cx: &mut Cx<State>) -> El {
     panels
 }
 
-/// Ctrl+, opens the settings; Escape closes them; other keys go to the Rex client.
-fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    match &ev.key {
-        // A real Ctrl+, arrives as `Key::Command(',')`, a script's as `Key::Text`.
-        _ if rex::client::chord_char(ev) == Some(',') && (ev.mods.ctrl || ev.mods.cmd) && !ev.mods.shift && !ev.mods.alt => {
-            s.settings_open = !s.settings_open;
-            true
-        }
-        rune::Key::Escape if s.settings_open => {
-            s.settings_open = false;
-            true
-        }
-        // Everything else nothing took is the Rex client's: its shortcuts, else the focused pane.
-        _ => s.rex.key(ev, tx),
+/// Closing the sheet also stops a key it was recording.
+fn close_settings(s: &mut State) {
+    s.settings_open = false;
+    keymap::record(None);
+}
+
+pub fn toggle_settings(s: &mut State) {
+    if s.settings_open {
+        close_settings(s);
+    } else {
+        s.settings_open = true;
     }
+}
+
+/// Keys nothing in the window took: a key the settings sheet is recording; the keymap's actions
+/// (the settings, else the Rex client's); Escape closes the settings; the rest goes to the Rex
+/// client (a pending confirmation, else the focused pane).
+fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let input = keymap::Input { event: ev, code: tx.physical_key(), base: tx.key_base() };
+    if let Some(action) = keymap::recording() {
+        record_key(s, action, &input, tx);
+        return true;
+    }
+    match s.keymap.action(&input) {
+        Some(keymap::Action::Settings) => {
+            toggle_settings(s);
+            true
+        }
+        None if ev.key == rune::Key::Escape && s.settings_open => {
+            close_settings(s);
+            true
+        }
+        action => s.rex.key(ev, action, tx),
+    }
+}
+
+/// A press while the settings sheet records a key for `action`: Escape stops; a chord becomes the
+/// action's only key (saved and applied); a key programs need is refused, saying why.
+fn record_key(s: &mut State, action: keymap::Action, input: &keymap::Input, tx: &mut Tx) {
+    if input.event.key == rune::Key::Escape {
+        keymap::record(None);
+    } else {
+        match keymap::recorded(input) {
+            None => return,
+            Some(Err(why)) => {
+                if let Some(r) = keymap::RECORDING.lock().unwrap().as_mut() {
+                    r.note = Some(why);
+                }
+            }
+            Some(Ok(chord)) => {
+                keymap::record(None);
+                change_settings(s, tx, |next| keymap::set_override(&mut next.keys, action, Some(vec![chord.spelling()])));
+            }
+        }
+    }
+    refresh_settings(s);
 }
 
 struct Check {

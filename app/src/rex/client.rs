@@ -23,6 +23,7 @@ use super::keys;
 use super::term::{self, CursorLook, GridLook, Metrics, MouseGesture, Term, TermColors};
 use super::theme::{Palette, STILL};
 use crate::State;
+use crate::keymap;
 use crate::theme::Theme;
 
 /// The client's state for the built-in shards (`Client::snapshot`), which `@drovx/app`'s `rex()`
@@ -318,9 +319,9 @@ impl Client {
         }
     }
 
-    /// Rex's default shortcuts (rex-rune's `docs/shortcuts.md`); every other key goes to the
-    /// focused pane. A pending confirmation takes Enter and Escape.
-    pub fn key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    /// A key press: the keymap's `action` for it, if any (`keymap.rs`), else the focused pane's.
+    /// A pending confirmation takes Enter and Escape first.
+    pub fn key(&mut self, ev: &KeyEvent, action: Option<keymap::Action>, tx: &mut Tx) -> bool {
         if let Some(confirm) = self.confirm.take() {
             match ev.key {
                 Key::Enter => self.send(confirm.command),
@@ -329,34 +330,46 @@ impl Client {
             }
             return true;
         }
-        let Some(shortcut) = shortcut(ev) else { return self.type_key(ev, tx) };
-        match shortcut {
-            Shortcut::NewWorkspace => self.new_workspace(),
-            Shortcut::NewTab => self.new_tab(),
-            Shortcut::Split { right } => self.split(right),
-            Shortcut::ClosePane => self.ask_close_pane(),
-            Shortcut::Zoom => {
+        use keymap::Action as A;
+        let Some(action) = action else { return self.type_key(ev, tx) };
+        match action {
+            // The window's own (main.rs).
+            A::Settings => return false,
+            A::NewWorkspace => self.new_workspace(),
+            A::NewTab => self.new_tab(),
+            A::SplitRight => self.split(true),
+            A::SplitDown => self.split(false),
+            A::ClosePane => self.ask_close_pane(),
+            A::Zoom => {
                 if let Some(block) = self.focused() {
                     self.request("session.zoom_block", json!({"block_id": block}));
                 }
             }
-            Shortcut::Focus(direction) => self.request("session.focus_direction", json!({"direction": direction})),
-            Shortcut::Tab { forward } => self.step_tab(forward),
-            Shortcut::Copy => {
+            A::FocusLeft => self.focus("left"),
+            A::FocusRight => self.focus("right"),
+            A::FocusUp => self.focus("up"),
+            A::FocusDown => self.focus("down"),
+            A::NextTab => self.step_tab(true),
+            A::PreviousTab => self.step_tab(false),
+            A::Copy => {
                 if let Some(text) = self.focused().and_then(|b| self.terms.get(&b)).and_then(Term::copy_text) {
                     tx.copy(text);
                 }
             }
-            Shortcut::Paste => tx.request_paste(),
-            Shortcut::Page { up } => {
+            A::Paste => tx.request_paste(),
+            A::PageUp | A::PageDown => {
                 let cell = self.metrics.cell;
                 if let Some(t) = self.focused().and_then(|b| self.terms.get_mut(&b)) {
                     let page = t.visible_rows(cell).saturating_sub(1).max(1) as isize;
-                    t.send(Command::Scroll(if up { -page } else { page }));
+                    t.send(Command::Scroll(if action == A::PageUp { -page } else { page }));
                 }
             }
         }
         true
+    }
+
+    fn focus(&self, direction: &str) {
+        self.request("session.focus_direction", json!({"direction": direction}));
     }
 
     fn type_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -405,89 +418,6 @@ pub enum Action {
     NewTab,
     /// Asks first: every program in it ends.
     CloseWorkspace(String),
-}
-
-/// What a key chord asks of the client (rex-rune's default shortcuts).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Shortcut {
-    NewWorkspace,
-    NewTab,
-    Split { right: bool },
-    ClosePane,
-    Zoom,
-    Focus(&'static str),
-    Tab { forward: bool },
-    Copy,
-    Paste,
-    Page { up: bool },
-}
-
-/// The character a chord is on, however it arrives: a real keyboard's Ctrl+letter comes as
-/// `Key::Command('n')` (lowercase, `cmd` and `ctrl` set on Linux), a script's as `Key::Text`.
-pub fn chord_char(ev: &KeyEvent) -> Option<char> {
-    match &ev.key {
-        Key::Command(c) => Some(c.to_ascii_lowercase()),
-        Key::Text(t) if t.chars().count() == 1 => t.chars().next().map(|c| c.to_ascii_lowercase()),
-        _ => None,
-    }
-}
-
-/// The shortcut `ev` is, if any; every other key goes to the focused pane.
-pub fn shortcut(ev: &KeyEvent) -> Option<Shortcut> {
-    let m = ev.mods;
-    let (ctrl_shift, ctrl_alt) = (m.ctrl && m.shift && !m.alt, m.ctrl && m.alt && !m.shift);
-    let c = chord_char(ev);
-    Some(match (&ev.key, c) {
-        (_, Some('n')) if ctrl_shift => Shortcut::NewWorkspace,
-        (_, Some('t')) if ctrl_shift => Shortcut::NewTab,
-        (_, Some('d')) if ctrl_shift => Shortcut::Split { right: true },
-        (_, Some('d')) if ctrl_alt => Shortcut::Split { right: false },
-        (_, Some('w')) if ctrl_shift => Shortcut::ClosePane,
-        (_, Some('c')) if ctrl_shift => Shortcut::Copy,
-        (_, Some('v')) if ctrl_shift => Shortcut::Paste,
-        (Key::Enter, _) if ctrl_shift => Shortcut::Zoom,
-        (Key::Left, _) if ctrl_alt => Shortcut::Focus("left"),
-        (Key::Right, _) if ctrl_alt => Shortcut::Focus("right"),
-        (Key::Up, _) if ctrl_alt => Shortcut::Focus("up"),
-        (Key::Down, _) if ctrl_alt => Shortcut::Focus("down"),
-        (Key::Tab, _) if m.ctrl && !m.alt => Shortcut::Tab { forward: !m.shift },
-        (Key::PageUp | Key::PageDown, _) if m.ctrl && !m.shift && !m.alt => Shortcut::Tab { forward: ev.key == Key::PageDown },
-        (Key::PageUp | Key::PageDown, _) if m.shift && !m.ctrl && !m.alt => Shortcut::Page { up: ev.key == Key::PageUp },
-        _ => return None,
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A chord as a real Linux keyboard sends it through Rune: Ctrl sets `ctrl` and `cmd`, and a
-    /// letter arrives as `Key::Command` (lowercase).
-    fn linux(key: Key, shift: bool, alt: bool) -> KeyEvent {
-        KeyEvent { key, mods: Mods { ctrl: true, cmd: true, shift, alt, ..Mods::default() } }
-    }
-
-    #[test]
-    fn real_keyboard_chords_are_shortcuts() {
-        assert_eq!(shortcut(&linux(Key::Command('n'), true, false)), Some(Shortcut::NewWorkspace));
-        assert_eq!(shortcut(&linux(Key::Command('t'), true, false)), Some(Shortcut::NewTab));
-        assert_eq!(shortcut(&linux(Key::Command('d'), true, false)), Some(Shortcut::Split { right: true }));
-        assert_eq!(shortcut(&linux(Key::Command('d'), false, true)), Some(Shortcut::Split { right: false }));
-        assert_eq!(shortcut(&linux(Key::Command('w'), true, false)), Some(Shortcut::ClosePane));
-        assert_eq!(shortcut(&linux(Key::Command('c'), true, false)), Some(Shortcut::Copy));
-        assert_eq!(shortcut(&linux(Key::Command('v'), true, false)), Some(Shortcut::Paste));
-        assert_eq!(shortcut(&linux(Key::Left, false, true)), Some(Shortcut::Focus("left")));
-        assert_eq!(shortcut(&linux(Key::Enter, true, false)), Some(Shortcut::Zoom));
-    }
-
-    #[test]
-    fn scripted_chords_and_plain_keys() {
-        let script = KeyEvent { key: Key::Text("n".into()), mods: Mods { ctrl: true, shift: true, ..Mods::default() } };
-        assert_eq!(shortcut(&script), Some(Shortcut::NewWorkspace));
-        // Ctrl+C alone (no Shift) is the program's interrupt, not Copy.
-        assert_eq!(shortcut(&linux(Key::Command('c'), false, false)), None);
-        assert_eq!(shortcut(&KeyEvent { key: Key::Text("n".into()), mods: Mods::default() }), None);
-    }
 }
 
 fn small(s: &State) -> TextStyle {
@@ -612,9 +542,13 @@ fn panes(s: &State) -> El {
     let c = &s.rex;
     let area = el().key("rex-area").grow(1.).w_full().min_h(0.).fill(t.c("canvas")).clip_soft(0.).on_layout(|s: &mut State, r| s.rex.area = r);
     let Some(window) = c.model.window() else {
+        let new = match s.keymap.chords(keymap::Action::NewWorkspace).first() {
+            Some(chord) => format!("{} makes one, with a terminal in it.", keymap::caps(chord)),
+            None => "The + in the workspace list makes one, with a terminal in it.".into(),
+        };
         let (line, hint) = match (c.model.connected, c.model.sessions.is_empty()) {
             (false, _) => ("Connecting to Rex…", c.model.status.as_str()),
-            (true, true) => ("No workspaces", "Ctrl+Shift+N makes one, with a terminal in it."),
+            (true, true) => ("No workspaces", new.as_str()),
             (true, false) => ("Pick a workspace", ""),
         };
         return area.child(empty(s, line, hint));

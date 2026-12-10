@@ -1,0 +1,597 @@
+//! drovx's keymap: every shortcut is a named [`Action`] with default keys, which the `keys`
+//! section of `settings.json` rebinds:
+//!
+//! ```json
+//! "keys": { "pane.split_right": "ctrl+alt+l", "tab.next": ["ctrl+tab", "ctrl+pagedown"], "pane.zoom": null }
+//! ```
+//!
+//! A chord is spelled as Rex spells it (`rex_rune::keymap::Chord`: `ctrl+shift+t`, `alt+[KeyT]`);
+//! a list gives an action several keys, `null` or `[]` takes its keys away, and an action left out
+//! keeps its defaults. What cannot be used (an unknown action, a chord that does not parse, two
+//! actions on one chord) is a [`Problem`]: logged, shown in the settings sheet, never fatal, and
+//! never a key silently lost. An override that does not read leaves the action its defaults; of
+//! two actions on one chord, a rebound one beats a default one, else the one listed first in
+//! [`ACTIONS`] wins, and the other keeps its other keys.
+//!
+//! Keys no action takes go on to the focused pane.
+
+use std::sync::Mutex;
+
+use rex_rune::keymap::{Chord, Key as ChordKey, Modifiers};
+use rune::{Key, KeyEvent, PhysicalKeyCode as Code};
+use serde_json::{Value, json};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Action {
+    Settings,
+    NewWorkspace,
+    NewTab,
+    NextTab,
+    PreviousTab,
+    SplitRight,
+    SplitDown,
+    ClosePane,
+    Zoom,
+    FocusLeft,
+    FocusRight,
+    FocusUp,
+    FocusDown,
+    Copy,
+    Paste,
+    PageUp,
+    PageDown,
+}
+
+/// An action as the keymap knows it: its name in `settings.json`, what it does, where the
+/// settings sheet lists it, and its default keys.
+pub struct Spec {
+    pub action: Action,
+    pub name: &'static str,
+    pub label: &'static str,
+    pub group: &'static str,
+    pub defaults: &'static [&'static str],
+}
+
+const APP: &str = "App";
+const TABS: &str = "Workspaces and tabs";
+const PANES: &str = "Panes";
+
+/// Every action, in the order the settings sheet lists them (which also breaks ties between two
+/// default bindings on one chord). The defaults are rex-rune's.
+pub const ACTIONS: &[Spec] = &[
+    Spec { action: Action::Settings, name: "app.settings", label: "Open or close the settings", group: APP, defaults: &["ctrl+,"] },
+    Spec { action: Action::NewWorkspace, name: "workspace.new", label: "New workspace", group: TABS, defaults: &["ctrl+shift+n"] },
+    Spec { action: Action::NewTab, name: "tab.new", label: "New tab", group: TABS, defaults: &["ctrl+shift+t"] },
+    Spec { action: Action::NextTab, name: "tab.next", label: "Next tab", group: TABS, defaults: &["ctrl+tab", "ctrl+pagedown"] },
+    Spec { action: Action::PreviousTab, name: "tab.previous", label: "Previous tab", group: TABS, defaults: &["ctrl+shift+tab", "ctrl+pageup"] },
+    Spec { action: Action::SplitRight, name: "pane.split_right", label: "Split right", group: PANES, defaults: &["ctrl+shift+d"] },
+    Spec { action: Action::SplitDown, name: "pane.split_down", label: "Split down", group: PANES, defaults: &["ctrl+alt+d"] },
+    Spec { action: Action::ClosePane, name: "pane.close", label: "Close the pane", group: PANES, defaults: &["ctrl+shift+w"] },
+    Spec { action: Action::Zoom, name: "pane.zoom", label: "Zoom the pane", group: PANES, defaults: &["ctrl+shift+enter"] },
+    Spec { action: Action::FocusLeft, name: "pane.focus_left", label: "Focus the pane on the left", group: PANES, defaults: &["ctrl+alt+left"] },
+    Spec { action: Action::FocusRight, name: "pane.focus_right", label: "Focus the pane on the right", group: PANES, defaults: &["ctrl+alt+right"] },
+    Spec { action: Action::FocusUp, name: "pane.focus_up", label: "Focus the pane above", group: PANES, defaults: &["ctrl+alt+up"] },
+    Spec { action: Action::FocusDown, name: "pane.focus_down", label: "Focus the pane below", group: PANES, defaults: &["ctrl+alt+down"] },
+    Spec { action: Action::Copy, name: "pane.copy", label: "Copy", group: PANES, defaults: &["ctrl+shift+c"] },
+    Spec { action: Action::Paste, name: "pane.paste", label: "Paste", group: PANES, defaults: &["ctrl+shift+v"] },
+    Spec { action: Action::PageUp, name: "pane.page_up", label: "Scroll up a page", group: PANES, defaults: &["shift+pageup"] },
+    Spec { action: Action::PageDown, name: "pane.page_down", label: "Scroll down a page", group: PANES, defaults: &["shift+pagedown"] },
+];
+
+impl Action {
+    pub fn spec(self) -> &'static Spec {
+        ACTIONS.iter().find(|s| s.action == self).expect("every action is in ACTIONS")
+    }
+
+    pub fn name(self) -> &'static str {
+        self.spec().name
+    }
+
+    pub fn named(name: &str) -> Option<Action> {
+        ACTIONS.iter().find(|s| s.name == name).map(|s| s.action)
+    }
+}
+
+/// Something in the `keys` section drovx cannot use, and the actions it concerns.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Problem {
+    pub message: String,
+    pub actions: Vec<Action>,
+}
+
+/// A key press, as the keymap matches it: the event, its physical key and the character the key
+/// types without modifiers (Rune's `Tx::physical_key` and `Tx::key_base`), when known.
+#[derive(Clone, Copy)]
+pub struct Input<'a> {
+    pub event: &'a KeyEvent,
+    pub code: Option<Code>,
+    pub base: Option<char>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Keymap {
+    /// The chords in effect, each on one action.
+    bindings: Vec<(Chord, Action)>,
+    /// Actions whose keys `settings.json` sets.
+    custom: Vec<Action>,
+    pub problems: Vec<Problem>,
+}
+
+/// A chord as a person reads it: `Ctrl+Shift+T`.
+pub fn caps(chord: &Chord) -> String {
+    chord.keycaps_on(false).join("+")
+}
+
+impl Keymap {
+    /// The keymap for a `keys` section (`Value::Null` when there is none).
+    pub fn build(keys: &Value) -> Keymap {
+        let mut problems = Vec::new();
+        let mut overrides: Vec<(Action, Vec<Chord>)> = Vec::new();
+        match keys {
+            Value::Null => {}
+            Value::Object(map) => {
+                for (name, value) in map {
+                    let Some(action) = Action::named(name) else {
+                        problems.push(Problem { message: format!("{name:?} is not an action: ignored"), actions: vec![] });
+                        continue;
+                    };
+                    match read_chords(value) {
+                        Ok(chords) => overrides.push((action, chords)),
+                        Err(why) => problems.push(Problem { message: format!("{name}: {why}; it keeps its default keys"), actions: vec![action] }),
+                    }
+                }
+            }
+            _ => problems.push(Problem { message: "\"keys\" must be an object of action names: ignored".into(), actions: vec![] }),
+        }
+        let custom: Vec<Action> = overrides.iter().map(|(a, _)| *a).collect();
+        // Rebound actions claim their chords first, then the defaults, each in `ACTIONS` order.
+        let mut wanted: Vec<(Action, Vec<Chord>)> = Vec::new();
+        for spec in ACTIONS.iter().filter(|s| custom.contains(&s.action)) {
+            let chords = overrides.iter().find(|(a, _)| *a == spec.action).map(|(_, c)| c.clone()).unwrap_or_default();
+            wanted.push((spec.action, chords));
+        }
+        for spec in ACTIONS.iter().filter(|s| !custom.contains(&s.action)) {
+            wanted.push((spec.action, spec.defaults.iter().filter_map(|d| Chord::parse(d).ok()).collect()));
+        }
+        let mut bindings: Vec<(Chord, Action)> = Vec::new();
+        for (action, chords) in wanted {
+            for chord in chords {
+                match bindings.iter().find(|(c, _)| *c == chord) {
+                    Some((_, holder)) if *holder == action => {}
+                    Some((_, holder)) => problems.push(Problem {
+                        message: format!("{} is on both {} and {}: {} keeps it", caps(&chord), holder.name(), action.name(), holder.name()),
+                        actions: vec![*holder, action],
+                    }),
+                    None => bindings.push((chord, action)),
+                }
+            }
+        }
+        Keymap { bindings, custom, problems }
+    }
+
+    /// The action `input` presses, if any.
+    pub fn action(&self, input: &Input) -> Option<Action> {
+        self.bindings.iter().find(|(chord, _)| matches(chord, input)).map(|(_, a)| *a)
+    }
+
+    /// The chords `action` is on now.
+    pub fn chords(&self, action: Action) -> Vec<&Chord> {
+        self.bindings.iter().filter(|(_, a)| *a == action).map(|(c, _)| c).collect()
+    }
+
+    pub fn is_custom(&self, action: Action) -> bool {
+        self.custom.contains(&action)
+    }
+
+    /// What the settings sheet shows (`@drovx/app`'s `keys()`).
+    pub fn describe(&self) -> Value {
+        let actions: Vec<Value> = ACTIONS
+            .iter()
+            .map(|s| {
+                let defaults: Vec<String> = s.defaults.iter().filter_map(|d| Chord::parse(d).ok()).map(|c| caps(&c)).collect();
+                json!({
+                    "name": s.name,
+                    "label": s.label,
+                    "group": s.group,
+                    "keys": self.chords(s.action).into_iter().map(caps).collect::<Vec<_>>(),
+                    "defaults": defaults,
+                    "custom": self.is_custom(s.action),
+                    "problem": self.problems.iter().any(|p| p.actions.contains(&s.action)),
+                })
+            })
+            .collect();
+        let recording = RECORDING.lock().unwrap().clone();
+        json!({
+            "actions": actions,
+            "problems": self.problems.iter().map(|p| p.message.clone()).collect::<Vec<_>>(),
+            "recording": recording.as_ref().map(|r| r.action.name()),
+            "note": recording.and_then(|r| r.note),
+        })
+    }
+}
+
+/// An override's chords: one chord, a list, or null (none).
+fn read_chords(value: &Value) -> Result<Vec<Chord>, String> {
+    let spellings: Vec<&Value> = match value {
+        Value::Null => vec![],
+        Value::String(_) => vec![value],
+        Value::Array(list) => list.iter().collect(),
+        _ => return Err(format!("{value} is not a chord, a list of chords or null")),
+    };
+    let mut chords: Vec<Chord> = Vec::new();
+    for v in spellings {
+        let Some(spelling) = v.as_str() else { return Err(format!("{v} is not a chord")) };
+        let chord = Chord::parse(spelling).map_err(|e| format!("cannot read {spelling:?} ({e})"))?;
+        if !chords.contains(&chord) {
+            chords.push(chord);
+        }
+    }
+    Ok(chords)
+}
+
+/// Sets one action's override in a `keys` section: `Some(keys)` (spellings; empty unbinds) or
+/// `None` (back to its defaults). A section that is not an object is replaced.
+pub fn set_override(keys: &mut Value, action: Action, chords: Option<Vec<String>>) {
+    if !keys.is_object() {
+        *keys = json!({});
+    }
+    let map = keys.as_object_mut().expect("an object");
+    match chords {
+        Some(list) if list.len() == 1 => map.insert(action.name().into(), json!(list[0])),
+        Some(list) if list.is_empty() => map.insert(action.name().into(), Value::Null),
+        Some(list) => map.insert(action.name().into(), json!(list)),
+        None => map.remove(action.name()),
+    };
+}
+
+// ---- Recording a key from the settings sheet --------------------------------------------------
+
+/// The action the settings sheet waits for a key for, and why the last press was refused.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Recording {
+    pub action: Action,
+    pub note: Option<String>,
+}
+
+/// Set by the sheet (`@drovx/app`'s `recordKey`); the window's key handler takes the next press.
+pub static RECORDING: Mutex<Option<Recording>> = Mutex::new(None);
+
+pub fn record(action: Option<Action>) {
+    *RECORDING.lock().unwrap() = action.map(|action| Recording { action, note: None });
+}
+
+pub fn recording() -> Option<Action> {
+    RECORDING.lock().unwrap().as_ref().map(|r| r.action)
+}
+
+/// What a press does while the sheet records a key: `Err(why)` for a chord that would take a key
+/// programs need (a letter, Enter, an arrow alone), else the chord to bind.
+pub fn recorded(input: &Input) -> Option<Result<Chord, String>> {
+    let chord = chord_of(input)?;
+    let m = chord.modifiers;
+    let function = matches!(chord.key, ChordKey::Named(n) if n.starts_with('f') && n.len() > 1);
+    let shifted_page = m.shift && matches!(chord.key, ChordKey::Named("pageup" | "pagedown" | "home" | "end" | "insert"));
+    if m.ctrl || m.alt || m.logo || function || shifted_page {
+        Some(Ok(chord))
+    } else {
+        Some(Err(format!("{} alone goes to your programs: add Ctrl, Alt or Super", caps(&chord))))
+    }
+}
+
+// ---- Matching ----------------------------------------------------------------------------------
+// From rex-rune's `src/app/bindings.rs` (commit 59d37c34, MIT, Copyright (c) 2026 shuv), with
+// shortcuts on Control (Linux).
+
+fn modifiers(m: rune::Mods) -> Modifiers {
+    Modifiers { ctrl: crate::rex::platform::keys::control(m), alt: m.alt, shift: m.shift, logo: m.logo }
+}
+
+/// The US character on a physical key, for layouts whose own character is not ASCII.
+fn us_character(code: Code) -> Option<char> {
+    let name = format!("{code:?}");
+    if let Some(letter) = name.strip_prefix("Key").filter(|s| s.len() == 1) {
+        return letter.chars().next().map(|c| c.to_ascii_lowercase());
+    }
+    if let Some(digit) = name.strip_prefix("Digit").filter(|s| s.len() == 1) {
+        return digit.chars().next();
+    }
+    Some(match code {
+        Code::Comma => ',',
+        Code::Period => '.',
+        Code::Slash => '/',
+        Code::Backslash => '\\',
+        Code::Semicolon => ';',
+        Code::Quote => '\'',
+        Code::BracketLeft => '[',
+        Code::BracketRight => ']',
+        Code::Backquote => '`',
+        Code::Minus => '-',
+        Code::Equal => '=',
+        Code::Space => ' ',
+        _ => return None,
+    })
+}
+
+/// The character a key event is on: a real keyboard's Ctrl+letter comes as `Key::Command('n')`
+/// (lowercase), a script's as `Key::Text`.
+fn character(key: &Key) -> Option<char> {
+    match key {
+        Key::Command(c) => Some(*c),
+        Key::Text(t) if t.chars().count() == 1 => t.chars().next(),
+        _ => None,
+    }
+}
+
+fn named(key: &Key) -> Option<&'static str> {
+    Some(match key {
+        Key::Enter => "enter",
+        Key::Escape => "escape",
+        Key::Tab => "tab",
+        Key::Backspace => "backspace",
+        Key::Delete => "delete",
+        Key::Insert => "insert",
+        Key::Left => "left",
+        Key::Right => "right",
+        Key::Up => "up",
+        Key::Down => "down",
+        Key::Home => "home",
+        Key::End => "end",
+        Key::PageUp => "pageup",
+        Key::PageDown => "pagedown",
+        key if character(key) == Some(' ') => "space",
+        _ => return None,
+    })
+}
+
+pub fn matches(chord: &Chord, input: &Input) -> bool {
+    let m = input.event.mods;
+    if chord.modifiers != modifiers(m) {
+        return false;
+    }
+    match &chord.key {
+        ChordKey::Physical(name) => input.code.is_some_and(|code| {
+            let code = match code {
+                Code::SuperLeft => "MetaLeft".into(),
+                Code::SuperRight => "MetaRight".into(),
+                code => format!("{code:?}"),
+            };
+            code == *name
+        }),
+        ChordKey::Character(wanted) => {
+            let typed = character(&input.event.key);
+            let logical = input.base.or(typed);
+            match logical {
+                Some(c) if c.eq_ignore_ascii_case(wanted) => true,
+                Some(c) if c.is_ascii_alphanumeric() || c.is_ascii_punctuation() || c == ' ' => {
+                    // Without a base, a shifted symbol still has its physical unshifted spelling.
+                    // Not for letters: Dvorak stays logical.
+                    input.base.is_none() && m.shift && c.is_ascii_punctuation() && input.code.and_then(us_character) == Some(*wanted)
+                }
+                _ => input.code.and_then(us_character) == Some(*wanted),
+            }
+        }
+        ChordKey::Named(wanted) => match &input.event.key {
+            Key::Function(n) => *wanted == format!("f{n}"),
+            key => named(key) == Some(*wanted),
+        },
+    }
+}
+
+/// The chord a key press spells, for recording a shortcut: one [`matches`] finds this press by.
+/// A named key by its name, a character as the layout's own when that is ASCII, else as the
+/// key's US character; a key with neither by its physical code. None for a lone modifier.
+pub fn chord_of(input: &Input) -> Option<Chord> {
+    if matches!(input.event.key, Key::Modifier { .. }) {
+        return None;
+    }
+    let typed = character(&input.event.key);
+    let mut spellings: Vec<String> = Vec::new();
+    match &input.event.key {
+        Key::Function(n) => spellings.push(format!("f{n}")),
+        key => spellings.extend(named(key).map(String::from)),
+    }
+    let characters = [input.base, typed, input.code.and_then(us_character)];
+    for ascii in [true, false] {
+        for c in characters.into_iter().flatten() {
+            if c.is_ascii() == ascii {
+                spellings.extend(c.to_lowercase().next().map(String::from));
+            }
+        }
+    }
+    if let Some(code) = input.code {
+        spellings.push(match code {
+            Code::SuperLeft => "[MetaLeft]".into(),
+            Code::SuperRight => "[MetaRight]".into(),
+            code => format!("[{code:?}]"),
+        });
+    }
+    let mods = modifiers(input.event.mods);
+    spellings
+        .iter()
+        .filter_map(|key| {
+            let mut chord = Chord::parse(key).ok()?;
+            chord.modifiers = mods;
+            Some(chord)
+        })
+        .find(|chord| matches(chord, input))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::Mods;
+
+    fn press(key: Key, mods: Mods) -> KeyEvent {
+        KeyEvent { key, mods }
+    }
+
+    /// Ctrl as a real Linux keyboard sends it through Rune: `ctrl` and `cmd` set, a letter as
+    /// `Key::Command` (lowercase).
+    fn ctrl(shift: bool, alt: bool) -> Mods {
+        Mods { ctrl: true, cmd: true, shift, alt, ..Mods::default() }
+    }
+
+    fn action_of(map: &Keymap, ev: &KeyEvent) -> Option<Action> {
+        map.action(&Input { event: ev, code: None, base: None })
+    }
+
+    fn defaults() -> Keymap {
+        Keymap::build(&Value::Null)
+    }
+
+    #[test]
+    fn chords_parse_as_rex_spells_them() {
+        for spelling in ["ctrl+shift+t", "ctrl+,", "shift+pageup", "ctrl+alt+left", "ctrl+[KeyT]", "f5"] {
+            assert_eq!(Chord::parse(spelling).unwrap().spelling(), spelling);
+        }
+        assert_eq!(caps(&Chord::parse("ctrl+shift+enter").unwrap()), "Ctrl+Shift+Enter");
+        for bad in ["", "ctrl+", "hyper+k", "ctrl+b>c", "ctrl+k+t"] {
+            assert!(Chord::parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn every_default_parses_and_no_two_actions_share_one() {
+        for spec in ACTIONS {
+            for d in spec.defaults {
+                assert!(Chord::parse(d).is_ok(), "{}: {d}", spec.name);
+            }
+        }
+        assert_eq!(defaults().problems, vec![]);
+        // Names are unique.
+        for spec in ACTIONS {
+            assert_eq!(Action::named(spec.name), Some(spec.action));
+        }
+    }
+
+    #[test]
+    fn real_keyboard_chords_press_the_default_actions() {
+        let map = defaults();
+        let cases = [
+            (press(Key::Command(','), ctrl(false, false)), Action::Settings),
+            (press(Key::Command('n'), ctrl(true, false)), Action::NewWorkspace),
+            (press(Key::Command('t'), ctrl(true, false)), Action::NewTab),
+            (press(Key::Command('d'), ctrl(true, false)), Action::SplitRight),
+            (press(Key::Command('d'), ctrl(false, true)), Action::SplitDown),
+            (press(Key::Command('w'), ctrl(true, false)), Action::ClosePane),
+            (press(Key::Command('c'), ctrl(true, false)), Action::Copy),
+            (press(Key::Command('v'), ctrl(true, false)), Action::Paste),
+            (press(Key::Enter, ctrl(true, false)), Action::Zoom),
+            (press(Key::Left, ctrl(false, true)), Action::FocusLeft),
+            (press(Key::Down, ctrl(false, true)), Action::FocusDown),
+            (press(Key::Tab, ctrl(false, false)), Action::NextTab),
+            (press(Key::Tab, ctrl(true, false)), Action::PreviousTab),
+            (press(Key::PageDown, ctrl(false, false)), Action::NextTab),
+            (press(Key::PageUp, ctrl(false, false)), Action::PreviousTab),
+            (press(Key::PageUp, Mods { shift: true, ..Mods::default() }), Action::PageUp),
+            (press(Key::PageDown, Mods { shift: true, ..Mods::default() }), Action::PageDown),
+        ];
+        for (ev, want) in cases {
+            assert_eq!(action_of(&map, &ev), Some(want), "{ev:?}");
+        }
+    }
+
+    #[test]
+    fn scripted_chords_and_plain_keys() {
+        let map = defaults();
+        let script = press(Key::Text("N".into()), Mods { ctrl: true, shift: true, ..Mods::default() });
+        assert_eq!(action_of(&map, &script), Some(Action::NewWorkspace));
+        // Ctrl+C alone (no Shift) is the program's interrupt, not Copy.
+        assert_eq!(action_of(&map, &press(Key::Command('c'), ctrl(false, false))), None);
+        assert_eq!(action_of(&map, &press(Key::Text("n".into()), Mods::default())), None);
+        assert_eq!(action_of(&map, &press(Key::PageUp, Mods::default())), None);
+    }
+
+    #[test]
+    fn a_layout_finds_chords_by_the_key_s_own_character() {
+        let map = defaults();
+        // Ctrl+Shift+T on a Russian layout: Rune sends the US key, the base is the layout's.
+        let ev = press(Key::Command('t'), ctrl(true, false));
+        let input = Input { event: &ev, code: Some(Code::KeyT), base: Some('е') };
+        assert_eq!(map.action(&input), Some(Action::NewTab));
+    }
+
+    #[test]
+    fn an_override_rebinds_and_frees_the_default() {
+        let map = Keymap::build(&json!({ "pane.split_right": "ctrl+alt+l" }));
+        assert_eq!(map.problems, vec![]);
+        assert_eq!(action_of(&map, &press(Key::Command('l'), ctrl(false, true))), Some(Action::SplitRight));
+        assert_eq!(action_of(&map, &press(Key::Command('d'), ctrl(true, false))), None);
+        assert!(map.is_custom(Action::SplitRight) && !map.is_custom(Action::SplitDown));
+    }
+
+    #[test]
+    fn a_list_gives_several_keys_and_null_or_empty_unbinds() {
+        let map = Keymap::build(&json!({ "pane.zoom": ["ctrl+shift+z", "f11"], "pane.copy": null, "pane.paste": [] }));
+        assert_eq!(map.problems, vec![]);
+        let zoom: Vec<String> = map.chords(Action::Zoom).into_iter().map(caps).collect();
+        assert_eq!(zoom, ["Ctrl+Shift+Z", "F11"]);
+        assert_eq!(action_of(&map, &press(Key::Function(11), Mods::default())), Some(Action::Zoom));
+        assert!(map.chords(Action::Copy).is_empty() && map.chords(Action::Paste).is_empty());
+        // An unbound action's key goes to the pane.
+        assert_eq!(action_of(&map, &press(Key::Command('c'), ctrl(true, false))), None);
+    }
+
+    #[test]
+    fn unknown_actions_and_unreadable_chords_are_reported_and_keep_the_defaults() {
+        let map = Keymap::build(&json!({ "pane.explode": "ctrl+e", "pane.zoom": "ctrl+hyper+z", "tab.new": 3, "pane.close": ["ctrl+q", 4] }));
+        assert_eq!(map.problems.len(), 4, "{:?}", map.problems);
+        assert!(map.problems.iter().any(|p| p.message.contains("\"pane.explode\" is not an action")));
+        assert!(map.problems.iter().any(|p| p.actions == [Action::Zoom] && p.message.contains("ctrl+hyper+z")));
+        assert_eq!(action_of(&map, &press(Key::Enter, ctrl(true, false))), Some(Action::Zoom));
+        assert_eq!(action_of(&map, &press(Key::Command('t'), ctrl(true, false))), Some(Action::NewTab));
+        assert_eq!(action_of(&map, &press(Key::Command('w'), ctrl(true, false))), Some(Action::ClosePane));
+        assert_eq!(action_of(&map, &press(Key::Command('q'), ctrl(false, false))), None);
+        assert!(!map.is_custom(Action::Zoom));
+    }
+
+    #[test]
+    fn a_section_that_is_not_an_object_is_reported() {
+        let map = Keymap::build(&json!(["ctrl+t"]));
+        assert_eq!(map.problems.len(), 1);
+        assert_eq!(map.chords(Action::NewTab).len(), 1);
+    }
+
+    #[test]
+    fn two_actions_on_one_chord_are_reported_and_the_rebound_one_wins() {
+        // A rebound action takes a chord another holds by default.
+        let map = Keymap::build(&json!({ "pane.zoom": "ctrl+shift+t" }));
+        assert_eq!(map.problems.len(), 1);
+        assert_eq!(map.problems[0].actions, [Action::Zoom, Action::NewTab]);
+        assert!(map.problems[0].message.contains("Ctrl+Shift+T"));
+        assert_eq!(action_of(&map, &press(Key::Command('t'), ctrl(true, false))), Some(Action::Zoom));
+        assert!(map.chords(Action::NewTab).is_empty());
+        // Two rebound actions on one chord: the one listed first wins; the other keeps its others.
+        let map = Keymap::build(&json!({ "tab.next": ["ctrl+j", "ctrl+tab"], "app.settings": "ctrl+j" }));
+        assert_eq!(map.problems.len(), 1);
+        assert_eq!(map.problems[0].actions, [Action::Settings, Action::NextTab]);
+        assert_eq!(action_of(&map, &press(Key::Command('j'), ctrl(false, false))), Some(Action::Settings));
+        assert_eq!(action_of(&map, &press(Key::Tab, ctrl(false, false))), Some(Action::NextTab));
+    }
+
+    #[test]
+    fn set_override_writes_the_section() {
+        let mut keys = Value::Null;
+        set_override(&mut keys, Action::Zoom, Some(vec!["ctrl+shift+z".into()]));
+        set_override(&mut keys, Action::Copy, Some(vec![]));
+        set_override(&mut keys, Action::NextTab, Some(vec!["ctrl+tab".into(), "f6".into()]));
+        assert_eq!(keys, json!({ "pane.zoom": "ctrl+shift+z", "pane.copy": null, "tab.next": ["ctrl+tab", "f6"] }));
+        set_override(&mut keys, Action::Zoom, None);
+        assert_eq!(keys, json!({ "pane.copy": null, "tab.next": ["ctrl+tab", "f6"] }));
+    }
+
+    #[test]
+    fn a_recorded_press_is_its_chord_unless_programs_need_the_key() {
+        let rec = |ev: KeyEvent, code: Option<Code>| recorded(&Input { event: &ev, code, base: None });
+        let chord = rec(press(Key::Command('l'), ctrl(false, true)), Some(Code::KeyL)).unwrap().unwrap();
+        assert_eq!(chord.spelling(), "ctrl+alt+l");
+        assert_eq!(rec(press(Key::Function(5), Mods::default()), Some(Code::F5)).unwrap().unwrap().spelling(), "f5");
+        assert_eq!(rec(press(Key::PageUp, Mods { shift: true, ..Mods::default() }), None).unwrap().unwrap().spelling(), "shift+pageup");
+        assert!(rec(press(Key::Text("j".into()), Mods::default()), Some(Code::KeyJ)).unwrap().is_err());
+        assert!(rec(press(Key::Text("J".into()), Mods { shift: true, ..Mods::default() }), Some(Code::KeyJ)).unwrap().is_err());
+        assert!(rec(press(Key::Up, Mods::default()), None).unwrap().is_err());
+        // A recorded chord presses its action.
+        let map = Keymap::build(&json!({ "pane.zoom": chord.spelling() }));
+        assert_eq!(action_of(&map, &press(Key::Command('l'), ctrl(false, true))), Some(Action::Zoom));
+    }
+}

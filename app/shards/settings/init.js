@@ -6,7 +6,7 @@ const app = require("@drovx/app");
 
 const S = kit.size;
 
-// The page shown: the settings, or a font picker ("ui" or "mono").
+// The page shown: the settings, a font picker ("ui" or "mono"), or the shortcuts ("keys").
 let page = null;
 
 /** A titled block of rows. */
@@ -65,6 +65,72 @@ function settingsPage(s) {
       fontRow("Code", s.monoFont, s.fontsFound.mono, "mono"),
       notes.length > 0 && ui.text(notes.join("\n"), { size: S.xs, color: "dim", w: "full", px: kit.PAD, pt: 6 }),
     ]),
+    block("Keys", [keysRow(app.keys())]),
+  ];
+}
+
+/** The way into the shortcuts page: how many are changed, and whether settings.json has problems. */
+function keysRow(k) {
+  const changed = k.actions.filter((a) => a.custom).length;
+  return ui.col({ w: "full" }, [
+    kit.item({ key: "keys", onPress: () => { page = "keys"; } }, [
+      ui.text("Shortcuts", { size: S.md, color: "muted", grow: 1, minW: 0 }),
+      k.problems.length > 0 && ui.box({ w: 6, h: 6, radius: 3, fill: "warning", help: "Some keys in settings.json cannot be used" }, []),
+      changed > 0 && kit.meta(`${changed} changed`),
+      kit.icon("caret-right", { size: S.sm, color: "dim" }),
+    ]),
+    problemList(k.problems),
+  ]);
+}
+
+/** What in settings.json's keys cannot be used, as the keymap reports it. */
+function problemList(problems) {
+  return problems.length > 0 && ui.col({ w: "full", px: kit.PAD, pt: 6, gap: 4 },
+    problems.map((p, i) => ui.text(p, { key: `p${i}`, size: S.xs, color: "warning", w: "full", wrap: true })));
+}
+
+/** A chord as small keycaps; "None" when the action has no key. */
+function keycaps(keys) {
+  if (keys.length === 0) return ui.text("None", { size: S.xs, color: "dim" });
+  return ui.row({ gap: 4, align: "center" }, keys.map((k) => kit.chip(k, "neutral", { key: k })));
+}
+
+/** One action: its name and keys. Pressing it waits for a new key, with unbind and reset under it. */
+function actionRow(a, k) {
+  const on = k.recording === a.name;
+  const defaults = a.defaults.length > 0 ? a.defaults.join(", ") : "none";
+  const row = kit.item({ key: a.name, picked: on, onPress: () => app.recordKey(on ? null : a.name), help: `${a.name} · default ${defaults}` }, [
+    ui.text(a.label, { size: S.md, color: "text", grow: 1, minW: 0, truncate: true }),
+    a.problem && ui.box({ w: 6, h: 6, radius: 3, fill: "warning", help: "See the problems above" }, []),
+    a.custom && !on && kit.meta("changed", { color: "dim" }),
+    on ? ui.text("Press a key…", { size: S.xs, weight: "medium", color: "accent" }) : keycaps(a.keys),
+  ]);
+  if (!on) return row;
+  return ui.col({ key: a.name, w: "full", fill: "surface" }, [
+    row,
+    ui.row({ key: "edit", w: "full", pl: kit.PAD, pr: kit.PAD, pb: 8, gap: 6, align: "center" }, [
+      ui.text(k.note || "Esc cancels", { size: S.xs, color: k.note ? "warning" : "muted", grow: 1, minW: 0, wrap: true }),
+      a.keys.length > 0 && kit.button("Unbind", () => app.unbindKey(a.name), { key: "unbind" }),
+      a.custom && kit.button("Default", () => app.resetKey(a.name), { key: "reset" }),
+    ]),
+  ]);
+}
+
+/** Every shortcut by group; changes are saved to settings.json's "keys" and apply at once. */
+function keysPage() {
+  const k = app.keys();
+  const groups = [];
+  for (const a of k.actions) {
+    let g = groups.find((x) => x.name === a.group);
+    if (!g) groups.push(g = { name: a.group, actions: [] });
+    g.actions.push(a);
+  }
+  return [
+    problemList(k.problems),
+    ui.col({ w: "full", px: kit.PAD, pt: 10, help: k.path }, [
+      ui.text("Press a shortcut to give it a new key.\nSaved in settings.json, under \"keys\".", { size: S.xs, color: "dim", w: "full" }),
+    ]),
+    ...groups.map((g) => block(g.name, g.actions.map((a) => actionRow(a, k)))),
   ];
 }
 
@@ -93,15 +159,16 @@ module.exports = {
   loadHotState(saved) { page = (saved && saved.page) || null; },
   render() {
     const s = app.settings();
-    const title = page === "ui" ? "Interface font" : page === "mono" ? "Code font" : "Settings";
+    const title = page === "ui" ? "Interface font" : page === "mono" ? "Code font" : page === "keys" ? "Shortcuts" : "Settings";
+    const back = () => { if (page === "keys") app.recordKey(null); page = null; };
     return ui.col({ grow: 1, h: "full" }, [
       ui.row({ w: "full", h: kit.ROW + 12, pl: page ? kit.PAD - 6 : kit.PAD, pr: kit.PAD - 6, gap: 4, align: "center" }, [
-        page && kit.iconButton("caret-left", () => { page = null; }, { help: "Back to settings", key: "back" }),
+        page && kit.iconButton("caret-left", back, { help: "Back to settings", key: "back" }),
         ui.text(title, { key: "title", size: S.md, weight: "semibold", grow: 1 }),
         kit.iconButton("x", () => app.close(), { help: "Close (Esc)", key: "close" }),
       ]),
       kit.rule(),
-      ui.col({ key: page || "settings", w: "full", grow: 1, minH: 0, scrollY: true, pb: 20 }, page ? fontPage(s, page) : settingsPage(s)),
+      ui.col({ key: page || "settings", w: "full", grow: 1, minH: 0, scrollY: true, pb: 20 }, page === "keys" ? keysPage() : page ? fontPage(s, page) : settingsPage(s)),
     ]);
   },
 };

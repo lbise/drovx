@@ -62,7 +62,7 @@ fn bar(s: &State, own_frame: bool, maximized: bool) -> El {
         .help("Settings (Ctrl+,)")
         .child(rune::icon(gear_icon, 16.).color(if s.settings_open { t.c("text") } else { icon }))
         .child(el().pin(Some(10.), None, Some(10.), Some(0.)).h(2.).radius(1.).fill(if s.settings_open { t.c("accent") } else { clear }))
-        .on_press_tx(|s: &mut State, _: &mut Tx| s.settings_open = !s.settings_open);
+        .on_press_tx(|s: &mut State, _: &mut Tx| crate::toggle_settings(s));
     let mut bar = row()
         .w_full()
         .h(TITLE_H)

@@ -14,6 +14,11 @@
 //! - `set({ mode?, themeDark?, themeLight?, fontSize?, uiFont?, monoFont? })`: saves the settings and
 //!   applies them
 //! - `ui.fontText(text, { family, size, color, weight })`: text in a named family (a font sample)
+//! - `keys()` → `{ actions: [{ name, label, group, keys: ["Ctrl+Shift+T"], defaults, custom, problem }],
+//!   problems: [message], recording: name|null, note: string|null, path }`: the keymap (`keymap.rs`)
+//! - `recordKey(name)`: the next key pressed becomes the action's key (Escape stops;
+//!   `recordKey(null)` too); `unbindKey(name)`, `resetKey(name)` (back to its defaults): each saved
+//!   to `settings.json`'s `keys` and applied
 //! - `close()`: closes the sheet the shard is shown in
 //! - `rex()` → `{ connected, status, workspaces: [{ id, label, picked }], tabs: [{ id, label|null, picked }] }`:
 //!   the Rex client's workspaces and the tabs of the one on screen; the shard redraws when it changes
@@ -138,6 +143,40 @@ fn install_app(host: &mut Host<'_>) -> JsResult<()> {
         crate::request(crate::Request::Apply);
         Ok(Val::UNDEFINED)
     });
+    let keys = ctx.new_local_fn("keys", move |ctx, _| {
+        let mut d = crate::keymap::Keymap::build(&Settings::read().keys).describe();
+        d["path"] = Settings::path().display().to_string().into();
+        json(ctx, d)
+    });
+    let action = |ctx: &mut HostCtx<'_>, arg: Val, name: &str| {
+        let given = ctx.as_str(arg).unwrap_or_default();
+        crate::keymap::Action::named(&given).ok_or_else(|| ctx.error(&format!("{name}(action): no action {given:?}")))
+    };
+    let record_key = ctx.new_local_fn("recordKey", move |ctx, args| {
+        let arg = args.get(0);
+        let which = if arg.is_null() || arg.is_undefined() { None } else { Some(action(ctx, arg, "recordKey")?) };
+        crate::keymap::record(which);
+        Ok(Val::UNDEFINED)
+    });
+    // Saves one action's keys (`None`: its defaults) and applies them.
+    let save_keys = |ctx: &mut HostCtx<'_>, which: crate::keymap::Action, chords: Option<Vec<String>>| {
+        let mut s = Settings::read();
+        crate::keymap::set_override(&mut s.keys, which, chords);
+        if let Err(e) = s.write() {
+            return Err(ctx.error(&format!("cannot save {}: {e}", Settings::path().display())));
+        }
+        crate::keymap::record(None);
+        crate::request(crate::Request::Apply);
+        Ok(Val::UNDEFINED)
+    };
+    let unbind_key = ctx.new_local_fn("unbindKey", move |ctx, args| {
+        let which = action(ctx, args.get(0), "unbindKey")?;
+        save_keys(ctx, which, Some(vec![]))
+    });
+    let reset_key = ctx.new_local_fn("resetKey", move |ctx, args| {
+        let which = action(ctx, args.get(0), "resetKey")?;
+        save_keys(ctx, which, None)
+    });
     let fonts = ctx.new_local_fn("fonts", move |ctx, _| {
         let f = crate::fonts();
         json(ctx, serde_json::json!({ "interface": f.interface, "code": f.code }))
@@ -162,9 +201,10 @@ fn install_app(host: &mut Host<'_>) -> JsResult<()> {
     let close_workspace = ctx.new_local_fn("closeWorkspace", move |ctx, args| ask(Action::CloseWorkspace(id(ctx, args.get(0), "closeWorkspace")?)));
     let new_workspace = ctx.new_local_fn("newWorkspace", move |_, _| ask(Action::NewWorkspace));
     let new_tab = ctx.new_local_fn("newTab", move |_, _| ask(Action::NewTab));
-    let module = ctx.new_object(11);
+    let module = ctx.new_object(15);
     for (name, f) in [
         ("settings", settings), ("themes", themes), ("fonts", fonts), ("set", set), ("close", close), ("rex", rex),
+        ("keys", keys), ("recordKey", record_key), ("unbindKey", unbind_key), ("resetKey", reset_key),
         ("showWorkspace", show_workspace), ("showTab", show_tab), ("newWorkspace", new_workspace), ("newTab", new_tab), ("closeWorkspace", close_workspace),
     ] {
         ctx.obj_set_str(module, name, f);

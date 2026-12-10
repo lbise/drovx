@@ -173,6 +173,9 @@ pub struct Settings {
     pub mono_font: String,
     /// The base text size in points; shards' sizes scale from it (`@drovx/theme`).
     pub font_size: f32,
+    /// The `keys` section as written (`Null` when absent): rebound shortcuts (`keymap.rs`).
+    /// Kept as it is, unreadable entries too, so saving the settings never loses one.
+    pub keys: serde_json::Value,
 }
 
 impl Default for Settings {
@@ -184,6 +187,7 @@ impl Default for Settings {
             ui_font: "Mona Sans".into(),
             mono_font: "JetBrains Mono".into(),
             font_size: 14.,
+            keys: serde_json::Value::Null,
         }
     }
 }
@@ -211,13 +215,14 @@ impl Settings {
             ui_font: s("ui_font", &d.ui_font),
             mono_font: s("mono_font", &d.mono_font),
             font_size: j["font_size"].as_f64().map(|v| (v as f32).clamp(9., 24.)).unwrap_or(d.font_size),
+            keys: j["keys"].clone(),
         };
         *LAST.lock().unwrap() = Some(read.clone());
         read
     }
 
     pub fn write(&self) -> std::io::Result<()> {
-        let json = serde_json::json!({
+        let mut json = serde_json::json!({
             "mode": self.mode,
             "theme_dark": self.theme_dark,
             "theme_light": self.theme_light,
@@ -225,6 +230,10 @@ impl Settings {
             "mono_font": self.mono_font,
             "font_size": self.font_size,
         });
+        let empty = self.keys.is_null() || self.keys.as_object().is_some_and(|m| m.is_empty());
+        if !empty {
+            json["keys"] = self.keys.clone();
+        }
         std::fs::create_dir_all(crate::config_dir())?;
         std::fs::write(Settings::path(), serde_json::to_string_pretty(&json).unwrap_or_default() + "\n")
     }

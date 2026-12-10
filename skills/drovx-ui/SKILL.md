@@ -20,7 +20,8 @@ Every panel must look like part of the same app, in every theme, dark and light.
     *.py, *.sh            helper scripts that fetch data (run through @drovx/host)
   kit/kit.js              @drovx/kit: the shared components (edit with care: every panel uses it)
   lib/                    Python modules shared by every shard's helpers (on their PYTHONPATH)
-  settings.json           Leo's settings (mode, themes, fonts, text size): do not edit unless asked
+  settings.json           Leo's settings (mode, themes, fonts, text size, and `keys`: his rebound
+                          shortcuts, e.g. "keys": { "pane.zoom": "ctrl+alt+z" }): do not edit unless asked
   themes/<name>.json      extra themes (Leo's; the built-in ones ship with drovx)
 ~/.local/state/drovx/logs/<name>.log    a shard's live log: console.log, errors, reload failures
 ```
