@@ -163,7 +163,8 @@ fn start(name: &str, chat: Option<&str>, dir: &Path, log: &Rc<RefCell<Log>>, err
         .shadows(Rc::new(shadows))
         .node(crate::icons::node(settings.font_size))
         .node(crate::nodes::markdown(settings.font_size))
-        .node(crate::nodes::input(settings.font_size));
+        .node(crate::nodes::input(settings.font_size))
+        .node(crate::nodes::image(settings.font_size));
     if app {
         options = options.node(crate::host::font_text_node(settings.font_size));
     }

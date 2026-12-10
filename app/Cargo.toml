@@ -20,4 +20,6 @@ rune-kit = { git = "https://github.com/anomalyco/rune.git", rev = "80b1b01f040d9
 ahp = "=1.1.0"
 ahp-types = "=1.1.0"
 jiff = { version = "0.2", default-features = false, features = ["std"] }
+# `ui.image`'s data: URLs.
+base64 = "0.22"
 rune-psychoscript = { git = "https://github.com/anomalyco/rune.git", rev = "80b1b01f040d9eecff14b1ac6c0bc0853de57bd5", features = ["watch"] }

@@ -6,7 +6,8 @@
 //!
 //! drovx's own additions travel as namespaced actions other AHP clients ignore (their reducers
 //! treat unknown actions as no-ops): `drovx/agent` says whether the agent runs (also kept in the
-//! chat's `_meta`, so snapshots carry it).
+//! chat's `_meta`, so snapshots carry it). A finished tool call's `_meta` may carry `drovx/diff`
+//! (an edit's unified patch) and `drovx/durationMs` (`steps.rs`).
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::mpsc::Sender;

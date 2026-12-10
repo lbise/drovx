@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ahp_types::actions::{ActionEnvelope, StateAction};
-use ahp_types::state::{ChatState, ResponsePart};
+use ahp_types::state::ChatState;
 use serde_json::{Value, json};
 
 /// The `_meta` key and action type of the host's report on its agent (agent-host's `hub.rs`).
@@ -159,18 +159,10 @@ impl View {
         }
     }
 
-    /// The chat as the shard reads it (`@drovx/chat`'s `state()`).
+    /// The chat as the shard reads it (`@drovx/chat`'s `state()`): each turn's message, its work
+    /// (steps and work line, `work.rs`) and its answer.
     pub fn describe(&self, id: &str) -> Value {
-        let parts = |parts: &[ResponsePart]| -> Vec<Value> {
-            parts
-                .iter()
-                .filter_map(|p| match p {
-                    ResponsePart::Markdown(m) => Some(json!({ "kind": "markdown", "id": m.id, "text": m.content })),
-                    ResponsePart::Error(e) => Some(json!({ "kind": "error", "text": e.error.message })),
-                    _ => None,
-                })
-                .collect()
-        };
+        let ms = |at: Option<&str>| at.and_then(|a| a.parse::<jiff::Timestamp>().ok()).map(|t| t.as_millisecond());
         let mut turns: Vec<Value> = Vec::new();
         let mut working = false;
         let (mut title, mut agent) = (String::new(), json!({ "state": "starting", "message": "" }));
@@ -181,21 +173,35 @@ impl View {
             }
             for t in &chat.turns {
                 let state = serde_json::to_value(t.state).unwrap_or(Value::Null);
-                turns.push(json!({ "id": t.id, "user": t.message.text, "parts": parts(&t.response_parts), "state": state }));
+                let (work, parts) = crate::work::turn(&t.response_parts, false, t.duration, ms(t.started_at.as_deref()));
+                turns.push(json!({ "id": t.id, "user": t.message.text, "work": work, "parts": parts, "state": state }));
             }
             if let Some(t) = &chat.active_turn {
                 working = true;
-                turns.push(json!({ "id": t.id, "user": t.message.text, "parts": parts(&t.response_parts), "state": "running" }));
+                let (work, parts) = crate::work::turn(&t.response_parts, true, None, ms(Some(&t.started_at)));
+                turns.push(json!({ "id": t.id, "user": t.message.text, "work": work, "parts": parts, "state": "running" }));
             }
         }
         if let Some((turn, text)) = &self.pending {
-            turns.push(json!({ "id": turn, "user": text, "parts": [], "state": "sending" }));
+            turns.push(json!({ "id": turn, "user": text, "work": null, "parts": [], "state": "sending" }));
         }
         json!({
             "id": id, "title": title, "connected": self.connected, "status": self.status,
             "loaded": self.chat.is_some(), "agent": agent, "notice": self.notice,
             "working": working || self.pending.is_some(), "turns": turns,
         })
+    }
+
+    /// Step `step` of turn `turn`, opened (`@drovx/chat`'s `step()`): `null` when there is none.
+    pub fn step(&self, turn: &str, step: &str) -> Value {
+        let Some(chat) = &self.chat else { return Value::Null };
+        if let Some(t) = chat.turns.iter().find(|t| t.id == turn) {
+            return crate::work::detail(&t.response_parts, step, false);
+        }
+        match &chat.active_turn {
+            Some(t) if t.id == turn => crate::work::detail(&t.response_parts, step, true),
+            _ => Value::Null,
+        }
     }
 }
 
@@ -278,6 +284,10 @@ impl Conversation {
 
     pub fn describe(&self) -> Value {
         self.view.lock().unwrap().describe(&self.id)
+    }
+
+    pub fn step(&self, turn: &str, step: &str) -> Value {
+        self.view.lock().unwrap().step(turn, step)
     }
 
     /// Sends a prompt: a new turn. Err says why it cannot be sent now.
@@ -468,6 +478,104 @@ mod tests {
         let d = v.describe("x");
         assert_eq!(d["notice"], "The agent is not running");
         assert_eq!(d["turns"].as_array().unwrap().len(), 0);
+    }
+
+    fn act(v: &mut View, seq: u64, a: Value) {
+        v.take(&action(seq, a, None), "me");
+    }
+
+    fn tool(v: &mut View, seq: &mut u64, id: &str, name: &str, input: Value, label: &str) {
+        let mut next = |v: &mut View, a: Value| {
+            *seq += 1;
+            act(v, *seq, a)
+        };
+        next(v, json!({ "type": "chat/toolCallStart", "turnId": "t1", "toolCallId": id, "toolName": name, "displayName": name }));
+        next(v, json!({ "type": "chat/toolCallReady", "turnId": "t1", "toolCallId": id, "invocationMessage": label, "toolInput": input.to_string(), "confirmed": "not-needed" }));
+    }
+
+    fn done(v: &mut View, seq: &mut u64, id: &str, label: &str, success: bool, content: Value, meta: Value) {
+        *seq += 1;
+        let mut a = json!({ "type": "chat/toolCallComplete", "turnId": "t1", "toolCallId": id, "result": { "success": success, "pastTenseMessage": label, "content": content } });
+        if !meta.is_null() {
+            a["_meta"] = meta;
+        }
+        act(v, *seq, a);
+    }
+
+    /// A turn that thought, read a file twice, edited it, ran a command that failed and is
+    /// running another, after writing a line of text.
+    fn working() -> View {
+        let mut v = View::default();
+        v.take(&snapshot(), "me");
+        let mut seq = 4;
+        act(&mut v, seq, started("t1", "fix it"));
+        seq += 1;
+        act(&mut v, seq, json!({ "type": "chat/responsePart", "turnId": "t1", "part": { "kind": "reasoning", "id": "r1", "content": "Look at a.c first.\nThen fix." } }));
+        tool(&mut v, &mut seq, "c1", "read", json!({ "path": "a.c" }), "read a.c");
+        done(&mut v, &mut seq, "c1", "read a.c", true, json!([{ "type": "text", "text": "int x;" }]), Value::Null);
+        tool(&mut v, &mut seq, "c2", "read", json!({ "path": "a.c", "offset": 3 }), "read a.c from line 3");
+        done(&mut v, &mut seq, "c2", "read a.c from line 3", true, json!([{ "type": "embeddedResource", "data": "AAAA", "contentType": "image/png" }]), Value::Null);
+        tool(&mut v, &mut seq, "c3", "edit", json!({ "path": "a.c" }), "edit a.c");
+        done(&mut v, &mut seq, "c3", "edit a.c +1 −1", true, json!([]), json!({ "drovx/diff": "-int x;\n+int y;\n" }));
+        seq += 1;
+        act(&mut v, seq, json!({ "type": "chat/responsePart", "turnId": "t1", "part": { "kind": "markdown", "id": "m1", "content": "Now the tests." } }));
+        tool(&mut v, &mut seq, "c4", "bash", json!({ "command": "make test" }), "bash make test");
+        done(&mut v, &mut seq, "c4", "bash make test → exit 2", false, json!([{ "type": "text", "text": "1 failed" }]), Value::Null);
+        tool(&mut v, &mut seq, "c5", "bash", json!({ "command": "make test V=1" }), "bash make test V=1");
+        v
+    }
+
+    #[test]
+    fn the_work_line_counts_the_steps_by_kind_and_names_the_one_running() {
+        let v = working();
+        let d = v.describe("x");
+        let w = &d["turns"][0]["work"];
+        assert_eq!(w["summary"], "Read 1 file, edited 1 file, ran 2 commands", "a file read twice counts once");
+        assert_eq!(w["current"], "bash make test V=1");
+        assert_eq!(w["failed"], 1);
+        let labels: Vec<&str> = w["steps"].as_array().unwrap().iter().map(|s| s["label"].as_str().unwrap()).collect();
+        assert_eq!(labels, ["Look at a.c first.", "read a.c", "read a.c from line 3", "edit a.c +1 −1", "Now the tests.", "bash make test → exit 2", "bash make test V=1"]);
+        let states: Vec<&str> = w["steps"].as_array().unwrap().iter().map(|s| s["state"].as_str().unwrap()).collect();
+        assert_eq!(states, ["done", "done", "done", "done", "done", "failed", "running"]);
+        assert_eq!(d["turns"][0]["parts"].as_array().unwrap().len(), 0, "text before a step is a step, not the answer");
+    }
+
+    #[test]
+    fn the_text_after_the_last_step_is_the_answer() {
+        let mut v = working();
+        done(&mut v, &mut 40, "c5", "bash make test V=1", true, json!([]), Value::Null);
+        act(&mut v, 41, json!({ "type": "chat/responsePart", "turnId": "t1", "part": { "kind": "markdown", "id": "m2", "content": "Fixed." } }));
+        act(&mut v, 42, json!({ "type": "chat/turnComplete", "turnId": "t1", "duration": 48000 }));
+        let d = v.describe("x");
+        let t = &d["turns"][0];
+        assert_eq!(t["parts"][0]["text"], "Fixed.");
+        assert_eq!(t["work"]["duration"], 48000);
+        assert_eq!(t["work"]["current"], Value::Null, "nothing runs in a finished turn");
+    }
+
+    #[test]
+    fn an_opened_step_has_its_input_output_diff_and_pictures() {
+        let v = working();
+        let bash = v.step("t1", "c4");
+        assert_eq!(bash["input"], "make test", "a command shows as its command line");
+        assert_eq!(bash["output"], "1 failed");
+        assert_eq!(bash["state"], "failed");
+        assert_eq!(v.step("t1", "c3")["diff"], "-int x;\n+int y;\n");
+        assert_eq!(v.step("t1", "c2")["images"][0], "data:image/png;base64,AAAA");
+        assert!(v.step("t1", "c1")["input"].as_str().unwrap().contains("\"path\": \"a.c\""), "other input as JSON");
+        assert_eq!(v.step("t1", "r1")["text"], "Look at a.c first.\nThen fix.");
+        assert_eq!(v.step("t1", "nope"), Value::Null);
+    }
+
+    #[test]
+    fn a_cancelled_turn_marks_its_running_step_cancelled() {
+        let mut v = working();
+        act(&mut v, 40, json!({ "type": "chat/turnCancelled", "turnId": "t1", "duration": 9000 }));
+        let d = v.describe("x");
+        let w = &d["turns"][0]["work"];
+        assert_eq!(w["steps"][6]["state"], "cancelled");
+        assert_eq!(w["cancelled"], 1);
+        assert_eq!(d["turns"][0]["state"], "cancelled");
     }
 
     #[test]

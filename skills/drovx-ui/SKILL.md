@@ -169,6 +169,12 @@ ui.box({ key: "field", w: "full", fill: "surface", border: "border", borderWidth
 ]);
 ```
 
+**Images**: `ui.image({ src, label, maxW, maxH, radius, key })` draws a picture (PNG, JPEG, GIF, WebP, BMP, SVG). `src` is a `data:` URL (`data:image/png;base64,...`) or the absolute path of a file (a helper script can download one and print its path). It is as wide as its container allows, up to its own size in points or `maxW`, at its own aspect ratio, and no taller than `maxH` (default 480). `label` describes it for screen readers. A picture that cannot be read draws a short note saying why. Decoding happens once per picture; give it `key` in a list.
+
+```js
+ui.image({ key: "chart", src: `data:image/png;base64,${d.png}`, label: "Build times this week", maxW: 480, radius: 6 });
+```
+
 **Icons**: `ui.icon(name, { size, color, weight })` (or `kit.icon`) draws any Phosphor icon; an unknown name is an error that lists close names. Prefer an icon to a symbol character.
 
 **Symbols**: there is no emoji font; emoji draw as empty boxes. Geometric and typographic symbols work: `▲ ▼ ◀ ▶ ● ○ ◆ ◇ ■ □ ✓ ✔ ✗ ✘ × ✕ ★ ☆ ⚠ ⚡ ↑ ↓ ← → ↻ ⟳ ↗ … · • – — ° ± ≈ ≠ ≤ ≥ ∞ ✦ ❯ › ‹ » « ⌘ ⏎ ⌫ ⇧ ☰ ⊕ ⊖ ⊘ ◉ ◎ ⬤ ⬆ ⬇`. Anything else: check that it renders.
@@ -194,7 +200,7 @@ The kit carries most of the design; these are the rules it follows, for anything
 ## Limits
 
 - `render` and handlers have a 250 ms budget and the shard 64 MB; heavy work belongs in the helper script.
-- Not available to shards yet: **images and charts**. If a request needs one, say so and propose the closest thing possible today, rather than faking it.
+- Not available to shards yet: **charts** (a helper script can draw one to a PNG for `ui.image`). If a request needs something missing, say so and propose the closest thing possible today, rather than faking it.
 - One shard is one panel. Several related panels are several shards.
 
 ## Done means

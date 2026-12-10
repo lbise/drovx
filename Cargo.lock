@@ -1067,6 +1067,7 @@ version = "0.1.0"
 dependencies = [
  "ahp",
  "ahp-types",
+ "base64 0.22.1",
  "ghostty-vt",
  "jiff",
  "rex-rune",

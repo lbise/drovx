@@ -36,8 +36,8 @@ The interface is not shipped; it is grown. Each panel (a *shard*) is a small san
 - Shards are PsychoScript (JavaScript) with a 250 ms budget per call and 64 MB heap, no file system or network; they reach the world only through `@drovx/host` (allowed commands, opening URLs).
 - Shards use theme colour names, never hard-coded colours, and build from `@drovx/kit` (`~/.config/drovx/kit/kit.js`), which every panel shares and which an agent may extend.
 - Settings: dark, light or system mode, a dark and a light theme, interface and code fonts, base text size.
-- Shards can draw Markdown (`ui.markdown`: code, diffs, Mermaid, tables) and take text (`ui.input`, multi-line). Not yet available: images, charts.
-- The chat is decided (ADR 0004): drovx's own view of an agent pane, a built-in shard over the agent host's AHP conversation. Today it shows user messages and streamed Markdown answers with a composer (Enter sends, Shift+Enter breaks the line); tool steps, thinking, questions and handoff to the TUI come next.
+- Shards can draw Markdown (`ui.markdown`: code, diffs, Mermaid, tables), pictures (`ui.image`) and take text (`ui.input`, multi-line). Not yet available: charts.
+- The chat is decided (ADR 0004): drovx's own view of an agent pane, a built-in shard over the agent host's AHP conversation. Today it shows user messages, the agent's work in each turn folded into one live work line ("Read 6 files, edited 2 files, ran 3 commands · 48 s") that opens to every step (thinking, tool calls with their input, output, diffs and pictures, failures and stops marked), and streamed Markdown answers, with a composer (Enter sends, Shift+Enter breaks the line); questions, pickers and handoff to the TUI come next.
 - Keyboard-first: everything Leo does often must be reachable without the mouse. Shortcuts are named actions, rebindable in `settings.json` (Ctrl+Shift+A for an agent pane is fixed for now); keyboard navigation of shards is undecided.
 - Undecided: how panels are arranged beyond a row of columns (layouts, tabs, focus).
 

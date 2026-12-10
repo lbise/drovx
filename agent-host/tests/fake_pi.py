@@ -2,16 +2,29 @@
 """A scripted stand-in for `pi --mode rpc` (Pi's RPC records: rpc.md, json.md), for the agent
 host's tests. Usage: fake_pi.py SCRIPT.json
 
-SCRIPT: {"reply": ["chunk", ...], "delay": seconds between chunks, "error": "provider error"}.
-Each `prompt` streams the chunks as one text block of one assistant message, then settles; an
-`abort` stops the stream and settles as aborted. Other commands get a success response.
+SCRIPT: {"reply": ["chunk", ...], "delay": seconds between records, "error": "provider error",
+         "messages": [MESSAGE, ...]}.
+
+Each `prompt` plays `messages` (by default one message whose text is `reply`) as Pi does: each
+MESSAGE is one assistant message, streamed block by block, then its tool calls run:
+
+    {"thinking": ["chunk", ...], "text": ["chunk", ...],
+     "tools": [{"id": "call-1", "name": "bash", "args": {...}, "updates": [PARTIAL, ...],
+                "result": {"content": [...], "details": {...}, "structuredContent": {...}},
+                "isError": false, "durationMs": 12, "hang": false}]}
+
+A tool with `hang` runs until an `abort` (then ends as Pi's tools do: an error, "Command
+aborted"). `{cwd}` anywhere in SCRIPT is the agent's folder. `error` fails the last message. An `abort` stops the stream and settles as aborted.
+Other commands get a success response.
 """
 import json
+import os
 import sys
 import threading
 import time
 
-script = json.load(open(sys.argv[1])) if len(sys.argv) > 1 else {}
+# `{cwd}` in the script: the folder the agent runs in.
+script = json.loads(open(sys.argv[1]).read().replace("{cwd}", os.getcwd())) if len(sys.argv) > 1 else {}
 lock = threading.Lock()
 abort = threading.Event()
 
@@ -22,6 +35,80 @@ def out(record):
         sys.stdout.flush()
 
 
+def pause():
+    time.sleep(script.get("delay", 0.0))
+    return abort.is_set()
+
+
+def update(event):
+    out({"type": "message_update", "assistantMessageEvent": event})
+
+
+def message(spec, last):
+    """Streams one assistant message; returns (final message, aborted)."""
+    out({"type": "message_start", "message": {"role": "assistant", "content": [], "stopReason": "pending"}})
+    content = []
+    aborted = False
+    blocks = []
+    if "thinking" in spec:
+        blocks.append(("thinking", spec["thinking"]))
+    if "text" in spec:
+        blocks.append(("text", spec["text"]))
+    for kind, chunks in blocks:
+        i = len(content)
+        update({"type": f"{kind}_start", "contentIndex": i})
+        sent = ""
+        for chunk in chunks:
+            if pause():
+                aborted = True
+                break
+            sent += chunk
+            update({"type": f"{kind}_delta", "contentIndex": i, "delta": chunk})
+        update({"type": f"{kind}_end", "contentIndex": i, "content": sent})
+        content.append({"type": kind, kind: sent} if kind == "thinking" else {"type": "text", "text": sent})
+        if aborted:
+            break
+    for tool in spec.get("tools", []) if not aborted else []:
+        i = len(content)
+        update({"type": "toolcall_start", "contentIndex": i, "id": tool["id"], "toolName": tool["name"]})
+        args = json.dumps(tool.get("args", {}))
+        for half in (args[: len(args) // 2], args[len(args) // 2 :]):
+            update({"type": "toolcall_delta", "contentIndex": i, "delta": half})
+        call = {"type": "toolCall", "id": tool["id"], "name": tool["name"], "arguments": tool.get("args", {})}
+        update({"type": "toolcall_end", "contentIndex": i, "toolCall": call})
+        content.append(call)
+    final = {"role": "assistant", "content": content, "stopReason": "toolUse" if spec.get("tools") else "stop"}
+    if aborted or abort.is_set():
+        final["stopReason"] = "aborted"
+        aborted = True
+    elif last and script.get("error"):
+        final["stopReason"] = "error"
+        final["errorMessage"] = script["error"]
+    out({"type": "message_end", "message": final})
+    return final, aborted
+
+
+def run_tool(tool):
+    """Runs one tool call as Pi's agent loop reports it; returns its result message."""
+    name, call_id, args = tool["name"], tool["id"], tool.get("args", {})
+    out({"type": "tool_execution_start", "toolCallId": call_id, "toolName": name, "args": args})
+    for partial in tool.get("updates", []):
+        pause()
+        out({"type": "tool_execution_update", "toolCallId": call_id, "toolName": name, "args": args, "partialResult": partial})
+    result, is_error = tool.get("result", {"content": [{"type": "text", "text": "ok"}]}), tool.get("isError", False)
+    if tool.get("hang"):
+        abort.wait(30)
+        result, is_error = {"content": [{"type": "text", "text": "Command aborted"}], "details": {}}, True
+    end = {"type": "tool_execution_end", "toolCallId": call_id, "toolName": name, "result": result, "isError": is_error}
+    if "durationMs" in tool:
+        end["durationMs"] = tool["durationMs"]
+    out(end)
+    message = {"role": "toolResult", "toolCallId": call_id, "toolName": name, "content": result.get("content", []), "isError": is_error, "timestamp": 0}
+    out({"type": "message_start", "message": message})
+    out({"type": "message_end", "message": message})
+    return message
+
+
 def run(text):
     abort.clear()
     user = {"role": "user", "content": text, "timestamp": 0}
@@ -29,27 +116,18 @@ def run(text):
     out({"type": "turn_start"})
     out({"type": "message_start", "message": user})
     out({"type": "message_end", "message": user})
-    out({"type": "message_start", "message": {"role": "assistant", "content": [], "stopReason": "pending"}})
-    out({"type": "message_update", "assistantMessageEvent": {"type": "text_start", "contentIndex": 0}})
-    sent = ""
-    for chunk in script.get("reply", ["Hello"]):
-        if abort.is_set():
+    messages = script.get("messages") or [{"text": script.get("reply", ["Hello"])}]
+    aborted = False
+    final = None
+    for n, spec in enumerate(messages):
+        if n > 0:
+            out({"type": "turn_start"})
+        final, aborted = message(spec, n == len(messages) - 1)
+        results = [] if aborted else [run_tool(t) for t in spec.get("tools", [])]
+        out({"type": "turn_end", "message": final, "toolResults": results})
+        if aborted or abort.is_set() or final["stopReason"] == "error":
+            aborted = aborted or abort.is_set()
             break
-        time.sleep(script.get("delay", 0.0))
-        if abort.is_set():
-            break
-        sent += chunk
-        out({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": chunk}})
-    aborted = abort.is_set()
-    out({"type": "message_update", "assistantMessageEvent": {"type": "text_end", "contentIndex": 0, "content": sent}})
-    final = {"role": "assistant", "content": [{"type": "text", "text": sent}], "stopReason": "stop"}
-    if aborted:
-        final["stopReason"] = "aborted"
-    elif script.get("error"):
-        final["stopReason"] = "error"
-        final["errorMessage"] = script["error"]
-    out({"type": "message_end", "message": final})
-    out({"type": "turn_end", "message": final, "toolResults": []})
     out({"type": "agent_end", "messages": [final], "willRetry": False})
     out({"type": "agent_settled", "aborted": aborted})
 

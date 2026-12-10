@@ -18,6 +18,7 @@ mod rex;
 mod settings;
 mod shard;
 mod theme;
+mod work;
 
 use std::cell::Cell;
 use std::collections::BTreeMap;

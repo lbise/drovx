@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use ahp_types::actions::{ActionEnvelope, StateAction};
-use ahp_types::state::{ChatState, ResponsePart, TurnState};
+use ahp_types::state::{ChatState, ResponsePart, ToolCallState, ToolResultContent, TurnState};
 use serde_json::{Value, json};
 
 static N: AtomicUsize = AtomicUsize::new(0);
@@ -302,6 +302,203 @@ fn a_missing_agent_is_reported_and_prompts_are_refused() {
     c.prompt("t1", "hello?");
     let refused = c.until("refusal", |e| e.rejection_reason.is_some());
     assert!(refused.rejection_reason.unwrap().contains("not running"));
+}
+
+/// The tool call `id` of turn `turn`.
+fn tool_call<'a>(chat: &'a ChatState, turn: usize, id: &str) -> &'a ToolCallState {
+    chat.turns[turn]
+        .response_parts
+        .iter()
+        .find_map(|p| match p {
+            ResponsePart::ToolCall(t) if tool_id(&t.tool_call) == id => Some(&t.tool_call),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no tool call {id}"))
+}
+
+fn tool_id(tc: &ToolCallState) -> String {
+    serde_json::to_value(tc).unwrap()["toolCallId"].as_str().unwrap_or("").to_owned()
+}
+
+fn plain(s: &ahp_types::common::StringOrMarkdown) -> String {
+    match s {
+        ahp_types::common::StringOrMarkdown::Plain(p) => p.clone(),
+        ahp_types::common::StringOrMarkdown::Markdown { markdown } => markdown.clone(),
+    }
+}
+
+fn texts(content: &Option<Vec<ToolResultContent>>) -> String {
+    content.iter().flatten().filter_map(|c| if let ToolResultContent::Text(t) = c { Some(t.text.as_str()) } else { None }).collect()
+}
+
+/// One assistant message thinking, then running `tools`, then the answer.
+fn work(tools: Value) -> Value {
+    json!({ "messages": [
+        { "thinking": ["Let me ", "look."], "text": ["Checking."], "tools": tools },
+        { "text": ["All ", "done."] },
+    ] })
+}
+
+fn run(script: Value, client: &str) -> (Host, Client) {
+    let h = host(script, None, &[]);
+    let mut c = Client::connect(&h.socket, client);
+    c.open();
+    c.prompt("t1", "go");
+    (h, c)
+}
+
+#[test]
+fn thinking_streams_as_a_reasoning_part_before_the_answer() {
+    let (_h, mut c) = run(work(json!([])), "think");
+    c.until("turn end", |e| kind(e) == "chat/turnComplete");
+    let parts = &c.chat().turns[0].response_parts;
+    let ResponsePart::Reasoning(r) = &parts[0] else { panic!("reasoning first: {parts:?}") };
+    assert_eq!(r.content, "Let me look.");
+    assert!(r.started_at.is_some() && r.duration.is_some(), "the thinking is timed");
+    assert!(c.seen.iter().filter(|e| kind(e) == "chat/reasoning").count() >= 2, "thinking streams in deltas");
+    assert_eq!(answer(c.chat(), 0), "Checking.All done.");
+}
+
+#[test]
+fn a_tool_call_goes_through_the_lifecycle_to_its_text_result() {
+    let bash = json!([{ "id": "call-1", "name": "bash", "args": { "command": "make test" }, "durationMs": 1200,
+        "updates": [{ "content": [{ "type": "text", "text": "compiling" }] }],
+        "result": { "content": [{ "type": "text", "text": "1 failed\n\nCommand exited with code 2" }], "structuredContent": { "exit_code": 2, "output": "1 failed" } },
+        "isError": true }]);
+    let (_h, mut c) = run(work(bash), "tool");
+    c.until("turn end", |e| kind(e) == "chat/turnComplete");
+    let kinds: Vec<String> = c.seen.iter().map(kind).filter(|k| k.starts_with("chat/toolCall")).collect();
+    assert_eq!(kinds.first().map(String::as_str), Some("chat/toolCallStart"));
+    for k in ["chat/toolCallDelta", "chat/toolCallReady", "chat/toolCallContentChanged"] {
+        assert!(kinds.iter().any(|x| x == k), "{k} in {kinds:?}");
+    }
+    assert_eq!(kinds.last().map(String::as_str), Some("chat/toolCallComplete"));
+    let ToolCallState::Completed(t) = tool_call(c.chat(), 0, "call-1") else { panic!("completed") };
+    assert_eq!(t.tool_name, "bash");
+    assert_eq!(plain(&t.invocation_message), "bash make test");
+    assert_eq!(plain(&t.past_tense_message), "bash make test → exit 2");
+    assert!(!t.success, "a non-zero exit fails the step");
+    assert_eq!(texts(&t.content), "1 failed\n\nCommand exited with code 2");
+    assert_eq!(t.structured_content.as_ref().unwrap()["exit_code"], 2);
+    assert_eq!(t.meta.as_ref().unwrap()["drovx/durationMs"], 1200);
+    let Some(ahp_types::state::ToolInput::Inline(input)) = &t.tool_input else { panic!("inline input") };
+    assert_eq!(serde_json::from_str::<Value>(input).unwrap(), json!({ "command": "make test" }));
+}
+
+#[test]
+fn a_chatty_command_sends_its_live_output_as_a_short_tail_a_few_times_a_second() {
+    // Pi sends a running command's whole output so far every 100 ms.
+    let updates: Vec<Value> = (1..=30).map(|n| json!({ "content": [{ "type": "text", "text": format!("{}line {n}\n", "x".repeat(2000)).repeat(n) }] })).collect();
+    let bash = json!([{ "id": "loud", "name": "bash", "args": { "command": "make" }, "updates": updates,
+        "result": { "content": [{ "type": "text", "text": "all of it" }] } }]);
+    let mut script = work(bash);
+    script["delay"] = json!(0.02);
+    let (_h, mut c) = run(script, "loud");
+    c.until("turn end", |e| kind(e) == "chat/turnComplete");
+    let previews: Vec<String> = c.seen.iter().filter_map(|e| match &e.action {
+        StateAction::ChatToolCallContentChanged(a) => Some(texts(&Some(a.content.clone()))),
+        _ => None,
+    }).collect();
+    assert!(!previews.is_empty() && previews.len() <= 3, "{} previews in 0.6 s", previews.len());
+    for p in &previews {
+        assert!(p.len() <= 4096, "a preview of {} bytes", p.len());
+        assert!(p.ends_with('\n') && p.contains("line "), "the latest lines: {:?}", &p[p.len().saturating_sub(40)..]);
+    }
+    let ToolCallState::Completed(t) = tool_call(c.chat(), 0, "loud") else { panic!("completed") };
+    assert_eq!(texts(&t.content), "all of it", "the result is whole");
+}
+
+#[test]
+fn read_labels_name_the_file_and_lines_relative_to_the_folder() {
+    // `{cwd}`: the fake agent's folder, the host's (`--cwd`).
+    let reads = json!([
+        { "id": "r1", "name": "read", "args": { "path": "{cwd}/src/a.c", "offset": 40, "limit": 51 } },
+        { "id": "r2", "name": "read", "args": { "path": "/etc/hosts" } },
+        { "id": "r3", "name": "read", "args": { "path": "notes.md", "offset": 10 } },
+    ]);
+    let (_h, mut c) = run(work(reads), "labels");
+    c.until("turn end", |e| kind(e) == "chat/turnComplete");
+    let label = |id: &str| match tool_call(c.chat(), 0, id) {
+        ToolCallState::Completed(t) => plain(&t.past_tense_message),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(label("r1"), "read src/a.c lines 40–90");
+    assert_eq!(label("r2"), "read /etc/hosts", "a path outside the folder stays whole");
+    assert_eq!(label("r3"), "read notes.md from line 10");
+}
+
+#[test]
+fn an_edit_carries_its_diff() {
+    let patch = "--- src/b.c\n+++ src/b.c\n@@ -1,2 +1,2 @@\n-int x = 1;\n+int x = 2;\n int y;\n";
+    let edit = json!([{ "id": "e1", "name": "edit", "args": { "path": "src/b.c", "edits": [{ "oldText": "int x = 1;", "newText": "int x = 2;" }] },
+        "result": { "content": [{ "type": "text", "text": "Successfully replaced 1 block(s) in src/b.c." }], "details": { "diff": "-1 int x = 1;\n+1 int x = 2;", "patch": patch } } }]);
+    let (_h, mut c) = run(work(edit), "edit");
+    c.until("turn end", |e| kind(e) == "chat/turnComplete");
+    let ToolCallState::Completed(t) = tool_call(c.chat(), 0, "e1") else { panic!("completed") };
+    assert!(t.success);
+    assert_eq!(plain(&t.past_tense_message), "edit src/b.c +1 −1");
+    assert_eq!(t.meta.as_ref().unwrap()["drovx/diff"], patch);
+    let edits: Vec<_> = t.content.iter().flatten().filter_map(|c| if let ToolResultContent::FileEdit(f) = c { Some(f) } else { None }).collect();
+    assert_eq!(edits.len(), 1, "a file edit in the result");
+    let diff = edits[0].diff.as_ref().unwrap();
+    assert_eq!((diff.added, diff.removed), (Some(1), Some(1)));
+    assert!(edits[0].after.as_ref().unwrap().uri.ends_with("src/b.c"));
+}
+
+#[test]
+fn an_image_read_carries_the_image() {
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    let read = json!([{ "id": "i1", "name": "read", "args": { "path": "shot.png" },
+        "result": { "content": [{ "type": "text", "text": "Read image file [image/png]" }, { "type": "image", "data": PNG, "mimeType": "image/png" }] } }]);
+    let (_h, mut c) = run(work(read), "image");
+    c.until("turn end", |e| kind(e) == "chat/turnComplete");
+    let ToolCallState::Completed(t) = tool_call(c.chat(), 0, "i1") else { panic!("completed") };
+    let images: Vec<_> = t.content.iter().flatten().filter_map(|c| if let ToolResultContent::EmbeddedResource(r) = c { Some(r) } else { None }).collect();
+    assert_eq!(images.len(), 1);
+    assert_eq!((images[0].data.as_str(), images[0].content_type.as_str()), (PNG, "image/png"));
+    assert_eq!(texts(&t.content), "Read image file [image/png]");
+}
+
+#[test]
+fn a_tool_that_throws_ends_failed_with_its_error() {
+    let read = json!([{ "id": "f1", "name": "read", "args": { "path": "gone.c" }, "isError": true,
+        "result": { "content": [{ "type": "text", "text": "ENOENT: no such file or directory, open 'gone.c'" }], "details": {} } }]);
+    let (_h, mut c) = run(work(read), "fail");
+    c.until("turn end", |e| kind(e) == "chat/turnComplete");
+    let ToolCallState::Completed(t) = tool_call(c.chat(), 0, "f1") else { panic!("completed") };
+    assert!(!t.success);
+    assert_eq!(plain(&t.past_tense_message), "read gone.c → failed");
+    assert!(serde_json::to_string(&t.error).unwrap().contains("ENOENT"), "{:?}", t.error);
+    assert_eq!(c.chat().turns[0].state, TurnState::Complete, "a failed step does not fail the turn");
+}
+
+#[test]
+fn an_abort_mid_step_cancels_the_running_step_with_the_turn() {
+    let bash = json!([{ "id": "slow", "name": "bash", "args": { "command": "sleep 60" }, "hang": true }]);
+    let (_h, mut c) = run(work(bash), "abort");
+    c.until("the step runs", |e| kind(e) == "chat/toolCallReady");
+    assert!(matches!(tool_call_active(c.chat(), "slow"), ToolCallState::Running(_)), "the step runs");
+    c.dispatch(2, json!({ "type": "chat/turnCancelled", "turnId": "t1", "duration": 0 }));
+    c.until("cancel", |e| kind(e) == "chat/turnCancelled");
+    assert_eq!(c.chat().turns[0].state, TurnState::Cancelled);
+    assert!(matches!(tool_call(c.chat(), 0, "slow"), ToolCallState::Cancelled(_)), "the step is marked cancelled");
+    // The agent settles; the host takes the next prompt.
+    std::thread::sleep(Duration::from_millis(300));
+    c.prompt("t2", "again");
+    c.until("second turn", |e| e.rejection_reason.is_none() && matches!(&e.action, StateAction::ChatTurnStarted(a) if a.turn_id == "t2"));
+}
+
+fn tool_call_active<'a>(chat: &'a ChatState, id: &str) -> &'a ToolCallState {
+    chat.active_turn
+        .as_ref()
+        .expect("a running turn")
+        .response_parts
+        .iter()
+        .find_map(|p| match p {
+            ResponsePart::ToolCall(t) if tool_id(&t.tool_call) == id => Some(&t.tool_call),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no tool call {id}"))
 }
 
 #[test]

@@ -1,4 +1,4 @@
-//! `@rune/ui` nodes drovx adds for every shard: `ui.markdown` and `ui.input`.
+//! `@rune/ui` nodes drovx adds for every shard: `ui.markdown`, `ui.input` and `ui.image`.
 //!
 //! - `ui.markdown(source, { streaming, selectable })`: Markdown as rune-kit draws it (headings,
 //!   lists, tables, code with highlighting, ```diff fences, ```mermaid diagrams), in the theme's
@@ -9,6 +9,11 @@
 //!   your state to it); Enter calls `onSubmit(e)`, Shift+Enter breaks the line. `key` is
 //!   required and must be unique in the window (it is also what `focus` finds); `label` names the
 //!   field for screen readers (default: the placeholder).
+//! - `ui.image({ src, label, maxW, maxH, radius, key })`: a picture (PNG, JPEG, GIF, WebP, BMP,
+//!   SVG). `src` is a `data:` URL (`data:image/png;base64,...`) or a file's absolute path. It
+//!   takes the width it is given up to its own size in points (or `maxW`), at its own aspect
+//!   ratio, no taller than `maxH` (default 480). `label` describes it for screen readers. A
+//!   picture that cannot be read draws a short note saying why instead.
 //!
 //! A field's text, caret and selection live in the app's state (`State::inputs`, what Rune edits);
 //! the node draws from a copy kept beside it ([`EDITS`]), refreshed after each edit. A `value` the
@@ -107,6 +112,88 @@ pub fn input(size: f32) -> HostNode {
         Ok(field)
     })
     .props(|p| matches!(p, "key" | "value" | "placeholder" | "label" | "onChange" | "onSubmit" | "disabled"))
+}
+
+/// Decoded pictures, by their `src`, so a redraw does not decode them again.
+struct Pictures {
+    cache: rune::ImageCache,
+    decoded: HashMap<u64, Result<(rune::Image, [u32; 2]), String>>,
+}
+
+thread_local! {
+    static PICTURES: RefCell<Option<Pictures>> = const { RefCell::new(None) };
+}
+
+/// The picture `src` names (a `data:` URL or an absolute path), decoded: its handle and size.
+fn picture(src: &str) -> Result<(rune::Image, [u32; 2]), String> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    src.hash(&mut h);
+    let key = h.finish();
+    PICTURES.with(|p| {
+        let mut p = p.borrow_mut();
+        let p = p.get_or_insert_with(|| Pictures { cache: rune::ImageCache::new(std::sync::Arc::new(|| {})), decoded: HashMap::new() });
+        if let Some(found) = p.decoded.get(&key) {
+            return found.clone();
+        }
+        let decoded = bytes(src).and_then(|b| {
+            let image = p.cache.load(b);
+            // Decoding happens once per picture; waiting gives its size for the layout now.
+            let size = image.wait().map_err(|e| format!("cannot decode the picture: {}", e.0))?;
+            Ok((image, size))
+        });
+        // Pictures stay decoded while shown; a long session's old ones are let go.
+        if p.decoded.len() >= 64 {
+            p.decoded.clear();
+        }
+        p.decoded.insert(key, decoded.clone());
+        decoded
+    })
+}
+
+/// The bytes of a `data:` URL (base64) or of an absolute path's file.
+fn bytes(src: &str) -> Result<Vec<u8>, String> {
+    use base64::Engine;
+    if let Some(rest) = src.strip_prefix("data:") {
+        let (head, data) = rest.split_once(',').ok_or("a data: URL needs a comma before its data")?;
+        if !head.ends_with(";base64") {
+            return Err("only base64 data: URLs are supported".into());
+        }
+        return base64::engine::general_purpose::STANDARD.decode(data.trim()).map_err(|e| format!("bad base64: {e}"));
+    }
+    if !src.starts_with('/') {
+        return Err("src takes a data: URL or an absolute path".into());
+    }
+    std::fs::read(src).map_err(|e| format!("cannot read {src}: {e}"))
+}
+
+/// `ui.image`: a picture at its own aspect ratio, as wide as it may be.
+pub fn image(size: f32) -> HostNode {
+    HostNode::new("image", move |a| {
+        let src = a.string("src").filter(|s| !s.is_empty()).ok_or("ui.image needs a `src`: a data: URL or an absolute path")?;
+        let label = a.string("label").unwrap_or("Picture").to_owned();
+        let (image, [w, h]) = match picture(src) {
+            Ok(p) => p,
+            Err(why) => {
+                let color = a.palette("dim").unwrap_or(rune::Color::WHITE);
+                return Ok(rune::text(format!("Cannot show the picture: {why}")).font(TextStyle::new(size, 400.)).color(color));
+            }
+        };
+        let ratio = w as f32 / h.max(1) as f32;
+        // As wide as it may be: its own width, `maxW`, and the width at which it is `maxH` tall.
+        let max_h = a.number("maxH").map(|m| m as f32).unwrap_or(480.).max(1.);
+        let max_w = a.number("maxW").map(|m| m as f32).unwrap_or(f32::MAX).min(w as f32).min(max_h * ratio).max(1.);
+        let radius = a.number("radius").map(|r| r as f32).unwrap_or(0.);
+        Ok(rune::el()
+            .role("image")
+            .label(label)
+            .w_full()
+            .max_w(max_w)
+            .aspect_ratio(ratio)
+            .clip_rounded(radius)
+            .pixels_fit(image.pixels(), rune::SurfaceFit::Fit))
+    })
+    .props(|p| matches!(p, "src" | "label" | "maxW" | "maxH" | "radius" | "key"))
 }
 
 /// `ui.markdown`, at the text size (`size`), in the settings' fonts.

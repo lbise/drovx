@@ -247,15 +247,25 @@ pub fn font_text_node(default_size: f32) -> rune_psychoscript::HostNode {
 
 /// `@drovx/chat`, for the chat shard of an agent pane: its conversation (`agent.rs`).
 /// - `state()` → `{ id, title, connected, status, loaded, agent: { state, message }, notice, working,
-///   turns: [{ id, user, state, parts: [{ kind: "markdown" | "error", id, text }] }] }`; turn
-///   states: `sending`, `running`, `complete`, `cancelled`, `error`
+///   turns: [{ id, user, state, work, parts: [{ kind: "markdown" | "error", id, text }] }] }`; turn
+///   states: `sending`, `running`, `complete`, `cancelled`, `error`. `parts` is the answer;
+///   `work` (null when the turn has no steps) is `{ summary, current, failed, cancelled, duration,
+///   startedAt, steps: [{ id, kind: "tool" | "thinking" | "text", tool, group, label, state }] }`
+///   (`work.rs`): step states `preparing`, `running`, `waiting`, `done`, `failed`, `cancelled`
+/// - `step(turnId, stepId)` → the step opened: its fields and `input`, `output`, `diff`, `images`
+///   (data: URLs), `text`, `error`, `exitCode`, `durationMs`; null when there is none
 /// - `send(text)` → null, or why it was not sent; `cancel()` → null, or why not
 fn install_chat(host: &mut Host<'_>, id: &str) -> JsResult<()> {
     let ctx = host.ctx();
-    let (a, b, c) = (id.to_owned(), id.to_owned(), id.to_owned());
+    let (a, b, c, d) = (id.to_owned(), id.to_owned(), id.to_owned(), id.to_owned());
     let missing = |id: &str| format!("no conversation {id}");
     let state = ctx.new_local_fn("state", move |ctx, _| {
         let value = crate::agent::get(&a).map(|c| c.describe()).unwrap_or_else(|| serde_json::json!({ "id": a, "loaded": false, "connected": false, "status": missing(&a), "turns": [] }));
+        ctx.parse_json(&value.to_string())
+    });
+    let step = ctx.new_local_fn("step", move |ctx, args| {
+        let (turn, step) = (ctx.as_str(args.get(0)).unwrap_or_default(), ctx.as_str(args.get(1)).unwrap_or_default());
+        let value = crate::agent::get(&d).map(|c| c.step(&turn, &step)).unwrap_or(serde_json::Value::Null);
         ctx.parse_json(&value.to_string())
     });
     let answer = |ctx: &mut HostCtx<'_>, r: Result<(), String>| match r {
@@ -271,8 +281,8 @@ fn install_chat(host: &mut Host<'_>, id: &str) -> JsResult<()> {
         let r = crate::agent::get(&c).ok_or_else(|| missing(&c)).and_then(|c| c.cancel());
         answer(ctx, r)
     });
-    let module = ctx.new_object(3);
-    for (name, f) in [("state", state), ("send", send), ("cancel", cancel)] {
+    let module = ctx.new_object(4);
+    for (name, f) in [("state", state), ("step", step), ("send", send), ("cancel", cancel)] {
         ctx.obj_set_str(module, name, f);
     }
     host.register_module("@drovx/chat", module);

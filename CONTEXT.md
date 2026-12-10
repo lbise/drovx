@@ -34,6 +34,14 @@ _Avoid_: Daemon, server, launcher
 An agent's saved, resumable history: what Pi and Claude Code call a session.
 _Avoid_: Session (Rex's word for a workspace), thread, chat
 
+**Step**:
+One piece of an agent's work in a turn: a thinking block, a tool call, or text it wrote before a later step.
+_Avoid_: Action (AHP's word for a state change), tool use
+
+**Work line**:
+The one line the chat shows for a turn's steps, between Leo's message and the answer: the steps counted by kind and the time taken, live while the agent works; it opens to the steps.
+_Avoid_: Activity, trace
+
 **Agent status**:
 What an agent is doing, as its pane reports it to Rex: **Idle**, **Working**, **Needs you** (waiting on a question, permission or login), **Done** (finished a turn you have not seen yet), or **Error**.
 _Avoid_: Busy (say Working), blocked (Rex's word for Needs you, fine in code)

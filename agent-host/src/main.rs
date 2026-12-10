@@ -15,6 +15,7 @@
 
 mod hub;
 mod pi;
+mod steps;
 
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};

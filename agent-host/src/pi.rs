@@ -4,13 +4,19 @@
 //! - A turn drovx starts (`chat/turnStarted`) becomes a `prompt`; a turn Pi starts on its own (an
 //!   extension's prompt) becomes a `chat/turnStarted` from the user message Pi reports.
 //! - Each text block of each assistant message is one Markdown response part: `text_start` adds
-//!   it, `text_delta` streams into it (`chat/delta`).
+//!   it, `text_delta` streams into it (`chat/delta`). Each thinking block is a reasoning part
+//!   (`chat/reasoning`), timed.
+//! - Each tool call is an AHP tool call (`steps.rs` labels it): `toolcall_start` starts it, its
+//!   arguments stream in (`chat/toolCallDelta`), `tool_execution_start` runs it
+//!   (`chat/toolCallReady`, no confirmation), `tool_execution_update` shows its partial output
+//!   (`chat/toolCallContentChanged`) and `tool_execution_end` completes it, failed when Pi says
+//!   it is an error. A step still running when the turn is cancelled ends cancelled.
 //! - `agent_settled` ends the turn: complete, cancelled (aborted) or error (the provider's error).
 //! - Extension dialogs are refused (cancelled) for now; answering them comes with the chat's cards.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{Sender, channel};
 use std::time::Instant;
@@ -18,7 +24,7 @@ use std::time::Instant;
 use ahp_types::actions::StateAction;
 use serde_json::{Value, json};
 
-use crate::{Shared, log};
+use crate::{Shared, log, steps};
 
 /// What the adapter knows of the agent between records.
 #[derive(Default)]
@@ -29,7 +35,31 @@ pub struct Agent {
     /// Why the agent is not running, when it is not.
     pub down: Option<String>,
     run: Option<Run>,
+    /// The agent's folder (labels show paths inside it relative to it).
+    cwd: PathBuf,
 }
+
+/// A content block of the current assistant message, as the conversation shows it.
+enum Block {
+    /// A Markdown part: its ID and its text so far.
+    Text(String, String),
+    /// A reasoning part: its ID, its text so far and when it started.
+    Thinking(String, String, Instant),
+    /// A tool call, by its ID.
+    Tool(String),
+}
+
+/// A tool call of the run: its tool, its arguments (once known), and when its live output was
+/// last sent.
+struct Call {
+    name: String,
+    args: Value,
+    previewed: Option<Instant>,
+}
+
+/// How often a running tool's live output goes out: Pi sends a command's whole output so far
+/// every 100 ms, which every client and the replay buffer would otherwise take in full.
+const PREVIEW_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// The turn the agent is working on.
 struct Run {
@@ -37,8 +67,10 @@ struct Run {
     started: Instant,
     /// Assistant messages so far (each message's text blocks are new parts).
     message: u32,
-    /// The current message's text blocks: content index → (part id, text so far).
-    parts: HashMap<u64, (String, String)>,
+    /// The current message's blocks, by content index.
+    parts: HashMap<u64, Block>,
+    /// The run's tool calls, by ID.
+    calls: HashMap<String, Call>,
     error: Option<String>,
     /// drovx cancelled it: the cancel was already published; ignore the rest of the run.
     cancelled: bool,
@@ -64,6 +96,7 @@ fn text_of(content: &Value) -> String {
 
 /// Starts the agent (`argv` in `cwd`), with a reader for its records and a watcher for its exit.
 pub fn start(shared: &Shared, argv: &[String], cwd: &Path) {
+    shared.lock().unwrap().agent.cwd = cwd.to_path_buf();
     let child = Command::new(&argv[0]).args(&argv[1..]).current_dir(cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
     let mut child = match child {
         Ok(c) => c,
@@ -158,7 +191,7 @@ impl Agent {
 
     /// A turn drovx started (already published): send it to the agent.
     pub fn prompt(&mut self, turn: &str, text: &str) {
-        self.run = Some(Run { turn: turn.to_owned(), started: Instant::now(), message: 0, parts: HashMap::new(), error: None, cancelled: false });
+        self.run = Some(Run { turn: turn.to_owned(), started: Instant::now(), message: 0, parts: HashMap::new(), calls: HashMap::new(), error: None, cancelled: false });
         log(&format!("working: {}", text.lines().next().unwrap_or("")));
         self.send(json!({ "id": turn, "type": "prompt", "message": text }));
     }
@@ -198,7 +231,7 @@ impl Agent {
                 let turn = format!("turn-{}", hub.seq() + 1);
                 let text = text_of(&v["message"]["content"]);
                 hub.emit(&chat, act(json!({ "type": "chat/turnStarted", "turnId": turn, "startedAt": crate::hub::now(), "message": user_message(&text) })), None);
-                self.run = Some(Run { turn, started: Instant::now(), message: 0, parts: HashMap::new(), error: None, cancelled: false });
+                self.run = Some(Run { turn, started: Instant::now(), message: 0, parts: HashMap::new(), calls: HashMap::new(), error: None, cancelled: false });
             }
             "message_start" if v["message"]["role"] == "assistant" => {
                 if let Some(run) = &mut self.run {
@@ -210,34 +243,83 @@ impl Agent {
                 let Some(run) = self.run.as_mut().filter(|r| !r.cancelled) else { return };
                 let e = &v["assistantMessageEvent"];
                 let index = e["contentIndex"].as_u64().unwrap_or(0);
-                match e["type"].as_str().unwrap_or("") {
-                    "text_start" => {
-                        part(hub, run, index);
+                let event = e["type"].as_str().unwrap_or("");
+                match event {
+                    "text_start" | "thinking_start" => {
+                        block(hub, run, index, event.starts_with("thinking"));
                     }
-                    "text_delta" => {
-                        let delta = e["delta"].as_str().unwrap_or("");
-                        let id = part(hub, run, index);
-                        if !delta.is_empty() {
-                            if let Some((_, text)) = run.parts.get_mut(&index) {
-                                text.push_str(delta);
-                            }
-                            hub.emit(&chat, act(json!({ "type": "chat/delta", "turnId": run.turn, "partId": id, "content": delta })), None);
-                        }
+                    "text_delta" | "thinking_delta" => {
+                        stream(hub, run, index, event.starts_with("thinking"), e["delta"].as_str().unwrap_or(""), false);
                     }
-                    "text_end" => {
+                    "text_end" | "thinking_end" => {
                         // The authoritative text: send what the deltas missed, if any.
                         let full = e["content"].as_str().unwrap_or("");
-                        let id = part(hub, run, index);
-                        let so_far = run.parts.get(&index).map(|(_, t)| t.clone()).unwrap_or_default();
-                        if let Some(rest) = full.strip_prefix(so_far.as_str()).filter(|r| !r.is_empty()) {
-                            if let Some((_, text)) = run.parts.get_mut(&index) {
-                                text.push_str(rest);
-                            }
-                            hub.emit(&chat, act(json!({ "type": "chat/delta", "turnId": run.turn, "partId": id, "content": rest })), None);
+                        let thinking = event.starts_with("thinking");
+                        block(hub, run, index, thinking);
+                        let so_far = match run.parts.get(&index) {
+                            Some(Block::Text(_, t) | Block::Thinking(_, t, _)) => t.clone(),
+                            _ => String::new(),
+                        };
+                        let rest = full.strip_prefix(so_far.as_str()).unwrap_or("");
+                        stream(hub, run, index, thinking, rest, true);
+                    }
+                    "toolcall_start" => {
+                        let id = e["id"].as_str().unwrap_or("").to_owned();
+                        let name = e["toolName"].as_str().unwrap_or("tool").to_owned();
+                        start_call(hub, run, &id, &name);
+                        run.parts.insert(index, Block::Tool(id));
+                    }
+                    "toolcall_delta" => {
+                        if let Some(Block::Tool(id)) = run.parts.get(&index) {
+                            let delta = e["delta"].as_str().unwrap_or("");
+                            hub.emit(&chat, act(json!({ "type": "chat/toolCallDelta", "turnId": run.turn, "toolCallId": id, "content": delta })), None);
+                        }
+                    }
+                    "toolcall_end" => {
+                        let call = &e["toolCall"];
+                        let id = call["id"].as_str().unwrap_or("").to_owned();
+                        if let Some(c) = run.calls.get_mut(&id) {
+                            c.args = call["arguments"].clone();
+                            let label = steps::invocation(&c.name, &c.args, &self.cwd);
+                            hub.emit(&chat, act(json!({ "type": "chat/toolCallDelta", "turnId": run.turn, "toolCallId": id, "invocationMessage": label })), None);
                         }
                     }
                     _ => {}
                 }
+            }
+            "tool_execution_start" => {
+                let Some(run) = self.run.as_mut().filter(|r| !r.cancelled) else { return };
+                let (id, name, args) = (v["toolCallId"].as_str().unwrap_or(""), v["toolName"].as_str().unwrap_or("tool"), &v["args"]);
+                if !run.calls.contains_key(id) {
+                    start_call(hub, run, id, name);
+                }
+                if let Some(c) = run.calls.get_mut(id) {
+                    c.args = args.clone();
+                }
+                let label = steps::invocation(name, args, &self.cwd);
+                let input = serde_json::to_string(args).unwrap_or_default();
+                let ready = json!({ "type": "chat/toolCallReady", "turnId": run.turn, "toolCallId": id, "invocationMessage": label, "toolInput": input, "confirmed": "not-needed" });
+                hub.emit(&chat, act(ready), None);
+            }
+            "tool_execution_update" => {
+                let Some(run) = self.run.as_mut().filter(|r| !r.cancelled) else { return };
+                let Some(call) = v["toolCallId"].as_str().and_then(|id| run.calls.get_mut(id)) else { return };
+                if call.previewed.is_some_and(|at| at.elapsed() < PREVIEW_EVERY) {
+                    return;
+                }
+                call.previewed = Some(Instant::now());
+                let content = steps::preview(&v["partialResult"]["content"]);
+                let action = json!({ "type": "chat/toolCallContentChanged", "turnId": run.turn, "toolCallId": v["toolCallId"], "content": content });
+                hub.emit(&chat, act(action), None);
+            }
+            "tool_execution_end" => {
+                let Some(run) = self.run.as_ref().filter(|r| !r.cancelled) else { return };
+                let id = v["toolCallId"].as_str().unwrap_or("");
+                let name = v["toolName"].as_str().unwrap_or("tool");
+                let args = run.calls.get(id).map(|c| c.args.clone()).unwrap_or(Value::Null);
+                let action = steps::complete(&run.turn, id, name, &args, v, &self.cwd);
+                log(&format!("  {}", action["result"]["pastTenseMessage"].as_str().unwrap_or(name)));
+                hub.emit(&chat, act(action), None);
             }
             "message_end" if v["message"]["role"] == "assistant" => {
                 if let Some(run) = &mut self.run {
@@ -275,17 +357,55 @@ impl Agent {
     }
 }
 
-/// The Markdown part for text block `index` of the current message, made (and published) the
-/// first time.
-fn part(hub: &mut crate::hub::Hub, run: &mut Run, index: u64) -> String {
-    if let Some((id, _)) = run.parts.get(&index) {
+/// The part for text or thinking block `index` of the current message (Markdown or reasoning),
+/// made (and published) the first time.
+fn block(hub: &mut crate::hub::Hub, run: &mut Run, index: u64, thinking: bool) -> String {
+    if let Some(Block::Text(id, _) | Block::Thinking(id, _, _)) = run.parts.get(&index) {
         return id.clone();
     }
     let id = format!("{}-m{}-{index}", run.turn, run.message);
     let chat = hub.chat_uri.clone();
-    hub.emit(&chat, act(json!({ "type": "chat/responsePart", "turnId": run.turn, "part": { "kind": "markdown", "id": id, "content": "" } })), None);
-    run.parts.insert(index, (id.clone(), String::new()));
+    let part = if thinking {
+        json!({ "kind": "reasoning", "id": id, "content": "", "startedAt": crate::hub::now() })
+    } else {
+        json!({ "kind": "markdown", "id": id, "content": "" })
+    };
+    hub.emit(&chat, act(json!({ "type": "chat/responsePart", "turnId": run.turn, "part": part })), None);
+    run.parts.insert(index, if thinking { Block::Thinking(id.clone(), String::new(), Instant::now()) } else { Block::Text(id.clone(), String::new()) });
     id
+}
+
+/// Appends `delta` to text or thinking block `index`; `end`: the block is complete (a thinking
+/// block then records how long it took).
+fn stream(hub: &mut crate::hub::Hub, run: &mut Run, index: u64, thinking: bool, delta: &str, end: bool) {
+    let id = block(hub, run, index, thinking);
+    let chat = hub.chat_uri.clone();
+    let (text, started) = match run.parts.get_mut(&index) {
+        Some(Block::Text(_, t)) => (t, None),
+        Some(Block::Thinking(_, t, at)) => (t, Some(*at)),
+        _ => return,
+    };
+    text.push_str(delta);
+    if thinking {
+        let duration = started.filter(|_| end).map(|at| at.elapsed().as_millis() as i64);
+        if delta.is_empty() && duration.is_none() {
+            return;
+        }
+        let mut action = json!({ "type": "chat/reasoning", "turnId": run.turn, "partId": id, "content": delta });
+        if let Some(ms) = duration {
+            action["duration"] = ms.into();
+        }
+        hub.emit(&chat, act(action), None);
+    } else if !delta.is_empty() {
+        hub.emit(&chat, act(json!({ "type": "chat/delta", "turnId": run.turn, "partId": id, "content": delta })), None);
+    }
+}
+
+/// A tool call starts: it streams its arguments until the agent runs it.
+fn start_call(hub: &mut crate::hub::Hub, run: &mut Run, id: &str, name: &str) {
+    let chat = hub.chat_uri.clone();
+    hub.emit(&chat, act(json!({ "type": "chat/toolCallStart", "turnId": run.turn, "toolCallId": id, "toolName": name, "displayName": name })), None);
+    run.calls.insert(id.to_owned(), Call { name: name.to_owned(), args: Value::Null, previewed: None });
 }
 
 fn error_action(turn: &str, duration: i64, why: &str) -> StateAction {
