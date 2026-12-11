@@ -361,6 +361,8 @@ impl Client {
         match action {
             // The window's own (main.rs).
             A::Settings => return false,
+            // The composer's (`Keymap::action` never gives them): the key is the pane's.
+            A::ChatSend | A::ChatFollowUp | A::ChatStop | A::ChatRecall => return self.type_key(ev, tx),
             A::NewWorkspace => self.new_workspace(),
             A::NewTab => self.new_tab(),
             A::SplitRight => self.split(true),

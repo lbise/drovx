@@ -258,6 +258,7 @@ fn init() -> State {
     let looks = Looks::pick(&settings, &themes);
     let dark = CHECK_DARK.lock().unwrap().unwrap_or(settings.mode != "light");
     let keymap = keymap::Keymap::build(&settings.keys);
+    *keymap::CHAT_KEYS.lock().unwrap() = Some(keymap.chat_keys());
     let mut s = State {
         log_dir: log_dir(),
         found: Arc::new(Mutex::new((Vec::new(), 0))),
@@ -342,7 +343,13 @@ pub fn apply(s: &mut State, settings: Settings, themes: BTreeMap<String, Theme>,
     s.settings = settings;
     if rekey {
         s.keymap = keymap::Keymap::build(&s.settings.keys);
+        *keymap::CHAT_KEYS.lock().unwrap() = Some(s.keymap.chat_keys());
         log_key_problems(s);
+        // The chats show their keys.
+        let (looks, dark) = (s.looks.clone(), s.dark);
+        for sh in s.agents.values_mut().map(|p| &mut p.shard).chain(s.shards.iter_mut().filter(|sh| sh.chat.is_some())) {
+            sh.refresh(&looks, dark);
+        }
     }
     s.themes = themes;
     s.looks = looks;
@@ -697,7 +704,7 @@ fn record_key(s: &mut State, action: keymap::Action, input: &keymap::Input, tx: 
     if input.event.key == rune::Key::Escape {
         keymap::record(None);
     } else {
-        match keymap::recorded(input) {
+        match keymap::recorded(input, action) {
             None => return,
             Some(Err(why)) => {
                 if let Some(r) = keymap::RECORDING.lock().unwrap().as_mut() {

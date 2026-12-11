@@ -13,7 +13,10 @@
 //! two actions on one chord, a rebound one beats a default one, else the one listed first in
 //! [`ACTIONS`] wins, and the other keeps its other keys.
 //!
-//! Keys no action takes go on to the focused pane.
+//! Keys no action takes go on to the focused pane. The chat's actions (`chat.*`) are the
+//! composer's: it handles them while it has focus (`@drovx/chat`'s `keys()`), and the window never
+//! takes them; a chord they share with a window action is a conflict all the same, since the
+//! composer would hide it.
 
 use std::sync::Mutex;
 
@@ -40,6 +43,10 @@ pub enum Action {
     Paste,
     PageUp,
     PageDown,
+    ChatSend,
+    ChatFollowUp,
+    ChatStop,
+    ChatRecall,
 }
 
 /// An action as the keymap knows it: its name in `settings.json`, what it does, where the
@@ -55,6 +62,7 @@ pub struct Spec {
 const APP: &str = "App";
 const TABS: &str = "Workspaces and tabs";
 const PANES: &str = "Panes";
+const CHAT: &str = "Chat";
 
 /// Every action, in the order the settings sheet lists them (which also breaks ties between two
 /// default bindings on one chord). The defaults are rex-rune's.
@@ -76,7 +84,17 @@ pub const ACTIONS: &[Spec] = &[
     Spec { action: Action::Paste, name: "pane.paste", label: "Paste", group: PANES, defaults: &["ctrl+shift+v"] },
     Spec { action: Action::PageUp, name: "pane.page_up", label: "Scroll up a page", group: PANES, defaults: &["shift+pageup"] },
     Spec { action: Action::PageDown, name: "pane.page_down", label: "Scroll down a page", group: PANES, defaults: &["shift+pagedown"] },
+    Spec { action: Action::ChatSend, name: "chat.send", label: "Send (steers while the agent works)", group: CHAT, defaults: &["enter"] },
+    Spec { action: Action::ChatFollowUp, name: "chat.follow_up", label: "Queue a follow-up while the agent works", group: CHAT, defaults: &["alt+enter"] },
+    Spec { action: Action::ChatStop, name: "chat.stop", label: "Stop the agent", group: CHAT, defaults: &["escape"] },
+    Spec { action: Action::ChatRecall, name: "chat.recall", label: "Bring back the last message (empty composer)", group: CHAT, defaults: &["up"] },
 ];
+
+/// The chat's actions, by the names `@drovx/chat`'s `keys()` gives them.
+const CHAT_ACTIONS: [(Action, &str); 4] = [(Action::ChatSend, "send"), (Action::ChatFollowUp, "followUp"), (Action::ChatStop, "stop"), (Action::ChatRecall, "recall")];
+
+/// The chat's keys as the keymap in use has them ([`Keymap::chat_keys`]), for `@drovx/chat`.
+pub static CHAT_KEYS: Mutex<Option<Value>> = Mutex::new(None);
 
 impl Action {
     pub fn spec(self) -> &'static Spec {
@@ -89,6 +107,11 @@ impl Action {
 
     pub fn named(name: &str) -> Option<Action> {
         ACTIONS.iter().find(|s| s.name == name).map(|s| s.action)
+    }
+
+    /// The composer's, not the window's.
+    pub fn in_chat(self) -> bool {
+        CHAT_ACTIONS.iter().any(|(a, _)| *a == self)
     }
 }
 
@@ -169,9 +192,21 @@ impl Keymap {
         Keymap { bindings, custom, problems }
     }
 
-    /// The action `input` presses, if any.
+    /// The window action `input` presses, if any (the chat's are the composer's).
     pub fn action(&self, input: &Input) -> Option<Action> {
-        self.bindings.iter().find(|(chord, _)| matches(chord, input)).map(|(_, a)| *a)
+        self.bindings.iter().find(|(chord, a)| !a.in_chat() && matches(chord, input)).map(|(_, a)| *a)
+    }
+
+    /// The chat's keys: `{ send, followUp, stop, recall }`, each `{ keys: [chord spelling],
+    /// label: "Alt+Enter" | null }`.
+    pub fn chat_keys(&self) -> Value {
+        let mut out = serde_json::Map::new();
+        for (action, name) in CHAT_ACTIONS {
+            let chords = self.chords(action);
+            let keys: Vec<String> = chords.iter().map(|c| c.spelling()).collect();
+            out.insert(name.into(), json!({ "keys": keys, "label": chords.first().map(|c| caps(c)) }));
+        }
+        Value::Object(out)
     }
 
     /// The chords `action` is on now.
@@ -264,15 +299,19 @@ pub fn recording() -> Option<Action> {
     RECORDING.lock().unwrap().as_ref().map(|r| r.action)
 }
 
-/// What a press does while the sheet records a key: `Err(why)` for a chord that would take a key
-/// programs need (a letter, Enter, an arrow alone), else the chord to bind.
-pub fn recorded(input: &Input) -> Option<Result<Chord, String>> {
+/// What a press does while the sheet records a key for `action`: `Err(why)` for a chord that
+/// would take a key programs need (a letter, Enter, an arrow alone; for the chat's actions, which
+/// only the composer sees, a key that types), else the chord to bind.
+pub fn recorded(input: &Input, action: Action) -> Option<Result<Chord, String>> {
     let chord = chord_of(input)?;
     let m = chord.modifiers;
     let function = matches!(chord.key, ChordKey::Named(n) if n.starts_with('f') && n.len() > 1);
     let shifted_page = m.shift && matches!(chord.key, ChordKey::Named("pageup" | "pagedown" | "home" | "end" | "insert"));
-    if m.ctrl || m.alt || m.logo || function || shifted_page {
+    let named = matches!(chord.key, ChordKey::Named(n) if n != "space");
+    if m.ctrl || m.alt || m.logo || function || shifted_page || (action.in_chat() && named) {
         Some(Ok(chord))
+    } else if action.in_chat() {
+        Some(Err(format!("{} types into the composer: add Ctrl or Alt, or use a key such as Enter or an arrow", caps(&chord))))
     } else {
         Some(Err(format!("{} alone goes to your programs: add Ctrl, Alt or Super", caps(&chord))))
     }
@@ -581,8 +620,37 @@ mod tests {
     }
 
     #[test]
+    fn the_chats_keys_are_the_composers_not_the_windows() {
+        let map = defaults();
+        assert_eq!(action_of(&map, &press(Key::Enter, Mods::default())), None, "Enter goes on to the pane");
+        assert_eq!(action_of(&map, &press(Key::Escape, Mods::default())), None);
+        let keys = map.chat_keys();
+        assert_eq!(keys["send"], json!({ "keys": ["enter"], "label": "Enter" }));
+        assert_eq!(keys["followUp"]["keys"], json!(["alt+enter"]));
+        assert_eq!(keys["stop"]["keys"], json!(["escape"]));
+        assert_eq!(keys["recall"]["keys"], json!(["up"]));
+        let map = Keymap::build(&json!({ "chat.send": "ctrl+enter", "chat.recall": null }));
+        assert_eq!(map.problems, vec![]);
+        let keys = map.chat_keys();
+        assert_eq!(keys["send"], json!({ "keys": ["ctrl+enter"], "label": "Ctrl+Enter" }));
+        assert_eq!(keys["recall"], json!({ "keys": [], "label": null }));
+        // A chat key on a window action's chord is a conflict: the composer would hide it.
+        let map = Keymap::build(&json!({ "chat.stop": "ctrl+shift+w" }));
+        assert_eq!(map.problems.len(), 1, "{:?}", map.problems);
+    }
+
+    #[test]
+    fn a_chat_action_records_enter_or_an_arrow_alone_but_not_a_letter() {
+        let rec = |ev: KeyEvent| recorded(&Input { event: &ev, code: None, base: None }, Action::ChatSend);
+        assert_eq!(rec(press(Key::Enter, Mods::default())).unwrap().unwrap().spelling(), "enter");
+        assert_eq!(rec(press(Key::Down, Mods::default())).unwrap().unwrap().spelling(), "down");
+        assert!(rec(press(Key::Text("j".into()), Mods::default())).unwrap().is_err());
+        assert!(rec(press(Key::Text(" ".into()), Mods::default())).unwrap().is_err());
+    }
+
+    #[test]
     fn a_recorded_press_is_its_chord_unless_programs_need_the_key() {
-        let rec = |ev: KeyEvent, code: Option<Code>| recorded(&Input { event: &ev, code, base: None });
+        let rec = |ev: KeyEvent, code: Option<Code>| recorded(&Input { event: &ev, code, base: None }, Action::Zoom);
         let chord = rec(press(Key::Command('l'), ctrl(false, true)), Some(Code::KeyL)).unwrap().unwrap();
         assert_eq!(chord.spelling(), "ctrl+alt+l");
         assert_eq!(rec(press(Key::Function(5), Mods::default()), Some(Code::F5)).unwrap().unwrap().spelling(), "f5");

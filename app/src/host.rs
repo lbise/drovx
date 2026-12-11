@@ -264,6 +264,8 @@ pub fn font_text_node(default_size: f32) -> rune_psychoscript::HostNode {
 ///   `{ text, items: [{ insert, label, description, source, start, end }] }` (insert `insert`
 ///   over `[start, end)`) once the agent host answers
 /// - `setDraft(text)`: keeps the composer's unsent text, across drovx restarts (`state()`'s `draft`)
+/// - `keys()` → `{ send, followUp, stop, recall }`, each `{ keys: [chord], label: "Alt+Enter" | null }`:
+///   the composer's keys as the keymap has them (`chat.*` in `settings.json`'s `keys`)
 fn install_chat(host: &mut Host<'_>, id: &str) -> JsResult<()> {
     let ctx = host.ctx();
     let (a, b, c, d) = (id.to_owned(), id.to_owned(), id.to_owned(), id.to_owned());
@@ -315,10 +317,14 @@ fn install_chat(host: &mut Host<'_>, id: &str) -> JsResult<()> {
         }
         Ok(Val::UNDEFINED)
     });
-    let module = ctx.new_object(8);
+    let keys = ctx.new_local_fn("keys", move |ctx, _| {
+        let keys = crate::keymap::CHAT_KEYS.lock().unwrap().clone().unwrap_or_else(|| crate::keymap::Keymap::build(&serde_json::Value::Null).chat_keys());
+        ctx.parse_json(&keys.to_string())
+    });
+    let module = ctx.new_object(9);
     for (name, f) in [
         ("state", state), ("step", step), ("send", send), ("cancel", cancel),
-        ("steer", steer), ("followUp", follow_up), ("complete", complete), ("setDraft", set_draft),
+        ("steer", steer), ("followUp", follow_up), ("complete", complete), ("setDraft", set_draft), ("keys", keys),
     ] {
         ctx.obj_set_str(module, name, f);
     }

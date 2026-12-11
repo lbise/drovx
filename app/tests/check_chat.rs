@@ -377,3 +377,21 @@ fn the_draft_outlives_drovx() {
     assert_eq!(code, 0, "{stdout}");
     assert_eq!(composer_text(&tree), "half a thought");
 }
+
+#[test]
+fn the_composer_keys_are_the_keymaps_and_settings_json_rebinds_them() {
+    let dir = std::env::temp_dir().join(format!("drovx-check-chat-{}-rebind", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join(".config/drovx")).unwrap();
+    std::fs::write(dir.join(".config/drovx/settings.json"), r#"{ "keys": { "chat.send": "ctrl+enter", "chat.recall": null } }"#).unwrap();
+    // Up recalls nothing (unbound), Enter breaks the line, Ctrl+Enter sends.
+    let (script, end) = keys_script("rebind", &[key("ArrowUp"), typed("one"), key("Enter"), typed("two"), (json!({ "type": "key", "name": "Enter", "ctrl": true }), 0.5)]);
+    let wait = format!("{}", end + 1.0);
+    let (code, stdout, _) = check_in(&dir, &fixture("conversation.jsonl"), &["--script", script.to_str().unwrap(), "--wait", &wait]);
+    let _ = std::fs::remove_file(&script);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(code, 0, "{stdout}");
+    let sent = actions(&stdout);
+    assert_eq!(sent.len(), 1, "{stdout}");
+    assert_eq!(sent[0]["message"]["text"], "one\ntwo");
+}

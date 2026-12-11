@@ -2,12 +2,13 @@
 // pane: its conversation (the agent host's, over AHP) comes from @drovx/chat, which the app keeps
 // connected and redraws this shard from as the answer streams in.
 //
-// The composer: Enter sends (while the agent works, it steers: delivered after the current
-// step), Alt+Enter queues a follow-up while it works (delivered when it finishes), Shift+Enter
-// breaks the line, Esc stops the agent (its pending messages come back to the composer). Both
-// kinds show above the composer until the agent takes them. `/` completes the agent's commands,
-// skills and prompt templates (Up, Down, Tab or Enter to pick, Esc to close). Up in an empty
-// composer brings back the last message sent. The draft outlives drovx (@drovx/chat keeps it).
+// The composer (its keys are the keymap's `chat.*` actions; these are the defaults): Enter sends
+// (while the agent works, it steers: delivered after the current step), Alt+Enter queues a
+// follow-up while it works (delivered when it finishes), Shift+Enter breaks the line, Esc stops
+// the agent (its pending messages come back to the composer). Both kinds show above the composer
+// until the agent takes them. `/` completes the agent's commands, skills and prompt templates
+// (Up, Down, Tab or Enter to pick, Esc to close). Up in an empty composer brings back the last
+// message sent. The draft outlives drovx (@drovx/chat keeps it).
 //
 // Each turn reads as Leo's message, one work line for the agent's work (its steps counted by
 // kind, the step running now while it works, how long it took), then the answer as Markdown.
@@ -103,36 +104,38 @@ function stop(st) {
   refused = chat.cancel();
 }
 
-// The keys the composer handles itself, now.
-function composerKeys(st, items) {
-  const keys = ["Enter", "Alt+Enter"];
-  if (items.length) keys.push("Up", "Down", "Tab", "Escape");
-  else {
-    if (st.working) keys.push("Escape");
-    if (draft === "") keys.push("Up");
-  }
+// The `/` menu's own keys, which come before the composer's while it is open.
+const MENU_KEYS = ["up", "down", "tab", "enter", "escape"];
+
+// The keys the composer handles itself, now (`K`: the keymap's, from chat.keys()).
+function composerKeys(st, items, K) {
+  const keys = [...K.send.keys, ...K.followUp.keys];
+  if (items.length) keys.push(...MENU_KEYS);
+  if (st.working) keys.push(...K.stop.keys);
+  if (draft === "") keys.push(...K.recall.keys);
   return keys;
 }
 
-function onKey(e, st, items) {
-  if (items.length) {
-    if (e.chord === "Up" || e.chord === "Down") {
-      picked = (picked + (e.chord === "Up" ? items.length - 1 : 1)) % items.length;
-      return;
-    }
-    if (e.chord === "Escape") {
-      dismissed = draft;
-      return;
-    }
-    if (e.chord === "Tab" || e.chord === "Enter") {
-      pick(items[Math.min(picked, items.length - 1)]);
-      return;
-    }
+function onKey(e, st, items, K) {
+  if (items.length && MENU_KEYS.includes(e.chord)) {
+    if (e.chord === "up" || e.chord === "down") picked = (picked + (e.chord === "up" ? items.length - 1 : 1)) % items.length;
+    else if (e.chord === "escape") dismissed = draft;
+    else pick(items[Math.min(picked, items.length - 1)]);
+    return;
   }
-  if (e.chord === "Enter") send(e.value, st.working ? "steer" : "send");
-  else if (e.chord === "Alt+Enter") send(e.value, st.working ? "followUp" : "send");
-  else if (e.chord === "Escape") stop(st);
-  else if (e.chord === "Up" && e.value === "") recall(st);
+  if (K.send.keys.includes(e.chord)) send(e.value, st.working ? "steer" : "send");
+  else if (K.followUp.keys.includes(e.chord)) send(e.value, st.working ? "followUp" : "send");
+  else if (K.stop.keys.includes(e.chord) && st.working) stop(st);
+  else if (K.recall.keys.includes(e.chord) && e.value === "") recall(st);
+}
+
+// What the placeholder says, with the keys as bound (an unbound action is left out).
+function hint(st, K) {
+  const say = (k, words) => k.label && `${k.label} ${words}`;
+  const parts = st.working
+    ? [say(K.send, "steers"), say(K.followUp, "queues"), say(K.stop, "stops")]
+    : ["Ask the agent", "/ for commands"];
+  return parts.filter(Boolean).join(" · ");
 }
 
 // The agent's state, when it is not simply there: starting, gone or failed. A pane whose host
@@ -314,7 +317,9 @@ function composer(st) {
   const line = agentLine(st);
   const notice = refused || st.notice;
   const items = menuItems(st);
-  const hint = st.working ? "Enter steers · Alt+Enter queues · Esc stops" : "Ask the agent · / for commands";
+  const K = chat.keys();
+  // Plain Enter sends when it is the send key; else it breaks the line.
+  const enterSends = K.send.keys.includes("enter");
   // Keyed, so the field keeps its place (and the focus) as the lines above it come and go.
   return ui.col({ key: "composer", w: "full", px: kit.PAD, pt: 8, pb: 12, gap: 6 }, [
     line && ui.row({ key: "agent", w: "full", gap: 6, align: "center" }, [kit.chip(line.text, line.tone)]),
@@ -326,11 +331,11 @@ function composer(st) {
         key: `composer:${st.id}`,
         value: draft,
         label: "Message to the agent",
-        placeholder: hint,
-        keys: composerKeys(st, items),
-        onKey: (e) => onKey(e, st, items),
+        placeholder: hint(st, K),
+        keys: composerKeys(st, items, K),
+        onKey: (e) => onKey(e, st, items, K),
         onChange: (e) => setDraft(e.value),
-        onSubmit: (e) => send(e.value, st.working ? "steer" : "send"),
+        newlineOnEnter: !enterSends,
       }),
     ]),
   ]);
