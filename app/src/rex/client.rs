@@ -261,17 +261,49 @@ impl Client {
         self.open_terminal("session.new_window", json!({"window_label": DEFAULT_TAB_LABEL, "layout": self.new_terminal(), "focus": true}));
     }
 
-    /// An agent pane's layout: the block runs drovx's agent host (`agent.rs`), which starts Pi in
-    /// it; the pane shows the chat once the host is up.
-    fn new_agent_layout(&self) -> Value {
+    /// An agent pane's layout: the block runs drovx's agent host as drovx installed it on the
+    /// machine (`install.rs`), which starts Pi in it (on `conversation`, in `cwd`, when given);
+    /// the pane shows the chat once the host is up. The block is labelled an agent pane, and
+    /// stays when its host ends: the chat says the agent ended, and a host that could not start
+    /// leaves what it said.
+    fn agent_layout(&self, conversation: Option<&str>, cwd: Option<&str>) -> Value {
         let mut layout = self.new_terminal();
-        layout["block"]["options"]["command"] = json!([crate::agent::host_program()]);
+        let mut command = vec![crate::install::host_program()];
+        if let Some(id) = conversation {
+            command.extend(["--session".to_owned(), id.to_owned()]);
+        }
+        layout["block"]["label"] = json!(crate::agent::LABEL);
+        layout["block"]["options"]["command"] = json!(command);
+        layout["block"]["options"]["exit"] = json!({ "on_completion": false });
+        if let Some(dir) = cwd {
+            layout::with_cwd(&mut layout, dir);
+        }
         layout
+    }
+
+    fn new_agent_layout(&self) -> Value {
+        self.agent_layout(None, None)
     }
 
     /// An agent pane in a new tab, in the focused pane's folder.
     pub fn new_agent(&self) {
         self.open_terminal("session.new_window", json!({"window_label": DEFAULT_TAB_LABEL, "layout": self.new_agent_layout(), "focus": true}));
+    }
+
+    /// The workspace `block` is in.
+    fn session_of(&self, block: &str) -> Option<String> {
+        self.model.views.iter().find(|(_, v)| v.windows.iter().flat_map(|w| &w.layers).flat_map(|l| &l.blocks).any(|b| b.block_id.as_deref() == Some(block))).map(|(id, _)| id.clone())
+    }
+
+    /// Starts the agent pane of `block` again, whose host is gone: a new agent pane takes its
+    /// place, on `conversation` (else a new one) in `cwd` (else the home folder), and the old
+    /// pane closes. Rex cannot start a block's program again, so the pane is a new block.
+    pub fn restart_agent(&self, block: String, conversation: Option<String>, cwd: Option<String>) {
+        let Some(session) = self.session_of(&block) else { return };
+        let layout = self.agent_layout(conversation.as_deref(), cwd.as_deref());
+        let split = json!({"session_id": session, "anchor_id": block, "direction": "horizontal", "side": "after", "layout": layout, "focus": true});
+        self.send(HostCommand::Request { method: "session.new_split".into(), payload: split });
+        self.send(HostCommand::Close { kind: HumanClose::Pane, payload: json!({"session_id": session, "block_id": block}), epoch: None });
     }
 
     /// Splits the focused pane with a terminal, or an agent: `right` beside it, else below it.
@@ -394,6 +426,7 @@ impl Client {
             Action::NewTab => self.new_tab(),
             Action::CloseWorkspace(id) => self.ask_close_workspace(id),
             Action::CloseTab(id) => self.close_tab(id),
+            Action::RestartAgent { block, conversation, cwd } => self.restart_agent(block, conversation, cwd),
         }
     }
 
@@ -505,6 +538,8 @@ pub enum Action {
     /// A tab and every pane in it (its close button in the top bar); asks first when the
     /// settings say so.
     CloseTab(String),
+    /// The agent pane of `block`, whose host is gone, starts again on `conversation` in `cwd`.
+    RestartAgent { block: String, conversation: Option<String>, cwd: Option<String> },
 }
 
 /// What the top bar calls a tab: the name it was given, else what its focused pane shows: an
@@ -785,6 +820,15 @@ fn pane(s: &State, p: &Placement, aw: f32, ah: f32, outlined: bool) -> El {
     let mut card = card.fill(super::theme::rgb(term.body(&c.colors))).child(grid);
     if outlined {
         card = card.outline(1., -1., t.c("accent").alpha(0.7));
+    }
+    // An agent pane whose host never served its socket and has exited: it could not start, and
+    // its terminal shows what it said.
+    let labelled = c.model.window().into_iter().flat_map(|w| &w.layers).flat_map(|l| &l.blocks).any(|b| b.block_id.as_deref() == Some(p.block.as_str()) && b.label.as_deref() == Some(crate::agent::LABEL));
+    if labelled && term.status().status.starts_with("Process exited") {
+        let words = "The agent host did not start: what it said is above. Close this pane, and start a new agent once it is fixed.";
+        card = card.child(
+            el().pin(Some(PAD), None, Some(PAD), Some(PAD)).px(10.).py(6.).radius(4.).fill(t.c("danger-bg")).child(text(words).font(small(s)).color(t.c("danger"))),
+        );
     }
     if let Some(notice) = &term.notice {
         card = card.child(el().pin(None, None, Some(PAD), Some(PAD)).px(8.).py(4.).radius(4.).fill(t.c("warning-bg")).child(text(notice.clone()).font(small(s)).color(t.c("warning"))));

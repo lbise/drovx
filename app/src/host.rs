@@ -311,6 +311,14 @@ fn json_of(d: &Data) -> serde_json::Value {
 ///   (`[{ id, turns, state: "running" | "done" | "failed" | "stopped", reason, tokensBefore,
 ///   tokensAfter, summary, error }]`) lists the conversation's compactions, each after its
 ///   `turns` first turns
+/// - `state()`'s `startAgain`: the agent can start again (it exited or could not start, or its
+///   host is gone or speaks another protocol); `startAgain()` → null, or why not: the host starts
+///   its agent again, else a new agent pane takes this one's place, on the same conversation
+/// - `state()`'s `setup` (absent in `drovx check`): `{ trust: { line, file } | null, problem }`:
+///   the offer to add Rex's trust rule for the agent host to `file` (Rex then brings agent panes
+///   back after a restart), and why drovx could not install its agent host;
+///   `trustRule(yes)` → null, or why it could not be added: yes adds `line` and has Rex read its
+///   configuration again, no is remembered
 /// - `keys()` → `{ send, followUp, stop, recall, model, thinking, conversations }`, each `{ keys: [chord], label: "Alt+Enter" | null }`:
 ///   the composer's keys as the keymap has them (`chat.*` in `settings.json`'s `keys`)
 fn install_chat(host: &mut Host<'_>, id: &str) -> JsResult<()> {
@@ -425,8 +433,20 @@ fn install_chat(host: &mut Host<'_>, id: &str) -> JsResult<()> {
         let r = crate::agent::get(&t).ok_or_else(|| missing(&t)).and_then(|c| c.dismiss(&request));
         answer(ctx, r)
     });
-    let module = ctx.new_object(20);
+    let u = id.to_owned();
+    let start_again = ctx.new_local_fn("startAgain", move |ctx, _| {
+        let r = crate::agent::get(&u).ok_or_else(|| missing(&u)).and_then(|c| c.start_again());
+        answer(ctx, r)
+    });
+    let trust_rule = ctx.new_local_fn("trustRule", move |ctx, args| {
+        let yes = matches!(Data::from_val(ctx, args.get(0)), Data::Bool(true));
+        let r = crate::install::answer(yes);
+        crate::agent::touch_all();
+        answer(ctx, r)
+    });
+    let module = ctx.new_object(22);
     for (name, f) in [
+        ("startAgain", start_again), ("trustRule", trust_rule),
         ("state", state), ("step", step), ("send", send), ("cancel", cancel),
         ("steer", steer), ("followUp", follow_up), ("complete", complete), ("setDraft", set_draft), ("keys", keys),
         ("models", models), ("setModel", set_model), ("setThinking", set_thinking), ("cycleThinking", cycle_thinking),

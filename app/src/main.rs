@@ -13,6 +13,7 @@ mod ask;
 mod frame;
 mod host;
 mod icons;
+mod install;
 mod keymap;
 mod nodes;
 mod rex;
@@ -478,6 +479,12 @@ fn setup(s: &mut State, waker: Waker) {
         return;
     }
     s.rex.connect(waker.clone());
+    // The agent host on this machine, and the offer of Rex's trust rule for it.
+    let wake = waker.clone();
+    install::setup(move || {
+        agent::touch_all();
+        wake();
+    });
     // Watch the folders and files (shards, settings, themes, kit) four times a second, and the
     // installed fonts every 2 s, waking the UI only on a change. Statting a few files costs
     // microseconds; a new font's files are read here, off the UI thread.
@@ -604,7 +611,7 @@ fn sync_agents(s: &mut State, tx: &mut Tx) -> bool {
         let keep = !complete || blocks.contains(block);
         if !keep {
             p.conversation.close();
-            agent::forget_draft(block);
+            agent::forget(block);
             changed = true;
         }
         keep

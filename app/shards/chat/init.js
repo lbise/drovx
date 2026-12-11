@@ -548,10 +548,49 @@ function hint(st, K) {
 // is gone (`ended`) says so; one reconnecting says it is on its way back.
 function agentLine(st) {
   const a = st.agent || {};
-  if (!st.connected) return { tone: st.ended ? "danger" : "warning", text: st.status || "Connecting to the agent host…" };
-  if (a.state === "failed" || a.state === "exited") return { tone: "danger", text: a.message || `The agent ${a.state}` };
+  const sentence = (t) => t.charAt(0).toUpperCase() + t.slice(1);
+  if (!st.connected) return { tone: st.ended || st.startAgain ? "danger" : "warning", text: st.status || "Connecting to the agent host…" };
+  if (a.state === "failed" || a.state === "exited") return { tone: "danger", text: sentence(a.message || `The agent ${a.state}`) };
   if (a.state === "starting") return { tone: "neutral", text: "Starting the agent…" };
   return null;
+}
+
+// The agent's state over the composer: a chip while it starts or reconnects; when it is down
+// (it exited, crashed or could not start, or its host is gone), why, in words Leo can copy, and
+// Start again.
+function agentState(st) {
+  const line = agentLine(st);
+  if (!line) return null;
+  if (!st.startAgain && line.tone !== "danger") return ui.row({ key: "agent", w: "full", gap: 6, align: "center" }, [kit.chip(line.text, line.tone)]);
+  return ui.row({ key: "agent", w: "full", gap: 10, align: "center", fill: "danger-bg", radius: 6, pl: 12, pr: 8, py: 8 }, [
+    kit.icon("warning-circle", { key: "icon", color: "danger" }),
+    ui.text(line.text, { key: "why", size: kit.size.sm, color: "text", grow: 1, minW: 0, maxLines: 8, selectable: true }),
+    st.startAgain && kit.button("Start again", () => { refused = chat.startAgain(); }, { key: "start-again", tone: "primary" }),
+  ]);
+}
+
+// What drovx sets up on the machine: the offer of Rex's trust rule for the agent host (asked
+// once: yes adds the line, no is remembered), and why the host could not be installed.
+function setupCard(st) {
+  const s = st.setup || {};
+  const trust = s.trust;
+  if (!trust && !s.problem) return null;
+  return ui.col({ key: "setup", w: "full", gap: 6 }, [
+    s.problem && ui.box({ key: "problem", w: "full" }, [kit.meta(s.problem, { color: "warning", noWrap: false, maxLines: 6, selectable: true })]),
+    trust && kit.card({ key: "trust", fill: "popover", gap: 8 }, [
+      ui.row({ key: "head", w: "full", gap: 6, align: "center" }, [
+        kit.icon("arrow-clockwise", { size: kit.size.sm, color: "accent" }),
+        ui.text("Bring agent panes back after a Rex restart?", { size: kit.size.md, weight: "semibold", color: "text", grow: 1, minW: 0 }),
+      ]),
+      ui.text(`When Rex restarts, it starts a pane's program again only if its configuration trusts it. This line, added to ${trust.file}, lets Rex start drovx's agent host again in each agent pane, on its conversation. drovx asks once.`,
+        { key: "what", size: kit.size.sm, color: "muted", w: "full", maxLines: 6 }),
+      ui.markdown("```lua\n" + trust.line + "\n```", { key: "line" }),
+      ui.row({ key: "actions", w: "full", gap: 8, justify: "end" }, [
+        kit.button("No, thanks", () => { refused = chat.trustRule(false); }, { key: "trust-no" }),
+        kit.button("Add the line", () => { refused = chat.trustRule(true); }, { key: "trust-yes", tone: "primary" }),
+      ]),
+    ]),
+  ]);
 }
 
 // The agent status as the header shows it: its word and tone (Working in the theme's working
@@ -822,7 +861,6 @@ function commandMenu(items) {
 }
 
 function composer(st) {
-  const line = agentLine(st);
   const notice = refused || st.notice;
   const items = menuItems(st);
   const K = chat.keys();
@@ -832,7 +870,8 @@ function composer(st) {
   const enterSends = K.send.keys.includes("enter");
   // Keyed, so the field keeps its place (and the focus) as the lines above it come and go.
   return ui.col({ key: "composer", w: "full", px: kit.PAD, pt: 8, pb: 12, gap: 6 }, [
-    line && ui.row({ key: "agent", w: "full", gap: 6, align: "center" }, [kit.chip(line.text, line.tone)]),
+    setupCard(st),
+    agentState(st),
     notice && ui.box({ key: "notice", w: "full" }, [kit.meta(notice, { color: "warning", noWrap: false })]),
     pendingList(st),
     ask ? askCard(ask) : picker ? pickerView(st) : items.length > 0 && commandMenu(items),

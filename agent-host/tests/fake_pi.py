@@ -30,6 +30,9 @@ follow-up once the run has nothing left to do (the script plays again for it); w
 `"keepQueue": true` the run ends without its follow-ups, which stay queued (as when one comes in
 as the run ends). `clear_queue` empties both queues.
 
+`crashOn`: the agent dies (exit 134, a last word on stderr) at that prompt of its first run (a
+`crashed` file in its folder says it did; a later run does not).
+
 A tool with `hang` runs until an `abort` (then ends as Pi's tools do: an error, "Command
 aborted"). `{cwd}` anywhere in SCRIPT is the agent's folder. `error` fails the last message. An `abort` stops the stream and settles as aborted.
 Other commands get a success response.
@@ -357,6 +360,7 @@ DEFAULT_COMMANDS = [
     {"name": "skill:research", "description": "Research a question", "source": "skill"},
 ]
 
+prompts = 0
 for line in sys.stdin:
     command = json.loads(line)
     with open("commands.jsonl", "a") as f:
@@ -377,6 +381,12 @@ for line in sys.stdin:
         reply["data"] = {"disposition": "queued"}
         out(reply)
     elif kind == "prompt":
+        prompts += 1
+        if prompts == script.get("crashOn") and not os.path.exists("crashed"):
+            open("crashed", "w").close()
+            sys.stderr.write("FATAL ERROR: JavaScript heap out of memory\n")
+            sys.stderr.flush()
+            os._exit(134)
         reply["data"] = {"disposition": "started"}
         out(reply)
         running.set()

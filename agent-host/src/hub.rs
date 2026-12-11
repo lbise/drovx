@@ -7,7 +7,8 @@
 //!
 //! drovx's own additions travel as namespaced actions other AHP clients ignore (their reducers
 //! treat unknown actions as no-ops): `drovx/agent` says whether the agent runs (also kept in the
-//! chat's `_meta`, so snapshots carry it); `drovx/compactions` lists the conversation's
+//! chat's `_meta`, so snapshots carry it); `drovx/conversation` names the conversation the pane
+//! is on, once saved, and its folder (`_meta["drovx/conversation"]`); `drovx/compactions` lists the conversation's
 //! compactions (`_meta["drovx/compactions"]`, `pi.rs`); `drovx/conversationChanged` says the chat
 //! now shows another conversation (new, resumed or forked): its turns, pending messages and
 //! compactions go, and the new conversation's turns follow. A finished tool call's `_meta` may
@@ -30,6 +31,11 @@ pub const AGENT_META: &str = "drovx/agent";
 /// The `_meta` key (on the chat) and the action type of the conversation's compactions.
 pub const COMPACTIONS: &str = "drovx/compactions";
 
+/// The `_meta` key (on the chat) and the action type of the conversation the pane is on: its ID
+/// once the agent saved it (null before), and the pane's folder. drovx keeps them to start the
+/// agent pane again if its host is gone.
+pub const CONVERSATION: &str = "drovx/conversation";
+
 /// The action type that says the chat shows another conversation.
 pub const CONVERSATION_CHANGED: &str = "drovx/conversationChanged";
 
@@ -43,6 +49,9 @@ pub fn apply_drovx(chat: &mut ChatState, raw: &Value) {
         }
         COMPACTIONS => {
             chat.meta.get_or_insert_with(Default::default).insert(COMPACTIONS.into(), raw["compactions"].clone());
+        }
+        CONVERSATION => {
+            chat.meta.get_or_insert_with(Default::default).insert(CONVERSATION.into(), json!({ "id": raw["id"], "cwd": raw["cwd"] }));
         }
         CONVERSATION_CHANGED => {
             chat.turns.clear();
@@ -150,6 +159,13 @@ impl Hub {
     pub fn agent(&mut self, state: &str, message: &str) {
         let chat = self.chat_uri.clone();
         let action = StateAction::Unknown(json!({ "type": AGENT_META, "state": state, "message": message }));
+        self.emit(&chat, action, None);
+    }
+
+    /// The conversation the pane is on (`id`, once saved) and its folder.
+    pub fn conversation(&mut self, id: Option<&str>, cwd: &std::path::Path) {
+        let chat = self.chat_uri.clone();
+        let action = StateAction::Unknown(json!({ "type": CONVERSATION, "id": id, "cwd": cwd.display().to_string() }));
         self.emit(&chat, action, None);
     }
 

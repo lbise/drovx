@@ -17,7 +17,9 @@
 //! `dialogs.rs`; a client that answers them says so in `initialize`'s or `reconnect`'s
 //! `_meta["drovx/asks"]`)
 //! from clients, and drovx's own conversation actions (`drovx/newConversation`,
-//! `drovx/resumeConversation`, `drovx/forkConversation`, `drovx/compactConversation`, `pi.rs`);
+//! `drovx/resumeConversation`, `drovx/forkConversation`, `drovx/compactConversation`, `pi.rs`)
+//! and `drovx/restartAgent` (the agent exited, crashed or could not start: start it again, on
+//! the conversation it was on once saved);
 //! other actions are refused with a reason. The root channel lists the agent's models. The
 //! `completions` command completes `/` commands (`completionTriggerCharacters`); `listSessions`
 //! lists the folder's conversations (`sessions.rs`), newest first.
@@ -52,7 +54,16 @@ pub struct Host {
 
 pub type Shared = Arc<Mutex<Host>>;
 
+/// The host's one [`Shared`], for what starts threads of its own (the agent starting again).
+pub static HOST: std::sync::OnceLock<Shared> = std::sync::OnceLock::new();
+
 pub use term::log;
+
+/// What drovx and the host say to each other beyond AHP (`drovx/` actions and `_meta`), as a
+/// number `initialize` gives (`_meta["drovx/protocol"]`): drovx checks it can speak with the host
+/// in a pane, which may come from another drovx build. Raise it when a change would break the
+/// other side's last release.
+pub const PROTOCOL: u64 = 1;
 
 const USAGE: &str = "usage: drovx-agent-host [--socket PATH] [--cwd DIR] [--title TITLE] [--session ID] [-- AGENT [ARGS]...]
 Runs AGENT (default: pi --mode rpc) headless and serves its conversation over AHP on a Unix socket
@@ -151,7 +162,9 @@ fn main() {
     };
     let chat = format!("ahp-chat:/{}", args.socket.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "main".into()));
     let shared: Shared = Arc::new(Mutex::new(Host { hub: Hub::new(&chat, &args.title, args.replay), agent: pi::Agent::default() }));
+    let _ = HOST.set(shared.clone());
     let launch = pi::Launch { agent: args.agent, session: args.session, cwd: args.cwd };
+    shared.lock().unwrap().hub.conversation(launch.session.as_deref(), &launch.cwd);
     log(&format!("drovx agent host {}: `{}` in {}", env!("CARGO_PKG_VERSION"), launch.argv().join(" "), launch.cwd.display()));
     log("this is an agent pane: drovx shows it as a chat");
     pi::start(&shared, launch);
@@ -239,7 +252,7 @@ fn respond(h: &mut Host, client: &mut Option<(u64, String)>, tx: &std::sync::mps
                 "protocolVersion": version,
                 "serverSeq": h.hub.seq(),
                 "serverInfo": { "name": "drovx-agent-host", "version": env!("CARGO_PKG_VERSION") },
-                "_meta": { "drovx/chat": h.hub.chat_uri, "drovx/instance": h.hub.instance },
+                "_meta": { "drovx/chat": h.hub.chat_uri, "drovx/instance": h.hub.instance, "drovx/protocol": PROTOCOL },
                 "snapshots": snapshots,
                 "completionTriggerCharacters": ["/"],
             });
@@ -257,7 +270,7 @@ fn respond(h: &mut Host, client: &mut Option<(u64, String)>, tx: &std::sync::mps
             // A client of an earlier run of the host (the pane's program came back after a Rex
             // restart) gets a fresh snapshot: that run's sequence numbers mean nothing here.
             let same_run = params["_meta"]["drovx/instance"].as_str().is_none_or(|i| i == h.hub.instance);
-            let meta = json!({ "drovx/instance": h.hub.instance });
+            let meta = json!({ "drovx/instance": h.hub.instance, "drovx/protocol": PROTOCOL });
             let value = match h.hub.replay(last, &subs).filter(|_| same_run) {
                 Some(actions) => json!({ "type": "replay", "actions": actions, "missing": missing, "_meta": meta }),
                 None => {
@@ -377,6 +390,16 @@ fn dispatch(h: &mut Host, client_id: &str, params: &Value) {
             let request = a.request_id.clone();
             h.agent.draft(&mut h.hub, action, origin, &request);
         }
+        StateAction::Unknown(raw) if raw["type"] == "drovx/restartAgent" => match h.agent.refuse_restart() {
+            Some(why) => {
+                h.hub.reject(&channel, action, origin, &why);
+            }
+            None => {
+                h.hub.emit(&channel, action, origin);
+                let crate::Host { hub, agent } = h;
+                agent.restart(hub);
+            }
+        },
         StateAction::Unknown(raw) if raw["type"].as_str().is_some_and(|t| t.starts_with("drovx/") && t.ends_with("Conversation")) => {
             let raw = raw.clone();
             h.agent.converse(&mut h.hub, action, origin, &raw);

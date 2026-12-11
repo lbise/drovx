@@ -51,9 +51,15 @@
 //!   as a done one.
 //! - Extension dialogs and `ask_user` are the chat's input requests (`dialogs.rs`); they end with
 //!   the turn.
+//! - Before Pi's own command runs, `pi --version` says Pi is there and no older than [`MIN_PI`];
+//!   else the agent fails with what to do (install it, update it). An agent that exits, crashes or
+//!   cannot start can start again (`drovx/restartAgent`, refused while it runs): on the
+//!   conversation it was on once saved (`--session`; one it never loaded is left for a new one),
+//!   the chat then showing that conversation as the agent loads it.
 //! - After each run the host asks which conversation the agent is on (`get_state`) and tells Rex
-//!   how to bring it back (`term::resume`); started with `--session`, it loads the conversation's
-//!   saved messages (`get_messages`) as finished turns.
+//!   how to bring it back (`term::resume`) and drovx which conversation the pane is on
+//!   (`drovx/conversation`); started with `--session`, it loads the conversation's saved messages
+//!   (`get_messages`) as finished turns.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
@@ -92,8 +98,10 @@ impl Launch {
     /// The host's own command that brings this agent pane back on conversation `session`: what
     /// Rex runs after a restart (the agent's own command follows when it is not Pi's default).
     fn relaunch(&self, session: &str) -> Option<Vec<String>> {
-        let exe = std::env::current_exe().ok()?;
-        let mut argv = vec![exe.display().to_string(), "--session".into(), session.into()];
+        let exe = std::env::current_exe().ok()?.display().to_string();
+        // drovx installed a newer host over this one while it runs: its path is the same.
+        let exe = exe.strip_suffix(" (deleted)").unwrap_or(&exe).to_owned();
+        let mut argv = vec![exe, "--session".into(), session.into()];
         if !self.agent.is_empty() {
             argv.push("--".into());
             argv.extend(self.agent.iter().cloned());
@@ -270,26 +278,59 @@ fn text_of(content: &Value) -> String {
     }
 }
 
+/// The oldest Pi the host works with: its `agent_settled` says whether the run was aborted (1.1.0).
+pub const MIN_PI: (u64, u64, u64) = (1, 1, 0);
+
+/// Checks that Pi is installed (`pi` on the PATH) and no older than [`MIN_PI`]; Err says what to
+/// do. A Pi whose version cannot be read is given its chance.
+fn check_pi(cwd: &std::path::Path) -> Result<(), String> {
+    let out = match Command::new("pi").arg("--version").current_dir(cwd).stdin(Stdio::null()).output() {
+        Ok(out) => out,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err("Pi is not installed on this machine: `pi` is not on the PATH. Install it (curl -fsSL https://pi.dev/install.sh | sh), then start the agent again.".into());
+        }
+        Err(e) => return Err(format!("cannot run `pi --version`: {e}")),
+    };
+    let said = String::from_utf8_lossy(&out.stdout);
+    let Some(version) = said.split_whitespace().find_map(semver) else {
+        log(&format!("cannot tell Pi's version from `pi --version`: {:?}", said.trim()));
+        return Ok(());
+    };
+    if version < MIN_PI {
+        let (v, m) = (version, MIN_PI);
+        return Err(format!("Pi {}.{}.{} is older than {}.{}.{}, the oldest drovx's agent host works with. Update it (pi update), then start the agent again.", v.0, v.1, v.2, m.0, m.1, m.2));
+    }
+    Ok(())
+}
+
+/// `1.9.1` (or `v1.9.1`, `1.9.1-beta`) as numbers.
+fn semver(word: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = word.trim_start_matches('v').splitn(3, '.');
+    let (a, b) = (parts.next()?.parse().ok()?, parts.next()?.parse().ok()?);
+    let c = parts.next()?.chars().take_while(char::is_ascii_digit).collect::<String>().parse().ok()?;
+    Some((a, b, c))
+}
+
 /// Starts the agent, with a reader for its records and a watcher for its exit. A resumed
 /// conversation's history is loaded into the chat.
 pub fn start(shared: &Shared, launch: Launch) {
-    let (argv, cwd) = (launch.argv(), launch.cwd.clone());
+    let (argv, cwd, pi) = (launch.argv(), launch.cwd.clone(), launch.agent.is_empty());
     shared.lock().unwrap().agent.launch = launch;
+    let failed = |why: String| {
+        log(&format!("error: {why}"));
+        let mut h = shared.lock().unwrap();
+        h.agent.down = Some(why.clone());
+        h.hub.agent("failed", &why);
+    };
+    // Pi's own command: Pi must be there, and recent enough.
+    if pi && let Err(why) = check_pi(&cwd) {
+        return failed(why);
+    }
     let child = Command::new(&argv[0]).args(&argv[1..]).current_dir(&cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
     let mut child = match child {
         Ok(c) => c,
-        Err(e) => {
-            let why = if e.kind() == std::io::ErrorKind::NotFound {
-                format!("`{}` is not installed on this machine (not found on PATH)", argv[0])
-            } else {
-                format!("cannot start `{}`: {e}", argv.join(" "))
-            };
-            log(&format!("error: {why}"));
-            let mut h = shared.lock().unwrap();
-            h.agent.down = Some(why.clone());
-            h.hub.agent("failed", &why);
-            return;
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return failed(format!("`{}` is not installed on this machine (not found on PATH)", argv[0])),
+        Err(e) => return failed(format!("cannot start `{}`: {e}", argv.join(" "))),
     };
     let (tx, rx) = channel::<String>();
     let mut stdin = child.stdin.take().expect("piped");
@@ -316,14 +357,17 @@ pub fn start(shared: &Shared, launch: Launch) {
         h.agent.send(json!({ "id": "drovx-levels", "type": "get_available_thinking_levels" }));
     }
     // Questions whose dialogs the agent stops waiting for (a timeout) are withdrawn.
+    static TICKER: std::sync::Once = std::sync::Once::new();
     let ticker = shared.clone();
-    std::thread::spawn(move || {
-        loop {
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            let mut h = ticker.lock().unwrap();
-            let crate::Host { hub, agent } = &mut *h;
-            agent.expire(hub);
-        }
+    TICKER.call_once(|| {
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                let mut h = ticker.lock().unwrap();
+                let crate::Host { hub, agent } = &mut *h;
+                agent.expire(hub);
+            }
+        });
     });
     let stdout = child.stdout.take().expect("piped");
     let reader = shared.clone();
@@ -371,6 +415,11 @@ pub fn start(shared: &Shared, launch: Launch) {
         let crate::Host { hub, agent } = &mut *h;
         agent.running = false;
         agent.stdin = None;
+        // It never loaded the conversation it was started on (gone, or saved elsewhere): starting
+        // again goes to a new one.
+        if let Some(id) = agent.launch.session.take() {
+            log(&format!("conversation {id} did not load"));
+        }
         agent.down = Some(why.clone());
         agent.fail(hub, &why);
         hub.agent("exited", &why);
@@ -414,14 +463,45 @@ impl Agent {
         }
     }
 
-    /// The agent's conversation is `id` (saved): Rex is told how to bring it back, once per
-    /// conversation.
-    fn resumable(&mut self, id: &str) {
+    /// The agent's conversation is `id` (saved): Rex is told how to bring it back, and drovx
+    /// which conversation the pane is on, once per conversation.
+    fn resumable(&mut self, hub: &mut crate::hub::Hub, id: &str) {
         if self.resumable.as_deref() == Some(id) {
             return;
         }
         self.resumable = Some(id.to_owned());
         crate::term::resume(self.launch.relaunch(id).as_deref(), &self.launch.cwd);
+        hub.conversation(Some(id), &self.launch.cwd);
+    }
+
+    /// Why the agent cannot start again now: it runs, or is starting.
+    pub fn refuse_restart(&self) -> Option<String> {
+        if self.running {
+            return Some("The agent is running; there is nothing to start again".into());
+        }
+        if self.down.is_none() {
+            return Some("The agent is starting".into());
+        }
+        None
+    }
+
+    /// Starts the agent again (it exited, crashed or could not start), on the conversation it was
+    /// on once saved, else on a new one: the chat shows that conversation as the agent loads it.
+    pub fn restart(&mut self, hub: &mut crate::hub::Hub) {
+        let old = std::mem::take(self);
+        let launch = Launch { session: old.resumable.or(old.launch.session), ..old.launch };
+        log(&match &launch.session {
+            Some(id) => format!("starting the agent again on conversation {id}"),
+            None => "starting the agent again on a new conversation".to_owned(),
+        });
+        let chat = hub.chat_uri.clone();
+        hub.emit(&chat, StateAction::Unknown(json!({ "type": crate::hub::CONVERSATION_CHANGED, "reason": "restart" })), None);
+        hub.loaded = 0;
+        hub.conversation(launch.session.as_deref(), &launch.cwd);
+        hub.agent("starting", "");
+        let Some(shared) = crate::HOST.get().cloned() else { return };
+        // Off the lock: checking Pi takes a moment.
+        std::thread::spawn(move || start(&shared, launch));
     }
 
     /// Why a new turn cannot start now, if it cannot.
@@ -896,7 +976,7 @@ impl Agent {
                 self.session_id = v["data"]["sessionId"].as_str().map(str::to_owned);
                 // After a run (the conversation is saved by then), not before the first message.
                 if let Some(id) = v["data"]["sessionId"].as_str().filter(|_| v["id"] == "drovx-state") {
-                    self.resumable(id);
+                    self.resumable(hub, id);
                 }
                 if let Some(i) = self.listing.iter().position(|l| v["id"].as_str() == Some(l.0.as_str())) {
                     let (_, out, id) = self.listing.remove(i);
@@ -926,7 +1006,7 @@ impl Agent {
                 self.history(hub, &messages);
                 // The agent found the conversation it started on: Rex may bring it back again.
                 if let Some(id) = self.launch.session.take() {
-                    self.resumable(&id);
+                    self.resumable(hub, &id);
                 }
             }
             "compaction_start" => {

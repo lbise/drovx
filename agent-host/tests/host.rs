@@ -104,20 +104,27 @@ fn host_in(dir: &Path, script: Value, agent: Option<&[&str]>, extra: &[&str], en
     std::fs::create_dir_all(&dir).unwrap();
     let script_path = dir.join("script.json");
     std::fs::write(&script_path, script.to_string()).unwrap();
-    let socket = dir.join("agents").join("test-block.sock");
     let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake_pi.py");
     let agent: Vec<String> = match agent {
         Some(a) => a.iter().map(|s| s.to_string()).collect(),
         None => vec!["python3".into(), fake.display().to_string(), script_path.display().to_string()],
     };
+    let mut args: Vec<String> = extra.iter().map(|s| s.to_string()).collect();
+    args.push("--".into());
+    args.extend(agent);
+    launch(dir, owns_dir, &args, env)
+}
+
+/// Starts the host in folder `dir` (its socket in `dir/agents`) with `args` after its own
+/// `--socket` and `--cwd`, and `env` added to its environment.
+fn launch(dir: PathBuf, owns_dir: bool, args: &[String], env: &[(&str, &str)]) -> Host {
+    let socket = dir.join("agents").join("test-block.sock");
     let child = Command::new(env!("CARGO_BIN_EXE_drovx-agent-host"))
         .arg("--socket")
         .arg(&socket)
         .arg("--cwd")
         .arg(&dir)
-        .args(extra)
-        .arg("--")
-        .args(&agent)
+        .args(args)
         .env_remove("OSC7577_TOKEN")
         .envs(env.iter().copied())
         .stdout(Stdio::null())
@@ -198,6 +205,12 @@ impl Client {
                 // drovx's own actions, as drovx applies them.
                 if let StateAction::Unknown(raw) = &env.action {
                     match raw["type"].as_str().unwrap_or("") {
+                        "drovx/agent" => {
+                            chat.meta.get_or_insert_with(Default::default).insert("drovx/agent".into(), json!({ "state": raw["state"], "message": raw["message"] }));
+                        }
+                        "drovx/conversation" => {
+                            chat.meta.get_or_insert_with(Default::default).insert("drovx/conversation".into(), json!({ "id": raw["id"], "cwd": raw["cwd"] }));
+                        }
                         "drovx/compactions" => {
                             chat.meta.get_or_insert_with(Default::default).insert("drovx/compactions".into(), raw["compactions"].clone());
                         }
@@ -281,6 +294,17 @@ impl Client {
                 return env.clone();
             }
             assert!(self.seen.len() < 10_000, "no {what}");
+        }
+    }
+
+    /// Reads actions until the client's state satisfies `done`.
+    fn wait(&mut self, what: &str, done: impl Fn(&Client) -> bool) {
+        let mut read = 0;
+        while !done(self) {
+            let msg = self.read();
+            self.take(msg);
+            read += 1;
+            assert!(read < 10_000, "no {what}");
         }
     }
 
@@ -1037,6 +1061,11 @@ fn a_conversation_the_agent_cannot_find_is_not_offered_to_rex_again() {
     let why = c.chat().meta.as_ref().unwrap()["drovx/agent"]["message"].as_str().unwrap().to_owned();
     assert!(why.ends_with(&format!("No session found matching '{SESSION}'")), "the pane says why: {why}");
     assert!(osc(&h.terminal(), "7577").is_empty(), "nothing for Rex to bring back");
+    c.dispatch(1, json!({ "type": "drovx/restartAgent" }));
+    c.until("the agent starting again", |e| matches!(&e.action, StateAction::Unknown(a) if a["type"] == "drovx/agent" && a["state"] == "starting"));
+    c.wait("the agent ending again", |c| agent_report(c)["state"] == "exited");
+    assert!(h.terminal().contains("starting the agent again on a new conversation"), "not on the one it cannot find: {}", h.terminal());
+    assert_eq!(c.chat().meta.as_ref().unwrap()["drovx/conversation"]["id"], Value::Null, "nor does drovx keep it");
 }
 
 // ---- Model and thinking level ------------------------------------------------------------------
@@ -1709,4 +1738,152 @@ fn a_dialog_is_cancelled_while_only_a_drovx_that_cannot_answer_it_is_connected()
     c.until("turn end", |e| kind(e) == "chat/turnComplete");
     assert_eq!(tool_text(&c, "d1"), json!([null]), "cancelled, as before drovx answered questions");
     assert!(input_parts(c.chat(), 0).is_empty(), "no question it could not answer");
+}
+
+// ---- The host's version, and the agent missing, too old or gone ---------------------------------
+
+#[test]
+fn initialize_names_the_host_its_version_and_drovxs_protocol() {
+    let h = host(json!({}), None, &[]);
+    let mut c = Client::connect(&h.socket, "handshake");
+    c.open();
+    assert_eq!(c.init["serverInfo"]["name"], "drovx-agent-host");
+    assert_eq!(c.init["serverInfo"]["version"], env!("CARGO_PKG_VERSION"), "the host's own version");
+    assert_eq!(c.init["_meta"]["drovx/protocol"], 1, "what drovx checks it can speak with this host");
+    let mut old = Client::connect(&h.socket, "handshake-old");
+    let id = old.next;
+    old.send(json!({ "jsonrpc": "2.0", "id": id, "method": "initialize", "params": { "protocolVersions": ["0.9.0"], "clientId": "old" } }));
+    let reply = old.read();
+    assert_eq!(reply["error"]["code"], -32005, "an AHP version the host does not speak is refused: {reply}");
+}
+
+/// The host on Pi's default command (`pi --mode rpc`) with a `PATH` of `dir/bin` and the system's
+/// own folders: there, `pi` is the fake agent playing `script` and saying it is Pi `version`;
+/// without a version, there is no `pi`.
+fn host_with_pi(dir: &Path, script: Value, version: Option<&str>, extra: &[&str]) -> Host {
+    let owns_dir = !dir.exists();
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
+    std::fs::write(dir.join("script.json"), script.to_string()).unwrap();
+    if let Some(version) = version {
+        install_pi(dir, version);
+    }
+    let path = format!("{}:/usr/local/bin:/usr/bin:/bin", dir.join("bin").display());
+    let args: Vec<String> = extra.iter().map(|s| s.to_string()).collect();
+    launch(dir.to_path_buf(), owns_dir, &args, &[("PATH", path.as_str())])
+}
+
+/// Puts the fake agent as Pi `version` in `dir/bin`, playing `dir/script.json`.
+fn install_pi(dir: &Path, version: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake_pi.py");
+    let pi = dir.join("bin/pi");
+    let body = format!("#!/bin/sh\nif [ \"$1\" = --version ]; then echo {version}; exit 0; fi\nexec python3 {} {} \"$@\"\n", fake.display(), dir.join("script.json").display());
+    std::fs::write(&pi, body).unwrap();
+    std::fs::set_permissions(&pi, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn temp(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("drovx-host-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
+/// The host's report on its agent, as the chat's `_meta` has it.
+fn agent_report(c: &Client) -> Value {
+    c.chat().meta.as_ref().unwrap()["drovx/agent"].clone()
+}
+
+/// Opens a client once the host's report on its agent satisfies `done`.
+fn open_when(h: &Host, client: &str, done: impl Fn(&Value) -> bool) -> Client {
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        let mut c = Client::connect(&h.socket, client);
+        c.open();
+        if done(&agent_report(&c)) {
+            return c;
+        }
+        assert!(Instant::now() < end, "the agent is still {}", agent_report(&c));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn pi_not_installed_says_how_to_install_it() {
+    let h = host_with_pi(&temp("no-pi"), json!({}), None, &[]);
+    let c = open_when(&h, "no-pi", |a| a["state"] != "starting");
+    let a = agent_report(&c);
+    assert_eq!(a["state"], "failed");
+    let why = a["message"].as_str().unwrap();
+    assert!(why.contains("Pi is not installed"), "{why}");
+    assert!(why.contains("pi.dev/install.sh"), "what to do: {why}");
+}
+
+#[test]
+fn once_pi_is_installed_start_again_runs_it() {
+    let dir = temp("pi-later");
+    let h = host_with_pi(&dir, json!({ "reply": REPLY }), None, &[]);
+    let mut c = open_when(&h, "pi-later", |a| a["state"] == "failed");
+    install_pi(&dir, "1.9.1");
+    c.dispatch(1, json!({ "type": "drovx/restartAgent" }));
+    c.wait("the agent running", |c| agent_report(c)["state"] == "running");
+    c.prompt("t1", "hello");
+    c.until("turn end", |e| kind(e) == "chat/turnComplete");
+    assert_eq!(answer(c.chat(), 0), REPLY.concat());
+}
+
+#[test]
+fn a_pi_older_than_the_host_supports_says_to_update_it_and_a_recent_one_runs() {
+    let h = host_with_pi(&temp("old-pi"), json!({}), Some("1.0.4"), &[]);
+    let mut c = open_when(&h, "old-pi", |a| a["state"] != "starting");
+    let a = agent_report(&c);
+    assert_eq!(a["state"], "failed");
+    let why = a["message"].as_str().unwrap();
+    assert!(why.contains("Pi 1.0.4 is older than 1.1.0"), "{why}");
+    assert!(why.contains("pi update"), "what to do: {why}");
+    assert!(!h.dir.join("agent.json").exists(), "the old Pi is not started");
+    c.prompt("t1", "hello?");
+    let refused = c.until("refusal", |e| e.rejection_reason.is_some());
+    assert!(refused.rejection_reason.unwrap().contains("older than"));
+
+    let h = host_with_pi(&temp("new-pi"), json!({ "reply": REPLY }), Some("1.9.1"), &[]);
+    let mut c = open_when(&h, "new-pi", |a| a["state"] != "starting");
+    assert_eq!(agent_report(&c)["state"], "running");
+    assert_eq!(agent_seen(&h)["argv"].as_array().unwrap()[1..], [json!("--mode"), json!("rpc")], "Pi in RPC mode");
+    c.prompt("t1", "hello");
+    c.until("turn end", |e| kind(e) == "chat/turnComplete");
+    assert_eq!(answer(c.chat(), 0), REPLY.concat());
+}
+
+#[test]
+fn an_agent_that_crashes_says_why_and_starts_again_on_the_same_conversation() {
+    let history = json!([
+        { "role": "user", "content": "first", "timestamp": 1_000 },
+        { "role": "assistant", "stopReason": "stop", "timestamp": 2_000, "content": [{ "type": "text", "text": "Hello world!" }] },
+    ]);
+    let h = host_in(&temp("crash"), json!({ "reply": REPLY, "sessionId": SESSION, "crashOn": 2, "history": history }), None, &[], &[]);
+    let mut c = Client::connect(&h.socket, "crash");
+    c.open();
+    assert_eq!(c.chat().meta.as_ref().unwrap()["drovx/conversation"]["cwd"], h.dir.display().to_string(), "the pane's folder");
+    c.dispatch(1, json!({ "type": "drovx/restartAgent" }));
+    let refused = c.until("refusal", |e| e.rejection_reason.is_some());
+    assert!(refused.rejection_reason.unwrap().contains("running"), "nothing to start again while it runs");
+    c.prompt("t1", "first");
+    c.until("turn end", |e| kind(e) == "chat/turnComplete");
+    c.until("the saved conversation", |e| matches!(&e.action, StateAction::Unknown(a) if a["type"] == "drovx/conversation" && a["id"] == SESSION));
+
+    c.prompt("t2", "second");
+    c.wait("the agent's exit", |c| agent_report(c)["state"] == "exited");
+    let why = agent_report(&c)["message"].as_str().unwrap().to_owned();
+    assert!(why.contains("FATAL ERROR: JavaScript heap out of memory"), "its last word: {why}");
+    assert_eq!(c.chat().turns.last().unwrap().state, TurnState::Error, "the turn it was on ends in error");
+
+    c.dispatch(2, json!({ "type": "drovx/restartAgent" }));
+    c.wait("the agent running again", |c| agent_report(c)["state"] == "running");
+    c.wait("its saved turns", |c| c.chat().turns.len() == 1 && c.chat().active_turn.is_none());
+    assert_eq!(answer(c.chat(), 0), "Hello world!", "the conversation as Pi saved it");
+    let argv = agent_seen(&h)["argv"].clone();
+    assert_eq!(argv.as_array().unwrap()[1..], [json!("--session"), json!(SESSION)], "on the same conversation");
+    c.prompt("t3", "third");
+    c.until("turn end", |e| kind(e) == "chat/turnComplete");
+    assert_eq!(answer(c.chat(), 1), REPLY.concat());
 }

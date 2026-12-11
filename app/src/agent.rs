@@ -24,6 +24,15 @@
 //! `_meta["drovx/asks"]`): to a drovx that does not, the host cancels them as before. The composer's unsent text (the draft) is kept on disk per agent pane,
 //! `<state>/drovx/drafts/<block>.txt`, until the pane goes.
 //!
+//! When the agent is down the chat can start it again ([`Conversation::start_again`]): the host
+//! starts its agent again (`drovx/restartAgent`) when the agent exited, crashed or could not
+//! start; a pane whose host is gone, or speaks another drovx protocol than this drovx
+//! (`initialize`'s `_meta["drovx/protocol"]`), is replaced by a new agent pane on the
+//! conversation it was on, in its folder (`drovx/conversation`, kept on disk in
+//! `<state>/drovx/panes/<block>.json` so it outlives the host). Agent panes' blocks are labelled
+//! [`LABEL`]: one whose host exited before serving its socket could not start, and shows its
+//! terminal with a line saying so (`rex/client.rs`).
+//!
 //! `drovx check chat --recording FILE` feeds a recorded conversation instead ([`Conversation::recorded`]):
 //! the lines the host sent (snapshots and actions), one JSON message per line; what the chat
 //! sends goes to the check's log instead of a host.
@@ -47,6 +56,14 @@ const AGENT_META: &str = "drovx/agent";
 /// The `_meta` key and action type of the conversation's compactions (agent-host's `hub.rs`).
 const COMPACTIONS: &str = "drovx/compactions";
 
+/// The `_meta` key and action type of the conversation the pane is on and its folder (agent-host's
+/// `hub.rs`).
+const CONVERSATION: &str = "drovx/conversation";
+
+/// What drovx says to its agent host beyond AHP, as a number (agent-host's `PROTOCOL`): a host
+/// that says another one comes from a drovx build this one cannot speak with.
+const PROTOCOL: u64 = 1;
+
 /// Applies the host's own chat actions as the host does (agent-host's `hub.rs` `apply_drovx`).
 fn apply_drovx(chat: &mut ChatState, raw: &Value) {
     match raw["type"].as_str().unwrap_or("") {
@@ -55,6 +72,9 @@ fn apply_drovx(chat: &mut ChatState, raw: &Value) {
         }
         COMPACTIONS => {
             chat.meta.get_or_insert_with(Default::default).insert(COMPACTIONS.into(), raw["compactions"].clone());
+        }
+        CONVERSATION => {
+            chat.meta.get_or_insert_with(Default::default).insert(CONVERSATION.into(), json!({ "id": raw["id"], "cwd": raw["cwd"] }));
         }
         "drovx/conversationChanged" => {
             chat.turns.clear();
@@ -88,7 +108,7 @@ pub fn socket_for(block: &str) -> PathBuf {
 }
 
 /// What an agent pane whose host is gone says.
-const ENDED: &str = "The agent ended: its agent host is no longer running (the program stopped, or Rex restarted without bringing it back). Close the pane, or start a new agent.";
+const ENDED: &str = "The agent ended: its agent host is no longer running (the program stopped, or Rex restarted without bringing it back). Start it again on the same conversation, or close the pane.";
 
 /// Removes the dead sockets (nobody listens) in `dir` whose panes are gone: no block of that name
 /// among `blocks`, every block of every workspace. A live host's socket and an ended pane's stay.
@@ -108,16 +128,9 @@ pub fn composer_key(block: &str) -> String {
     format!("composer:{block}")
 }
 
-/// The agent host program: beside drovx's own executable (a build of this workspace), else
-/// `drovx-agent-host` on the PATH.
-pub fn host_program() -> String {
-    std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|d| d.join("drovx-agent-host")))
-        .filter(|p| p.is_file())
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "drovx-agent-host".into())
-}
+/// The label of an agent pane's block: drovx knows the pane by it before its host has a socket,
+/// or when the host could not start.
+pub const LABEL: &str = "drovx agent";
 
 /// What the chat shows of one conversation.
 #[derive(Default)]
@@ -158,6 +171,9 @@ pub struct View {
     pub draft: String,
     /// The question the chat answered or dismissed, until the host says (its card goes at once).
     answered: Option<String>,
+    /// The host speaks another drovx protocol than this drovx (it comes from another build):
+    /// what it is.
+    incompatible: Option<String>,
 }
 
 /// An AHP completion item as the chat reads it: what to insert over `[start, end)`, its label,
@@ -228,6 +244,22 @@ impl View {
             return Next::Nothing;
         }
         let r = msg.get("result").unwrap_or(msg);
+        // `initialize`'s and `reconnect`'s reply: the host must speak drovx's protocol (one of
+        // before the protocol number speaks the first).
+        if r["_meta"]["drovx/chat"].is_string() || r["_meta"]["drovx/instance"].is_string() {
+            let protocol = r["_meta"]["drovx/protocol"].as_u64().unwrap_or(1);
+            if protocol != PROTOCOL {
+                let version = r["serverInfo"]["version"].as_str().map(|v| format!(" {v}")).unwrap_or_default();
+                let why = format!(
+                    "This pane's agent host{version} comes from a drovx this one cannot speak with (protocol {protocol}; this drovx speaks {PROTOCOL}). Start it again to run this drovx's, on the same conversation."
+                );
+                self.status = why.clone();
+                self.incompatible = Some(why);
+                self.chat = None;
+                return Next::Nothing;
+            }
+            self.incompatible = None;
+        }
         if let Some(run) = r["_meta"]["drovx/instance"].as_str() {
             self.instance = run.to_owned();
         }
@@ -374,12 +406,26 @@ impl View {
         // Messages waiting for the agent keep it working; a finished turn on screen is seen.
         let agent_status = if !ask.is_null() { "needs" } else if working || !pending.is_empty() { "working" } else if failed { "error" } else { "idle" };
         json!({
-            "id": id, "title": title, "connected": self.connected, "ended": self.ended, "status": self.status,
+            "id": id, "title": title, "connected": self.connected, "ended": self.ended, "status": self.status, "startAgain": self.can_start_again(),
             "loaded": self.chat.is_some(), "agent": agent, "agentStatus": agent_status, "notice": self.notice,
             "working": working, "turns": turns, "pending": pending,
             "completions": completions, "draft": self.draft, "conversations": conversations, "compactions": compactions,
             "model": model, "thinking": self.selected(THINKING), "thinkingLevels": self.thinking_levels(), "ask": ask,
         })
+    }
+
+    /// The conversation the pane is on (its ID once the agent saved it) and the pane's folder, as
+    /// the host reports them.
+    pub fn whereabouts(&self) -> Option<(Option<String>, String)> {
+        let w = self.chat.as_ref()?.meta.as_ref()?.get(CONVERSATION)?;
+        Some((w["id"].as_str().map(str::to_owned), w["cwd"].as_str()?.to_owned()))
+    }
+
+    /// The agent can start again: it exited or could not start, or its host is gone or speaks
+    /// another protocol.
+    fn can_start_again(&self) -> bool {
+        let state = self.chat.as_ref().and_then(|c| c.meta.as_ref()?.get(AGENT_META)?["state"].as_str().map(str::to_owned));
+        self.ended || self.incompatible.is_some() || (self.connected && matches!(state.as_deref(), Some("exited" | "failed")))
     }
 
     /// The chat's model or thinking level (its config value `key`).
@@ -438,6 +484,8 @@ pub struct Conversation {
     closed: AtomicBool,
     /// Set when the view changed, for the UI thread (which redraws the chat).
     pub news: AtomicBool,
+    /// The conversation the pane is on and its folder, as last kept on disk.
+    whereabouts: Mutex<Option<(Option<String>, String)>>,
 }
 
 static CONVERSATIONS: Mutex<BTreeMap<String, Arc<Conversation>>> = Mutex::new(BTreeMap::new());
@@ -445,6 +493,13 @@ static CONVERSATIONS: Mutex<BTreeMap<String, Arc<Conversation>>> = Mutex::new(BT
 /// The conversation with ID `id` (an agent pane's block, or `check`).
 pub fn get(id: &str) -> Option<Arc<Conversation>> {
     CONVERSATIONS.lock().unwrap().get(id).cloned()
+}
+
+/// Every chat redraws (what they all show changed: the setup offer).
+pub fn touch_all() {
+    for c in CONVERSATIONS.lock().unwrap().values() {
+        c.news.store(true, Ordering::SeqCst);
+    }
 }
 
 fn now() -> String {
@@ -456,9 +511,22 @@ fn draft_path(id: &str) -> PathBuf {
     crate::state_dir().join("drafts").join(format!("{}.txt", id.trim_start_matches("block:")))
 }
 
-/// Forgets the draft of the conversation `id` (its pane is gone).
-pub fn forget_draft(id: &str) {
+/// Where the conversation `id`'s pane keeps the conversation it is on and its folder, so it can
+/// start again on it once its host is gone.
+fn whereabouts_path(id: &str) -> PathBuf {
+    crate::state_dir().join("panes").join(format!("{}.json", id.trim_start_matches("block:")))
+}
+
+fn read_whereabouts(id: &str) -> Option<(Option<String>, String)> {
+    let w: Value = serde_json::from_str(&std::fs::read_to_string(whereabouts_path(id)).ok()?).ok()?;
+    Some((w["conversation"].as_str().map(str::to_owned), w["cwd"].as_str()?.to_owned()))
+}
+
+/// Forgets what drovx keeps of the agent pane `id` (its pane is gone): its draft, and the
+/// conversation it was on.
+pub fn forget(id: &str) {
     let _ = std::fs::remove_file(draft_path(id));
+    let _ = std::fs::remove_file(whereabouts_path(id));
 }
 
 impl Conversation {
@@ -474,7 +542,42 @@ impl Conversation {
             requests: AtomicI64::new(100),
             closed: AtomicBool::new(false),
             news: AtomicBool::new(true),
+            whereabouts: Mutex::new(if recorded { None } else { read_whereabouts(id) }),
         }
+    }
+
+    /// Keeps the conversation the pane is on and its folder on disk when the host names others.
+    fn remember(&self, v: &View) {
+        let Some(now) = v.whereabouts() else { return };
+        let mut kept = self.whereabouts.lock().unwrap();
+        if kept.as_ref() == Some(&now) {
+            return;
+        }
+        let path = whereabouts_path(&self.id);
+        let _ = std::fs::create_dir_all(path.parent().unwrap_or(Path::new("/")));
+        let _ = std::fs::write(&path, json!({ "conversation": now.0, "cwd": now.1 }).to_string());
+        *kept = Some(now);
+    }
+
+    /// Starts the agent again: the host starts its agent again when the agent exited or could not
+    /// start; a pane whose host is gone (or speaks another protocol) is replaced by a new agent
+    /// pane, on the conversation it was on, in its folder. Err says why not.
+    pub fn start_again(&self) -> Result<(), String> {
+        let v = self.view.lock().unwrap();
+        if !v.can_start_again() {
+            return Err("The agent is running; there is nothing to start again".into());
+        }
+        if v.connected && v.incompatible.is_none() {
+            let n = self.client_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            return self.dispatch(&v.chat_uri, n, json!({ "type": "drovx/restartAgent" }));
+        }
+        let (conversation, cwd) = v.whereabouts().or_else(|| self.whereabouts.lock().unwrap().clone()).map_or((None, None), |(c, d)| (c, Some(d)));
+        if self.recorded {
+            crate::shard::CHECK_LOG.lock().unwrap().push(format!("chat starts a new agent pane in place of {}: conversation {conversation:?}, folder {cwd:?}", self.id));
+            return Ok(());
+        }
+        crate::request(crate::Request::Rex(crate::rex::client::Action::RestartAgent { block: self.id.clone(), conversation, cwd }));
+        Ok(())
     }
 
     /// Connects to the agent host in `block` and keeps connected until [`Conversation::close`];
@@ -525,8 +628,15 @@ impl Conversation {
         CONVERSATIONS.lock().unwrap().remove(&self.id);
     }
 
+    /// The chat as the shard reads it, with the machine's setup: the offer of Rex's trust rule
+    /// (`install.rs`), and why the host could not be installed.
     pub fn describe(&self) -> Value {
-        self.view.lock().unwrap().describe(&self.id)
+        let mut d = self.view.lock().unwrap().describe(&self.id);
+        if !self.recorded {
+            let offer = crate::install::current_offer().map(|o| json!({ "line": o.line, "file": o.file }));
+            d["setup"] = json!({ "trust": offer, "problem": crate::install::problem() });
+        }
+        d
     }
 
     /// The conversation's title (empty until it has one): the top bar names its tab by it.
@@ -866,6 +976,7 @@ impl Conversation {
                 if let Next::Subscribe(chat) = v.take(&msg, &self.client_id) {
                     let _ = tx.send(request(2, "subscribe", json!({ "channel": chat })));
                 }
+                self.remember(&v);
                 if v.chat.is_some() && !v.connected {
                     v.connected = true;
                     v.ended = false;
@@ -1051,6 +1162,59 @@ mod tests {
         assert_eq!(v.describe("x")["agent"]["state"], "exited");
     }
 
+    #[test]
+    fn a_host_of_another_drovx_protocol_is_not_spoken_to_and_can_be_started_again() {
+        let mut v = View::default();
+        let init = json!({ "jsonrpc": "2.0", "id": 1, "result": { "protocolVersion": "1.1.0", "serverSeq": 7,
+            "serverInfo": { "name": "drovx-agent-host", "version": "9.0.0" }, "_meta": { "drovx/chat": "ahp-chat:/x", "drovx/protocol": 2 }, "snapshots": [] } });
+        assert_eq!(v.take(&init, "me"), Next::Nothing, "no subscribing to it");
+        let d = v.describe("x");
+        assert!(d["status"].as_str().unwrap().contains("9.0.0"), "{}", d["status"]);
+        assert_eq!(d["startAgain"], true);
+        let mut v = View::default();
+        let init = json!({ "jsonrpc": "2.0", "id": 1, "result": { "protocolVersion": "1.1.0", "serverSeq": 7, "_meta": { "drovx/chat": "ahp-chat:/x" }, "snapshots": [] } });
+        assert_eq!(v.take(&init, "me"), Next::Subscribe("ahp-chat:/x".into()), "a host of before the protocol number speaks the first");
+    }
+
+    #[test]
+    fn an_agent_that_exited_or_could_not_start_or_whose_host_is_gone_can_be_started_again() {
+        let mut v = View::default();
+        v.take(&snapshot(), "me");
+        v.connected = true;
+        assert_eq!(v.describe("x")["startAgain"], false, "the agent runs");
+        for state in ["exited", "failed"] {
+            v.take(&action(4, json!({ "type": "drovx/agent", "state": state, "message": "why" }), None), "me");
+            assert_eq!(v.describe("x")["startAgain"], true, "{state}");
+        }
+        let v = View { ended: true, ..View::default() };
+        assert_eq!(v.describe("x")["startAgain"], true, "the host is gone");
+    }
+
+    #[test]
+    fn the_conversation_the_pane_is_on_reaches_the_view() {
+        let mut v = View::default();
+        v.take(&snapshot(), "me");
+        v.take(&action(4, json!({ "type": "drovx/conversation", "id": null, "cwd": "/src/app" }), None), "me");
+        assert_eq!(v.whereabouts(), Some((None, "/src/app".into())));
+        v.take(&action(5, json!({ "type": "drovx/conversation", "id": "c1", "cwd": "/src/app" }), None), "me");
+        assert_eq!(v.whereabouts(), Some((Some("c1".into()), "/src/app".into())));
+    }
+
+    #[test]
+    fn start_again_asks_the_host_to_start_its_agent_again() {
+        let lines = [snapshot(), action(4, json!({ "type": "drovx/agent", "state": "exited", "message": "the agent exited (signal: 9)" }), None)].map(|l| l.to_string()).join("\n");
+        let conv = Conversation::recorded("test-start-again", &lines).unwrap();
+        conv.start_again().unwrap();
+        let log = crate::shard::CHECK_LOG.lock().unwrap();
+        assert!(log.iter().any(|l| l.contains("chat sends") && l.contains("drovx/restartAgent")), "{log:?}");
+        drop(log);
+        conv.close();
+        let running = [snapshot()].map(|l| l.to_string()).join("\n");
+        let conv = Conversation::recorded("test-start-again-running", &running).unwrap();
+        assert!(conv.start_again().is_err(), "nothing to start again while it runs");
+        conv.close();
+    }
+
     /// A minimal host on a socket: answers initialize, subscribe and reconnect as the agent host
     /// does, echoes dispatched actions, and hands each request to the test.
     fn fake_host(socket: &Path) -> std::sync::mpsc::Receiver<(Value, std::os::unix::net::UnixStream)> {
@@ -1225,7 +1389,7 @@ mod tests {
         first.set_draft("");
         assert_eq!(Conversation::new(&id, true).describe()["draft"], "");
         first.set_draft("again");
-        forget_draft(&id);
+        forget(&id);
         assert_eq!(Conversation::new(&id, true).describe()["draft"], "");
     }
 

@@ -817,3 +817,24 @@ fn a_text_dialog_takes_the_field_and_an_editor_starts_from_its_text() {
     assert_eq!(sent.len(), 1, "{stdout}");
     assert_eq!(sent[0]["answers"]["answer"]["value"], json!({ "kind": "text", "value": "fix: things and stuff" }));
 }
+
+#[test]
+fn an_agent_that_crashed_says_why_and_start_again_asks_the_host_to_start_it_again() {
+    let why = "the agent exited (exit status: 134): FATAL ERROR: JavaScript heap out of memory";
+    let snapshot = serde_json::json!({ "id": 2, "jsonrpc": "2.0", "result": { "snapshot": { "fromSeq": 1, "resource": "ahp-chat:/x", "state": {
+        "_meta": { "drovx/agent": { "state": "running", "message": "" } }, "modifiedAt": "2026-12-10T15:04:56Z", "resource": "ahp-chat:/x", "status": 1, "title": "drovx", "turns": [] } } } });
+    let exited = serde_json::json!({ "jsonrpc": "2.0", "method": "action", "params": { "channel": "ahp-chat:/x", "serverSeq": 2,
+        "action": { "type": "drovx/agent", "state": "exited", "message": why } } });
+    let recording = std::env::temp_dir().join(format!("drovx-chat-crashed-{}.jsonl", std::process::id()));
+    std::fs::write(&recording, format!("{snapshot}\n{exited}\n")).unwrap();
+    let script = clicks(&["start-again"]);
+    let (code, stdout, tree) = check_on(&recording, "crashed", &["--script", script.to_str().unwrap()]);
+    let _ = std::fs::remove_file(&script);
+    let _ = std::fs::remove_file(&recording);
+    assert_eq!(code, 0, "{stdout}");
+    assert!(tree.contains("The agent exited (exit status: 134): FATAL ERROR: JavaScript heap out of memory"), "why, as a sentence");
+    assert!(tree.contains("Start again"));
+    let sent: Vec<&str> = stdout.lines().filter(|l| l.contains("chat sends: ")).collect();
+    assert_eq!(sent.len(), 1, "{stdout}");
+    assert!(sent[0].contains(r#""type":"drovx/restartAgent""#), "{}", sent[0]);
+}
