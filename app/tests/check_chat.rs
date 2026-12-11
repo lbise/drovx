@@ -17,7 +17,14 @@ fn check(name: &str, extra: &[&str]) -> (i32, String, String) {
 /// Runs `drovx check chat` on `recording`.
 fn check_on(recording: &Path, name: &str, extra: &[&str]) -> (i32, String, String) {
     let dir = std::env::temp_dir().join(format!("drovx-check-chat-{}-{name}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let out = check_in(&dir, recording, extra);
+    let _ = std::fs::remove_dir_all(&dir);
+    out
+}
+
+/// Runs `drovx check chat` on `recording` with `dir` as its home (and state), which it leaves.
+fn check_in(dir: &Path, recording: &Path, extra: &[&str]) -> (i32, String, String) {
+    std::fs::create_dir_all(dir).unwrap();
     let (png, tree) = (dir.join("chat.png"), dir.join("tree.json"));
     let out = Command::new(env!("CARGO_BIN_EXE_drovx"))
         .args(["check", "chat", "--recording"])
@@ -29,7 +36,7 @@ fn check_on(recording: &Path, name: &str, extra: &[&str]) -> (i32, String, Strin
         .args(["--size", "560x900", "--mode", "dark"])
         .args(extra)
         // A home of its own: the user's settings and shards play no part.
-        .env("HOME", &dir)
+        .env("HOME", dir)
         .env("XDG_STATE_HOME", dir.join("state"))
         .env("DROVX_SHARDS", dir.join("shards"))
         .output()
@@ -37,7 +44,7 @@ fn check_on(recording: &Path, name: &str, extra: &[&str]) -> (i32, String, Strin
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     assert!(png.is_file(), "no PNG: {stdout}{}", String::from_utf8_lossy(&out.stderr));
     let tree = std::fs::read_to_string(&tree).unwrap_or_default();
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_file(&png);
     (out.status.code().unwrap_or(-1), stdout, tree)
 }
 
@@ -176,4 +183,197 @@ fn while_the_agent_works_the_work_line_shows_the_step_running_now() {
     assert_eq!(code, 0, "{stdout}");
     in_order(&tree, &["Fix the failing parser test", "Read 1 file, ran 1 command, searched 1 time", "bash make test"]);
     assert!(!tree.contains("Fixed: "), "no answer yet");
+}
+
+// ---- The composer ------------------------------------------------------------------------------
+
+use serde_json::{Value, json};
+
+/// A Rune input script: a click on the composer, then each of `steps` (an event, and the seconds
+/// to wait after it). Returns its file and when it ends.
+fn keys_script(name: &str, steps: &[(Value, f64)]) -> (PathBuf, f64) {
+    let mut t = 0.6;
+    let mut events = vec![json!({ "t": 0.3, "type": "click", "key": "composer:check" })];
+    for (event, wait) in steps {
+        let mut e = event.clone();
+        e["t"] = json!(t);
+        events.push(e);
+        t += wait;
+    }
+    let path = std::env::temp_dir().join(format!("drovx-chat-keys-{}-{name}.json", std::process::id()));
+    std::fs::write(&path, Value::Array(events).to_string()).unwrap();
+    (path, t)
+}
+
+fn typed(text: &str) -> (Value, f64) {
+    (json!({ "type": "type", "text": text }), 1.0)
+}
+
+fn key(name: &str) -> (Value, f64) {
+    (json!({ "type": "key", "name": name }), 0.5)
+}
+
+fn alt(name: &str) -> (Value, f64) {
+    (json!({ "type": "key", "name": name, "alt": true }), 0.5)
+}
+
+/// The messages the chat sent, in order (the check's `chat sends: ...` lines).
+fn sends(stdout: &str) -> Vec<Value> {
+    stdout.lines().filter_map(|l| l.split_once("chat sends: ")).map(|(_, m)| serde_json::from_str(m).unwrap()).collect()
+}
+
+/// The AHP actions among [`sends`].
+fn actions(stdout: &str) -> Vec<Value> {
+    sends(stdout).into_iter().filter(|m| m["method"] == "dispatchAction").map(|m| m["params"]["action"].clone()).collect()
+}
+
+/// A recording of the lines of fixture `base` up to (and with) the first containing `until`
+/// (all of them without), then `extra`.
+fn recording(name: &str, base: &str, until: Option<&str>, extra: &[Value]) -> PathBuf {
+    let text = std::fs::read_to_string(fixture(base)).unwrap();
+    let mut lines: Vec<String> = Vec::new();
+    for l in text.lines() {
+        lines.push(l.to_owned());
+        if until.is_some_and(|u| l.contains(u)) {
+            break;
+        }
+    }
+    lines.extend(extra.iter().map(|v| v.to_string()));
+    let path = std::env::temp_dir().join(format!("drovx-chat-rec-{}-{name}.jsonl", std::process::id()));
+    std::fs::write(&path, lines.join("\n")).unwrap();
+    path
+}
+
+/// The work recording cut while the agent runs `make test`.
+fn working(name: &str, extra: &[Value]) -> PathBuf {
+    recording(name, "work.jsonl", Some("chat/toolCallContentChanged"), extra)
+}
+
+/// Runs the chat on `recording` with the script's `steps`: (stdout, tree).
+fn play(name: &str, recording: &Path, steps: &[(Value, f64)]) -> (String, String) {
+    let (script, end) = keys_script(name, steps);
+    let wait = format!("{}", end + 1.0);
+    let (code, stdout, tree) = check_on(recording, name, &["--script", script.to_str().unwrap(), "--wait", &wait]);
+    let _ = std::fs::remove_file(&script);
+    assert_eq!(code, 0, "{stdout}");
+    (stdout, tree)
+}
+
+/// An action the host sends on the chat (as a recording line).
+fn host_action(seq: u64, action: Value) -> Value {
+    let chat = std::fs::read_to_string(fixture("work.jsonl")).unwrap().lines().find_map(|l| {
+        let v: Value = serde_json::from_str(l).ok()?;
+        v["params"]["channel"].as_str().map(str::to_owned)
+    });
+    json!({ "jsonrpc": "2.0", "method": "action", "params": { "channel": chat.unwrap(), "serverSeq": seq, "action": action } })
+}
+
+fn pending_set(id: &str, kind: &str, text: &str) -> Value {
+    json!({ "type": "chat/pendingMessageSet", "kind": kind, "id": id, "message": { "text": text, "origin": { "kind": "user" } } })
+}
+
+#[test]
+fn while_the_agent_works_enter_steers_alt_enter_queues_and_escape_stops() {
+    let rec = working("steer", &[]);
+    let (stdout, _) = play("steer", &rec, &[typed("use tabs"), key("Enter"), typed("then the docs"), alt("Enter"), key("Escape")]);
+    let _ = std::fs::remove_file(&rec);
+    let sent = actions(&stdout);
+    let shown: Vec<(&str, &str, &str)> = sent
+        .iter()
+        .map(|a| (a["type"].as_str().unwrap(), a["kind"].as_str().unwrap_or(""), a["message"]["text"].as_str().unwrap_or("")))
+        .collect();
+    assert_eq!(shown, [
+        ("chat/pendingMessageSet", "steering", "use tabs"),
+        ("chat/pendingMessageSet", "queued", "then the docs"),
+        ("chat/turnCancelled", "", ""),
+    ], "{stdout}");
+}
+
+#[test]
+fn while_the_agent_is_idle_alt_enter_sends_and_shift_enter_breaks_the_line() {
+    let (stdout, _) = play("idle", &fixture("conversation.jsonl"), &[
+        typed("first line"), (json!({ "type": "key", "name": "Enter", "shift": true }), 0.5), typed("second"), alt("Enter"), key("Escape"),
+    ]);
+    let sent = actions(&stdout);
+    assert_eq!(sent.len(), 1, "Esc stops nothing while the agent is idle: {stdout}");
+    assert_eq!(sent[0]["type"], "chat/turnStarted");
+    assert_eq!(sent[0]["message"]["text"], "first line\nsecond");
+}
+
+#[test]
+fn pending_messages_show_until_the_agent_takes_them_and_escape_gives_them_back() {
+    let extra = [host_action(900, pending_set("q1", "queued", "then write the docs")), host_action(901, pending_set("s1", "steering", "use tabs instead"))];
+    let rec = working("pending", &extra);
+    let (stdout, tree) = play("pending", &rec, &[typed("and"), key("Escape")]);
+    let _ = std::fs::remove_file(&rec);
+    in_order(&tree, &["use tabs instead", "after this step", "then write the docs", "when done"]);
+    assert_eq!(actions(&stdout).last().unwrap()["type"], "chat/turnCancelled");
+    // The stopped agent drops them; the composer has them back, above what was typed.
+    let field = composer_text(&tree);
+    assert_eq!(field, "use tabs instead\n\nthen write the docs\n\nand", "{tree}");
+
+    // Taken: the steering message starts the next turn, and is pending no more.
+    let mut next = json!({ "type": "chat/turnStarted", "turnId": "t9", "startedAt": "2026-12-12T10:00:00Z", "message": { "text": "use tabs instead", "origin": { "kind": "user" } } });
+    next["queuedMessageId"] = json!("s1");
+    let extra = [extra[0].clone(), extra[1].clone(), host_action(902, json!({ "type": "chat/turnComplete", "turnId": "t1", "duration": 1000 })), host_action(903, next)];
+    let rec = working("taken", &extra);
+    let (_, tree) = play("taken", &rec, &[]);
+    let _ = std::fs::remove_file(&rec);
+    assert!(!tree.contains("after this step"), "taken: no longer pending");
+    in_order(&tree, &["Fix the failing parser test", "use tabs instead", "then write the docs", "when done"]);
+}
+
+/// The composer's text in the element tree.
+fn composer_text(tree: &str) -> String {
+    let tree: Value = serde_json::from_str(tree).unwrap();
+    let field = tree["elements"].as_array().unwrap().iter().find(|e| e["role"] == "textbox").unwrap_or_else(|| panic!("no composer in {tree}"));
+    field["value"].as_str().or(field["text"].as_str()).unwrap_or("").to_owned()
+}
+
+#[test]
+fn slash_lists_commands_skills_and_prompts_with_descriptions_and_inserts_the_one_picked() {
+    let item = |name: &str, description: &str, source: &str| {
+        json!({ "insertText": format!("/{name} "), "rangeStart": 0, "rangeEnd": 1, "attachment": { "type": "simple", "label": format!("/{name}"), "displayKind": "command", "_meta": { "drovx/description": description, "drovx/source": source } } })
+    };
+    let commands = json!({ "jsonrpc": "2.0", "id": 100, "result": { "items": [
+        item("skill:tdd", "Test-driven development", "skill"), item("fix-tests", "Fix failing tests", "prompt"), item("skill:research", "Research a question", "skill"),
+    ] } });
+    let rec = recording("slash", "conversation.jsonl", None, &[commands]);
+    let (_, tree) = play("slash-menu", &rec, &[typed("/")]);
+    in_order(&tree, &["/skill:tdd", "Test-driven development", "skill", "/fix-tests", "Fix failing tests", "prompt", "/skill:research", "Research a question"]);
+    let (_, tree) = play("slash-narrow", &rec, &[typed("/sk")]);
+    assert!(tree.contains("/skill:research") && !tree.contains("/fix-tests"), "narrowed to what is typed");
+    // Down picks the second, Tab inserts it; Enter then sends the message with it.
+    let (stdout, _) = play("slash-pick", &rec, &[typed("/sk"), key("ArrowDown"), key("Tab"), typed("how do I cite?"), key("Enter")]);
+    let _ = std::fs::remove_file(&rec);
+    let asked = sends(&stdout).into_iter().find(|m| m["method"] == "completions").expect("a completions request");
+    assert_eq!(asked["params"]["kind"], "userMessage");
+    let sent = actions(&stdout);
+    assert_eq!(sent.len(), 1, "{stdout}");
+    assert_eq!(sent[0]["message"]["text"], "/skill:research how do I cite?");
+}
+
+#[test]
+fn up_in_an_empty_composer_brings_back_the_last_message() {
+    let (stdout, _) = play("recall", &fixture("conversation.jsonl"), &[key("ArrowUp"), typed(" again"), key("Enter")]);
+    let sent = actions(&stdout);
+    assert_eq!(sent.len(), 1, "{stdout}");
+    assert_eq!(sent[0]["message"]["text"], "Give me a tour of this repo again");
+}
+
+#[test]
+fn the_draft_outlives_drovx() {
+    let dir = std::env::temp_dir().join(format!("drovx-check-chat-{}-draft", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (script, end) = keys_script("draft", &[typed("half a thought")]);
+    let wait = format!("{}", end + 1.0);
+    let (code, stdout, _) = check_in(&dir, &fixture("conversation.jsonl"), &["--script", script.to_str().unwrap(), "--wait", &wait]);
+    let _ = std::fs::remove_file(&script);
+    assert_eq!(code, 0, "{stdout}");
+    assert!(actions(&stdout).is_empty(), "nothing sent");
+    // drovx starts again: the composer has it.
+    let (code, stdout, tree) = check_in(&dir, &fixture("conversation.jsonl"), &[]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(code, 0, "{stdout}");
+    assert_eq!(composer_text(&tree), "half a thought");
 }

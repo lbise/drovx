@@ -9,7 +9,10 @@
 //! it saw and the run of the host it knew) when the connection drops; a reply still streaming
 //! comes back whole. A socket nobody listens on is a host that is gone: the pane says its agent
 //! ended, and drovx keeps trying, since Rex may bring the host back (ADR 0005). The chat shard
-//! reads it through `@drovx/chat` (host.rs) and sends prompts and cancels as AHP actions.
+//! reads it through `@drovx/chat` (host.rs) and sends prompts, steering and queued messages
+//! (`chat/pendingMessageSet`) and cancels as AHP actions, and asks for `/` completions (AHP's
+//! `completions`). The composer's unsent text (the draft) is kept on disk per agent pane,
+//! `<state>/drovx/drafts/<block>.txt`, until the pane goes.
 //!
 //! `drovx check chat --recording FILE` feeds a recorded conversation instead ([`Conversation::recorded`]):
 //! the lines the host sent (snapshots and actions), one JSON message per line; what the chat
@@ -93,6 +96,29 @@ pub struct View {
     pub notice: Option<String>,
     /// A prompt sent and not yet echoed: (turn ID, text).
     pub pending: Option<(String, String)>,
+    /// The last `/` completions: the text they complete, and their items as the chat reads them.
+    pub completions: Option<(String, Vec<Value>)>,
+    /// The `completions` request awaiting its answer: its JSON-RPC ID and text.
+    completing: Option<(u64, String)>,
+    /// A recording's completion items (AHP's), which its completions come from.
+    recorded_items: Vec<Value>,
+    /// The composer's unsent text.
+    pub draft: String,
+}
+
+/// An AHP completion item as the chat reads it: what to insert over `[start, end)`, its label,
+/// description and source (`skill`, `prompt`, `extension`).
+fn completion(item: &Value) -> Value {
+    let a = &item["attachment"];
+    json!({
+        "insert": item["insertText"], "label": a["label"], "description": a["_meta"]["drovx/description"],
+        "source": a["_meta"]["drovx/source"], "start": item["rangeStart"], "end": item["rangeEnd"],
+    })
+}
+
+/// Whether `text` is a `/` command's name being typed: what completes.
+fn command_typed(text: &str) -> bool {
+    text.starts_with('/') && !text.chars().any(char::is_whitespace)
 }
 
 /// What a message from the host asks of the client next.
@@ -111,6 +137,11 @@ impl View {
             if let Ok(env) = serde_json::from_value::<ActionEnvelope>(msg["params"].clone()) {
                 self.apply(&env, me);
             }
+            return Next::Nothing;
+        }
+        if let Some((_, text)) = self.completing.take_if(|(id, _)| msg["id"].as_u64() == Some(*id)) {
+            let items = msg["result"]["items"].as_array().map(|items| items.iter().map(completion).collect());
+            self.completions = items.map(|items| (text, items));
             return Next::Nothing;
         }
         if let Some(e) = msg.get("error") {
@@ -218,10 +249,17 @@ impl View {
         if let Some((turn, text)) = &self.pending {
             turns.push(json!({ "id": turn, "user": text, "work": null, "parts": [], "state": "sending" }));
         }
+        // Steering messages first: the agent takes them first.
+        let mut pending: Vec<&ahp_types::state::PendingMessage> = self.chat.iter().flat_map(|c| c.queued_messages.iter().flatten()).collect();
+        let steering = |m: &ahp_types::state::PendingMessage| m.kind == Some(ahp_types::state::PendingMessageKind::Steering);
+        pending.sort_by_key(|m| !steering(m));
+        let pending: Vec<Value> = pending.iter().map(|m| json!({ "id": m.id, "kind": if steering(m) { "steering" } else { "queued" }, "text": m.message.text })).collect();
+        let completions = self.completions.as_ref().map(|(text, items)| json!({ "text": text, "items": items }));
         json!({
             "id": id, "title": title, "connected": self.connected, "ended": self.ended, "status": self.status,
             "loaded": self.chat.is_some(), "agent": agent, "notice": self.notice,
-            "working": working || self.pending.is_some(), "turns": turns,
+            "working": working || self.pending.is_some(), "turns": turns, "pending": pending,
+            "completions": completions, "draft": self.draft,
         })
     }
 
@@ -247,6 +285,8 @@ pub struct Conversation {
     out: Mutex<Option<Sender<String>>>,
     recorded: bool,
     client_seq: AtomicI64,
+    /// Numbers the client's requests after `initialize` and `subscribe` (1 and 2).
+    requests: AtomicI64,
     closed: AtomicBool,
     /// Set when the view changed, for the UI thread (which redraws the chat).
     pub news: AtomicBool,
@@ -263,15 +303,26 @@ fn now() -> String {
     jiff::Timestamp::now().to_string()
 }
 
+/// Where the draft of the conversation `id` is kept.
+fn draft_path(id: &str) -> PathBuf {
+    crate::state_dir().join("drafts").join(format!("{}.txt", id.trim_start_matches("block:")))
+}
+
+/// Forgets the draft of the conversation `id` (its pane is gone).
+pub fn forget_draft(id: &str) {
+    let _ = std::fs::remove_file(draft_path(id));
+}
+
 impl Conversation {
     fn new(id: &str, recorded: bool) -> Conversation {
         Conversation {
             id: id.to_owned(),
             client_id: format!("drovx-{}-{}", std::process::id(), id.trim_start_matches("block:")),
-            view: Mutex::new(View { status: "Connecting to the agent host…".into(), ..View::default() }),
+            view: Mutex::new(View { status: "Connecting to the agent host…".into(), draft: std::fs::read_to_string(draft_path(id)).unwrap_or_default(), ..View::default() }),
             out: Mutex::new(None),
             recorded,
             client_seq: AtomicI64::new(0),
+            requests: AtomicI64::new(100),
             closed: AtomicBool::new(false),
             news: AtomicBool::new(true),
         }
@@ -299,6 +350,11 @@ impl Conversation {
             let mut v = conv.view.lock().unwrap();
             for (i, line) in lines.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()) {
                 let msg: Value = serde_json::from_str(line).map_err(|e| format!("recording line {}: {e}", i + 1))?;
+                // A `completions` answer: what the recording completes `/` commands from.
+                if let Some(items) = msg["result"]["items"].as_array() {
+                    v.recorded_items = items.clone();
+                    continue;
+                }
                 if let Next::Subscribe(_) = v.take(&msg, &conv.client_id) {}
             }
             v.connected = v.chat.is_some();
@@ -342,6 +398,79 @@ impl Conversation {
         drop(v);
         self.news.store(true, Ordering::SeqCst);
         Ok(())
+    }
+
+    /// Sends a steering message (`steering`: delivered after the agent's current step) or a
+    /// queued one (`queued`: when it finishes), pending until the agent takes it. Err says why not.
+    fn pending_message(&self, text: &str, kind: &str) -> Result<(), String> {
+        let text = text.trim_end();
+        if text.trim().is_empty() {
+            return Err("Nothing to send".into());
+        }
+        let mut v = self.view.lock().unwrap();
+        let n = self.client_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let id = format!("{}-{}-{n}", self.client_id, jiff::Timestamp::now().as_millisecond());
+        let action = json!({ "type": "chat/pendingMessageSet", "kind": kind, "id": id, "message": { "text": text, "origin": { "kind": "user" } } });
+        self.dispatch(&v.chat_uri, n, action)?;
+        v.notice = None;
+        Ok(())
+    }
+
+    /// Steers the agent: `text` is delivered after its current step.
+    pub fn steer(&self, text: &str) -> Result<(), String> {
+        self.pending_message(text, "steering")
+    }
+
+    /// Queues `text` for when the agent finishes.
+    pub fn follow_up(&self, text: &str) -> Result<(), String> {
+        self.pending_message(text, "queued")
+    }
+
+    /// Asks for the `/` completions of `text` (the composer's), when it is a command's name being
+    /// typed; else there are none. A recording completes from its recorded items.
+    pub fn complete(&self, text: &str) {
+        let mut v = self.view.lock().unwrap();
+        if !command_typed(text) {
+            v.completions = None;
+            v.completing = None;
+            return;
+        }
+        if v.completions.as_ref().is_some_and(|(t, _)| t == text) || v.completing.as_ref().is_some_and(|(_, t)| t == text) {
+            return;
+        }
+        let id = self.requests.fetch_add(1, Ordering::SeqCst) as u64;
+        let offset = text.encode_utf16().count();
+        let msg = json!({ "jsonrpc": "2.0", "id": id, "method": "completions", "params": { "channel": v.chat_uri, "kind": "userMessage", "text": text, "offset": offset } });
+        if self.recorded {
+            crate::shard::CHECK_LOG.lock().unwrap().push(format!("chat sends: {msg}"));
+            let items = v.recorded_items.iter().filter(|i| i["attachment"]["label"].as_str().is_some_and(|l| l.starts_with(text))).map(|i| {
+                let mut i = i.clone();
+                (i["rangeStart"], i["rangeEnd"]) = (json!(0), json!(offset));
+                completion(&i)
+            });
+            v.completions = Some((text.to_owned(), items.collect()));
+        } else if let Some(out) = self.out.lock().unwrap().as_ref() {
+            let _ = out.send(msg.to_string());
+            v.completing = Some((id, text.to_owned()));
+        }
+        drop(v);
+        self.news.store(true, Ordering::SeqCst);
+    }
+
+    /// Keeps the composer's unsent text (on disk: it outlives drovx).
+    pub fn set_draft(&self, text: &str) {
+        let mut v = self.view.lock().unwrap();
+        if v.draft == text {
+            return;
+        }
+        v.draft = text.to_owned();
+        let path = draft_path(&self.id);
+        if text.is_empty() {
+            let _ = std::fs::remove_file(&path);
+        } else {
+            let _ = std::fs::create_dir_all(path.parent().unwrap_or(Path::new("/")));
+            let _ = std::fs::write(&path, text);
+        }
     }
 
     /// Stops the turn the agent is working on.
@@ -753,6 +882,80 @@ mod tests {
         left.sort();
         assert_eq!(left, ["ended.sock", "live.sock"], "a live host's socket and an ended pane's stay");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn pending_set(id: &str, kind: &str, text: &str) -> Value {
+        json!({ "type": "chat/pendingMessageSet", "kind": kind, "id": id, "message": { "text": text, "origin": { "kind": "user" } } })
+    }
+
+    #[test]
+    fn pending_messages_show_steering_first_until_the_agent_takes_them() {
+        let mut v = View::default();
+        v.take(&snapshot(), "me");
+        act(&mut v, 4, started("t1", "go"));
+        act(&mut v, 5, pending_set("q1", "queued", "then the docs"));
+        act(&mut v, 6, pending_set("s1", "steering", "use tabs"));
+        let d = v.describe("x");
+        let shown: Vec<(&str, &str)> = d["pending"].as_array().unwrap().iter().map(|p| (p["kind"].as_str().unwrap(), p["text"].as_str().unwrap())).collect();
+        assert_eq!(shown, [("steering", "use tabs"), ("queued", "then the docs")]);
+        act(&mut v, 7, json!({ "type": "chat/turnComplete", "turnId": "t1", "duration": 5 }));
+        let mut next = started("t2", "use tabs");
+        next["queuedMessageId"] = json!("s1");
+        act(&mut v, 8, next);
+        let d = v.describe("x");
+        assert_eq!(d["pending"].as_array().unwrap().len(), 1, "taken: no longer pending");
+        assert_eq!(d["turns"][1]["user"], "use tabs");
+    }
+
+    #[test]
+    fn completions_answer_the_text_they_were_asked_for() {
+        let mut v = View::default();
+        v.take(&snapshot(), "me");
+        v.completing = Some((100, "/sk".into()));
+        let item = json!({ "insertText": "/skill:tdd ", "rangeStart": 0, "rangeEnd": 3, "attachment": { "type": "simple", "label": "/skill:tdd", "_meta": { "drovx/description": "Test-driven development", "drovx/source": "skill" } } });
+        v.take(&json!({ "jsonrpc": "2.0", "id": 100, "result": { "items": [item] } }), "me");
+        let c = &v.describe("x")["completions"];
+        assert_eq!(c["text"], "/sk");
+        assert_eq!(c["items"][0], json!({ "insert": "/skill:tdd ", "label": "/skill:tdd", "description": "Test-driven development", "source": "skill", "start": 0, "end": 3 }));
+    }
+
+    #[test]
+    fn the_draft_is_kept_on_disk_until_the_pane_goes() {
+        let id = format!("block:draft-test-{}", std::process::id());
+        let first = Conversation::new(&id, true);
+        first.set_draft("half a thought");
+        assert_eq!(Conversation::new(&id, true).describe()["draft"], "half a thought", "a new run of drovx reads it back");
+        first.set_draft("");
+        assert_eq!(Conversation::new(&id, true).describe()["draft"], "");
+        first.set_draft("again");
+        forget_draft(&id);
+        assert_eq!(Conversation::new(&id, true).describe()["draft"], "");
+    }
+
+    #[test]
+    fn steering_and_follow_ups_go_as_pending_messages_and_slash_asks_for_completions() {
+        let item = json!({ "insertText": "/skill:tdd ", "rangeStart": 0, "rangeEnd": 1, "attachment": { "type": "simple", "label": "/skill:tdd", "_meta": { "drovx/description": "TDD" } } });
+        let other = json!({ "insertText": "/fix-tests ", "rangeStart": 0, "rangeEnd": 1, "attachment": { "type": "simple", "label": "/fix-tests", "_meta": {} } });
+        let lines = [snapshot(), action(4, started("t1", "hi"), Some("other")), json!({ "jsonrpc": "2.0", "id": 9, "result": { "items": [item, other] } })]
+            .map(|l| l.to_string())
+            .join("\n");
+        let conv = Conversation::recorded("test-pending", &lines).unwrap();
+        conv.steer("use tabs").unwrap();
+        conv.follow_up("then the docs").unwrap();
+        conv.complete("/sk");
+        let log = crate::shard::CHECK_LOG.lock().unwrap();
+        let sent: Vec<Value> = log.iter().filter_map(|l| l.split_once("chat sends: ")).map(|(_, m)| serde_json::from_str(m).unwrap()).collect();
+        drop(log);
+        let kinds: Vec<&str> = sent.iter().filter(|m| m["params"]["action"]["type"] == "chat/pendingMessageSet").map(|m| m["params"]["action"]["kind"].as_str().unwrap()).collect();
+        assert!(kinds.ends_with(&["steering", "queued"]), "{sent:?}");
+        let asked = sent.iter().rev().find(|m| m["method"] == "completions").expect("a completions request");
+        assert_eq!((asked["params"]["text"].as_str(), asked["params"]["offset"].as_i64()), (Some("/sk"), Some(3)));
+        let d = conv.describe();
+        let labels: Vec<&str> = d["completions"]["items"].as_array().unwrap().iter().map(|i| i["label"].as_str().unwrap()).collect();
+        assert_eq!(labels, ["/skill:tdd"], "a recording completes from its recorded commands");
+        conv.complete("not a command");
+        assert!(conv.describe()["completions"].is_null());
+        conv.close();
     }
 
     #[test]

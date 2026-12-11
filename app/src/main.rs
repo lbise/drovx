@@ -567,6 +567,7 @@ fn sync_agents(s: &mut State, tx: &mut Tx) -> bool {
         let keep = !complete || blocks.contains(block);
         if !keep {
             p.conversation.close();
+            agent::forget_draft(block);
             changed = true;
         }
         keep

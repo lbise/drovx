@@ -12,6 +12,18 @@
 //!   (`chat/toolCallContentChanged`) and `tool_execution_end` completes it, failed when Pi says
 //!   it is an error. A step still running when the turn is cancelled ends cancelled.
 //! - `agent_settled` ends the turn: complete, cancelled (aborted) or error (the provider's error).
+//! - A message Leo sends while the agent works is an AHP pending message
+//!   (`chat/pendingMessageSet`): steering (Pi's `steer`, delivered after the current step) or
+//!   queued (Pi's `follow_up`, delivered when the run has nothing left to do), both sent as a
+//!   `prompt` with its `streamingBehavior` once the agent has taken the turn's own message. When
+//!   Pi delivers one (a user message mid-run), the turn so far completes and the message starts
+//!   the next turn (`queuedMessageId`, which takes it off the pending list), as a resumed
+//!   conversation reads it: each user message starts a turn. One set while the agent is idle
+//!   starts a turn at once. Messages Pi queued and will not deliver (its run ended early) are
+//!   cleared from its queue and started in turn. A cancel drops them all (`clear_queue` before
+//!   `abort`, which would go on with them; the chat gives Leo their text back).
+//! - `/` completions (AHP's `completions`) list Pi's commands, skills and prompt templates
+//!   (`get_commands`) whose name starts with what was typed.
 //! - Extension dialogs are refused (cancelled) for now; answering them comes with the chat's cards.
 //! - After each run the host asks which conversation the agent is on (`get_state`) and tells Rex
 //!   how to bring it back (`term::resume`); started with `--session`, it loads the conversation's
@@ -26,6 +38,7 @@ use std::time::Instant;
 
 use ahp_types::actions::StateAction;
 use serde_json::{Value, json};
+use std::sync::mpsc::Sender as Out;
 
 use crate::{Shared, log, steps};
 
@@ -75,6 +88,34 @@ pub struct Agent {
     launch: Launch,
     /// The conversation Rex was last told to resume.
     resumable: Option<String>,
+    /// Messages sent while the agent works, until it takes them, in the order they came.
+    pending: Vec<Pending>,
+    /// `completions` requests waiting for the agent's commands.
+    completing: Vec<Completing>,
+    /// Numbers the host's own requests to the agent.
+    requests: u64,
+}
+
+/// A message Leo sent while the agent worked (AHP's pending message).
+struct Pending {
+    id: String,
+    /// Steering (delivered after the current step), else queued (when the run is done).
+    steering: bool,
+    text: String,
+    /// Sent to the agent; and the agent said it queued it.
+    sent: bool,
+    queued: bool,
+}
+
+/// A `completions` request: where its answer goes, and what it completes.
+struct Completing {
+    /// The `get_commands` request asked for it.
+    request: String,
+    out: Out<String>,
+    id: Value,
+    prefix: String,
+    /// The end of the typed name, in UTF-16 code units (AHP's offsets).
+    offset: i64,
 }
 
 /// A content block of the current assistant message, as the conversation shows it.
@@ -112,6 +153,15 @@ struct Run {
     error: Option<String>,
     /// drovx cancelled it: the cancel was already published; ignore the rest of the run.
     cancelled: bool,
+    /// The agent took the turn's own message (its user message started): it now takes pending
+    /// messages, and the next user message is one of them.
+    asked: bool,
+}
+
+impl Run {
+    fn new(turn: &str, asked: bool) -> Run {
+        Run { turn: turn.to_owned(), started: Instant::now(), message: 0, parts: HashMap::new(), calls: HashMap::new(), error: None, cancelled: false, asked }
+    }
 }
 
 /// Builds an AHP action from its wire form.
@@ -255,39 +305,197 @@ impl Agent {
 
     /// A turn drovx started (already published): send it to the agent.
     pub fn prompt(&mut self, turn: &str, text: &str) {
-        self.run = Some(Run { turn: turn.to_owned(), started: Instant::now(), message: 0, parts: HashMap::new(), calls: HashMap::new(), error: None, cancelled: false });
+        self.run = Some(Run::new(turn, false));
         log(&format!("working: {}", text.lines().next().unwrap_or("")));
         self.send(json!({ "id": turn, "type": "prompt", "message": text }));
     }
 
-    /// drovx cancelled `turn`: abort the agent. Returns the turn's duration when it was the
-    /// running one (the cancel is then published by the caller).
-    pub fn cancel(&mut self, turn: &str) -> Option<i64> {
+    /// drovx cancelled `turn`: abort the agent, and drop the pending messages. Returns the turn's
+    /// duration when it was the running one (the cancel is then published by the caller).
+    pub fn cancel(&mut self, hub: &mut crate::hub::Hub, turn: &str) -> Option<i64> {
         let run = self.run.as_mut().filter(|r| r.turn == turn && !r.cancelled)?;
         run.cancelled = true;
         let duration = run.started.elapsed().as_millis() as i64;
+        if !self.pending.is_empty() {
+            // Before the abort: Pi goes on with what is left in its queue after one.
+            self.send(json!({ "type": "clear_queue" }));
+            self.drop_pending(hub);
+        }
         self.send(json!({ "type": "abort" }));
         Some(duration)
     }
 
-    /// The agent died: end its turn with `why`.
+    /// The agent died: end its turn with `why`; its pending messages go.
     fn fail(&mut self, hub: &mut crate::hub::Hub, why: &str) {
         if let Some(run) = self.run.take().filter(|r| !r.cancelled) {
             let chat = hub.chat_uri.clone();
             hub.emit(&chat, error_action(&run.turn, run.started.elapsed().as_millis() as i64, why), None);
         }
+        self.drop_pending(hub);
+    }
+
+    /// Why a pending message `id` cannot be taken now, if it cannot.
+    pub fn refuse_pending(&self, id: &str) -> Option<String> {
+        if !self.running {
+            return Some(format!("The agent is not running: {}", self.down.as_deref().unwrap_or("it has not started")));
+        }
+        if self.pending.iter().any(|p| p.id == id) {
+            return Some("This message is already pending; a sent message cannot change".into());
+        }
+        None
+    }
+
+    /// A message to deliver while the agent works (its `chat/pendingMessageSet` published).
+    pub fn queue(&mut self, hub: &mut crate::hub::Hub, id: &str, steering: bool, text: &str) {
+        log(&format!("{}: {}", if steering { "steering" } else { "queued" }, text.lines().next().unwrap_or("")));
+        self.pending.push(Pending { id: id.to_owned(), steering, text: text.to_owned(), sent: false, queued: false });
+        self.flush(hub);
+    }
+
+    /// The first pending message `which` takes, steering before queued (Pi's delivery order).
+    fn next_pending(&self, which: impl Fn(&Pending) -> bool) -> Option<usize> {
+        let p = &self.pending;
+        p.iter().position(|m| m.steering && which(m)).or_else(|| p.iter().position(|m| !m.steering && which(m)))
+    }
+
+    /// Sends the pending messages the agent does not have yet: into its run, once the agent has
+    /// taken the turn's own message; when it is idle, the first one starts a turn.
+    fn flush(&mut self, hub: &mut crate::hub::Hub) {
+        match &self.run {
+            Some(run) if run.asked && !run.cancelled => {
+                for p in self.pending.iter_mut().filter(|p| !p.sent) {
+                    p.sent = true;
+                    let behavior = if p.steering { "steer" } else { "followUp" };
+                    let record = json!({ "id": p.id, "type": "prompt", "message": p.text, "streamingBehavior": behavior });
+                    if let Some(tx) = &self.stdin {
+                        let _ = tx.send(record.to_string());
+                    }
+                }
+            }
+            Some(_) => {}
+            None if self.running => {
+                // Messages Pi queued and will not deliver now (its run ended early, or before it
+                // took them): out of its queue, to be started in turn.
+                if self.pending.iter().any(|p| p.queued) {
+                    self.send(json!({ "type": "clear_queue" }));
+                    for p in self.pending.iter_mut().filter(|p| p.queued) {
+                        (p.sent, p.queued) = (false, false);
+                    }
+                }
+                // Not while one the agent has not answered yet may start a run of its own.
+                if self.pending.iter().any(|p| p.sent) {
+                    return;
+                }
+                let Some(i) = self.next_pending(|p| !p.sent) else { return };
+                let p = self.pending.remove(i);
+                let turn = format!("turn-{}", hub.seq() + 1);
+                let started = json!({ "type": "chat/turnStarted", "turnId": turn, "startedAt": crate::hub::now(), "message": user_message(&p.text), "queuedMessageId": p.id });
+                hub.emit(&hub.chat_uri.clone(), act(started), None);
+                self.prompt(&turn, &p.text);
+            }
+            None => {}
+        }
+    }
+
+    /// Removes pending message `i` without delivering it.
+    fn unqueue(&mut self, hub: &mut crate::hub::Hub, i: usize) {
+        let p = self.pending.remove(i);
+        let kind = if p.steering { "steering" } else { "queued" };
+        hub.emit(&hub.chat_uri.clone(), act(json!({ "type": "chat/pendingMessageRemoved", "kind": kind, "id": p.id })), None);
+    }
+
+    fn drop_pending(&mut self, hub: &mut crate::hub::Hub) {
+        while !self.pending.is_empty() {
+            self.unqueue(hub, 0);
+        }
+    }
+
+    /// A user message started (`text`, as the agent has it) with no turn running, or mid-run (a
+    /// message Pi delivered): a new turn, from the pending message it is when it is one.
+    fn begin(&mut self, hub: &mut crate::hub::Hub, text: &str) {
+        let turn = format!("turn-{}", hub.seq() + 1);
+        let mut started = json!({ "type": "chat/turnStarted", "turnId": turn, "startedAt": crate::hub::now(), "message": user_message(text) });
+        if let Some(i) = self.next_pending(|p| p.sent) {
+            let p = self.pending.remove(i);
+            started["message"] = user_message(&p.text);
+            started["queuedMessageId"] = p.id.into();
+        }
+        hub.emit(&hub.chat_uri.clone(), act(started), None);
+        self.run = Some(Run::new(&turn, true));
+        self.flush(hub);
+    }
+
+    /// A `completions` request for `prefix` (a command's name being typed, up to UTF-16
+    /// `offset`): answered on `out` once the agent lists its commands.
+    pub fn complete(&mut self, out: Out<String>, id: Value, prefix: String, offset: i64) {
+        self.requests += 1;
+        let request = format!("drovx-commands-{}", self.requests);
+        self.send(json!({ "id": request, "type": "get_commands" }));
+        self.completing.push(Completing { request, out, id, prefix, offset });
+    }
+
+    /// The agent's commands (`get_commands`) for the request waiting on them.
+    fn commands(&mut self, v: &Value) {
+        let Some(i) = self.completing.iter().position(|c| v["id"].as_str() == Some(c.request.as_str())) else { return };
+        let c = self.completing.remove(i);
+        if v["success"] == false {
+            let _ = c.out.send(crate::hub::error(&c.id, -32603, v["error"].as_str().unwrap_or("the agent did not list its commands")));
+            return;
+        }
+        let items: Vec<Value> = v["data"]["commands"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|cmd| {
+                let name = format!("/{}", cmd["name"].as_str()?);
+                name.starts_with(&c.prefix).then(|| {
+                    let meta = json!({ "drovx/description": cmd["description"].as_str().unwrap_or(""), "drovx/source": cmd["source"] });
+                    let attachment = json!({ "type": "simple", "label": name, "displayKind": "command", "_meta": meta });
+                    json!({ "insertText": format!("{name} "), "rangeStart": 0, "rangeEnd": c.offset, "attachment": attachment })
+                })
+            })
+            .collect();
+        let _ = c.out.send(crate::hub::result(&c.id, json!({ "items": items })));
+    }
+
+    /// The agent's answer to pending message `i` being sent: refused or consumed at once (an
+    /// extension's command, an input handler), it goes; queued, Pi delivers it later.
+    fn sent(&mut self, hub: &mut crate::hub::Hub, i: usize, v: &Value) {
+        if v["success"] == false {
+            log(&format!("error: pending message refused: {}", v["error"].as_str().unwrap_or("")));
+            self.unqueue(hub, i);
+        } else {
+            match v["data"]["disposition"].as_str() {
+                Some("handled") => self.unqueue(hub, i),
+                Some("queued") => self.pending[i].queued = true,
+                _ => {}
+            }
+        }
+        self.flush(hub);
     }
 
     /// One record from the agent.
     pub fn record(&mut self, hub: &mut crate::hub::Hub, v: &Value) {
         let chat = hub.chat_uri.clone();
+        let pending = v["id"].as_str().and_then(|id| self.pending.iter().position(|p| p.id == id)).filter(|_| v["type"] == "response");
+        if let Some(i) = pending {
+            return self.sent(hub, i, v);
+        }
         match v["type"].as_str().unwrap_or("") {
+            "response" if v["command"] == "get_commands" => self.commands(v),
             "response" if v["success"] == false => {
                 let why = v["error"].as_str().unwrap_or("the agent refused the command").to_owned();
                 let ours = self.run.as_ref().is_some_and(|r| v["id"].as_str() == Some(r.turn.as_str()));
                 log(&format!("error: {} failed: {why}", v["command"].as_str().unwrap_or("command")));
                 if ours {
                     self.fail(hub, &why);
+                }
+            }
+            "response" if v["command"] == "prompt" && v["data"]["disposition"] == "handled" => {
+                // An extension's command took the prompt: no run follows.
+                if let Some(run) = self.run.take_if(|r| v["id"].as_str() == Some(r.turn.as_str()) && !r.asked && !r.cancelled) {
+                    hub.emit(&chat, act(json!({ "type": "chat/turnComplete", "turnId": run.turn, "duration": run.started.elapsed().as_millis() as i64 })), None);
+                    self.flush(hub);
                 }
             }
             "response" if v["command"] == "get_state" => {
@@ -303,12 +511,24 @@ impl Agent {
                     self.resumable(&id);
                 }
             }
-            "message_start" if v["message"]["role"] == "user" && self.run.is_none() => {
-                // A turn the agent started itself (an extension's prompt, a queued message).
-                let turn = format!("turn-{}", hub.seq() + 1);
+            "message_start" if v["message"]["role"] == "user" => {
                 let text = text_of(&v["message"]["content"]);
-                hub.emit(&chat, act(json!({ "type": "chat/turnStarted", "turnId": turn, "startedAt": crate::hub::now(), "message": user_message(&text) })), None);
-                self.run = Some(Run { turn, started: Instant::now(), message: 0, parts: HashMap::new(), calls: HashMap::new(), error: None, cancelled: false });
+                match self.run.as_mut() {
+                    Some(run) if run.cancelled => {}
+                    // The turn's own message: the agent takes pending messages from now on.
+                    Some(run) if !run.asked => {
+                        run.asked = true;
+                        self.flush(hub);
+                    }
+                    // A message Pi delivered mid-run: the turn so far is done; it starts the next.
+                    Some(run) => {
+                        let (turn, duration) = (run.turn.clone(), run.started.elapsed().as_millis() as i64);
+                        hub.emit(&chat, act(json!({ "type": "chat/turnComplete", "turnId": turn, "duration": duration })), None);
+                        self.begin(hub, &text);
+                    }
+                    // A turn the agent started itself (an extension's prompt, a message it queued).
+                    None => self.begin(hub, &text),
+                }
             }
             "message_start" if v["message"]["role"] == "assistant" => {
                 if let Some(run) = &mut self.run {
@@ -409,21 +629,20 @@ impl Agent {
             "agent_settled" => {
                 // The conversation is saved now (its first message at the latest): which is it?
                 self.send(json!({ "id": "drovx-state", "type": "get_state" }));
-                let Some(run) = self.run.take() else { return };
-                if run.cancelled {
-                    return;
+                if let Some(run) = self.run.take().filter(|r| !r.cancelled) {
+                    let duration = run.started.elapsed().as_millis() as i64;
+                    if v["aborted"] == true {
+                        log("aborted");
+                        hub.emit(&chat, act(json!({ "type": "chat/turnCancelled", "turnId": run.turn, "duration": duration })), None);
+                    } else if let Some(why) = run.error {
+                        log(&format!("error: {why}"));
+                        hub.emit(&chat, error_action(&run.turn, duration, &why), None);
+                    } else {
+                        log(&format!("done in {:.1} s", duration as f64 / 1000.));
+                        hub.emit(&chat, act(json!({ "type": "chat/turnComplete", "turnId": run.turn, "duration": duration })), None);
+                    }
                 }
-                let duration = run.started.elapsed().as_millis() as i64;
-                if v["aborted"] == true {
-                    log("aborted");
-                    hub.emit(&chat, act(json!({ "type": "chat/turnCancelled", "turnId": run.turn, "duration": duration })), None);
-                } else if let Some(why) = run.error {
-                    log(&format!("error: {why}"));
-                    hub.emit(&chat, error_action(&run.turn, duration, &why), None);
-                } else {
-                    log(&format!("done in {:.1} s", duration as f64 / 1000.));
-                    hub.emit(&chat, act(json!({ "type": "chat/turnComplete", "turnId": run.turn, "duration": duration })), None);
-                }
+                self.flush(hub);
             }
             "extension_ui_request" => {
                 if matches!(v["method"].as_str(), Some("select" | "confirm" | "input" | "editor")) {

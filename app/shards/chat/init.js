@@ -1,6 +1,13 @@
 // The chat: what an agent pane shows instead of its terminal. A built-in shard, one per agent
 // pane: its conversation (the agent host's, over AHP) comes from @drovx/chat, which the app keeps
-// connected and redraws this shard from as the answer streams in. The composer sends a prompt.
+// connected and redraws this shard from as the answer streams in.
+//
+// The composer: Enter sends (while the agent works, it steers: delivered after the current
+// step), Alt+Enter queues a follow-up while it works (delivered when it finishes), Shift+Enter
+// breaks the line, Esc stops the agent (its pending messages come back to the composer). Both
+// kinds show above the composer until the agent takes them. `/` completes the agent's commands,
+// skills and prompt templates (Up, Down, Tab or Enter to pick, Esc to close). Up in an empty
+// composer brings back the last message sent. The draft outlives drovx (@drovx/chat keeps it).
 //
 // Each turn reads as Leo's message, one work line for the agent's work (its steps counted by
 // kind, the step running now while it works, how long it took), then the answer as Markdown.
@@ -10,7 +17,13 @@ const ui = require("@rune/ui");
 const kit = require("@drovx/kit");
 const chat = require("@drovx/chat");
 
-let draft = "";
+// The composer's text; null until read from the conversation, which keeps it across restarts.
+let draft = null;
+// The last message sent (Up in an empty composer brings it back).
+let lastSent = null;
+// The completion picked in the `/` menu, and the text the menu was closed on (Esc).
+let picked = 0;
+let dismissed = null;
 // Why the last send did not go (the host's own refusals come in `notice`).
 let refused = null;
 // The turns whose work line is open, and the steps open (`turn/step`).
@@ -42,14 +55,84 @@ function cut(text) {
   return lines.slice(0, MAX_LINES).join("\n") + `\n… ${lines.length - MAX_LINES} more lines`;
 }
 
-function send(text) {
-  const why = chat.send(text);
+function setDraft(text) {
+  draft = text;
+  chat.setDraft(text);
+  chat.complete(text);
+  picked = 0;
+}
+
+// Sends `text`: `how` is send (a new turn), steer or followUp.
+function send(text, how) {
+  if (!text.trim()) return;
+  const why = how === "steer" ? chat.steer(text) : how === "followUp" ? chat.followUp(text) : chat.send(text);
   if (why === null) {
-    draft = "";
+    lastSent = text.trim();
+    setDraft("");
     refused = null;
   } else {
     refused = why;
   }
+}
+
+// The `/` menu's items for the composer's text: the completions, narrowed to what is typed now
+// (an answer may be for a shorter text), unless closed on it.
+function menuItems(st) {
+  const c = st.completions;
+  if (!c || !/^\/\S*$/.test(draft) || dismissed === draft) return [];
+  return c.items.filter((it) => (it.label || "").startsWith(draft));
+}
+
+function pick(it) {
+  const start = it.start != null ? it.start : 0;
+  const end = it.end != null ? it.end : draft.length;
+  setDraft(draft.slice(0, start) + it.insert + draft.slice(end));
+}
+
+// The message sent last: this run's, else the newest pending or turn.
+function recall(st) {
+  const sent = [...st.turns.map((t) => t.user), ...(st.pending || []).map((p) => p.text)].filter(Boolean);
+  const last = lastSent || sent[sent.length - 1];
+  if (last) setDraft(last);
+}
+
+// Esc: stops the agent; what was pending comes back to the composer, above what is in it.
+function stop(st) {
+  const back = (st.pending || []).map((p) => p.text);
+  if (back.length) setDraft([...back, draft].filter(Boolean).join("\n\n"));
+  refused = chat.cancel();
+}
+
+// The keys the composer handles itself, now.
+function composerKeys(st, items) {
+  const keys = ["Enter", "Alt+Enter"];
+  if (items.length) keys.push("Up", "Down", "Tab", "Escape");
+  else {
+    if (st.working) keys.push("Escape");
+    if (draft === "") keys.push("Up");
+  }
+  return keys;
+}
+
+function onKey(e, st, items) {
+  if (items.length) {
+    if (e.chord === "Up" || e.chord === "Down") {
+      picked = (picked + (e.chord === "Up" ? items.length - 1 : 1)) % items.length;
+      return;
+    }
+    if (e.chord === "Escape") {
+      dismissed = draft;
+      return;
+    }
+    if (e.chord === "Tab" || e.chord === "Enter") {
+      pick(items[Math.min(picked, items.length - 1)]);
+      return;
+    }
+  }
+  if (e.chord === "Enter") send(e.value, st.working ? "steer" : "send");
+  else if (e.chord === "Alt+Enter") send(e.value, st.working ? "followUp" : "send");
+  else if (e.chord === "Escape") stop(st);
+  else if (e.chord === "Up" && e.value === "") recall(st);
 }
 
 // The agent's state, when it is not simply there: starting, gone or failed. A pane whose host
@@ -68,7 +151,7 @@ function header(st) {
       kit.icon("robot", { color: "muted" }),
       kit.body(st.title || "Agent", { weight: "semibold", truncate: true, grow: 1, minW: 0 }),
       st.working && kit.chip("working", "accent"),
-      st.working && kit.iconButton("stop", () => { refused = chat.cancel(); }, { key: "stop", help: "Stop the agent" }),
+      st.working && kit.iconButton("stop", () => stop(st), { key: "stop", help: "Stop the agent (Esc)" }),
     ]),
     kit.rule(),
   ]);
@@ -187,7 +270,7 @@ function transcript(st) {
   if (!st.loaded) return ui.col({ key: "loading", grow: 1, minH: 0, w: "full", center: true }, []);
   if (st.turns.length === 0) {
     return ui.col({ key: "empty", grow: 1, minH: 0, w: "full", center: true }, [
-      kit.empty(`Ask ${st.title ? "about " + st.title : "the agent"}`, "Enter sends · Shift+Enter starts a new line"),
+      kit.empty(`Ask ${st.title ? "about " + st.title : "the agent"}`, "Enter sends · Shift+Enter starts a new line · / for commands"),
     ]);
   }
   return ui.col({ key: "transcript", grow: 1, minH: 0, w: "full", scrollY: true, stickBottom: true }, [
@@ -196,21 +279,58 @@ function transcript(st) {
   ]);
 }
 
+// The messages sent while the agent works, until it takes them: steering first.
+function pendingList(st) {
+  if (!st.pending || st.pending.length === 0) return null;
+  return ui.col({ key: "pending", w: "full", gap: 4 }, st.pending.map((p) => {
+    const steering = p.kind === "steering";
+    return ui.row({ key: p.id, w: "full", gap: 8, align: "center", px: 10, py: 4, radius: 6, fill: "surface", enter: "fade" }, [
+      kit.icon(steering ? "arrow-bend-down-right" : "clock", { size: kit.size.sm, color: "dim" }),
+      ui.text(p.text, { size: kit.size.sm, color: "muted", truncate: true, grow: 1, minW: 0 }),
+      kit.chip(steering ? "after this step" : "when done", steering ? "accent" : "neutral"),
+    ]);
+  }));
+}
+
+// The `/` menu: each command, skill or prompt template with what it does.
+function commandMenu(items) {
+  const at = Math.min(picked, items.length - 1);
+  return ui.col({ key: "commands", w: "full", fill: "popover", border: "border", borderWidth: 1, radius: 6, py: 4, maxH: 240, scrollY: true, shadow: "md" },
+    // The one Tab or Enter takes is raised, with the accent band of a picked row.
+    items.map((it, i) => ui.row(Object.assign({
+      key: `cmd:${it.label}`, w: "full", minH: kit.CONTROL, align: "center", cursor: "pointer", hover: "raised",
+      onPress: () => pick(it),
+    }, i === at && { fill: "raised" }), [
+      ui.box(Object.assign({ key: "band", w: 3, h: "full" }, i === at && { fill: "accent" }), []),
+      ui.row({ key: "words", grow: 1, minW: 0, pl: 7, pr: 10, gap: 10, align: "center" }, [
+        ui.text(it.label, { size: kit.size.sm, mono: true, color: "text", noWrap: true }),
+        ui.text(it.description || "", { size: kit.size.sm, color: "muted", truncate: true, grow: 1, minW: 0 }),
+        it.source && kit.chip(it.source, "neutral", { key: "source" }),
+      ]),
+    ])));
+}
+
 function composer(st) {
   const line = agentLine(st);
   const notice = refused || st.notice;
+  const items = menuItems(st);
+  const hint = st.working ? "Enter steers · Alt+Enter queues · Esc stops" : "Ask the agent · / for commands";
   // Keyed, so the field keeps its place (and the focus) as the lines above it come and go.
   return ui.col({ key: "composer", w: "full", px: kit.PAD, pt: 8, pb: 12, gap: 6 }, [
     line && ui.row({ key: "agent", w: "full", gap: 6, align: "center" }, [kit.chip(line.text, line.tone)]),
     notice && ui.box({ key: "notice", w: "full" }, [kit.meta(notice, { color: "warning", noWrap: false })]),
+    pendingList(st),
+    items.length > 0 && commandMenu(items),
     ui.box({ key: "field", w: "full", fill: "surface", border: "border", borderWidth: 1, radius: 6, px: 10, py: 8, maxH: 240, scrollY: true }, [
       ui.input({
         key: `composer:${st.id}`,
         value: draft,
         label: "Message to the agent",
-        placeholder: st.working ? "The agent is working…" : "Ask the agent",
-        onChange: (e) => { draft = e.value; },
-        onSubmit: (e) => send(e.value),
+        placeholder: hint,
+        keys: composerKeys(st, items),
+        onKey: (e) => onKey(e, st, items),
+        onChange: (e) => setDraft(e.value),
+        onSubmit: (e) => send(e.value, st.working ? "steer" : "send"),
       }),
     ]),
   ]);
@@ -219,6 +339,7 @@ function composer(st) {
 module.exports = {
   render() {
     const st = chat.state();
+    if (draft === null) draft = st.draft || "";
     if (st.working && !ticking) {
       ticking = true;
       setTimeout(tick, 1000);
@@ -226,11 +347,12 @@ module.exports = {
     return ui.col({ w: "full", h: "full", fill: "canvas" }, [header(st), transcript(st), kit.rule(), composer(st)]);
   },
   saveHotState() {
-    return { draft, openWork, openSteps };
+    return { draft, lastSent, openWork, openSteps };
   },
   loadHotState(s) {
     if (!s) return;
     if (typeof s.draft === "string") draft = s.draft;
+    if (typeof s.lastSent === "string") lastSent = s.lastSent;
     if (s.openWork) openWork = s.openWork;
     if (s.openSteps) openSteps = s.openSteps;
   },

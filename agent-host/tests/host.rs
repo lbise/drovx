@@ -152,6 +152,8 @@ struct Client {
     seen: Vec<ActionEnvelope>,
     /// The run of the host `initialize` named.
     instance: String,
+    /// What `initialize` replied.
+    init: Value,
 }
 
 impl Client {
@@ -166,7 +168,7 @@ impl Client {
         };
         stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         let reader = BufReader::new(stream.try_clone().unwrap());
-        Client { stream, reader, next: 1, seq: 0, client_id: client_id.into(), chat_uri: String::new(), chat: None, seen: Vec::new(), instance: String::new() }
+        Client { stream, reader, next: 1, seq: 0, client_id: client_id.into(), chat_uri: String::new(), chat: None, seen: Vec::new(), instance: String::new(), init: Value::Null }
     }
 
     fn send(&mut self, v: Value) {
@@ -225,6 +227,7 @@ impl Client {
         self.seq = init["serverSeq"].as_i64().unwrap();
         self.chat_uri = init["_meta"]["drovx/chat"].as_str().expect("the chat's URI").to_owned();
         self.instance = init["_meta"]["drovx/instance"].as_str().unwrap_or("").to_owned();
+        self.init = init;
         let sub = self.request("subscribe", json!({ "channel": self.chat_uri }));
         self.snapshot(&sub["snapshot"]);
     }
@@ -362,6 +365,148 @@ fn a_cancel_aborts_the_agent_and_ends_the_turn_cancelled() {
     c.until("second turn", |e| kind(e) == "chat/turnStarted" && e.rejection_reason.is_none() && matches!(&e.action, StateAction::ChatTurnStarted(a) if a.turn_id == "t2"));
 }
 
+/// The commands the fake agent read, in order.
+fn agent_commands(h: &Host) -> Vec<Value> {
+    std::fs::read_to_string(h.dir.join("commands.jsonl")).unwrap_or_default().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+}
+
+/// The fake agent's `prompt` commands, as (message, streamingBehavior).
+fn agent_prompts(h: &Host) -> Vec<(String, Option<String>)> {
+    agent_commands(h)
+        .iter()
+        .filter(|c| c["type"] == "prompt")
+        .map(|c| (c["message"].as_str().unwrap_or("").to_owned(), c["streamingBehavior"].as_str().map(str::to_owned)))
+        .collect()
+}
+
+/// A message sent while the agent works: `kind` is `steering` or `queued`.
+fn pending(c: &mut Client, seq: i64, id: &str, kind: &str, text: &str) {
+    c.dispatch(seq, json!({ "type": "chat/pendingMessageSet", "kind": kind, "id": id, "message": { "text": text, "origin": { "kind": "user" } } }));
+}
+
+/// The chat's pending messages, as (id, kind).
+fn pending_list(chat: &ChatState) -> Vec<(String, String)> {
+    chat.queued_messages.iter().flatten().map(|m| (m.id.clone(), serde_json::to_value(m.kind).unwrap().as_str().unwrap_or("").to_owned())).collect()
+}
+
+/// A turn starts from pending message `pending`.
+fn started_from(env: &ActionEnvelope, pending: &str) -> bool {
+    matches!(&env.action, StateAction::ChatTurnStarted(a) if a.queued_message_id.as_deref() == Some(pending))
+}
+
+#[test]
+fn a_steering_message_is_pending_until_the_agent_takes_it_after_its_current_step() {
+    let script = json!({ "messages": [{ "text": ["a ", "b ", "c ", "d"] }, { "text": ["Done."] }], "delay": 0.2 });
+    let (h, mut c) = run(script, "steer");
+    c.until("first delta", |e| kind(e) == "chat/delta");
+    pending(&mut c, 2, "s1", "steering", "use tabs instead");
+    let set = c.until("pending", |e| kind(e) == "chat/pendingMessageSet");
+    assert!(set.rejection_reason.is_none(), "{set:?}");
+    assert_eq!(pending_list(c.chat()), [("s1".to_owned(), "steering".to_owned())]);
+    assert_eq!(c.chat().active_turn.as_ref().unwrap().id, "t1", "the agent goes on with its step");
+    // Taken after the current message: the turn so far ends, and the steering message starts the
+    // next one (as a resumed conversation reads it: a user message starts a turn).
+    let next = c.until("the steered turn", |e| started_from(e, "s1"));
+    let StateAction::ChatTurnStarted(next) = next.action else { unreachable!() };
+    let chat = c.chat();
+    assert_eq!((chat.turns[0].id.as_str(), chat.turns[0].state), ("t1", TurnState::Complete));
+    assert_eq!(answer(chat, 0), "a b c d");
+    assert_eq!(chat.active_turn.as_ref().unwrap().message.text, "use tabs instead");
+    assert!(pending_list(chat).is_empty(), "no longer pending once taken");
+    c.until("the steered turn's end", |e| matches!(&e.action, StateAction::ChatTurnComplete(a) if a.turn_id == next.turn_id));
+    assert_eq!(answer(c.chat(), 1), "Done.");
+    assert_eq!(agent_prompts(&h), [("go".to_owned(), None), ("use tabs instead".to_owned(), Some("steer".to_owned()))]);
+    assert_eq!(h.wait_states("done", |s| s.last().is_some_and(|l| l == "done")), ["idle", "working", "done"], "working throughout, no done between");
+}
+
+#[test]
+fn a_follow_up_waits_for_the_agent_to_finish_then_starts_its_own_turn() {
+    let (h, mut c) = run(json!({ "reply": ["a ", "b ", "c"], "delay": 0.2 }), "follow");
+    c.until("first delta", |e| kind(e) == "chat/delta");
+    pending(&mut c, 2, "q1", "queued", "then write the docs");
+    c.until("pending", |e| kind(e) == "chat/pendingMessageSet");
+    assert_eq!(pending_list(c.chat()), [("q1".to_owned(), "queued".to_owned())]);
+    let next = c.until("the follow-up's turn", |e| started_from(e, "q1"));
+    let StateAction::ChatTurnStarted(next) = next.action else { unreachable!() };
+    assert_eq!(answer(c.chat(), 0), "a b c", "the first turn finished first");
+    assert_eq!(next.message.text, "then write the docs");
+    assert!(pending_list(c.chat()).is_empty());
+    c.until("the follow-up's end", |e| matches!(&e.action, StateAction::ChatTurnComplete(a) if a.turn_id == next.turn_id));
+    assert_eq!(answer(c.chat(), 1), "a b c");
+    assert_eq!(agent_prompts(&h)[1], ("then write the docs".to_owned(), Some("followUp".to_owned())));
+}
+
+#[test]
+fn a_follow_up_the_agent_kept_queued_when_its_run_ended_starts_its_own_turn() {
+    let (h, mut c) = run(json!({ "reply": ["a ", "b ", "c"], "delay": 0.2, "keepQueue": true }), "kept");
+    c.until("first delta", |e| kind(e) == "chat/delta");
+    pending(&mut c, 2, "q1", "queued", "then write the docs");
+    let next = c.until("the follow-up's turn", |e| started_from(e, "q1"));
+    let StateAction::ChatTurnStarted(next) = next.action else { unreachable!() };
+    c.until("the follow-up's end", |e| matches!(&e.action, StateAction::ChatTurnComplete(a) if a.turn_id == next.turn_id));
+    assert!(pending_list(c.chat()).is_empty());
+    let commands: Vec<String> = agent_commands(&h).iter().map(|c| format!("{} {}", c["type"].as_str().unwrap_or(""), c["streamingBehavior"].as_str().unwrap_or(""))).collect();
+    let at = |t: &str| commands.iter().rposition(|c| c.trim_end() == t).unwrap_or_else(|| panic!("no {t} in {commands:?}"));
+    assert!(at("clear_queue") < at("prompt"), "out of the agent's queue, then sent as a prompt: {commands:?}");
+}
+
+#[test]
+fn a_message_set_pending_while_the_agent_is_idle_starts_a_turn_at_once() {
+    let h = host(json!({ "reply": REPLY }), None, &[]);
+    let mut c = Client::connect(&h.socket, "idle-pending");
+    c.open();
+    pending(&mut c, 1, "q1", "queued", "hello");
+    c.until("its turn", |e| started_from(e, "q1"));
+    c.until("turn end", |e| kind(e) == "chat/turnComplete");
+    assert_eq!(c.chat().turns[0].message.text, "hello");
+    assert!(pending_list(c.chat()).is_empty());
+    assert_eq!(agent_prompts(&h), [("hello".to_owned(), None)], "a plain prompt");
+}
+
+#[test]
+fn a_cancel_drops_the_pending_messages_and_clears_the_agents_queue_first() {
+    let (h, mut c) = run(json!({ "reply": ["a", "b", "c", "d", "e", "f"], "delay": 0.3 }), "cancel-pending");
+    c.until("first delta", |e| kind(e) == "chat/delta");
+    pending(&mut c, 2, "s1", "steering", "stop that");
+    pending(&mut c, 3, "q1", "queued", "and then this");
+    c.until("both pending", |e| matches!(&e.action, StateAction::ChatPendingMessageSet(a) if a.id == "q1"));
+    c.dispatch(4, json!({ "type": "chat/turnCancelled", "turnId": "t1", "duration": 0 }));
+    c.until("cancel", |e| kind(e) == "chat/turnCancelled");
+    assert!(pending_list(c.chat()).is_empty(), "nothing left pending");
+    std::thread::sleep(Duration::from_millis(800));
+    let commands: Vec<String> = agent_commands(&h).iter().map(|c| c["type"].as_str().unwrap_or("").to_owned()).collect();
+    let at = |t: &str| commands.iter().position(|c| c == t).unwrap_or_else(|| panic!("no {t} in {commands:?}"));
+    assert!(at("clear_queue") < at("abort"), "the queue is cleared before the abort, else Pi would go on with it: {commands:?}");
+    assert_eq!(c.chat().turns.len(), 1, "no turn started from a dropped message");
+    assert!(c.chat().active_turn.is_none());
+}
+
+#[test]
+fn slash_completes_the_agents_commands_skills_and_prompts_with_descriptions() {
+    let h = host(json!({}), None, &[]);
+    let mut c = Client::connect(&h.socket, "complete");
+    c.open();
+    assert_eq!(c.init["completionTriggerCharacters"], json!(["/"]));
+    let chat = c.chat_uri.clone();
+    let mut complete = |text: &str| {
+        let offset = text.encode_utf16().count();
+        c.request("completions", json!({ "channel": chat, "kind": "userMessage", "text": text, "offset": offset }))["items"].as_array().unwrap().clone()
+    };
+    let all = complete("/");
+    let names: Vec<&str> = all.iter().map(|i| i["insertText"].as_str().unwrap()).collect();
+    assert_eq!(names, ["/skill:tdd ", "/fix-tests ", "/skill:research "]);
+    let skills = complete("/skill:");
+    assert_eq!(skills.len(), 2);
+    let tdd = &skills[0];
+    assert_eq!((tdd["rangeStart"].as_i64(), tdd["rangeEnd"].as_i64()), (Some(0), Some(7)), "the typed name is replaced");
+    assert_eq!(tdd["attachment"]["type"], "simple");
+    assert_eq!(tdd["attachment"]["label"], "/skill:tdd");
+    assert_eq!(tdd["attachment"]["_meta"]["drovx/description"], "Test-driven development");
+    assert_eq!(tdd["attachment"]["_meta"]["drovx/source"], "skill");
+    assert!(complete("fix the /").is_empty(), "a command starts the message");
+    assert!(complete("/fix-tests now").is_empty(), "past the command's name");
+}
+
 #[test]
 fn a_client_that_reconnects_mid_stream_catches_up_to_one_that_never_left() {
     let h = host(json!({ "reply": ["one ", "two ", "three ", "four ", "five"], "delay": 0.15 }), None, &[]);
@@ -392,6 +537,19 @@ fn a_missing_agent_is_reported_and_prompts_are_refused() {
     c.prompt("t1", "hello?");
     let refused = c.until("refusal", |e| e.rejection_reason.is_some());
     assert!(refused.rejection_reason.unwrap().contains("not running"));
+    pending(&mut c, 2, "q1", "queued", "and this?");
+    let refused = c.until("refusal", |e| e.rejection_reason.is_some() && kind(e) == "chat/pendingMessageSet");
+    assert!(refused.rejection_reason.unwrap().contains("not running"));
+    let chat = c.chat_uri.clone();
+    let id = c.next;
+    c.send(json!({ "jsonrpc": "2.0", "id": id, "method": "completions", "params": { "channel": chat, "kind": "userMessage", "text": "/", "offset": 1 } }));
+    let reply = loop {
+        let msg = c.read();
+        if let Some(r) = c.take(msg) {
+            break r;
+        }
+    };
+    assert!(reply["error"]["message"].as_str().unwrap().contains("not running"), "{reply}");
 }
 
 /// The tool call `id` of turn `turn`.

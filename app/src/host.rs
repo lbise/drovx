@@ -248,16 +248,26 @@ pub fn font_text_node(default_size: f32) -> rune_psychoscript::HostNode {
 /// `@drovx/chat`, for the chat shard of an agent pane: its conversation (`agent.rs`).
 /// - `state()` → `{ id, title, connected, ended, status, loaded, agent: { state, message }, notice, working,
 ///   turns: [{ id, user, state, work, parts: [{ kind: "markdown" | "error", id, text }] }] }`; turn
-///   states: `sending`, `running`, `complete`, `cancelled`, `error`. `parts` is the answer;
+///   states: `sending`, `running`, `complete`, `cancelled`, `error`. Also `pending`,
+///   `completions` and `draft` (below). `parts` is the answer;
 ///   `work` (null when the turn has no steps) is `{ summary, current, failed, cancelled, duration,
 ///   startedAt, steps: [{ id, kind: "tool" | "thinking" | "text", tool, group, label, state }] }`
 ///   (`work.rs`): step states `preparing`, `running`, `waiting`, `done`, `failed`, `cancelled`
 /// - `step(turnId, stepId)` → the step opened: its fields and `input`, `output`, `diff`, `images`
 ///   (data: URLs), `text`, `error`, `exitCode`, `durationMs`; null when there is none
 /// - `send(text)` → null, or why it was not sent; `cancel()` → null, or why not
+/// - `steer(text)`, `followUp(text)` → null, or why not: a message for the agent while it works,
+///   delivered after its current step (steering) or when it finishes (queued); `state()`'s
+///   `pending: [{ id, kind: "steering" | "queued", text }]` lists them until the agent takes them
+/// - `complete(text)`: asks for the `/` completions of the composer's text (a command's name
+///   being typed; anything else clears them): `state()`'s `completions` becomes
+///   `{ text, items: [{ insert, label, description, source, start, end }] }` (insert `insert`
+///   over `[start, end)`) once the agent host answers
+/// - `setDraft(text)`: keeps the composer's unsent text, across drovx restarts (`state()`'s `draft`)
 fn install_chat(host: &mut Host<'_>, id: &str) -> JsResult<()> {
     let ctx = host.ctx();
     let (a, b, c, d) = (id.to_owned(), id.to_owned(), id.to_owned(), id.to_owned());
+    let (e, f, g, h) = (id.to_owned(), id.to_owned(), id.to_owned(), id.to_owned());
     let missing = |id: &str| format!("no conversation {id}");
     let state = ctx.new_local_fn("state", move |ctx, _| {
         let value = crate::agent::get(&a).map(|c| c.describe()).unwrap_or_else(|| serde_json::json!({ "id": a, "loaded": false, "connected": false, "status": missing(&a), "turns": [] }));
@@ -281,8 +291,35 @@ fn install_chat(host: &mut Host<'_>, id: &str) -> JsResult<()> {
         let r = crate::agent::get(&c).ok_or_else(|| missing(&c)).and_then(|c| c.cancel());
         answer(ctx, r)
     });
-    let module = ctx.new_object(4);
-    for (name, f) in [("state", state), ("step", step), ("send", send), ("cancel", cancel)] {
+    let steer = ctx.new_local_fn("steer", move |ctx, args| {
+        let text = ctx.as_str(args.get(0)).unwrap_or_default();
+        let r = crate::agent::get(&e).ok_or_else(|| missing(&e)).and_then(|c| c.steer(&text));
+        answer(ctx, r)
+    });
+    let follow_up = ctx.new_local_fn("followUp", move |ctx, args| {
+        let text = ctx.as_str(args.get(0)).unwrap_or_default();
+        let r = crate::agent::get(&f).ok_or_else(|| missing(&f)).and_then(|c| c.follow_up(&text));
+        answer(ctx, r)
+    });
+    let complete = ctx.new_local_fn("complete", move |ctx, args| {
+        let text = ctx.as_str(args.get(0)).unwrap_or_default();
+        if let Some(c) = crate::agent::get(&g) {
+            c.complete(&text);
+        }
+        Ok(Val::UNDEFINED)
+    });
+    let set_draft = ctx.new_local_fn("setDraft", move |ctx, args| {
+        let text = ctx.as_str(args.get(0)).unwrap_or_default();
+        if let Some(c) = crate::agent::get(&h) {
+            c.set_draft(&text);
+        }
+        Ok(Val::UNDEFINED)
+    });
+    let module = ctx.new_object(8);
+    for (name, f) in [
+        ("state", state), ("step", step), ("send", send), ("cancel", cancel),
+        ("steer", steer), ("followUp", follow_up), ("complete", complete), ("setDraft", set_draft),
+    ] {
         ctx.obj_set_str(module, name, f);
     }
     host.register_module("@drovx/chat", module);

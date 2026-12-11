@@ -4,11 +4,15 @@
 //!   lists, tables, code with highlighting, ```diff fences, ```mermaid diagrams), in the theme's
 //!   colours, the settings' fonts and text size. `streaming: true` while the source is still
 //!   arriving (an unfinished table row or fence draws as what it is about to become).
-//! - `ui.input({ key, value, placeholder, label, onChange, onSubmit, disabled })`: a multi-line text
-//!   field, controlled: it shows `value`, and each edit calls `onChange(e)` with `e.value` (set
-//!   your state to it); Enter calls `onSubmit(e)`, Shift+Enter breaks the line. `key` is
-//!   required and must be unique in the window (it is also what `focus` finds); `label` names the
-//!   field for screen readers (default: the placeholder).
+//! - `ui.input({ key, value, placeholder, label, onChange, onSubmit, keys, onKey, disabled })`: a
+//!   multi-line text field, controlled: it shows `value`, and each edit calls `onChange(e)` with
+//!   `e.value` (set your state to it); Enter calls `onSubmit(e)`, Shift+Enter breaks the line.
+//!   `keys` lists the keys the shard handles itself while the field has focus (`"Enter"`,
+//!   `"Alt+Enter"`, `"Escape"`, `"Up"`, `"Down"`, `"Tab"`, `"Ctrl+K"`: modifiers `Ctrl+`, `Alt+`,
+//!   `Shift+` in that order): each calls `onKey(e)` with `e.chord` (as listed) and `e.value`,
+//!   instead of what the field would do. `key` is required and must be unique in the window (it is
+//!   also what `focus` finds); `label` names the field for screen readers (default: the
+//!   placeholder).
 //! - `ui.image({ src, label, maxW, maxH, radius, key })`: a picture (PNG, JPEG, GIF, WebP, BMP,
 //!   SVG). `src` is a `data:` URL (`data:image/png;base64,...`) or a file's absolute path. It
 //!   takes the width it is given up to its own size in points (or `maxW`), at its own aspect
@@ -106,12 +110,57 @@ pub fn input(size: f32) -> HostNode {
                 p.run(s, tx, vec![("value", Data::String(value))]);
             }
         });
+        let keys: Vec<String> = match a.data("keys") {
+            Some(Data::List(list)) => list.into_iter().filter_map(|d| if let Data::String(s) = d { Some(s) } else { None }).collect(),
+            _ => Vec::new(),
+        };
+        if let Some(press) = a.press_later("onKey").filter(|_| !keys.is_empty()) {
+            let k5 = key.clone();
+            field = field.on_input_key(move |s: &mut State, ev: &rune::KeyEvent, tx| {
+                let Some(name) = chord(ev).filter(|c| keys.iter().any(|k| k.eq_ignore_ascii_case(c))) else { return false };
+                let value = self::edit(s, &k5).text.clone();
+                press.run(s, tx, vec![("chord", Data::String(name)), ("value", Data::String(value))]);
+                true
+            });
+        }
         if a.flag("disabled") {
             field = field.disabled(true);
         }
         Ok(field)
     })
-    .props(|p| matches!(p, "key" | "value" | "placeholder" | "label" | "onChange" | "onSubmit" | "disabled"))
+    .props(|p| matches!(p, "key" | "value" | "placeholder" | "label" | "onChange" | "onSubmit" | "keys" | "onKey" | "disabled"))
+}
+
+/// A key as `ui.input`'s `keys` names it: `Enter`, `Alt+Enter`, `Shift+Tab`, `Ctrl+K`.
+fn chord(ev: &rune::KeyEvent) -> Option<String> {
+    use rune::Key;
+    let name = match &ev.key {
+        Key::Enter => "Enter".to_owned(),
+        Key::Escape => "Escape".to_owned(),
+        Key::Tab => "Tab".to_owned(),
+        Key::Up => "Up".to_owned(),
+        Key::Down => "Down".to_owned(),
+        Key::Left => "Left".to_owned(),
+        Key::Right => "Right".to_owned(),
+        Key::Home => "Home".to_owned(),
+        Key::End => "End".to_owned(),
+        Key::PageUp => "PageUp".to_owned(),
+        Key::PageDown => "PageDown".to_owned(),
+        Key::Backspace => "Backspace".to_owned(),
+        Key::Delete => "Delete".to_owned(),
+        Key::Command(c) => c.to_uppercase().to_string(),
+        Key::Text(t) if ev.mods.ctrl || ev.mods.alt => t.to_uppercase(),
+        _ => return None,
+    };
+    let m = ev.mods;
+    let mut out = String::new();
+    for (held, word) in [(m.ctrl || matches!(ev.key, Key::Command(_)), "Ctrl+"), (m.alt, "Alt+"), (m.shift, "Shift+")] {
+        if held {
+            out.push_str(word);
+        }
+    }
+    out.push_str(&name);
+    Some(out)
 }
 
 /// Decoded pictures, by their `src`, so a redraw does not decode them again.

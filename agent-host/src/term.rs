@@ -52,7 +52,8 @@ impl Status {
             "exited" | "failed" => return s("error", agent.1),
             _ => {}
         }
-        if chat.active_turn.is_some() {
+        // Messages waiting for the agent keep it working (between a turn and the one they start).
+        if chat.active_turn.is_some() || chat.queued_messages.as_ref().is_some_and(|q| !q.is_empty()) {
             return s("working", &chat.title);
         }
         match chat.turns.last() {

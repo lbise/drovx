@@ -10,8 +10,10 @@
 //! finds it from the pane. The wire is AHP's JSON-RPC, one message per line. The host serves the
 //! root channel and one chat (its URI is in `initialize`'s `_meta["drovx/chat"]`), keeps a replay
 //! buffer for `reconnect` (a fresh snapshot when the client is further behind, or knew another run
-//! of the host: `_meta["drovx/instance"]`), and takes `chat/turnStarted` (a prompt) and
-//! `chat/turnCancelled` (abort) from clients; other actions are refused with a reason.
+//! of the host: `_meta["drovx/instance"]`), and takes `chat/turnStarted` (a prompt),
+//! `chat/pendingMessageSet` (a steering or queued message while the agent works) and
+//! `chat/turnCancelled` (abort) from clients; other actions are refused with a reason. The
+//! `completions` command completes `/` commands (`completionTriggerCharacters`).
 //! `--session ID` resumes a conversation: the agent starts on it and its turns are loaded.
 //!
 //! The agent is started with the user's own setup, in the pane's folder: Pi loads its
@@ -176,8 +178,8 @@ fn serve(shared: Shared, stream: UnixStream) {
         // The reply is queued under the lock, so it reaches the client before any action
         // published after the snapshot it carries.
         let mut h = shared.lock().unwrap();
-        let reply = handle(&mut h, &mut client, &tx, method, params);
-        if let Some(id) = id {
+        let reply = handle(&mut h, &mut client, &tx, id.as_ref(), method, params);
+        if let (Some(id), Some(reply)) = (id, reply) {
             let _ = tx.send(match reply {
                 Ok(value) => result(&id, value),
                 Err((code, message)) => error(&id, code, &message),
@@ -198,7 +200,15 @@ fn name(client_id: &str) -> &str {
 
 type Reply = Result<Value, (i64, String)>;
 
-fn handle(h: &mut Host, client: &mut Option<(u64, String)>, tx: &std::sync::mpsc::Sender<String>, method: &str, params: &Value) -> Reply {
+/// A request `id` (`None`: a notification): its reply, or `None` when it comes later on `tx`.
+fn handle(h: &mut Host, client: &mut Option<(u64, String)>, tx: &std::sync::mpsc::Sender<String>, id: Option<&Value>, method: &str, params: &Value) -> Option<Reply> {
+    if method == "completions" {
+        return complete(h, tx, id, params);
+    }
+    Some(respond(h, client, tx, method, params))
+}
+
+fn respond(h: &mut Host, client: &mut Option<(u64, String)>, tx: &std::sync::mpsc::Sender<String>, method: &str, params: &Value) -> Reply {
     match method {
         "ping" => Ok(json!({})),
         "initialize" => {
@@ -215,6 +225,7 @@ fn handle(h: &mut Host, client: &mut Option<(u64, String)>, tx: &std::sync::mpsc
                 "serverInfo": { "name": "drovx-agent-host", "version": env!("CARGO_PKG_VERSION") },
                 "_meta": { "drovx/chat": h.hub.chat_uri, "drovx/instance": h.hub.instance },
                 "snapshots": snapshots,
+                "completionTriggerCharacters": ["/"],
             });
             register(h, client, tx, client_id, subs, value)
         }
@@ -265,6 +276,28 @@ fn handle(h: &mut Host, client: &mut Option<(u64, String)>, tx: &std::sync::mpsc
     }
 }
 
+/// `completions`: a `/` command being typed at the start of the message completes to the
+/// agent's commands, skills and prompt templates (answered once the agent lists them); anything
+/// else has none.
+fn complete(h: &mut Host, tx: &std::sync::mpsc::Sender<String>, id: Option<&Value>, params: &Value) -> Option<Reply> {
+    let text = params["text"].as_str().unwrap_or("");
+    let offset = params["offset"].as_i64().unwrap_or(0).max(0);
+    // The text before the offset (UTF-16 code units).
+    let mut units = 0;
+    let prefix: String = text.chars().take_while(|c| {
+        units += c.len_utf16() as i64;
+        units <= offset
+    }).collect();
+    if !prefix.starts_with('/') || prefix.chars().any(char::is_whitespace) {
+        return Some(Ok(json!({ "items": [] })));
+    }
+    if !h.agent.running {
+        return Some(Err((-32603, format!("The agent is not running: {}", h.agent.down.as_deref().unwrap_or("it has not started")))));
+    }
+    h.agent.complete(tx.clone(), id?.clone(), prefix, offset);
+    None
+}
+
 /// Registers the client (replacing an earlier registration of this connection); `value` is the
 /// reply.
 fn register(h: &mut Host, client: &mut Option<(u64, String)>, tx: &std::sync::mpsc::Sender<String>, client_id: String, subs: HashSet<String>, value: Value) -> Reply {
@@ -297,7 +330,17 @@ fn dispatch(h: &mut Host, client_id: &str, params: &Value) {
                 h.agent.prompt(&turn, &text);
             }
         },
-        StateAction::ChatTurnCancelled(a) => match h.agent.cancel(&a.turn_id) {
+        StateAction::ChatPendingMessageSet(a) => match h.agent.refuse_pending(&a.id) {
+            Some(why) => {
+                h.hub.reject(&channel, action, origin, &why);
+            }
+            None => {
+                let (id, steering, text) = (a.id.clone(), a.kind == ahp_types::state::PendingMessageKind::Steering, a.message.text.clone());
+                h.hub.emit(&channel, action, origin);
+                h.agent.queue(&mut h.hub, &id, steering, &text);
+            }
+        },
+        StateAction::ChatTurnCancelled(a) => match h.agent.cancel(&mut h.hub, &a.turn_id) {
             Some(duration) => {
                 let action = pi::act(json!({ "type": "chat/turnCancelled", "turnId": a.turn_id, "duration": duration }));
                 h.hub.emit(&channel, action, origin);

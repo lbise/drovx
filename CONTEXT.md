@@ -42,6 +42,17 @@ _Avoid_: Action (AHP's word for a state change), tool use
 The one line the chat shows for a turn's steps, between Leo's message and the answer: the steps counted by kind and the time taken, live while the agent works; it opens to the steps.
 _Avoid_: Activity, trace
 
+**Steering message**:
+A message Leo sends while the agent works, delivered after its current step; it then starts the next turn.
+_Avoid_: Interrupt
+
+**Follow-up**:
+A message Leo queues while the agent works, delivered when it finishes; it then starts its own turn. Steering messages and follow-ups are **pending** until the agent takes them.
+_Avoid_: Queued prompt (AHP calls it a queued message, fine in code)
+
+**Draft**:
+What Leo has typed in the chat's composer and not sent; kept per agent pane across drovx restarts.
+
 **Agent status**:
 What an agent is doing, as its pane reports it to Rex: **Idle**, **Working**, **Needs you** (waiting on a question, permission or login), **Done** (finished a turn you have not seen yet), or **Error**.
 _Avoid_: Busy (say Working), blocked (Rex's word for Needs you, fine in code)
