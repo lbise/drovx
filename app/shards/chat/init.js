@@ -33,6 +33,16 @@
 // kind, the step running now while it works, how long it took), then the answer as Markdown.
 // The work line opens to the steps in order, thinking included; a step opens to its input and
 // output, an edit's diff, the picture a tool read. Failed and stopped steps are marked.
+//
+// The agent's questions (`ask_user`, and Pi's select, confirm, input and editor dialogs) come as a
+// card over the composer while the agent waits (its status: Needs you): each question with its
+// context as Markdown, its options with what they mean, the recommended one marked. Number keys
+// (in an empty field, else Alt+number) pick in the question the keys go to (a single choice then
+// moves on to the next; one question of one choice is answered by the pick); Up, Down or Tab
+// move between the questions; the field takes Leo's own words for the question (an answer of its
+// own, or a comment on his choice); Enter sends the answers, Esc dismisses the questions. In the
+// conversation an answered ask reads as the agent's questions, then Leo's answer; a dismissed one
+// as "You dismissed the questions."
 const ui = require("@rune/ui");
 const kit = require("@drovx/kit");
 const chat = require("@drovx/chat");
@@ -55,6 +65,9 @@ let openCompactions = {};
 // The turns whose work line is open, and the steps open (`turn/step`).
 let openWork = {};
 let openSteps = {};
+// The agent's question open now, as the card has it: its ID, the question the keys go to, and
+// for each question the options chosen and Leo's words. Null when none is open.
+let asking = null;
 // While the agent works, a tick each second keeps the work line's time running: the timer's
 // callback redraws the chat, and the redraw sets the next one while the agent still works.
 let ticking = false;
@@ -86,6 +99,175 @@ function setDraft(text) {
   chat.setDraft(text);
   chat.complete(text);
   picked = 0;
+}
+
+// ---- The agent's questions -------------------------------------------------------------------------
+
+// The card's state for `ask` (state()'s), new when the question is.
+function askState(ask) {
+  if (!ask) {
+    asking = null;
+  } else if (!asking || asking.id !== ask.id) {
+    asking = { id: ask.id, at: 0, replies: ask.questions.map((q) => ({ chosen: [], words: q.defaultValue || "" })) };
+  }
+  return asking;
+}
+
+// One question of one choice: a pick answers it.
+function quick(ask) {
+  return ask.questions.length === 1 && ask.questions[0].kind === "single" && ask.questions[0].options.length > 0;
+}
+
+// Why question `i` cannot be sent as it is, or null.
+function unanswered(ask, i) {
+  const q = ask.questions[i];
+  const r = asking.replies[i];
+  if (q.kind === "single" && r.chosen.length === 0 && !(q.freeform && r.words.trim())) {
+    return q.freeform ? `Answer "${q.title}" first: pick an option or write your own words` : `Answer "${q.title}" first`;
+  }
+  return null;
+}
+
+function sendAnswers(ask) {
+  for (let i = 0; i < ask.questions.length; i++) {
+    const why = unanswered(ask, i);
+    if (why) {
+      refused = why;
+      asking.at = i;
+      return;
+    }
+  }
+  refused = chat.answer(ask.id, asking.replies.map((r) => ({ selected: r.chosen, text: r.words })));
+}
+
+function dismissAsk(ask) {
+  refused = chat.dismiss(ask.id);
+}
+
+// Picks (or, in a multiple choice, unpicks) option `j` of question `i`.
+function pickOption(ask, i, j) {
+  const q = ask.questions[i];
+  const o = q && q.options[j];
+  if (!o) return;
+  const r = asking.replies[i];
+  if (r.chosen.includes(o.id)) r.chosen = r.chosen.filter((c) => c !== o.id);
+  else r.chosen = q.kind === "multi" ? [...r.chosen, o.id] : [o.id];
+  asking.at = i;
+  refused = null;
+  if (quick(ask) && r.chosen.length) return sendAnswers(ask);
+  if (q.kind !== "multi" && r.chosen.length && i + 1 < ask.questions.length) asking.at = i + 1;
+}
+
+// The keys the field takes while the card is open.
+function askKeys(ask) {
+  const q = ask.questions[asking.at];
+  const keys = ["enter", "escape"];
+  if (ask.questions.length > 1) keys.push("up", "down", "tab", "shift+tab");
+  const n = Math.min(9, q.options.length);
+  for (let j = 1; j <= n; j++) {
+    keys.push(`alt+${j}`);
+    if (asking.replies[asking.at].words === "") keys.push(String(j));
+  }
+  return keys;
+}
+
+function onAskKey(e, ask) {
+  const n = ask.questions.length;
+  const digit = /^(?:alt\+)?([1-9])$/.exec(e.chord);
+  if (digit) return pickOption(ask, asking.at, Number(digit[1]) - 1);
+  if (e.chord === "up" || e.chord === "shift+tab") asking.at = (asking.at + n - 1) % n;
+  else if (e.chord === "down" || e.chord === "tab") asking.at = (asking.at + 1) % n;
+  else if (e.chord === "enter") sendAnswers(ask);
+  else if (e.chord === "escape") dismissAsk(ask);
+}
+
+function askPlaceholder(ask) {
+  const q = ask.questions[asking.at];
+  const n = Math.min(9, q.options.length);
+  const keys = n ? `${n > 1 ? `1–${n}` : "1"} picks` : "";
+  if (q.kind === "text") return "Your answer · Enter sends · Esc dismisses";
+  if (q.freeform) return `${keys}, or write your own words · Enter sends · Esc dismisses`;
+  return `${keys} · Esc dismisses`;
+}
+
+// One option: its number (in the question the keys go to) or a check, its label, whether the
+// agent recommends it, and what it means.
+function askOption(ask, q, i, o, j, active) {
+  const on = asking.replies[i].chosen.includes(o.id);
+  return ui.row(Object.assign({
+    key: `option:${q.id}:${o.id}`, w: "full", px: 8, py: 6, gap: 10, align: "start", radius: 6, border: on ? "accent" : "border", borderWidth: 1,
+    cursor: "pointer", hover: "hover", help: `Pick ${o.label}${active && j < 9 ? ` (${j + 1})` : ""}`, onPress: () => pickOption(ask, i, j),
+  }, on && { fill: "accent-bg" }), [
+    ui.box(Object.assign({ key: "mark", w: 20, h: 20, radius: 4, center: true, fill: on ? "accent" : "surface" }), [
+      on ? kit.icon("check", { size: kit.size.xs, color: "accent-text", weight: "bold" })
+        : ui.text(active && j < 9 ? String(j + 1) : "", { size: kit.size.xs, mono: true, color: "muted" }),
+    ]),
+    ui.col({ key: "words", grow: 1, minW: 0, gap: 2 }, [
+      ui.row({ key: "label", w: "full", gap: 8, align: "center" }, [
+        ui.text(o.label, { size: kit.size.sm, color: "text", shrink: true, minW: 0 }),
+        o.recommended && kit.chip("Recommended", "accent", { key: "recommended" }),
+      ]),
+      o.description ? ui.text(o.description, { key: "description", size: kit.size.xs, color: "muted", w: "full" }) : null,
+    ]),
+  ]);
+}
+
+// One question: its title, its context, its options; Leo's words when the keys are elsewhere.
+function askQuestion(ask, q, i) {
+  const active = i === asking.at;
+  const many = ask.questions.length > 1;
+  const words = asking.replies[i].words.trim();
+  return ui.row({ key: q.id, w: "full", gap: 0 }, [
+    ui.box(Object.assign({ key: "band", w: 3, h: "full", radius: 1 }, many && active && { fill: "accent" }), []),
+    ui.col({ key: "body", grow: 1, minW: 0, pl: 9, gap: 6 }, [
+      ui.row({ key: "title", w: "full", gap: 8, align: "start" }, [
+        many && kit.meta(`${i + 1}/${ask.questions.length}`, { key: "n", color: "dim" }),
+        ui.text(q.title, { size: kit.size.md, weight: "semibold", color: "text", grow: 1, minW: 0, selectable: true }),
+        q.kind === "multi" && kit.meta("Pick any", { key: "multi", color: "dim" }),
+      ]),
+      q.message ? ui.markdown(q.message, { key: "context" }) : null,
+      ...q.options.map((o, j) => askOption(ask, q, i, o, j, active)),
+      !active && words ? kit.meta(`Your words: ${words}`, { key: "words", color: "muted", truncate: true }) : null,
+    ]),
+  ]);
+}
+
+// The card over the composer: the questions, then Dismiss and Answer.
+function askCard(ask) {
+  const ready = ask.questions.every((_, i) => !unanswered(ask, i));
+  const hint = ask.questions.length > 1 ? "↑↓ another question · Enter sends · Esc dismisses" : quick(ask) ? "A pick answers · Esc dismisses" : "Enter sends · Esc dismisses";
+  return ui.col({ key: `ask-${ask.id}`, w: "full", fill: "popover", border: "border", borderWidth: 1, radius: 6, shadow: "md", enter: "fade" }, [
+    ui.row({ key: "head", w: "full", px: 12, pt: 8, gap: 6, align: "center" }, [
+      kit.icon("question", { size: kit.size.sm, color: "accent" }),
+      kit.meta(ask.questions.length > 1 ? `The agent asks ${ask.questions.length} questions` : "The agent asks", { color: "muted", grow: 1 }),
+    ]),
+    ui.col({ key: "questions", w: "full", maxH: 420, scrollY: true, pl: 9, pr: 12, pt: 6, pb: 4, gap: 14 }, ask.questions.map((q, i) => askQuestion(ask, q, i))),
+    ui.row({ key: "actions", w: "full", px: 12, pt: 4, pb: 10, gap: 8, align: "center" }, [
+      kit.meta(hint, { key: "hint", color: "dim", grow: 1, minW: 0, truncate: true }),
+      kit.button("Dismiss", () => dismissAsk(ask), { key: "dismiss" }),
+      !quick(ask) && kit.button("Answer", () => sendAnswers(ask), { key: "answer", tone: "primary", disabled: !ready }),
+    ]),
+  ]);
+}
+
+// An ask in the conversation: the agent's questions, then Leo's answer (or that he dismissed them).
+function askLine(a) {
+  const many = a.questions.length > 1;
+  const said = (r) => [r.selected.join(", "), r.text].filter(Boolean).join(" — ") || "None of the options";
+  return ui.col({ key: `ask:${a.id}`, w: "full", gap: 8, enter: "fade" }, [
+    ui.row({ key: "asked", w: "full", gap: 8, align: "start" }, [
+      kit.icon("question", { size: kit.size.md, color: "muted" }),
+      ui.col({ key: "questions", grow: 1, minW: 0, gap: 2 }, a.questions.map((q, i) =>
+        ui.text(`${many ? `${i + 1}. ` : ""}${q.title}`, { key: q.id, size: kit.size.md, color: "text", selectable: true }))),
+    ]),
+    a.state === "answered"
+      ? ui.row({ key: "answer", w: "full", pl: 48, justify: "end" }, [
+        ui.box({ key: "bubble", shrink: true, minW: 0, fill: "surface", radius: 6, px: 12, py: 8 }, [
+          ui.text(a.answers.map((r, i) => `${many ? `${i + 1}. ` : ""}${said(r)}`).join("\n"), { size: kit.size.md, color: "text", selectable: true }),
+        ]),
+      ])
+      : kit.meta(a.state === "dismissed" ? "You dismissed the questions." : "The agent stopped waiting for an answer.", { key: "outcome", color: "dim" }),
+  ]);
 }
 
 // ---- The model picker and drovx's own commands -------------------------------------------------
@@ -373,8 +555,8 @@ function agentLine(st) {
 }
 
 // The agent status as the header shows it: its word and tone (Working in the theme's working
-// colour, Error in danger).
-const STATUS = { idle: ["Idle", "neutral"], working: ["Working", "warning"], error: ["Error", "danger"] };
+// colour, Needs you in its blocked colour, Error in danger).
+const STATUS = { idle: ["Idle", "neutral"], working: ["Working", "warning"], needs: ["Needs you", "danger"], error: ["Error", "danger"] };
 
 // A quiet control in the header: words (and an icon), pressable, with its key in the help.
 function headerControl(key, iconName, words, onPress, help, props) {
@@ -562,7 +744,7 @@ function transcript(st) {
     ui.col({ w: "full", px: kit.PAD, py: 12, gap: 16 }, [
       ...compactions.filter((c) => !c.turns).map(compactionLine),
       ...st.turns.flatMap((t, i) => [
-        ui.col({ key: t.id, w: "full", gap: 10, enter: "fade" }, [userMessage(t), t.work && workLine(t), answer(t)]),
+        ui.col({ key: t.id, w: "full", gap: 10, enter: "fade" }, [userMessage(t), t.work && workLine(t), ...(t.asks || []).map(askLine), answer(t)]),
         ...compactions.filter((c) => c.turns === i + 1).map(compactionLine),
       ]),
       // Any after the turns shown (a turn still on its way).
@@ -646,6 +828,8 @@ function composer(st) {
   const notice = refused || st.notice;
   const items = menuItems(st);
   const K = chat.keys();
+  // While the agent asks, the card is over the field, which takes Leo's words for the question.
+  const ask = askState(st.ask) ? st.ask : null;
   // Plain Enter sends when it is the send key; else it breaks the line.
   const enterSends = K.send.keys.includes("enter");
   // Keyed, so the field keeps its place (and the focus) as the lines above it come and go.
@@ -653,21 +837,24 @@ function composer(st) {
     line && ui.row({ key: "agent", w: "full", gap: 6, align: "center" }, [kit.chip(line.text, line.tone)]),
     notice && ui.box({ key: "notice", w: "full" }, [kit.meta(notice, { color: "warning", noWrap: false })]),
     pendingList(st),
-    picker ? pickerView(st) : items.length > 0 && commandMenu(items),
+    ask ? askCard(ask) : picker ? pickerView(st) : items.length > 0 && commandMenu(items),
     // While the picker is open, the field filters it (the draft waits).
     ui.box({ key: "field", w: "full", fill: "surface", border: "border", borderWidth: 1, radius: 6, px: 10, py: 8, maxH: 240, scrollY: true }, [
       ui.input({
         key: `composer:${st.id}`,
-        value: picker ? picker.filter : draft,
-        label: picker ? LABELS[picker.kind] : "Message to the agent",
-        placeholder: picker ? PLACEHOLDERS[picker.kind] : hint(st, K),
-        keys: composerKeys(st, items, K),
-        onKey: (e) => onKey(e, st, items, K),
+        value: ask ? asking.replies[asking.at].words : picker ? picker.filter : draft,
+        label: ask ? "Your answer to the agent's question" : picker ? LABELS[picker.kind] : "Message to the agent",
+        placeholder: ask ? askPlaceholder(ask) : picker ? PLACEHOLDERS[picker.kind] : hint(st, K),
+        keys: ask ? askKeys(ask) : composerKeys(st, items, K),
+        onKey: (e) => (ask ? onAskKey(e, ask) : onKey(e, st, items, K)),
         onChange: (e) => {
-          if (picker) picker = { kind: picker.kind, filter: e.value, at: 0 };
+          // A question without words of Leo's own keeps the field empty.
+          if (ask) {
+            if (ask.questions[asking.at].freeform) asking.replies[asking.at].words = e.value;
+          } else if (picker) picker = { kind: picker.kind, filter: e.value, at: 0 };
           else setDraft(e.value);
         },
-        newlineOnEnter: !picker && !enterSends,
+        newlineOnEnter: !ask && !picker && !enterSends,
       }),
     ]),
   ]);

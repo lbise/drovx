@@ -12,7 +12,10 @@
 //! buffer for `reconnect` (a fresh snapshot when the client is further behind, or knew another run
 //! of the host: `_meta["drovx/instance"]`), and takes `chat/turnStarted` (a prompt),
 //! `chat/pendingMessageSet` (a steering or queued message while the agent works) and
-//! `chat/turnCancelled` (abort) and `chat/configChanged` (the model or the thinking level, `pi.rs`)
+//! `chat/turnCancelled` (abort), `chat/configChanged` (the model or the thinking level, `pi.rs`)
+//! and `chat/inputCompleted` and `chat/inputAnswerChanged` (answers to the agent's questions,
+//! `dialogs.rs`; a client that answers them says so in `initialize`'s or `reconnect`'s
+//! `_meta["drovx/asks"]`)
 //! from clients, and drovx's own conversation actions (`drovx/newConversation`,
 //! `drovx/resumeConversation`, `drovx/forkConversation`, `drovx/compactConversation`, `pi.rs`);
 //! other actions are refused with a reason. The root channel lists the agent's models. The
@@ -23,6 +26,7 @@
 //! The agent is started with the user's own setup, in the pane's folder: Pi loads its
 //! extensions, skills, prompts, AGENTS.md and settings as its TUI does.
 
+mod dialogs;
 mod hub;
 mod pi;
 mod sessions;
@@ -239,7 +243,7 @@ fn respond(h: &mut Host, client: &mut Option<(u64, String)>, tx: &std::sync::mps
                 "snapshots": snapshots,
                 "completionTriggerCharacters": ["/"],
             });
-            register(h, client, tx, client_id, subs, value)
+            register(h, client, tx, client_id, subs, params["_meta"]["drovx/asks"] == true, value)
         }
         "reconnect" => {
             let client_id = params["clientId"].as_str().unwrap_or("anonymous").to_owned();
@@ -261,7 +265,7 @@ fn respond(h: &mut Host, client: &mut Option<(u64, String)>, tx: &std::sync::mps
                     json!({ "type": "snapshot", "snapshots": snapshots, "_meta": meta })
                 }
             };
-            register(h, client, tx, client_id, subs, value)
+            register(h, client, tx, client_id, subs, params["_meta"]["drovx/asks"] == true, value)
         }
         "subscribe" => {
             let channel = params["channel"].as_str().unwrap_or("").to_owned();
@@ -312,12 +316,12 @@ fn complete(h: &mut Host, tx: &std::sync::mpsc::Sender<String>, id: Option<&Valu
 
 /// Registers the client (replacing an earlier registration of this connection); `value` is the
 /// reply.
-fn register(h: &mut Host, client: &mut Option<(u64, String)>, tx: &std::sync::mpsc::Sender<String>, client_id: String, subs: HashSet<String>, value: Value) -> Reply {
+fn register(h: &mut Host, client: &mut Option<(u64, String)>, tx: &std::sync::mpsc::Sender<String>, client_id: String, subs: HashSet<String>, asks: bool, value: Value) -> Reply {
     match client.take() {
         Some((old, _)) => h.hub.drop_client(old),
         None => log(&format!("{} connected", name(&client_id))),
     }
-    let id = h.hub.add_client(client_id.clone(), subs, tx.clone());
+    let id = h.hub.add_client(client_id.clone(), subs, asks, tx.clone());
     *client = Some((id, client_id));
     Ok(value)
 }
@@ -365,6 +369,14 @@ fn dispatch(h: &mut Host, client_id: &str, params: &Value) {
                 h.hub.reject(&channel, action, origin, "No turn is running");
             }
         },
+        StateAction::ChatInputCompleted(a) => {
+            let a = a.clone();
+            h.agent.answer(&mut h.hub, action, origin, &a);
+        }
+        StateAction::ChatInputAnswerChanged(a) => {
+            let request = a.request_id.clone();
+            h.agent.draft(&mut h.hub, action, origin, &request);
+        }
         StateAction::Unknown(raw) if raw["type"].as_str().is_some_and(|t| t.starts_with("drovx/") && t.ends_with("Conversation")) => {
             let raw = raw.clone();
             h.agent.converse(&mut h.hub, action, origin, &raw);

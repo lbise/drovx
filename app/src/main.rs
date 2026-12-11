@@ -9,6 +9,7 @@
 //! `--mock`), `--skill`, and `dev`, which hands its arguments to Rune's developer tools.
 
 mod agent;
+mod ask;
 mod frame;
 mod host;
 mod icons;

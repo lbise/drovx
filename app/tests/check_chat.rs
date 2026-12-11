@@ -718,3 +718,102 @@ fn fork_shows_a_skill_calls_prompt_not_the_skills_text() {
     assert!(row.contains("skill:implement") && row.contains("issues/9"), "{row}");
     assert!(!row.contains("Implement the work"), "{row}");
 }
+
+// ---- The agent's questions ---------------------------------------------------------------------
+
+/// The `chat/inputCompleted` actions the chat sent.
+fn completions(stdout: &str) -> Vec<Value> {
+    actions(stdout).into_iter().filter(|a| a["type"] == "chat/inputCompleted").collect()
+}
+
+/// The ask recording up to its first question (an ask of two, still open) with `extra` after
+/// it: the questions of turn 3 replaced by `extra`'s, when given.
+fn asked(name: &str, extra: &[Value]) -> PathBuf {
+    if extra.is_empty() {
+        return fixture("ask.jsonl");
+    }
+    recording(name, "ask.jsonl", Some("\"Ship it\""), extra)
+}
+
+/// A host's line asking `request` in turn 3.
+fn ask_line(seq: u64, request: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "method": "action", "params": { "channel": "ahp-chat:/x", "serverSeq": seq, "action": { "type": "chat/inputRequested", "request": request } } })
+}
+
+#[test]
+fn an_open_question_is_a_card_over_the_composer_and_the_agent_needs_you() {
+    let (code, stdout, tree) = check_on(&fixture("ask.jsonl"), "ask-render", &[]);
+    assert_eq!(code, 0, "{stdout}");
+    in_order(&tree, &["Needs you", "Ship it", "The agent asks 2 questions", "Where should I ship it?", "production has a freeze", "Staging", "Recommended", "Deploy now, try it there", "Production", "Who should hear about it?", "Pick any", "QA", "They test staging builds", "Dismiss", "Answer"]);
+    assert!(stdout.lines().all(|l| !l.contains("chat sends")), "nothing sent unasked: {stdout}");
+}
+
+#[test]
+fn an_answered_ask_reads_as_the_questions_then_the_answer_and_a_dismissed_one_says_so() {
+    let (_, tree) = play("ask-history", &fixture("ask.jsonl"), &[]);
+    in_order(&tree, &[
+        "Set up the cache's database", "1. Which database should the cache use?", "2. Which checks should run before each commit?",
+        "1. Postgres — and keep it on this machine", "2. Lint, Tests", "Postgres it is",
+        "Clean the build folder", "Delete build/?", "You dismissed the questions.", "Left it alone.",
+    ]);
+}
+
+#[test]
+fn number_keys_pick_words_comment_and_enter_sends_the_answers() {
+    // 1: Staging (on to question 2); 2: QA; up, back to question 1; words for it; Enter.
+    let (stdout, tree) = play("ask-keys", &fixture("ask.jsonl"), &[key("1"), key("2"), key("ArrowUp"), typed("after lunch"), key("Enter")]);
+    let sent = completions(&stdout);
+    assert_eq!(sent.len(), 1, "{stdout}");
+    assert_eq!(sent[0]["requestId"], "ask-a2");
+    assert_eq!(sent[0]["response"], "accept");
+    assert_eq!(sent[0]["answers"]["q0"], json!({ "state": "submitted", "value": { "kind": "selected", "value": "0", "freeformValues": ["after lunch"] } }));
+    assert_eq!(sent[0]["answers"]["q1"], json!({ "state": "submitted", "value": { "kind": "selected-many", "value": ["1"] } }));
+    assert!(!tree.contains("Deploy now, try it there"), "the card goes once answered");
+}
+
+#[test]
+fn words_alone_answer_and_a_missing_choice_is_named() {
+    // Question 1 needs an option or words: Enter says so; then words alone answer it.
+    let (stdout, tree) = play("ask-words", &fixture("ask.jsonl"), &[key("Enter"), typed("Ask QA first")]);
+    assert!(completions(&stdout).is_empty(), "{stdout}");
+    assert!(tree.contains("Answer \\\"Where should I ship it?\\\" first"), "says which question");
+    let (stdout, _) = play("ask-words2", &fixture("ask.jsonl"), &[typed("Ask QA first"), key("Enter")]);
+    let sent = completions(&stdout);
+    assert_eq!(sent.len(), 1, "{stdout}");
+    assert_eq!(sent[0]["answers"]["q0"]["value"], json!({ "kind": "selected", "value": "", "freeformValues": ["Ask QA first"] }));
+    assert_eq!(sent[0]["answers"]["q1"]["value"], json!({ "kind": "selected-many", "value": [] }));
+}
+
+#[test]
+fn escape_dismisses_the_questions() {
+    let (stdout, tree) = play("ask-dismiss", &fixture("ask.jsonl"), &[key("Escape")]);
+    let sent = completions(&stdout);
+    assert_eq!(sent.len(), 1, "{stdout}");
+    assert_eq!(sent[0], json!({ "type": "chat/inputCompleted", "requestId": "ask-a2", "response": "decline" }));
+    assert!(!tree.contains("Deploy now, try it there"), "the card goes");
+}
+
+#[test]
+fn a_single_choice_dialog_is_answered_by_its_number_and_a_confirm_by_yes_or_no() {
+    let select = json!({ "id": "dialog-ui-1", "questions": [{ "kind": "single-select", "id": "answer", "title": "Allow rm -rf build?", "message": "", "required": true,
+        "options": [{ "id": "0", "label": "Allow" }, { "id": "1", "label": "Block" }] }] });
+    let (stdout, tree) = play("ask-select", &asked("select", &[ask_line(90, select.clone())]), &[]);
+    assert!(stdout.lines().all(|l| !l.contains("chat sends")));
+    in_order(&tree, &["Allow rm -rf build?", "Allow", "Block", "A pick answers"]);
+    assert!(!tree.contains("\"Answer\""), "a pick answers: no Answer button");
+    let (stdout, _) = play("ask-select2", &asked("select2", &[ask_line(90, select)]), &[key("2")]);
+    let sent = completions(&stdout);
+    assert_eq!(sent[0]["answers"]["answer"]["value"], json!({ "kind": "selected", "value": "1" }));
+    let confirm = json!({ "id": "dialog-ui-2", "questions": [{ "kind": "boolean", "id": "answer", "title": "Delete build/?", "message": "It holds 2.1 GB." }] });
+    let (stdout, _) = play("ask-confirm", &asked("confirm", &[ask_line(90, confirm)]), &[key("1")]);
+    assert_eq!(completions(&stdout)[0]["answers"]["answer"]["value"], json!({ "kind": "boolean", "value": true }));
+}
+
+#[test]
+fn a_text_dialog_takes_the_field_and_an_editor_starts_from_its_text() {
+    let editor = json!({ "id": "dialog-ui-3", "questions": [{ "kind": "text", "id": "answer", "title": "Edit the commit message", "message": "", "defaultValue": "fix: things" }] });
+    let (stdout, _) = play("ask-editor", &asked("editor", &[ask_line(90, editor)]), &[typed(" and stuff"), key("Enter")]);
+    let sent = completions(&stdout);
+    assert_eq!(sent.len(), 1, "{stdout}");
+    assert_eq!(sent[0]["answers"]["answer"]["value"], json!({ "kind": "text", "value": "fix: things and stuff" }));
+}

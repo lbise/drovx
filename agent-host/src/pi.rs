@@ -49,7 +49,8 @@
 //!   running, done with the tokens before and after and the summary, failed with why, or
 //!   stopped). No turn starts while one runs. A resumed conversation's compaction summary shows
 //!   as a done one.
-//! - Extension dialogs are refused (cancelled) for now; answering them comes with the chat's cards.
+//! - Extension dialogs and `ask_user` are the chat's input requests (`dialogs.rs`); they end with
+//!   the turn.
 //! - After each run the host asks which conversation the agent is on (`get_state`) and tells Rex
 //!   how to bring it back (`term::resume`); started with `--session`, it loads the conversation's
 //!   saved messages (`get_messages`) as finished turns.
@@ -137,6 +138,8 @@ pub struct Agent {
     compactions: Vec<Value>,
     /// The agent is compacting the conversation.
     compacting: bool,
+    /// The agent's questions open in the chat (`dialogs.rs`).
+    dialogs: crate::dialogs::Dialogs,
 }
 
 /// drovx's own `/` commands, which the chat runs itself: (name, description).
@@ -312,6 +315,16 @@ pub fn start(shared: &Shared, launch: Launch) {
         h.agent.send(json!({ "id": CONFIG_STATE, "type": "get_state" }));
         h.agent.send(json!({ "id": "drovx-levels", "type": "get_available_thinking_levels" }));
     }
+    // Questions whose dialogs the agent stops waiting for (a timeout) are withdrawn.
+    let ticker = shared.clone();
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let mut h = ticker.lock().unwrap();
+            let crate::Host { hub, agent } = &mut *h;
+            agent.expire(hub);
+        }
+    });
     let stdout = child.stdout.take().expect("piped");
     let reader = shared.clone();
     std::thread::spawn(move || {
@@ -364,10 +377,40 @@ pub fn start(shared: &Shared, launch: Launch) {
     });
 }
 
+/// Sends `record` to the agent on `stdin`, while it runs.
+fn send_to(stdin: &Option<Sender<String>>, record: Value) {
+    if let Some(tx) = stdin {
+        let _ = tx.send(record.to_string());
+    }
+}
+
 impl Agent {
     fn send(&self, record: Value) {
-        if let Some(tx) = &self.stdin {
-            let _ = tx.send(record.to_string());
+        send_to(&self.stdin, record);
+    }
+
+    /// The turn ends: the questions still open in it are withdrawn.
+    fn end_dialogs(&mut self, hub: &mut crate::hub::Hub) {
+        let stdin = &self.stdin;
+        self.dialogs.end_turn(hub, &|r| send_to(stdin, r));
+    }
+
+    /// A client's answer to a question (`chat/inputCompleted`).
+    pub fn answer(&mut self, hub: &mut crate::hub::Hub, action: StateAction, origin: Option<ActionOrigin>, a: &ahp_types::actions::ChatInputCompletedAction) {
+        let stdin = &self.stdin;
+        self.dialogs.answer(hub, action, origin, a, &|r| send_to(stdin, r));
+    }
+
+    /// A client's draft answer (`chat/inputAnswerChanged`).
+    pub fn draft(&mut self, hub: &mut crate::hub::Hub, action: StateAction, origin: Option<ActionOrigin>, request: &str) {
+        self.dialogs.draft(hub, action, origin, request);
+    }
+
+    /// Withdraws the questions the agent stopped waiting for (their timeout passed).
+    fn expire(&mut self, hub: &mut crate::hub::Hub) {
+        if self.dialogs.timed() {
+            let stdin = &self.stdin;
+            self.dialogs.expire(hub, &|r| send_to(stdin, r));
         }
     }
 
@@ -551,6 +594,7 @@ impl Agent {
         let run = self.run.as_mut().filter(|r| r.turn == turn && !r.cancelled)?;
         run.cancelled = true;
         let duration = run.started.elapsed().as_millis() as i64;
+        self.end_dialogs(hub);
         if !self.pending.is_empty() {
             // Before the abort: Pi goes on with what is left in its queue after one.
             self.send(json!({ "type": "clear_queue" }));
@@ -562,6 +606,7 @@ impl Agent {
 
     /// The agent died: end its turn with `why`; its pending messages go.
     fn fail(&mut self, hub: &mut crate::hub::Hub, why: &str) {
+        self.end_dialogs(hub);
         if let Some(run) = self.run.take().filter(|r| !r.cancelled) {
             let chat = hub.chat_uri.clone();
             hub.emit(&chat, error_action(&run.turn, run.started.elapsed().as_millis() as i64, why), None);
@@ -841,6 +886,7 @@ impl Agent {
             "response" if v["command"] == "prompt" && v["data"]["disposition"] == "handled" => {
                 // An extension's command took the prompt: no run follows.
                 if let Some(run) = self.run.take_if(|r| v["id"].as_str() == Some(r.turn.as_str()) && !r.asked && !r.cancelled) {
+                    self.end_dialogs(hub);
                     hub.emit(&chat, act(json!({ "type": "chat/turnComplete", "turnId": run.turn, "duration": run.started.elapsed().as_millis() as i64 })), None);
                     self.flush(hub);
                 }
@@ -921,6 +967,7 @@ impl Agent {
                     // A message Pi delivered mid-run: the turn so far is done; it starts the next.
                     Some(run) => {
                         let (turn, duration) = (run.turn.clone(), run.started.elapsed().as_millis() as i64);
+                        self.end_dialogs(hub);
                         hub.emit(&chat, act(json!({ "type": "chat/turnComplete", "turnId": turn, "duration": duration })), None);
                         self.begin(hub, &text);
                     }
@@ -991,6 +1038,7 @@ impl Agent {
                 if let Some(c) = run.calls.get_mut(id) {
                     c.args = args.clone();
                 }
+                self.dialogs.call_started(id, name, args);
                 let label = steps::invocation(name, args, &self.launch.cwd);
                 let input = serde_json::to_string(args).unwrap_or_default();
                 let ready = json!({ "type": "chat/toolCallReady", "turnId": run.turn, "toolCallId": id, "invocationMessage": label, "toolInput": input, "confirmed": "not-needed" });
@@ -1014,6 +1062,8 @@ impl Agent {
                 let args = run.calls.get(id).map(|c| c.args.clone()).unwrap_or(Value::Null);
                 let action = steps::complete(&run.turn, id, name, &args, v, &self.launch.cwd);
                 log(&format!("  {}", action["result"]["pastTenseMessage"].as_str().unwrap_or(name)));
+                let stdin = &self.stdin;
+                self.dialogs.call_ended(hub, id, &|r| send_to(stdin, r));
                 hub.emit(&chat, act(action), None);
             }
             "message_end" if v["message"]["role"] == "assistant" => {
@@ -1027,6 +1077,7 @@ impl Agent {
             "agent_settled" => {
                 // The conversation is saved now (its first message at the latest): which is it?
                 self.send(json!({ "id": "drovx-state", "type": "get_state" }));
+                self.end_dialogs(hub);
                 if let Some(run) = self.run.take().filter(|r| !r.cancelled) {
                     let duration = run.started.elapsed().as_millis() as i64;
                     if v["aborted"] == true {
@@ -1043,10 +1094,8 @@ impl Agent {
                 self.flush(hub);
             }
             "extension_ui_request" => {
-                if matches!(v["method"].as_str(), Some("select" | "confirm" | "input" | "editor")) {
-                    log(&format!("dialog refused (not supported yet): {}", v["title"].as_str().unwrap_or("")));
-                    self.send(json!({ "type": "extension_ui_response", "id": v["id"], "cancelled": true }));
-                }
+                let stdin = &self.stdin;
+                self.dialogs.request(hub, v, &|r| send_to(stdin, r));
             }
             _ => {}
         }
@@ -1121,6 +1170,9 @@ impl Agent {
                     let call = m["toolCallId"].as_str().unwrap_or("");
                     let Some((name, args)) = calls.get(call) else { continue };
                     let end = json!({ "result": { "content": m["content"], "details": m["details"] }, "isError": m["isError"] });
+                    if name == crate::dialogs::ASK_TOOL && m["details"].get("answers").is_some() {
+                        crate::dialogs::past_ask(hub, call, args, &m["details"]["answers"]);
+                    }
                     hub.emit(&chat, act(steps::complete(id, call, name, args, &end, &self.launch.cwd)), None);
                     *last = at(m);
                 }

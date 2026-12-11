@@ -247,6 +247,21 @@ pub fn font_text_node(default_size: f32) -> rune_psychoscript::HostNode {
     .props(|p| matches!(p, "family" | "size" | "color" | "weight" | "key"))
 }
 
+/// A shard's value as JSON.
+fn json_of(d: &Data) -> serde_json::Value {
+    use serde_json::Value as J;
+    match d {
+        Data::Nil => J::Null,
+        Data::Bool(b) => J::Bool(*b),
+        Data::Integer(i) => J::from(*i),
+        Data::Number(n) => serde_json::Number::from_f64(*n).map_or(J::Null, J::Number),
+        Data::String(s) => J::String(s.clone()),
+        Data::Bytes(b) => J::Array(b.iter().map(|&x| J::from(x)).collect()),
+        Data::List(items) => J::Array(items.iter().map(json_of).collect()),
+        Data::Map(fields) => J::Object(fields.iter().map(|(k, v)| (k.clone(), json_of(v))).collect()),
+    }
+}
+
 /// `@drovx/chat`, for the chat shard of an agent pane: its conversation (`agent.rs`).
 /// - `state()` → `{ id, title, connected, ended, status, loaded, agent: { state, message }, notice, working,
 ///   turns: [{ id, user, state, work, parts: [{ kind: "markdown" | "error", id, text }] }] }`; turn
@@ -267,7 +282,15 @@ pub fn font_text_node(default_size: f32) -> rune_psychoscript::HostNode {
 ///   over `[start, end)`) once the agent host answers
 /// - `setDraft(text)`: keeps the composer's unsent text, across drovx restarts (`state()`'s `draft`)
 /// - `state()`'s `model` (`{ id, name, provider }` or null), `thinking` (the level, or null),
-///   `thinkingLevels` (the current model's) and `agentStatus` (`idle`, `working`, `error`)
+///   `thinkingLevels` (the current model's) and `agentStatus` (`idle`, `working`, `needs` (a
+///   question waits for Leo), `error`)
+/// - `state()`'s `ask`: the agent's question open now, or null: `{ id, questions: [{ id, kind:
+///   "single" | "multi" | "text", title, message (Markdown), options: [{ id, label, description,
+///   recommended }], freeform (words of Leo's own allowed), defaultValue }] }`; each turn's `asks`
+///   are its questions since, with `state` (`answered`, `dismissed`, `withdrawn`) and `answers`
+///   (`[{ selected: [label], text }]`, one per question) (`ask.rs`)
+/// - `answer(requestId, [{ selected: [optionId], text }])` (one per question), `dismiss(requestId)`
+///   → null, or why not
 /// - `models()` → `[{ id, name, provider, current }]`: the models the agent can use
 /// - `setModel(id)`, `setThinking(level)`, `cycleThinking()` (the next level, after the last the
 ///   first) → null, or why not; the host applies them once the agent has, or refuses with why
@@ -392,12 +415,25 @@ fn install_chat(host: &mut Host<'_>, id: &str) -> JsResult<()> {
         let r = crate::agent::get(&q).ok_or_else(|| missing(&q)).and_then(|c| c.compact(&instructions));
         answer(ctx, r)
     });
-    let module = ctx.new_object(19);
+    let (r, t) = (id.to_owned(), id.to_owned());
+    let answer_ask = ctx.new_local_fn("answer", move |ctx, args| {
+        let request = ctx.as_str(args.get(0)).unwrap_or_default();
+        let replies = json_of(&Data::from_val(ctx, args.get(1)));
+        let r = crate::agent::get(&r).ok_or_else(|| missing(&r)).and_then(|c| c.answer(&request, &replies));
+        answer(ctx, r)
+    });
+    let dismiss = ctx.new_local_fn("dismiss", move |ctx, args| {
+        let request = ctx.as_str(args.get(0)).unwrap_or_default();
+        let r = crate::agent::get(&t).ok_or_else(|| missing(&t)).and_then(|c| c.dismiss(&request));
+        answer(ctx, r)
+    });
+    let module = ctx.new_object(21);
     for (name, f) in [
         ("state", state), ("step", step), ("send", send), ("cancel", cancel),
         ("steer", steer), ("followUp", follow_up), ("complete", complete), ("setDraft", set_draft), ("keys", keys),
         ("close", close), ("models", models), ("setModel", set_model), ("setThinking", set_thinking), ("cycleThinking", cycle_thinking),
         ("listConversations", list_conversations), ("newConversation", new_conversation), ("resume", resume), ("fork", fork), ("compact", compact),
+        ("answer", answer_ask), ("dismiss", dismiss),
     ] {
         ctx.obj_set_str(module, name, f);
     }

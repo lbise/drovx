@@ -156,6 +156,8 @@ struct Client {
     instance: String,
     /// What `initialize` replied.
     init: Value,
+    /// Speaks as drovx did before the agent's questions (no `_meta["drovx/asks"]`).
+    old: bool,
 }
 
 impl Client {
@@ -170,7 +172,7 @@ impl Client {
         };
         stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         let reader = BufReader::new(stream.try_clone().unwrap());
-        Client { stream, reader, next: 1, seq: 0, client_id: client_id.into(), chat_uri: String::new(), chat: None, root: None, seen: Vec::new(), instance: String::new(), init: Value::Null }
+        Client { stream, reader, next: 1, seq: 0, client_id: client_id.into(), chat_uri: String::new(), chat: None, root: None, seen: Vec::new(), instance: String::new(), init: Value::Null, old: false }
     }
 
     fn send(&mut self, v: Value) {
@@ -247,7 +249,7 @@ impl Client {
 
     /// initialize, then subscribe to the chat the host names.
     fn open(&mut self) {
-        let init = self.request("initialize", json!({ "channel": "ahp-root://", "protocolVersions": ["1.1.0"], "clientId": self.client_id, "initialSubscriptions": ["ahp-root://"] }));
+        let init = self.request("initialize", json!({ "channel": "ahp-root://", "protocolVersions": ["1.1.0"], "clientId": self.client_id, "initialSubscriptions": ["ahp-root://"], "_meta": { "drovx/asks": !self.old } }));
         self.seq = init["serverSeq"].as_i64().unwrap();
         self.chat_uri = init["_meta"]["drovx/chat"].as_str().expect("the chat's URI").to_owned();
         self.instance = init["_meta"]["drovx/instance"].as_str().unwrap_or("").to_owned();
@@ -291,7 +293,7 @@ impl Client {
         back.root = self.root.take();
         back.instance = self.instance.clone();
         back.seq = self.seq;
-        let params = json!({ "channel": "ahp-root://", "clientId": self.client_id, "lastSeenServerSeq": self.seq, "subscriptions": ["ahp-root://", self.chat_uri], "_meta": { "drovx/instance": self.instance } });
+        let params = json!({ "channel": "ahp-root://", "clientId": self.client_id, "lastSeenServerSeq": self.seq, "subscriptions": ["ahp-root://", self.chat_uri], "_meta": { "drovx/instance": self.instance, "drovx/asks": !self.old } });
         let r = back.request("reconnect", params);
         match r["type"].as_str() {
             Some("replay") => {
@@ -1410,4 +1412,301 @@ fn a_conversation_started_with_a_skill_is_listed_by_its_prompt_and_skill() {
         ("/skill:implement", "implement", ""),
         ("https://github.com/lbise/drovx/issues/8 and also the settings panel", "implement", prompt),
     ], "the skill's text left out; the prompt whole, for the list to show more of it");
+}
+
+// ---- Pi's dialogs and ask_user as AHP input requests -------------------------------------------
+
+/// One message running one tool that asks `dialogs` (the fake's), then the answer.
+fn asking(tool: Value) -> Value {
+    json!({ "messages": [{ "text": ["Let me ask."], "tools": [tool] }, { "text": ["Thanks."] }] })
+}
+
+/// Waits for the next input request; returns it (as its wire JSON).
+fn requested(c: &mut Client) -> Value {
+    let env = c.until("an input request", |e| kind(e) == "chat/inputRequested");
+    serde_json::to_value(&env.action).unwrap()["request"].clone()
+}
+
+/// Answers request `id` (`response`: accept, decline, cancel) with `answers` (question ID ->
+/// answer value), as the chat does.
+fn complete(c: &mut Client, seq: i64, id: &str, response: &str, answers: Value) {
+    let mut action = json!({ "type": "chat/inputCompleted", "requestId": id, "response": response });
+    if let Some(a) = answers.as_object() {
+        action["answers"] = a.iter().map(|(q, v)| (q.clone(), json!({ "state": "submitted", "value": v }))).collect::<serde_json::Map<_, _>>().into();
+    }
+    c.dispatch(seq, action);
+}
+
+/// The text of the tool call's result in the last turn: what the fake agent got.
+fn tool_text(c: &Client, id: &str) -> Value {
+    let chat = c.chat();
+    let ToolCallState::Completed(t) = tool_call(chat, chat.turns.len() - 1, id) else { panic!("{id} completed") };
+    serde_json::from_str(&texts(&t.content)).unwrap()
+}
+
+/// The input requests of turn `turn`, as wire JSON (with their `response`).
+fn input_parts(chat: &ChatState, turn: usize) -> Vec<Value> {
+    chat.turns[turn].response_parts.iter().filter_map(|p| if let ResponsePart::InputRequest(r) = p { Some(serde_json::to_value(r).unwrap()) } else { None }).collect()
+}
+
+#[test]
+fn a_select_dialog_is_a_single_choice_question_answered_with_the_option_picked() {
+    let h = host(asking(json!({ "id": "d1", "name": "guard", "dialogs": [{ "method": "select", "title": "Allow rm -rf build?", "options": ["Allow", "Block"] }] })), None, &[]);
+    let mut c = Client::connect(&h.socket, "select");
+    c.open();
+    c.prompt("t1", "clean up");
+    let r = requested(&mut c);
+    assert_eq!(r["questions"].as_array().unwrap().len(), 1);
+    let q = &r["questions"][0];
+    assert_eq!(q["kind"], "single-select");
+    assert_eq!(q["title"], "Allow rm -rf build?");
+    let labels: Vec<&str> = q["options"].as_array().unwrap().iter().map(|o| o["label"].as_str().unwrap()).collect();
+    assert_eq!(labels, ["Allow", "Block"]);
+    assert_ne!(q["allowFreeformInput"], true, "a select takes one of its options only");
+    let status = h.wait_states("needs you", |s| s.last().is_some_and(|s| s == "blocked"));
+    assert_eq!(status.last().unwrap(), "blocked");
+    assert_eq!(h.statuses().last().unwrap()["kind"], "question");
+    assert_eq!(h.statuses().last().unwrap()["msg"], "Allow rm -rf build?");
+    let block = &q["options"][1]["id"];
+    complete(&mut c, 2, r["id"].as_str().unwrap(), "accept", json!({ q["id"].as_str().unwrap(): { "kind": "selected", "value": block } }));
+    c.until("turn end", |e| kind(e) == "chat/turnComplete");
+    assert_eq!(tool_text(&c, "d1"), json!(["Block"]), "the agent got the option's text");
+    let parts = input_parts(c.chat(), 0);
+    assert_eq!(parts.len(), 1);
+    assert_eq!(parts[0]["response"], "accept", "the answer stays in the conversation");
+    assert_eq!(parts[0]["request"]["answers"][q["id"].as_str().unwrap()]["value"]["value"], *block);
+    assert_eq!(h.states().last().map(String::as_str), Some("done"));
+}
+
+#[test]
+fn confirm_input_and_editor_dialogs_are_yes_no_and_text_questions() {
+    let dialogs = json!([
+        { "method": "confirm", "title": "Clear the session?", "message": "All messages will be lost." },
+        { "method": "input", "title": "Branch name", "placeholder": "feature/…" },
+        { "method": "editor", "title": "Edit the commit message", "prefill": "fix: things\n" },
+    ]);
+    let h = host(asking(json!({ "id": "d1", "name": "guard", "dialogs": dialogs })), None, &[]);
+    let mut c = Client::connect(&h.socket, "kinds");
+    c.open();
+    c.prompt("t1", "go");
+    let r = requested(&mut c);
+    let q = &r["questions"][0];
+    assert_eq!((q["kind"].as_str(), q["title"].as_str(), q["message"].as_str()), (Some("boolean"), Some("Clear the session?"), Some("All messages will be lost.")));
+    complete(&mut c, 2, r["id"].as_str().unwrap(), "accept", json!({ q["id"].as_str().unwrap(): { "kind": "boolean", "value": true } }));
+    let r = requested(&mut c);
+    let q = &r["questions"][0];
+    assert_eq!((q["kind"].as_str(), q["title"].as_str()), (Some("text"), Some("Branch name")));
+    complete(&mut c, 3, r["id"].as_str().unwrap(), "accept", json!({ q["id"].as_str().unwrap(): { "kind": "text", "value": "fix/parser" } }));
+    let r = requested(&mut c);
+    let q = &r["questions"][0];
+    assert_eq!((q["kind"].as_str(), q["defaultValue"].as_str()), (Some("text"), Some("fix: things\n")), "the editor's text to start from");
+    complete(&mut c, 4, r["id"].as_str().unwrap(), "accept", json!({ q["id"].as_str().unwrap(): { "kind": "text", "value": "fix: the parser\n" } }));
+    c.until("turn end", |e| kind(e) == "chat/turnComplete");
+    assert_eq!(tool_text(&c, "d1"), json!([true, "fix/parser", "fix: the parser\n"]));
+    assert_eq!(input_parts(c.chat(), 0).len(), 3);
+}
+
+#[test]
+fn a_dismissed_dialog_is_cancelled_for_the_agent() {
+    let h = host(asking(json!({ "id": "d1", "name": "guard", "dialogs": [{ "method": "select", "title": "Pick", "options": ["A", "B"] }, { "method": "confirm", "title": "Sure?" }] })), None, &[]);
+    let mut c = Client::connect(&h.socket, "dismiss");
+    c.open();
+    c.prompt("t1", "go");
+    let r = requested(&mut c);
+    complete(&mut c, 2, r["id"].as_str().unwrap(), "decline", Value::Null);
+    let r = requested(&mut c);
+    complete(&mut c, 3, r["id"].as_str().unwrap(), "decline", Value::Null);
+    c.until("turn end", |e| kind(e) == "chat/turnComplete");
+    assert_eq!(tool_text(&c, "d1"), json!([null, false]), "a dismissed select is nothing, a dismissed confirm no");
+    let responses: Vec<Value> = input_parts(c.chat(), 0).iter().map(|p| p["response"].clone()).collect();
+    assert_eq!(responses, [json!("decline"), json!("decline")]);
+}
+
+#[test]
+fn an_answer_to_no_open_question_or_without_a_valid_choice_is_refused() {
+    let h = host(asking(json!({ "id": "d1", "name": "guard", "dialogs": [{ "method": "select", "title": "Pick", "options": ["A", "B"] }] })), None, &[]);
+    let mut c = Client::connect(&h.socket, "refused");
+    c.open();
+    c.prompt("t1", "go");
+    let r = requested(&mut c);
+    let (id, q) = (r["id"].as_str().unwrap().to_owned(), r["questions"][0]["id"].as_str().unwrap().to_owned());
+    complete(&mut c, 2, "nope", "accept", json!({}));
+    let refused = c.until("refusal", |e| e.rejection_reason.is_some());
+    assert!(refused.rejection_reason.unwrap().contains("no open question"), "says why");
+    complete(&mut c, 3, &id, "accept", json!({ &q: { "kind": "selected", "value": "7" } }));
+    let refused = c.until("refusal", |e| e.rejection_reason.is_some() && e.origin.as_ref().is_some_and(|o| o.client_seq == 3));
+    assert!(refused.rejection_reason.unwrap().contains("option"), "says why");
+    complete(&mut c, 4, &id, "accept", json!({ &q: { "kind": "selected", "value": r["questions"][0]["options"][0]["id"] } }));
+    c.until("turn end", |e| kind(e) == "chat/turnComplete");
+    assert_eq!(tool_text(&c, "d1"), json!(["A"]), "the question stayed open for a good answer");
+}
+
+#[test]
+fn a_dialog_the_agent_stopped_waiting_for_is_withdrawn() {
+    let h = host(asking(json!({ "id": "d1", "name": "guard", "dialogs": [{ "method": "confirm", "title": "Go on?", "timeout": 300 }] })), None, &[]);
+    let mut c = Client::connect(&h.socket, "timeout");
+    c.open();
+    c.prompt("t1", "go");
+    let r = requested(&mut c);
+    let done = c.until("withdrawn", |e| kind(e) == "chat/inputCompleted");
+    assert!(done.origin.is_none(), "the host closed it");
+    assert_eq!(serde_json::to_value(&done.action).unwrap()["response"], "cancel");
+    c.until("turn end", |e| kind(e) == "chat/turnComplete");
+    complete(&mut c, 2, r["id"].as_str().unwrap(), "accept", json!({}));
+    assert!(c.until("refusal", |e| e.rejection_reason.is_some()).rejection_reason.unwrap().contains("no open question"));
+}
+
+#[test]
+fn a_cancel_while_a_question_is_open_withdraws_it_and_ends_the_turn() {
+    let h = host(asking(json!({ "id": "d1", "name": "guard", "dialogs": [{ "method": "editor", "title": "Edit" }] })), None, &[]);
+    let mut c = Client::connect(&h.socket, "cancel");
+    c.open();
+    c.prompt("t1", "go");
+    requested(&mut c);
+    c.dispatch(2, json!({ "type": "chat/turnCancelled", "turnId": "t1", "duration": 0 }));
+    c.until("cancel", |e| kind(e) == "chat/turnCancelled");
+    let parts = input_parts(c.chat(), 0);
+    assert_eq!(parts[0]["response"], "cancel", "the question went with the turn");
+    let end = Instant::now() + Duration::from_secs(5);
+    while !agent_commands(&h).iter().any(|c| c["type"] == "extension_ui_response" && c["cancelled"] == true) {
+        assert!(Instant::now() < end, "the agent was never told: an editor dialog waits until answered");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// ask_user's arguments: a single choice with context, descriptions and a recommendation, and a
+/// multiple choice.
+fn two_questions() -> Value {
+    json!({ "questions": [
+        { "question": "Which database?", "context": "We need **transactions**.\n\n- Postgres runs here already",
+          "options": [{ "label": "Postgres", "description": "The one we run", "recommended": true }, { "label": "SQLite", "description": "A file" }] },
+        { "question": "Which checks?", "multi": true, "options": [{ "label": "Lint" }, { "label": "Tests" }, { "label": "Types" }] },
+    ] })
+}
+
+#[test]
+fn an_ask_user_call_is_one_input_request_with_every_question() {
+    let h = host(asking(json!({ "id": "a1", "name": "ask_user", "args": two_questions() })), None, &[]);
+    let mut c = Client::connect(&h.socket, "ask");
+    c.open();
+    c.prompt("t1", "set it up");
+    let r = requested(&mut c);
+    let qs = r["questions"].as_array().unwrap();
+    assert_eq!(qs.len(), 2, "every question at once: {r}");
+    assert_eq!((qs[0]["kind"].as_str(), qs[0]["title"].as_str()), (Some("single-select"), Some("Which database?")));
+    assert_eq!(qs[0]["message"], "We need **transactions**.\n\n- Postgres runs here already", "the context, as Markdown");
+    assert_eq!(qs[0]["options"][0]["label"], "Postgres");
+    assert_eq!(qs[0]["options"][0]["description"], "The one we run");
+    assert_eq!(qs[0]["options"][0]["recommended"], true);
+    assert_eq!(qs[0]["allowFreeformInput"], true, "words of Leo's own");
+    assert_eq!(qs[1]["kind"], "multi-select");
+    assert_eq!(qs[1]["allowFreeformInput"], true);
+    let (sqlite, lint, types) = (&qs[0]["options"][1]["id"], &qs[1]["options"][0]["id"], &qs[1]["options"][2]["id"]);
+    let answers = json!({
+        qs[0]["id"].as_str().unwrap(): { "kind": "selected", "value": sqlite, "freeformValues": ["for the tests only"] },
+        qs[1]["id"].as_str().unwrap(): { "kind": "selected-many", "value": [types, lint] },
+    });
+    complete(&mut c, 2, r["id"].as_str().unwrap(), "accept", answers);
+    c.until("turn end", |e| kind(e) == "chat/turnComplete");
+    assert_eq!(tool_text(&c, "a1"), json!([{ "selected": ["SQLite"], "text": "for the tests only" }, { "selected": ["Lint", "Types"], "text": "" }]));
+    let asked = c.seen.iter().filter(|e| kind(e) == "chat/inputRequested").count();
+    assert_eq!(asked, 1, "the extension's own dialogs are answered for Leo, not shown");
+    let parts = input_parts(c.chat(), 0);
+    assert_eq!(parts[0]["response"], "accept");
+}
+
+#[test]
+fn an_ask_user_answer_in_words_alone_and_a_dismissed_ask() {
+    let one = json!({ "questions": [{ "question": "Name?", "options": [{ "label": "drovx" }, { "label": "rex" }] }] });
+    let h = host(json!({ "messages": [
+        { "tools": [{ "id": "a1", "name": "ask_user", "args": one }] },
+        { "tools": [{ "id": "a2", "name": "ask_user", "args": two_questions() }] },
+        { "text": ["Done."] },
+    ] }), None, &[]);
+    let mut c = Client::connect(&h.socket, "words");
+    c.open();
+    c.prompt("t1", "go");
+    let r = requested(&mut c);
+    let q = r["questions"][0]["id"].as_str().unwrap();
+    complete(&mut c, 2, r["id"].as_str().unwrap(), "accept", json!({ q: { "kind": "selected", "value": "", "freeformValues": ["shard"] } }));
+    let r = requested(&mut c);
+    complete(&mut c, 3, r["id"].as_str().unwrap(), "decline", Value::Null);
+    c.until("turn end", |e| kind(e) == "chat/turnComplete");
+    let chat = c.chat();
+    let result = |id: &str| {
+        let ToolCallState::Completed(t) = tool_call(chat, 0, id) else { panic!("{id} completed") };
+        serde_json::from_str::<Value>(&texts(&t.content)).unwrap()
+    };
+    assert_eq!(result("a1"), json!([{ "selected": [], "text": "shard" }]), "words alone answer");
+    assert_eq!(result("a2"), Value::Null, "dismissed");
+    let responses: Vec<Value> = input_parts(chat, 0).iter().map(|p| p["response"].clone()).collect();
+    assert_eq!(responses, [json!("accept"), json!("decline")]);
+}
+
+#[test]
+fn a_single_choice_left_unanswered_is_refused() {
+    let h = host(asking(json!({ "id": "a1", "name": "ask_user", "args": two_questions() })), None, &[]);
+    let mut c = Client::connect(&h.socket, "unanswered");
+    c.open();
+    c.prompt("t1", "go");
+    let r = requested(&mut c);
+    let multi = r["questions"][1]["id"].as_str().unwrap();
+    complete(&mut c, 2, r["id"].as_str().unwrap(), "accept", json!({ multi: { "kind": "selected-many", "value": [] } }));
+    let refused = c.until("refusal", |e| e.rejection_reason.is_some());
+    assert!(refused.rejection_reason.unwrap().contains("Which database?"), "names the question");
+}
+
+#[test]
+fn a_resumed_conversation_shows_its_answered_and_dismissed_asks() {
+    let args = two_questions();
+    let history = json!([
+        { "role": "user", "content": "set it up", "timestamp": 1_000 },
+        { "role": "assistant", "stopReason": "toolUse", "timestamp": 2_000, "content": [
+            { "type": "toolCall", "id": "a1", "name": "ask_user", "arguments": args },
+            { "type": "toolCall", "id": "a2", "name": "ask_user", "arguments": args } ] },
+        { "role": "toolResult", "toolCallId": "a1", "toolName": "ask_user", "isError": false, "timestamp": 3_000,
+          "content": [{ "type": "text", "text": "The user chose…" }],
+          "details": { "answers": [{ "selected": ["Postgres"], "text": "" }, { "selected": ["Lint", "Tests"], "text": "and fast" }] } },
+        { "role": "toolResult", "toolCallId": "a2", "toolName": "ask_user", "isError": false, "timestamp": 3_500,
+          "content": [{ "type": "text", "text": "The user dismissed the question without answering." }], "details": { "answers": null } },
+        { "role": "assistant", "stopReason": "stop", "timestamp": 4_000, "content": [{ "type": "text", "text": "Done." }] },
+    ]);
+    let dir = std::env::temp_dir().join(format!("drovx-host-{}-asked", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let h = host_in(&dir, json!({ "history": history }), None, &["--session", SESSION], &[]);
+    let mut c = Client::connect(&h.socket, "asked");
+    let end = Instant::now() + Duration::from_secs(5);
+    loop {
+        c.open();
+        if c.chat().turns.len() == 1 {
+            break;
+        }
+        assert!(Instant::now() < end, "the earlier turns never loaded");
+        c = Client::connect(&h.socket, "asked");
+    }
+    let parts = input_parts(c.chat(), 0);
+    assert_eq!(parts.len(), 2, "{parts:?}");
+    assert_eq!(parts[0]["response"], "accept");
+    let answers = &parts[0]["request"]["answers"];
+    let q0 = parts[0]["request"]["questions"][0]["id"].as_str().unwrap();
+    let q1 = parts[0]["request"]["questions"][1]["id"].as_str().unwrap();
+    assert_eq!(answers[q0]["value"]["value"], parts[0]["request"]["questions"][0]["options"][0]["id"]);
+    assert_eq!(answers[q1]["value"]["value"].as_array().unwrap().len(), 2);
+    assert_eq!(answers[q1]["value"]["freeformValues"], json!(["and fast"]));
+    assert_eq!(parts[1]["response"], "decline");
+    drop(c);
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_dialog_is_cancelled_while_only_a_drovx_that_cannot_answer_it_is_connected() {
+    let h = host(asking(json!({ "id": "d1", "name": "guard", "dialogs": [{ "method": "select", "title": "Pick", "options": ["A", "B"] }] })), None, &[]);
+    let mut c = Client::connect(&h.socket, "old");
+    c.old = true;
+    c.open();
+    c.prompt("t1", "go");
+    c.until("turn end", |e| kind(e) == "chat/turnComplete");
+    assert_eq!(tool_text(&c, "d1"), json!([null]), "cancelled, as before drovx answered questions");
+    assert!(input_parts(c.chat(), 0).is_empty(), "no question it could not answer");
 }

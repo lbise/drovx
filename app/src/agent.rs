@@ -17,7 +17,11 @@
 //! `drovx/resumeConversation`, `drovx/forkConversation` and `drovx/compactConversation`, refused
 //! here at once while the agent works; the host's `drovx/conversationChanged` replaces the chat's
 //! turns, and `drovx/compactions` lists the compactions. AHP's `listSessions` lists the folder's
-//! conversations. The composer's unsent text (the draft) is kept on disk per agent pane,
+//! conversations. The agent's questions (AHP input requests: Pi's dialogs and `ask_user`) are
+//! `state()`'s `ask` while one is open, answered with `chat/inputCompleted` (accepted with the
+//! answers, or declined: dismissed), and each turn's `asks` once answered (`ask.rs`); the agent
+//! status is then Needs you. drovx says it answers them (`initialize`'s and `reconnect`'s
+//! `_meta["drovx/asks"]`): to a drovx that does not, the host cancels them as before. The composer's unsent text (the draft) is kept on disk per agent pane,
 //! `<state>/drovx/drafts/<block>.txt`, until the pane goes.
 //!
 //! `drovx check chat --recording FILE` feeds a recorded conversation instead ([`Conversation::recorded`]):
@@ -34,7 +38,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ahp_types::actions::{ActionEnvelope, StateAction};
-use ahp_types::state::{ChatState, RootState};
+use ahp_types::state::{ChatState, ResponsePart, RootState};
 use serde_json::{Value, json};
 
 /// The `_meta` key and action type of the host's report on its agent (agent-host's `hub.rs`).
@@ -152,6 +156,8 @@ pub struct View {
     recorded_conversations: Option<Vec<Value>>,
     /// The composer's unsent text.
     pub draft: String,
+    /// The question the chat answered or dismissed, until the host says (its card goes at once).
+    answered: Option<String>,
 }
 
 /// An AHP completion item as the chat reads it: what to insert over `[start, end)`, its label,
@@ -177,6 +183,11 @@ fn conversation(item: &Value) -> Value {
 /// Whether `text` is a `/` command's name being typed: what completes.
 fn command_typed(text: &str) -> bool {
     text.starts_with('/') && !text.chars().any(char::is_whitespace)
+}
+
+/// A turn's questions (its input requests) as the chat reads them (`ask.rs`).
+fn asks(parts: &[ResponsePart]) -> Vec<Value> {
+    parts.iter().filter_map(|p| if let ResponsePart::InputRequest(r) = p { Some(crate::ask::describe(r)) } else { None }).collect()
 }
 
 /// What a message from the host asks of the client next.
@@ -283,6 +294,10 @@ impl View {
         if let Some(why) = &env.rejection_reason {
             if mine {
                 self.notice = Some(why.clone());
+                // A refused answer: the question is back.
+                if matches!(env.action, StateAction::ChatInputCompleted(_)) {
+                    self.answered = None;
+                }
             }
             return;
         }
@@ -316,6 +331,7 @@ impl View {
         let ms = |at: Option<&str>| at.and_then(|a| a.parse::<jiff::Timestamp>().ok()).map(|t| t.as_millisecond());
         let mut turns: Vec<Value> = Vec::new();
         let mut working = false;
+        let mut ask = Value::Null;
         let (mut title, mut agent) = (String::new(), json!({ "state": "starting", "message": "" }));
         if let Some(chat) = &self.chat {
             title = chat.title.clone();
@@ -325,12 +341,18 @@ impl View {
             for t in &chat.turns {
                 let state = serde_json::to_value(t.state).unwrap_or(Value::Null);
                 let (work, parts) = crate::work::turn(&t.response_parts, false, t.duration, ms(t.started_at.as_deref()));
-                turns.push(json!({ "id": t.id, "user": t.message.text, "work": work, "parts": parts, "state": state }));
+                turns.push(json!({ "id": t.id, "user": t.message.text, "work": work, "parts": parts, "state": state, "asks": asks(&t.response_parts) }));
             }
             if let Some(t) = &chat.active_turn {
                 working = true;
                 let (work, parts) = crate::work::turn(&t.response_parts, true, None, ms(Some(&t.started_at)));
-                turns.push(json!({ "id": t.id, "user": t.message.text, "work": work, "parts": parts, "state": "running" }));
+                // The question open now is the card over the composer, not part of the turn yet.
+                let past: Vec<Value> = asks(&t.response_parts).into_iter().filter(|a| a["state"] != "open").collect();
+                turns.push(json!({ "id": t.id, "user": t.message.text, "work": work, "parts": parts, "state": "running", "asks": past }));
+                ask = t.response_parts.iter().find_map(|p| match p {
+                    ResponsePart::InputRequest(r) if r.response.is_none() && self.answered.as_deref() != Some(r.request.id.as_str()) => Some(crate::ask::describe(r)),
+                    _ => None,
+                }).unwrap_or(Value::Null);
             }
         }
         if let Some((turn, text)) = &self.pending {
@@ -350,13 +372,13 @@ impl View {
         let failed = matches!(agent["state"].as_str(), Some("exited" | "failed"))
             || self.chat.as_ref().and_then(|c| c.turns.last()).is_some_and(|t| t.state == ahp_types::state::TurnState::Error);
         // Messages waiting for the agent keep it working; a finished turn on screen is seen.
-        let agent_status = if working || !pending.is_empty() { "working" } else if failed { "error" } else { "idle" };
+        let agent_status = if !ask.is_null() { "needs" } else if working || !pending.is_empty() { "working" } else if failed { "error" } else { "idle" };
         json!({
             "id": id, "title": title, "connected": self.connected, "ended": self.ended, "status": self.status,
             "loaded": self.chat.is_some(), "agent": agent, "agentStatus": agent_status, "notice": self.notice,
             "working": working, "turns": turns, "pending": pending,
             "completions": completions, "draft": self.draft, "conversations": conversations, "compactions": compactions,
-            "model": model, "thinking": self.selected(THINKING), "thinkingLevels": self.thinking_levels(),
+            "model": model, "thinking": self.selected(THINKING), "thinkingLevels": self.thinking_levels(), "ask": ask,
         })
     }
 
@@ -701,6 +723,45 @@ impl Conversation {
         self.set_thinking(&levels[next])
     }
 
+    /// The open question `request` (its input request in the running turn).
+    fn open_request(v: &View, request: &str) -> Result<ahp_types::state::ChatInputRequest, String> {
+        let parts = v.chat.as_ref().and_then(|c| c.active_turn.as_ref()).map(|t| t.response_parts.as_slice()).unwrap_or_default();
+        parts
+            .iter()
+            .find_map(|p| match p {
+                ResponsePart::InputRequest(r) if r.response.is_none() && r.request.id == request => Some(r.request.clone()),
+                _ => None,
+            })
+            .ok_or_else(|| "The agent no longer waits for this answer".to_owned())
+    }
+
+    /// Answers the agent's question `request` with `replies`: one `{ selected: [option ID], text }`
+    /// per question, in order (`ask.rs`). Err says what is missing.
+    pub fn answer(&self, request: &str, replies: &Value) -> Result<(), String> {
+        let mut v = self.view.lock().unwrap();
+        let answers = crate::ask::answers(&Self::open_request(&v, request)?, replies)?;
+        let n = self.client_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        self.dispatch(&v.chat_uri, n, json!({ "type": "chat/inputCompleted", "requestId": request, "response": "accept", "answers": answers }))?;
+        v.answered = Some(request.to_owned());
+        v.notice = None;
+        drop(v);
+        self.news.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Dismisses the agent's question `request`: it gets no answer.
+    pub fn dismiss(&self, request: &str) -> Result<(), String> {
+        let mut v = self.view.lock().unwrap();
+        Self::open_request(&v, request)?;
+        let n = self.client_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        self.dispatch(&v.chat_uri, n, json!({ "type": "chat/inputCompleted", "requestId": request, "response": "decline" }))?;
+        v.answered = Some(request.to_owned());
+        v.notice = None;
+        drop(v);
+        self.news.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
     /// Stops the turn the agent is working on.
     pub fn cancel(&self) -> Result<(), String> {
         let v = self.view.lock().unwrap();
@@ -743,6 +804,8 @@ impl Conversation {
                     // if the host took it. A listing asked for is lost with it.
                     v.pending = None;
                     v.listing = None;
+                    // So is an answer in flight: the question shows again until the host says.
+                    v.answered = None;
                     drop(v);
                     self.changed(wake);
                 }
@@ -780,9 +843,9 @@ impl Conversation {
         {
             let v = self.view.lock().unwrap();
             let first = if v.chat.is_some() {
-                request(1, "reconnect", json!({ "channel": "ahp-root://", "clientId": self.client_id, "lastSeenServerSeq": v.seq, "subscriptions": [ahp_types::ROOT_RESOURCE_URI, v.chat_uri], "_meta": { "drovx/instance": v.instance } }))
+                request(1, "reconnect", json!({ "channel": "ahp-root://", "clientId": self.client_id, "lastSeenServerSeq": v.seq, "subscriptions": [ahp_types::ROOT_RESOURCE_URI, v.chat_uri], "_meta": { "drovx/instance": v.instance, "drovx/asks": true } }))
             } else {
-                request(1, "initialize", json!({ "channel": "ahp-root://", "protocolVersions": [ahp_types::PROTOCOL_VERSION], "clientId": self.client_id, "initialSubscriptions": ["ahp-root://"] }))
+                request(1, "initialize", json!({ "channel": "ahp-root://", "protocolVersions": [ahp_types::PROTOCOL_VERSION], "clientId": self.client_id, "initialSubscriptions": ["ahp-root://"], "_meta": { "drovx/asks": true } }))
             };
             let _ = tx.send(first);
         }

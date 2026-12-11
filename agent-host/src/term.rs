@@ -33,7 +33,8 @@ pub fn log(line: &str) {
 }
 
 /// The agent's status as Rex carries it: `idle`, `working`, `blocked` (with why: `question`,
-/// `permission`, `auth`), `done` or `error`, and a line of text.
+/// `permission`, `auth`; a question open in the chat is `question`, with its title), `done` or
+/// `error`, and a line of text.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Status {
     pub state: &'static str,
@@ -51,6 +52,15 @@ impl Status {
             "starting" => return None,
             "exited" | "failed" => return s("error", agent.1),
             _ => {}
+        }
+        // A question open in the running turn: the agent needs Leo.
+        let open = chat.active_turn.iter().flat_map(|t| &t.response_parts).find_map(|p| match p {
+            ResponsePart::InputRequest(r) if r.response.is_none() => Some(&r.request),
+            _ => None,
+        });
+        if let Some(request) = open {
+            let title = request.questions.iter().flatten().find_map(|q| serde_json::to_value(q).ok()?["title"].as_str().map(str::to_owned));
+            return Some(Status { state: "blocked", kind: Some("question"), msg: title.or_else(|| request.message.clone()).unwrap_or_else(|| chat.title.clone()) });
         }
         // Messages waiting for the agent keep it working (between a turn and the one they start).
         if chat.active_turn.is_some() || chat.queued_messages.as_ref().is_some_and(|q| !q.is_empty()) {

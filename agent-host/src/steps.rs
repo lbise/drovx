@@ -54,6 +54,8 @@ pub fn invocation(name: &str, args: &Value, cwd: &Path) -> String {
             None => one_line(pattern, 80),
         }),
         "ls" => Some(path().unwrap_or_else(|| ".".into())),
+        // Its first question.
+        "ask_user" => args["questions"][0]["question"].as_str().map(|q| one_line(q, 80)),
         // Another tool: its first text argument.
         _ => args.as_object().and_then(|o| o.values().find_map(|v| v.as_str().filter(|s| !s.trim().is_empty()))).map(|s| one_line(s, 80)),
     };

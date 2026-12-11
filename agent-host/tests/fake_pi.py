@@ -43,6 +43,16 @@ messages before the one forked from and answers its text. `compact` reports `com
 waits `compactDelay` seconds, then `compaction_end` and its answer: `compact` (the result: summary,
 tokensBefore, estimatedTokensAfter; the summary names the instructions) or, with `compactError`,
 a failure. `cancelSwitch`: an extension cancels new_session, switch_session and fork.
+
+Dialogs (Pi's RPC extension UI, rpc-extension-ui.md): a tool with `"dialogs": [DIALOG, ...]` asks
+each in turn (`extension_ui_request`, DIALOG its fields: `method`, `title`, `options`, `message`,
+`placeholder`, `prefill`, `timeout`) and waits for its `extension_ui_response` (Pi's default on
+`timeout` or an abort); its result's text is the answers as JSON: the value, `confirmed`, or null
+when cancelled. A tool named `ask_user` asks its `args` questions as herdr-chat's ask_user does
+in RPC mode (ask.ts `askInTui`: each question a `select` of its option rows, a row to write your
+own words (an `input`) and, for several choices or with words, a Done row); its result's text is
+the answer as JSON (one `{selected, text}` per question, or null when dismissed), also its
+`details.answers`.
 """
 import itertools
 import json
@@ -59,6 +69,9 @@ with open("agent.json", "w") as f:
     json.dump({"argv": sys.argv[1:], "token": os.environ.get("OSC7577_TOKEN")}, f)
 lock = threading.Lock()
 abort = threading.Event()
+# Dialogs waiting for the client's answer: request ID -> [answered, the response].
+dialogs = {}
+dialog_ids = itertools.count(1)
 # Pi's queues (texts) and whether a run streams.
 steering, follow_ups = [], []
 running = threading.Event()
@@ -159,6 +172,76 @@ def message(spec, last):
     return final, aborted
 
 
+def dialog(method, **fields):
+    """One extension dialog as Pi's RPC mode asks it: the client's response, or None when it
+    cancelled, the timeout passed or the run was aborted (Pi then resolves on its own, silently)."""
+    id = f"ui-{next(dialog_ids)}"
+    waiting = dialogs[id] = [threading.Event(), None]
+    out({"type": "extension_ui_request", "id": id, "method": method, **{k: v for k, v in fields.items() if v is not None}})
+    end = time.time() + fields["timeout"] / 1000 if fields.get("timeout") else None
+    while not waiting[0].wait(0.02):
+        if abort.is_set() or (end and time.time() > end):
+            dialogs.pop(id, None)
+            return None
+    response = dialogs.pop(id)[1]
+    return None if response.get("cancelled") else response
+
+
+def answer_of(method, response):
+    """What the extension gets from a dialog: the value, confirmed, or None."""
+    if response is None:
+        return False if method == "confirm" else None
+    return response.get("confirmed", False) if method == "confirm" else response.get("value")
+
+
+WRITE = "✎ Write your own answer, or a comment on your choice"
+
+
+def option_row(option, mark):
+    tag = " (recommended)" if option.get("recommended") else ""
+    return f"{mark}{option['label']}{tag}" + (f" — {option['description']}" if option.get("description") else "")
+
+
+def ask_one(title, q):
+    """One question, as herdr-chat's ask.ts `askOne` asks it with Pi's select and input."""
+    chosen, text, multi = set(), "", q.get("multi", False)
+    while not abort.is_set():
+        rows = [option_row(o, (("[x] " if o["label"] in chosen else "[ ] ") if multi else "")) for o in q["options"]]
+        write = f"✎ Your words: {text}" if text else WRITE
+        done = f"Done ({len(chosen)} selected{' + your words' if text else ''})" if multi else "Send your words as the answer"
+        listed = rows + [write] + ([done] if multi or text else [])
+        picked = answer_of("select", dialog("select", title=title, options=listed))
+        if picked is None:
+            return None
+        if picked == done and done in listed:
+            return {"selected": [o["label"] for o in q["options"] if o["label"] in chosen], "text": text}
+        if picked == write:
+            typed = answer_of("input", dialog("input", title=title, placeholder=text or "Your answer, or a comment to send with your choice"))
+            if typed is not None:
+                text = typed.strip()
+            continue
+        if picked not in rows:
+            return None
+        label = q["options"][rows.index(picked)]["label"]
+        if not multi:
+            return {"selected": [label], "text": text}
+        chosen ^= {label}
+    return None
+
+
+def ask_user(args):
+    """ask.ts `askInTui`: the questions one after the other; None when one is dismissed."""
+    questions = args.get("questions", [])
+    replies = []
+    for i, q in enumerate(questions):
+        count = f"({i + 1}/{len(questions)}) " if len(questions) > 1 else ""
+        reply = ask_one(f"{count}{q['question']}" + (f"\n\n{q['context']}" if q.get("context") else ""), q)
+        if reply is None:
+            return None
+        replies.append(reply)
+    return replies
+
+
 def run_tool(tool):
     """Runs one tool call as Pi's agent loop reports it; returns its result message."""
     name, call_id, args = tool["name"], tool["id"], tool.get("args", {})
@@ -167,6 +250,15 @@ def run_tool(tool):
         pause()
         out({"type": "tool_execution_update", "toolCallId": call_id, "toolName": name, "args": args, "partialResult": partial})
     result, is_error = tool.get("result", {"content": [{"type": "text", "text": "ok"}]}), tool.get("isError", False)
+    if "dialogs" in tool:
+        answers = []
+        for d in tool["dialogs"]:
+            fields = {k: v for k, v in d.items() if k != "method"}
+            answers.append(answer_of(d["method"], dialog(d["method"], **fields)))
+        result = {"content": [{"type": "text", "text": json.dumps(answers)}]}
+    if name == "ask_user":
+        answer = ask_user(args)
+        result = {"content": [{"type": "text", "text": json.dumps(answer)}], "details": {"answers": answer}}
     if tool.get("hang"):
         abort.wait(30)
         result, is_error = {"content": [{"type": "text", "text": "Command aborted"}], "details": {}}, True
@@ -174,7 +266,7 @@ def run_tool(tool):
     if "durationMs" in tool:
         end["durationMs"] = tool["durationMs"]
     out(end)
-    message = {"role": "toolResult", "toolCallId": call_id, "toolName": name, "content": result.get("content", []), "isError": is_error, "timestamp": 0}
+    message = {"role": "toolResult", "toolCallId": call_id, "toolName": name, "content": result.get("content", []), "details": result.get("details"), "isError": is_error, "timestamp": 0}
     out({"type": "message_start", "message": message})
     out({"type": "message_end", "message": message})
     return message
@@ -360,5 +452,11 @@ for line in sys.stdin:
         out(reply)
     elif kind == "compact":
         threading.Thread(target=compact, args=(command,), daemon=True).start()
+    elif kind == "extension_ui_response":
+        # No response: the dialog waiting on it (if any: Pi ignores one it no longer waits for) goes on.
+        waiting = dialogs.get(command.get("id"))
+        if waiting:
+            waiting[1] = command
+            waiting[0].set()
     else:
         out(reply)

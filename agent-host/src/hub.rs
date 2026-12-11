@@ -61,6 +61,8 @@ pub struct Client {
     pub id: u64,
     pub client_id: String,
     pub subscriptions: HashSet<String>,
+    /// It answers the agent's questions (it said `_meta["drovx/asks"]`; drovx before it did not).
+    pub asks: bool,
     /// Lines to write to the client, in order (a writer thread drains it).
     pub out: Sender<String>,
 }
@@ -172,16 +174,22 @@ impl Hub {
         Some(self.buffer.iter().filter(|e| e.server_seq > last_seen && channels.contains(&e.channel)).cloned().collect())
     }
 
-    pub fn add_client(&mut self, client_id: String, subscriptions: HashSet<String>, out: Sender<String>) -> u64 {
+    pub fn add_client(&mut self, client_id: String, subscriptions: HashSet<String>, asks: bool, out: Sender<String>) -> u64 {
         let id = self.next_client;
         self.next_client += 1;
         self.clients.retain(|c| c.client_id != client_id);
-        self.clients.push(Client { id, client_id, subscriptions, out });
+        self.clients.push(Client { id, client_id, subscriptions, asks, out });
         id
     }
 
     pub fn client(&mut self, id: u64) -> Option<&mut Client> {
         self.clients.iter_mut().find(|c| c.id == id)
+    }
+
+    /// Whether the agent's questions can be put to Leo: a client here answers them, or none is
+    /// connected (he will come back to them). Only clients that cannot answer: they cannot.
+    pub fn can_ask(&self) -> bool {
+        self.clients.is_empty() || self.clients.iter().any(|c| c.asks)
     }
 
     pub fn drop_client(&mut self, id: u64) {
