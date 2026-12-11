@@ -3,13 +3,19 @@
 //! `buildSessionInfo`). Each `.jsonl` file whose header names the agent's folder is one
 //! conversation: its title (its name, else its first message), its last activity (its newest
 //! user or assistant message, else when it started) and its message count (Pi's: every message
-//! entry). They are AHP session summaries (`listSessions`), newest first, with the conversation's
-//! ID, its message count and whether the agent is on it in `_meta`.
+//! entry). A first message that calls a skill (`/skill:NAME text`, saved as Pi's `<skill …>` block
+//! and then the text) reads as its text, the skill named apart. They are AHP session summaries
+//! (`listSessions`), newest first, with the conversation's ID, its message count, whether the
+//! agent is on it, the skill and the first message whole (up to [`PROMPT`] characters, for a list
+//! to show more of it than a title) in `_meta`.
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
+
+/// How much of the first message a summary carries.
+const PROMPT: usize = 1000;
 
 /// One conversation file, read.
 struct Info {
@@ -17,6 +23,9 @@ struct Info {
     id: String,
     created: String,
     title: String,
+    /// The skill the first message called, and the message without the skill's text.
+    skill: Option<String>,
+    prompt: String,
     /// The last activity, in ms since the epoch.
     modified: i64,
     messages: i64,
@@ -34,6 +43,20 @@ fn text(content: &Value) -> String {
         Value::Array(blocks) => blocks.iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join(" "),
         _ => String::new(),
     }
+}
+
+/// A message that calls a skill: Pi saves `/skill:NAME text` as the skill's file in a
+/// `<skill name="NAME" location="…">` block, then the text. Returns the skill's name and the text.
+fn skill_call(said: &str) -> Option<(String, String)> {
+    let rest = said.trim_start().strip_prefix("<skill name=\"")?;
+    let (name, rest) = rest.split_once('"')?;
+    let (_, text) = rest.split_once("</skill>")?;
+    Some((name.to_owned(), text.trim().to_owned()))
+}
+
+/// The first `n` characters of `text`, with an ellipsis when there is more.
+fn cut(text: &str, n: usize) -> String {
+    if text.chars().count() > n { format!("{}…", text.chars().take(n).collect::<String>()) } else { text.to_owned() }
 }
 
 fn millis(at: &Value) -> Option<i64> {
@@ -74,13 +97,20 @@ fn read(path: &Path, cwd: &Path) -> Option<Info> {
         let at = std::fs::metadata(path).ok()?.modified().ok()?;
         Some(at.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as i64)
     })?;
-    let title = name.or(first).map(|t| t.split_whitespace().collect::<Vec<_>>().join(" ")).unwrap_or_else(|| "(no messages)".into());
-    let title = if title.chars().count() > 200 { format!("{}…", title.chars().take(200).collect::<String>()) } else { title };
+    let (skill, prompt) = match first.as_deref().map(|f| (f, skill_call(f))) {
+        Some((_, Some((skill, text)))) => (Some(skill), text),
+        Some((f, None)) => (None, f.trim().to_owned()),
+        None => (None, String::new()),
+    };
+    let said = (!prompt.is_empty()).then(|| prompt.clone()).or_else(|| skill.as_ref().map(|s| format!("/skill:{s}")));
+    let title = name.or(said).map(|t| t.split_whitespace().collect::<Vec<_>>().join(" ")).unwrap_or_else(|| "(no messages)".into());
     Some(Info {
         path: path.to_owned(),
         id: header["id"].as_str()?.to_owned(),
         created: header["timestamp"].as_str().unwrap_or("").to_owned(),
-        title,
+        title: cut(&title, 200),
+        skill,
+        prompt: cut(&prompt, PROMPT),
         modified,
         messages,
     })
@@ -105,7 +135,10 @@ pub fn list(dir: &Path, cwd: &Path, current: Option<&str>) -> Vec<Value> {
             json!({
                 "provider": "pi", "title": i.title, "status": 1, "resource": format!("file://{}", i.path.display()),
                 "createdAt": i.created, "modifiedAt": modified,
-                "_meta": { "drovx/conversation": i.id, "drovx/messages": i.messages, "drovx/current": current == Some(i.id.as_str()) },
+                "_meta": {
+                    "drovx/conversation": i.id, "drovx/messages": i.messages, "drovx/current": current == Some(i.id.as_str()),
+                    "drovx/skill": i.skill, "drovx/prompt": i.prompt,
+                },
             })
         })
         .collect()

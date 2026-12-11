@@ -1390,3 +1390,24 @@ fn slash_lists_drovxs_conversation_commands() {
     assert_eq!(drovx, ["/new", "/resume", "/fork", "/compact", "/model"]);
     assert!(items.iter().all(|i| !i["attachment"]["_meta"]["drovx/description"].as_str().unwrap_or("").is_empty()), "each says what it does");
 }
+
+#[test]
+fn a_conversation_started_with_a_skill_is_listed_by_its_prompt_and_skill() {
+    let h = host(json!({ "sessionDir": "{cwd}/sessions" }), None, &[]);
+    let skill = "<skill name=\"implement\" location=\"/home/leo/.agents/skills/implement/SKILL.md\">\nImplement the work.\n\nCommit your work.\n</skill>\n\n";
+    let prompt = "https://github.com/lbise/drovx/issues/8 and\nalso   the settings panel";
+    session_file(&h.dir.join("sessions"), OLDER, &h.dir, "2026-12-01T09:00:00.000Z", &[
+        json!({ "type": "message", "message": { "role": "user", "content": [{ "type": "text", "text": format!("{skill}{prompt}") }], "timestamp": 1_796_115_600_000i64 } }),
+    ]);
+    session_file(&h.dir.join("sessions"), NEWER, &h.dir, "2026-12-05T09:00:00.000Z", &[
+        json!({ "type": "message", "message": { "role": "user", "content": skill, "timestamp": 1_796_461_200_000i64 } }),
+    ]);
+    let mut c = Client::connect(&h.socket, "skill");
+    c.open();
+    let items = c.request("listSessions", json!({ "channel": "ahp-root://" }))["items"].as_array().unwrap().clone();
+    let shown: Vec<(&str, &str, &str)> = items.iter().map(|s| (s["title"].as_str().unwrap(), s["_meta"]["drovx/skill"].as_str().unwrap_or(""), s["_meta"]["drovx/prompt"].as_str().unwrap_or(""))).collect();
+    assert_eq!(shown, [
+        ("/skill:implement", "implement", ""),
+        ("https://github.com/lbise/drovx/issues/8 and also the settings panel", "implement", prompt),
+    ], "the skill's text left out; the prompt whole, for the list to show more of it");
+}

@@ -671,3 +671,50 @@ fn refused_actions_and_errors_show_in_the_chat() {
     let _ = std::fs::remove_file(&rec);
     assert!(tree.contains("No conversation gone in this folder"), "{tree}");
 }
+
+/// The height of the text in `tree` that contains `words`, in the picker row `row`.
+fn text_height(tree: &str, row: &str, words: &str) -> f64 {
+    let tree: Value = serde_json::from_str(tree).unwrap();
+    let found = tree["elements"].as_array().unwrap().iter().find(|e| {
+        e["role"] == "text" && e["path"].as_str().is_some_and(|p| p.contains(&format!("/{row}/"))) && e.to_string().contains(words)
+    });
+    found.unwrap_or_else(|| panic!("no {words:?} in {row}")) ["rect"][3].as_f64().unwrap()
+}
+
+#[test]
+fn resume_shows_a_skill_calls_prompt_and_the_picked_row_shows_more_of_it() {
+    let long = "https://github.com/lbise/drovx/issues/2 Also add a panel to the settings menu for the existing keymaps, in addition to the settings, so I can see every shortcut at a glance";
+    let item = |id: &str, title: &str, skill: Option<&str>, prompt: &str| {
+        json!({ "provider": "pi", "title": title, "status": 1, "resource": format!("file:///s/{id}.jsonl"), "createdAt": "2026-12-05T09:01:00Z", "modifiedAt": "2026-12-05T09:01:00Z",
+                "_meta": { "drovx/conversation": id, "drovx/messages": 2, "drovx/current": false, "drovx/skill": skill, "drovx/prompt": prompt } })
+    };
+    let listed = json!({ "jsonrpc": "2.0", "id": 101, "result": { "items": [
+        item("a", long, Some("implement"), long),
+        item("b", "Crate rename", None, "rename the crate and update every path in the workspace"),
+    ] } });
+    let rec = recording("resume-skill", "conversation.jsonl", None, &[listed]);
+    let open = [ctrl_shift("m"), key("ArrowDown"), key("Enter")];
+    let (_, tree) = play("resume-skill", &rec, &open);
+    in_order(&tree, &["skill:implement", "https://github.com/lbise/drovx/issues/2", "Crate rename"]);
+    assert!(text_height(&tree, "conversation:a", "issues/2") > 30., "the picked row shows the prompt on several lines");
+    let drawn = |tree: &str, words: &str| serde_json::from_str::<Value>(tree).unwrap()["elements"].as_array().unwrap().iter().any(|e| e["role"] == "text" && e.to_string().contains(words));
+    assert!(!drawn(&tree, "rename the crate and update"), "a named one's prompt shows once picked");
+    let (_, tree) = play("resume-skill-down", &rec, &[open[0].clone(), open[1].clone(), open[2].clone(), key("ArrowDown")]);
+    let _ = std::fs::remove_file(&rec);
+    assert!(text_height(&tree, "conversation:a", "issues/2") < 30., "back to one line");
+    assert!(drawn(&tree, "rename the crate and update every path in the workspace"), "under its name");
+}
+
+#[test]
+fn fork_shows_a_skill_calls_prompt_not_the_skills_text() {
+    let turn = idle_action(900, json!({ "type": "chat/turnStarted", "turnId": "t2", "startedAt": "2026-12-12T10:00:00Z",
+        "message": { "text": "<skill name=\"implement\" location=\"/s/SKILL.md\">\nImplement the work.\n</skill>\n\nhttps://github.com/lbise/drovx/issues/9", "origin": { "kind": "user" } } }));
+    let rec = recording("fork-skill", "conversation.jsonl", None, &[turn, idle_action(901, json!({ "type": "chat/turnComplete", "turnId": "t2", "duration": 5 }))]);
+    let (_, tree) = play("fork-skill", &rec, &[typed("/fork"), key("Enter")]);
+    let _ = std::fs::remove_file(&rec);
+    let tree_v: Value = serde_json::from_str(&tree).unwrap();
+    let row: Vec<String> = tree_v["elements"].as_array().unwrap().iter().filter(|e| e["path"].as_str().is_some_and(|p| p.contains("/forkrow:t2/"))).map(|e| e.to_string()).collect();
+    let row = row.join(" ");
+    assert!(row.contains("skill:implement") && row.contains("issues/9"), "{row}");
+    assert!(!row.contains("Implement the work"), "{row}");
+}

@@ -19,7 +19,9 @@
 //
 // Ctrl+Shift+M (`chat.conversations`, or the header's button) opens the conversation menu over
 // the composer: New conversation; Resume, the folder's conversations newest first (title, last
-// activity, message count); Fork, Leo's messages newest first (a new conversation of the turns
+// activity, message count; a first message that called a skill reads as its prompt, the skill
+// as a chip; the picked row shows the whole prompt, or a named one's under its name); Fork,
+// Leo's messages newest first, skill calls read the same way (a new conversation of the turns
 // before the one picked, its text back in the composer; each message also has its own fork
 // button); Compact, whose field takes optional instructions. The field filters the lists; Up,
 // Down, Enter or Tab, Esc as in the model picker. `/new`, `/resume [NAME]`, `/fork [TEXT]` and
@@ -143,12 +145,26 @@ const MENU = [
   { key: "menu:compact", icon: "arrows-in-simple", label: "Compact…", detail: "Summarize the conversation to free the context", run: () => openPicker("compact") },
 ];
 
+// A message that calls a skill (`/skill:NAME text`, which Pi keeps as the skill's text in a
+// `<skill name="NAME" …>` block, then the text): `{ skill, text }`; else `{ skill: null, text }`.
+function skillCall(said) {
+  const m = /^\s*<skill name="([^"]+)"[^>]*>[\s\S]*?<\/skill>\s*/.exec(said);
+  return m ? { skill: m[1], text: said.slice(m[0].length) } : { skill: null, text: said };
+}
+
+// Text on one line.
+function oneLine(text) {
+  return text.split(/\s+/).filter(Boolean).join(" ");
+}
+
 // Leo's messages to fork from, newest first.
 function forkable(st) {
   return st.turns.filter((t) => t.user && t.state !== "sending" && t.state !== "running").reverse();
 }
 
-// The open picker's rows, its filter applied: { key, label, detail, aside, current, run }.
+// The open picker's rows, its filter applied: { key, label, chip, detail, aside, current, run },
+// and what the picked row shows of itself beyond its one line: `full` in place of the label, or
+// a `note` under it (both wrap over a few lines).
 function pickerRows(st) {
   const f = picker.filter;
   if (picker.kind === "model") {
@@ -157,13 +173,23 @@ function pickerRows(st) {
   if (picker.kind === "menu") return MENU.filter((m) => matches(m.label, f));
   if (picker.kind === "resume") {
     const list = (st.conversations && st.conversations.items) || [];
-    return list.filter((c) => matches(c.title, f)).map((c) => ({
+    return list.filter((c) => matches(`${c.title} ${c.skill || ""} ${c.prompt || ""}`, f)).map((c) => {
+      // The title is the first message on one line, unless the conversation was named.
+      const prompt = oneLine(c.prompt || "");
+      const named = !prompt.startsWith(c.title.replace(/\u2026$/, ""));
+      return {
       key: `conversation:${c.id}`, label: c.title, current: c.current, run: () => resume(c),
+      chip: c.skill && !c.title.startsWith("/skill:") ? `skill:${c.skill}` : null,
+      full: !named && prompt ? prompt : null, note: named && prompt ? prompt : null,
       detail: [c.modifiedAt != null && kit.ago(c.modifiedAt), `${c.messages} message${c.messages === 1 ? "" : "s"}`].filter(Boolean).join(" · "),
-    }));
+      };
+    });
   }
   if (picker.kind === "fork") {
-    return forkable(st).filter((t) => matches(t.user, f)).map((t) => ({ key: `forkrow:${t.id}`, label: t.user.split("\n")[0], run: () => forkFrom(t) }));
+    return forkable(st).map((t) => Object.assign({ t }, skillCall(t.user))).filter((m) => matches(`${m.skill || ""} ${m.text}`, f)).map((m) => ({
+      key: `forkrow:${m.t.id}`, label: oneLine(m.text) || `/skill:${m.skill}`, chip: m.skill && m.text.trim() ? `skill:${m.skill}` : null,
+      full: oneLine(m.text), run: () => forkFrom(m.t),
+    }));
   }
   return [];
 }
@@ -571,18 +597,30 @@ function pickerView(st) {
   const rows = pickerRows(st);
   const at = Math.min(picker.at, rows.length - 1);
   if (rows.length === 0) return box([ui.box({ key: "none", w: "full", px: 10, py: 6 }, [kit.meta(pickerEmpty(st), { color: "dim" })])]);
-  return box(rows.map((r, i) => ui.row(Object.assign({
-    key: r.key, w: "full", minH: kit.CONTROL, align: "center", cursor: "pointer", hover: "raised", onPress: r.run,
-  }, i === at && { fill: "raised" }), [
-    ui.box(Object.assign({ key: "band", w: 3, h: "full" }, i === at && { fill: "accent" }), []),
-    ui.row({ key: "words", grow: 1, minW: 0, pl: 7, pr: 10, gap: 10, align: "center" }, [
-      r.icon && kit.icon(r.icon, { key: "icon", size: kit.size.sm, color: "muted" }),
-      ui.text(r.label, { size: kit.size.sm, color: "text", truncate: true, grow: 1, minW: 0 }),
-      r.detail && ui.text(r.detail, { key: "detail", size: kit.size.xs, color: "muted", noWrap: true }),
-      r.aside && ui.text(r.aside, { key: "aside", size: kit.size.xs, color: "muted", noWrap: true }),
-      r.current ? kit.icon("check", { key: "current", size: kit.size.sm, color: "accent" }) : ui.box({ key: "current", w: kit.size.sm }, []),
-    ]),
-  ])));
+  return box(rows.map((r, i) => {
+    // The picked row shows more of itself: the whole text, or its note, over a few lines.
+    const more = i === at && (r.full || r.note);
+    const label = more && r.full
+      ? ui.text(r.full, { key: "label", size: kit.size.sm, color: "text", maxLines: 6, grow: 1, minW: 0 })
+      : ui.text(r.label, { key: "label", size: kit.size.sm, color: "text", truncate: true, grow: 1, minW: 0 });
+    return ui.row(Object.assign({
+      key: r.key, w: "full", minH: kit.CONTROL, align: "center", cursor: "pointer", hover: "raised", onPress: r.run,
+      help: r.full || r.note || undefined,
+    }, i === at && { fill: "raised" }), [
+      ui.box(Object.assign({ key: "band", w: 3, h: "full" }, i === at && { fill: "accent" }), []),
+      ui.col({ key: "words", grow: 1, minW: 0, pl: 7, pr: 10, py: more ? 6 : 0, gap: 2 }, [
+        ui.row({ key: "line", w: "full", gap: 10, align: more && r.full ? "start" : "center" }, [
+          r.icon && kit.icon(r.icon, { key: "icon", size: kit.size.sm, color: "muted" }),
+          r.chip && kit.chip(r.chip, "neutral", { key: "chip" }),
+          label,
+          r.detail && ui.text(r.detail, { key: "detail", size: kit.size.xs, color: "muted", noWrap: true }),
+          r.aside && ui.text(r.aside, { key: "aside", size: kit.size.xs, color: "muted", noWrap: true }),
+          r.current ? kit.icon("check", { key: "current", size: kit.size.sm, color: "accent" }) : ui.box({ key: "current", w: kit.size.sm }, []),
+        ]),
+        more && r.note && ui.text(r.note, { key: "note", size: kit.size.xs, color: "muted", maxLines: 4, w: "full" }),
+      ]),
+    ]);
+  }));
 }
 
 // The `/` menu: each command, skill or prompt template with what it does.

@@ -164,11 +164,13 @@ fn completion(item: &Value) -> Value {
 }
 
 /// An AHP session summary as the chat reads it: the conversation's ID, title, last activity (ms
-/// since the epoch), message count and whether the agent is on it.
+/// since the epoch), message count, whether the agent is on it, the skill its first message
+/// called and that message (without the skill's text; longer than the title).
 fn conversation(item: &Value) -> Value {
     let m = &item["_meta"];
     let at = item["modifiedAt"].as_str().and_then(|a| a.parse::<jiff::Timestamp>().ok()).map(|t| t.as_millisecond());
-    json!({ "id": m["drovx/conversation"], "title": item["title"], "modifiedAt": at, "messages": m["drovx/messages"], "current": m["drovx/current"] == true })
+    json!({ "id": m["drovx/conversation"], "title": item["title"], "modifiedAt": at, "messages": m["drovx/messages"], "current": m["drovx/current"] == true,
+        "skill": m["drovx/skill"], "prompt": m["drovx/prompt"] })
 }
 
 /// Whether `text` is a `/` command's name being typed: what completes.
@@ -1291,11 +1293,11 @@ mod tests {
         v.listing = Some(101);
         assert_eq!(v.describe("x")["conversations"]["loading"], true);
         let item = json!({ "provider": "pi", "title": "Crate rename", "status": 1, "resource": "file:///s/a.jsonl", "createdAt": "2026-12-05T09:00:00Z",
-            "modifiedAt": "2026-12-05T09:01:00Z", "_meta": { "drovx/conversation": "abc", "drovx/messages": 2, "drovx/current": true } });
+            "modifiedAt": "2026-12-05T09:01:00Z", "_meta": { "drovx/conversation": "abc", "drovx/messages": 2, "drovx/current": true, "drovx/skill": "implement", "drovx/prompt": "rename the crate" } });
         v.take(&json!({ "jsonrpc": "2.0", "id": 101, "result": { "items": [item] } }), "me");
         let c = &v.describe("x")["conversations"];
         assert_eq!(c["loading"], false);
-        assert_eq!(c["items"][0], json!({ "id": "abc", "title": "Crate rename", "modifiedAt": 1_796_461_260_000i64, "messages": 2, "current": true }));
+        assert_eq!(c["items"][0], json!({ "id": "abc", "title": "Crate rename", "modifiedAt": 1_796_461_260_000i64, "messages": 2, "current": true, "skill": "implement", "prompt": "rename the crate" }));
     }
 
     #[test]

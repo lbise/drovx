@@ -273,8 +273,9 @@ pub fn font_text_node(default_size: f32) -> rune_psychoscript::HostNode {
 ///   first) → null, or why not; the host applies them once the agent has, or refuses with why
 ///   (`state()`'s `notice`)
 /// - `listConversations()`: asks for the folder's conversations: `state()`'s `conversations`
-///   becomes `{ loading, error, items: [{ id, title, modifiedAt (ms), messages, current }] }`
-///   (newest first) once the agent host answers
+///   becomes `{ loading, error, items: [{ id, title, modifiedAt (ms), messages, current, skill, prompt }] }`
+///   (newest first) once the agent host answers; `skill`: the skill the first message called (or
+///   null), `prompt`: that message without the skill's text, longer than the title
 /// - `newConversation()`, `resume(id)`, `fork(turnId)` (a new conversation of the turns before
 ///   that turn's message), `compact(instructions)` (instructions may be empty) → null, or why not
 ///   (the agent works); the host refuses with why (`notice`) what the agent cannot do. A new,
