@@ -7,17 +7,18 @@
 //! - `open(url)`: opens an http(s) URL in the browser (Windows' browser under WSL).
 //!
 //! `@drovx/app`, for built-in shards only (the settings sheet): the app's own settings.
-//! - `settings()` → `{ mode, themeDark, themeLight, fontSize, uiFont, monoFont, fontsFound: { ui, mono }, path }`
+//! - `settings()` → `{ mode, themeDark, themeLight, fontSize, uiFont, monoFont, confirmClose, fontsFound: { ui, mono }, path }`
 //! - `themes()` → `[{ name, dark, colors: { canvas, border, accent, success, warning, danger, info } }]`
 //!   (colours as `#rrggbb`, to preview a theme other than the current one)
 //! - `fonts()` → `{ interface: [family], code: [family] }`: the installed families
-//! - `set({ mode?, themeDark?, themeLight?, fontSize?, uiFont?, monoFont? })`: saves the settings and
-//!   applies them
+//! - `set({ mode?, themeDark?, themeLight?, fontSize?, uiFont?, monoFont?, confirmClose? })`: saves the
+//!   settings and applies them
 //! - `ui.fontText(text, { family, size, color, weight })`: text in a named family (a font sample)
-//! - `keys()` → `{ actions: [{ name, label, group, keys: ["Ctrl+Shift+T"], defaults, custom, problem }],
-//!   problems: [message], recording: name|null, note: string|null, path }`: the keymap (`keymap.rs`)
-//! - `recordKey(name)`: the next key pressed becomes the action's key (Escape stops;
-//!   `recordKey(null)` too); `unbindKey(name)`, `resetKey(name)` (back to its defaults): each saved
+//! - `keys()` → `{ actions: [{ name, label, group, keys: ["Ctrl+Shift+T", "Leader X"], defaults, custom, problem }],
+//!   problems: [message], recording: name|null, afterLeader, note: string|null, leader: "Ctrl+Space"|null, path }`:
+//!   the keymap (`keymap.rs`); `afterLeader`: the leader was pressed while recording
+//! - `recordKey(name)`: the next key pressed becomes the action's key, or the leader then a key
+//!   (Escape stops; `recordKey(null)` too); `unbindKey(name)`, `resetKey(name)` (back to its defaults): each saved
 //!   to `settings.json`'s `keys` and applied
 //! - `close()`: closes the sheet the shard is shown in
 //! - `rex()` → `{ connected, status, workspaces: [{ id, label, picked }], tabs: [{ id, label|null, picked }] }`:
@@ -105,7 +106,7 @@ fn install_app(host: &mut Host<'_>) -> JsResult<()> {
         let (ui, mono) = (crate::font_installed(&s.ui_font), crate::font_installed(&s.mono_font));
         json(ctx, serde_json::json!({
             "mode": s.mode, "themeDark": s.theme_dark, "themeLight": s.theme_light, "fontSize": s.font_size,
-            "uiFont": s.ui_font, "monoFont": s.mono_font, "fontsFound": { "ui": ui, "mono": mono },
+            "uiFont": s.ui_font, "monoFont": s.mono_font, "confirmClose": s.confirm_close, "fontsFound": { "ui": ui, "mono": mono },
             "path": Settings::path().display().to_string(),
         }))
     });
@@ -134,7 +135,8 @@ fn install_app(host: &mut Host<'_>) -> JsResult<()> {
                 ("fontSize", Data::Number(n)) => s.font_size = (n as f32).clamp(10., 20.),
                 ("uiFont", Data::String(f)) if !f.trim().is_empty() => s.ui_font = f,
                 ("monoFont", Data::String(f)) if !f.trim().is_empty() => s.mono_font = f,
-                (_, value) => return Err(ctx.error(&format!("set: bad {key}: {value:?} (mode: dark|light|system, themeDark, themeLight, uiFont, monoFont: names, fontSize: 10..20)"))),
+                ("confirmClose", Data::Bool(b)) => s.confirm_close = b,
+                (_, value) => return Err(ctx.error(&format!("set: bad {key}: {value:?} (mode: dark|light|system, themeDark, themeLight, uiFont, monoFont: names, fontSize: 10..20, confirmClose: true|false)"))),
             }
         }
         if let Err(e) = s.write() {
@@ -265,7 +267,9 @@ pub fn font_text_node(default_size: f32) -> rune_psychoscript::HostNode {
 ///   over `[start, end)`) once the agent host answers
 /// - `setDraft(text)`: keeps the composer's unsent text, across drovx restarts (`state()`'s `draft`)
 /// - `keys()` → `{ send, followUp, stop, recall }`, each `{ keys: [chord], label: "Alt+Enter" | null }`:
-///   the composer's keys as the keymap has them (`chat.*` in `settings.json`'s `keys`)
+///   the composer's keys as the keymap has them (`chat.*` in `settings.json`'s `keys`); and
+///   `close: { label }`, the window's key that closes the pane
+/// - `close()`: closes the agent pane (asking first when the settings say so)
 fn install_chat(host: &mut Host<'_>, id: &str) -> JsResult<()> {
     let ctx = host.ctx();
     let (a, b, c, d) = (id.to_owned(), id.to_owned(), id.to_owned(), id.to_owned());
@@ -321,10 +325,16 @@ fn install_chat(host: &mut Host<'_>, id: &str) -> JsResult<()> {
         let keys = crate::keymap::CHAT_KEYS.lock().unwrap().clone().unwrap_or_else(|| crate::keymap::Keymap::build(&serde_json::Value::Null).chat_keys());
         ctx.parse_json(&keys.to_string())
     });
-    let module = ctx.new_object(9);
+    let block = id.to_owned();
+    let close = ctx.new_local_fn("close", move |_, _| {
+        crate::request(crate::Request::Rex(crate::rex::client::Action::ClosePane(block.clone())));
+        Ok(Val::UNDEFINED)
+    });
+    let module = ctx.new_object(10);
     for (name, f) in [
         ("state", state), ("step", step), ("send", send), ("cancel", cancel),
         ("steer", steer), ("followUp", follow_up), ("complete", complete), ("setDraft", set_draft), ("keys", keys),
+        ("close", close),
     ] {
         ctx.obj_set_str(module, name, f);
     }

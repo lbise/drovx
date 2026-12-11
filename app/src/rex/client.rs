@@ -66,6 +66,8 @@ pub struct Client {
     pub area: [f32; 4],
     pub drag: Option<DividerDrag>,
     pub confirm: Option<Confirm>,
+    /// Closing a pane asks first (the settings' `confirm_close`).
+    pub confirm_close: bool,
     navigation: u64,
 }
 
@@ -102,6 +104,7 @@ impl Client {
             area: [0.; 4],
             drag: None,
             confirm: None,
+            confirm_close: true,
             navigation: 0,
         }
     }
@@ -287,12 +290,30 @@ impl Client {
         }
     }
 
-    pub fn ask_close_pane(&mut self) {
-        let (Some(session), Some(block)) = (self.model.selected.clone(), self.focused()) else { return };
-        self.confirm = Some(Confirm {
-            question: "Close this pane? Its program ends.".into(),
-            command: HostCommand::Close { kind: HumanClose::Pane, payload: json!({"session_id": session, "block_id": block}), epoch: None },
-        });
+    /// Closes the pane of `block` (the focused one when `None`), after asking when the settings
+    /// say so: its program ends.
+    pub fn close_pane(&mut self, block: Option<String>) {
+        let (Some(session), Some(block)) = (self.model.selected.clone(), block.or_else(|| self.focused())) else { return };
+        let command = HostCommand::Close { kind: HumanClose::Pane, payload: json!({"session_id": session, "block_id": block}), epoch: None };
+        if self.confirm_close {
+            self.confirm = Some(Confirm { question: "Close this pane? Its program ends.".into(), command });
+        } else {
+            self.send(command);
+        }
+    }
+
+    /// A key while a confirmation waits: Enter does it, Escape keeps, other keys wait (a lone
+    /// modifier too).
+    pub fn answer(&mut self, key: &Key) {
+        match key {
+            Key::Enter => {
+                if let Some(c) = self.confirm.take() {
+                    self.send(c.command);
+                }
+            }
+            Key::Escape => self.confirm = None,
+            _ => {}
+        }
     }
 
     pub fn ask_close_workspace(&mut self, session: String) {
@@ -342,32 +363,26 @@ impl Client {
             Action::NewWorkspace => self.new_workspace(),
             Action::NewTab => self.new_tab(),
             Action::CloseWorkspace(id) => self.ask_close_workspace(id),
+            Action::ClosePane(block) => self.close_pane(Some(block)),
         }
     }
 
     /// A key press: the keymap's `action` for it, if any (`keymap.rs`), else the focused pane's.
-    /// A pending confirmation takes Enter and Escape first.
+    /// (A pending confirmation has taken its keys before: `main.rs`'s key capture.)
     pub fn key(&mut self, ev: &KeyEvent, action: Option<keymap::Action>, tx: &mut Tx) -> bool {
-        if let Some(confirm) = self.confirm.take() {
-            match ev.key {
-                Key::Enter => self.send(confirm.command),
-                Key::Escape => {}
-                _ => self.confirm = Some(confirm),
-            }
-            return true;
-        }
         use keymap::Action as A;
         let Some(action) = action else { return self.type_key(ev, tx) };
         match action {
             // The window's own (main.rs).
-            A::Settings => return false,
+            A::Settings | A::Leader => return false,
+            A::NewAgent => self.split_agent(),
             // The composer's (`Keymap::action` never gives them): the key is the pane's.
             A::ChatSend | A::ChatFollowUp | A::ChatStop | A::ChatRecall => return self.type_key(ev, tx),
             A::NewWorkspace => self.new_workspace(),
             A::NewTab => self.new_tab(),
             A::SplitRight => self.split(true),
             A::SplitDown => self.split(false),
-            A::ClosePane => self.ask_close_pane(),
+            A::ClosePane => self.close_pane(None),
             A::Zoom => {
                 if let Some(block) = self.focused() {
                     self.request("session.zoom_block", json!({"block_id": block}));
@@ -454,6 +469,8 @@ pub enum Action {
     NewTab,
     /// Asks first: every program in it ends.
     CloseWorkspace(String),
+    /// A pane, by block (the chat's close button); asks first when the settings say so.
+    ClosePane(String),
 }
 
 fn small(s: &State) -> TextStyle {
@@ -484,9 +501,48 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(el().grow(1.))
                 .child(text("Enter closes · Esc keeps").font(small(s)).color(t.c("muted"))),
         );
+    } else if s.leader {
+        main = main.child(leader_bar(s));
     }
     row().w_full().h_full().min_h(0.).child(sidebar(s, cx)).child(main)
 }
+
+/// While the leader waits for its key: what each key does, and how to back out. It floats over
+/// the bottom of the panes, so their terminals keep their size.
+fn leader_bar(s: &State) -> El {
+    let t = s.theme();
+    let cap = |k: String| el().px(5.).py(1.).radius(4.).fill(t.c("raised")).border(1., t.c("border")).child(text(k).font(small(s).mono()).color(t.c("text")));
+    let mut grid = row().w_full().flex_wrap().gap(8.);
+    for (keys, label) in s.keymap.leader_menu() {
+        let mut item = row().w(LEADER_ITEM_W).gap(4.).items_center();
+        for k in keys {
+            item = item.child(cap(k));
+        }
+        grid = grid.child(item.child(text(label).font(small(s)).color(t.c("muted")).ml(4.).grow(1.).min_w(0.).truncate()));
+    }
+    let leader = s.keymap.label(keymap::Action::Leader).unwrap_or_default();
+    col()
+        .key("leader-bar")
+        .pin(Some(0.), None, Some(0.), Some(0.))
+        .px(16.)
+        .py(10.)
+        .gap(10.)
+        .fill(t.c("chrome"))
+        .border_sides([1., 0., 0., 0.], t.c("border"))
+        .child(
+            row()
+                .w_full()
+                .gap(12.)
+                .items_center()
+                .child(text("Leader").font(body(s, 600.)).color(t.c("accent")))
+                .child(el().grow(1.))
+                .child(text(format!("Esc cancels \u{b7} {leader} again sends it to the pane")).font(small(s)).color(t.c("dim"))),
+        )
+        .child(grid)
+}
+
+/// The width of one action in the leader bar.
+const LEADER_ITEM_W: f32 = 250.;
 
 /// The workspace list: the `workspaces` shard, at its `shard.json` width.
 fn sidebar(s: &State, cx: &mut Cx<State>) -> El {
@@ -578,8 +634,8 @@ fn panes(s: &State, cx: &mut Cx<State>) -> El {
     let c = &s.rex;
     let area = el().key("rex-area").grow(1.).w_full().min_h(0.).fill(t.c("canvas")).clip_soft(0.).on_layout(|s: &mut State, r| s.rex.area = r);
     let Some(window) = c.model.window() else {
-        let new = match s.keymap.chords(keymap::Action::NewWorkspace).first() {
-            Some(chord) => format!("{} makes one, with a terminal in it.", keymap::caps(chord)),
+        let new = match s.keymap.label(keymap::Action::NewWorkspace) {
+            Some(keys) => format!("{keys} makes one, with a terminal in it."),
             None => "The + in the workspace list makes one, with a terminal in it.".into(),
         };
         let (line, hint) = match (c.model.connected, c.model.sessions.is_empty()) {
@@ -634,13 +690,41 @@ fn agent_pane(s: &State, p: &Placement, aw: f32, ah: f32, outlined: bool, agent:
     card
 }
 
+/// A pane's close button, in the gutter right of its grid (never over the terminal's text).
+fn close_button(s: &State, block: &str) -> El {
+    let t = s.theme();
+    let icon = crate::icons::get("x", "bold").expect("bundled icon");
+    let help = match s.keymap.label(keymap::Action::ClosePane) {
+        Some(keys) => format!("Close the pane ({keys})"),
+        None => "Close the pane".into(),
+    };
+    let block = block.to_owned();
+    row()
+        .key("close")
+        .pin(None, Some(CLOSE_INSET), Some(CLOSE_INSET), None)
+        .size(CLOSE, CLOSE)
+        .center()
+        .radius(4.)
+        .hover(t.c("hover"))
+        .cursor(Cursor::Pointer)
+        .help(help)
+        .label("Close the pane")
+        .child(rune::icon(icon, 12.).color(t.c("muted")))
+        .on_press_tx(move |s: &mut State, _: &mut Tx| s.rex.close_pane(Some(block.clone())))
+}
+
+/// The close button's size, and its inset from the pane's top-right corner; the grid keeps clear
+/// of it.
+const CLOSE: f32 = 20.;
+const CLOSE_INSET: f32 = 4.;
+
 fn pane(s: &State, p: &Placement, aw: f32, ah: f32, outlined: bool) -> El {
     let t = s.theme();
     let c = &s.rex;
     let [x, y, w, h] = p.rect.map(|v| v as f32);
-    let card = el().key(format!("pane:{}", p.block)).absolute(x * aw, y * ah).size(w * aw, h * ah).padding(PAD);
+    let card = el().key(format!("pane:{}", p.block)).absolute(x * aw, y * ah).size(w * aw, h * ah).padding(PAD).pr(CLOSE + 2. * CLOSE_INSET);
     let Some(term) = c.terms.get(&p.block) else {
-        return card.child(empty(s, "Opening…", ""));
+        return card.child(empty(s, "Opening…", "")).child(close_button(s, &p.block));
     };
     let focused = c.focused().as_deref() == Some(p.block.as_str());
     let look = GridLook { cursor: Some(if focused { CursorLook::Block } else { CursorLook::Hollow }), cursor_force: None, ime: None, colors: c.colors };
@@ -673,7 +757,7 @@ fn pane(s: &State, p: &Placement, aw: f32, ah: f32, outlined: bool) -> El {
             true
         })
         .child(term::grid(&format!("g{block}"), term, &c.metrics, look));
-    let mut card = card.fill(super::theme::rgb(term.body(&c.colors))).child(grid);
+    let mut card = card.fill(super::theme::rgb(term.body(&c.colors))).child(grid).child(close_button(s, &p.block));
     if outlined {
         card = card.outline(1., -1., t.c("accent").alpha(0.7));
     }

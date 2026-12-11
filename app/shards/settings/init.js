@@ -65,6 +65,11 @@ function settingsPage(s) {
       fontRow("Code", s.monoFont, s.fontsFound.mono, "mono"),
       notes.length > 0 && ui.text(notes.join("\n"), { size: S.xs, color: "dim", w: "full", px: kit.PAD, pt: 6 }),
     ]),
+    block("Panes", [
+      kit.field("Closing a pane", kit.segmented(
+        [{ value: "ask", label: "Asks first" }, { value: "now", label: "Closes at once" }],
+        s.confirmClose ? "ask" : "now", (v) => app.set({ confirmClose: v === "ask" }))),
+    ]),
     block("Keys", [keysRow(app.keys())]),
   ];
 }
@@ -95,21 +100,30 @@ function keycaps(keys) {
   return ui.row({ gap: 4, align: "center" }, keys.map((k) => kit.chip(k, "neutral", { key: k })));
 }
 
+/** What the edit row under an action being recorded says. */
+function recordHint(a, k) {
+  if (k.note) return k.note;
+  if (k.afterLeader) return "Now the key that follows the leader. Esc cancels";
+  const leaderFirst = k.leader && a.name !== "leader" && !a.name.startsWith("chat.");
+  return leaderFirst ? `Press ${k.leader} first for a leader key. Esc cancels` : "Esc cancels";
+}
+
 /** One action: its name and keys. Pressing it waits for a new key, with unbind and reset under it. */
 function actionRow(a, k) {
   const on = k.recording === a.name;
+  const waiting = k.afterLeader ? `${k.leader}, then a key…` : "Press a key…";
   const defaults = a.defaults.length > 0 ? a.defaults.join(", ") : "none";
   const row = kit.item({ key: a.name, picked: on, onPress: () => app.recordKey(on ? null : a.name), help: `${a.name} · default ${defaults}` }, [
     ui.text(a.label, { size: S.md, color: "text", grow: 1, minW: 0, truncate: true }),
     a.problem && ui.box({ w: 6, h: 6, radius: 3, fill: "warning", help: "See the problems above" }, []),
     a.custom && !on && kit.meta("changed", { color: "dim" }),
-    on ? ui.text("Press a key…", { size: S.xs, weight: "medium", color: "accent" }) : keycaps(a.keys),
+    on ? ui.text(waiting, { size: S.xs, weight: "medium", color: "accent" }) : keycaps(a.keys),
   ]);
   if (!on) return row;
   return ui.col({ key: a.name, w: "full", fill: "surface" }, [
     row,
     ui.row({ key: "edit", w: "full", pl: kit.PAD, pr: kit.PAD, pb: 8, gap: 6, align: "center" }, [
-      ui.text(k.note || "Esc cancels", { size: S.xs, color: k.note ? "warning" : "muted", grow: 1, minW: 0, wrap: true }),
+      ui.text(recordHint(a, k), { size: S.xs, color: k.note ? "warning" : "muted", grow: 1, minW: 0, wrap: true }),
       a.keys.length > 0 && kit.button("Unbind", () => app.unbindKey(a.name), { key: "unbind" }),
       a.custom && kit.button("Default", () => app.resetKey(a.name), { key: "reset" }),
     ]),
@@ -128,7 +142,7 @@ function keysPage() {
   return [
     problemList(k.problems),
     ui.col({ w: "full", px: kit.PAD, pt: 10, help: k.path }, [
-      ui.text("Press a shortcut to give it a new key.\nSaved in settings.json, under \"keys\".", { size: S.xs, color: "dim", w: "full" }),
+      ui.text(`Press a shortcut to give it a new key. "Leader X" means the leader${k.leader ? ` (${k.leader})` : ""}, then X.\nSaved in settings.json, under "keys".`, { size: S.xs, color: "dim", w: "full", wrap: true }),
     ]),
     ...groups.map((g) => block(g.name, g.actions.map((a) => actionRow(a, k)))),
   ];

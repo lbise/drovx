@@ -149,12 +149,14 @@ function agentLine(st) {
 }
 
 function header(st) {
+  const close = chat.keys().close;
   return ui.col({ key: "header", w: "full" }, [
-    ui.row({ w: "full", h: kit.ROW, px: kit.PAD, gap: 8, align: "center" }, [
+    ui.row({ w: "full", h: kit.ROW, pl: kit.PAD, pr: kit.PAD - 6, gap: 8, align: "center" }, [
       kit.icon("robot", { color: "muted" }),
       kit.body(st.title || "Agent", { weight: "semibold", truncate: true, grow: 1, minW: 0 }),
       st.working && kit.chip("working", "accent"),
       st.working && kit.iconButton("stop", () => stop(st), { key: "stop", help: "Stop the agent (Esc)" }),
+      kit.iconButton("x", () => chat.close(), { key: "close", help: close && close.label ? `Close the pane (${close.label})` : "Close the pane" }),
     ]),
     kit.rule(),
   ]);

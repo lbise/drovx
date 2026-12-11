@@ -68,6 +68,8 @@ pub struct State {
     pub agents_swept: std::time::Instant,
     /// The text field (`ui.input`) that has the keyboard focus, if one has.
     pub input_focus: Option<String>,
+    /// The leader was pressed: the next key is a leader sequence's (`keymap.rs`).
+    pub leader: bool,
 }
 
 /// An agent pane: its conversation with the agent host, and the chat (a built-in shard).
@@ -283,8 +285,10 @@ fn init() -> State {
         agents: BTreeMap::new(),
         agents_swept: std::time::Instant::now(),
         input_focus: None,
+        leader: false,
     };
     s.rex.restyle(s.settings.font_size, s.looks.for_dark(s.dark));
+    s.rex.confirm_close = s.settings.confirm_close;
     if s.only.is_none() {
         for (name, _) in shard::BUILTIN.iter().filter(|(n, _)| *n != shard::CHAT) {
             let dir = shard::dir(&s.root, name);
@@ -340,6 +344,7 @@ pub fn apply(s: &mut State, settings: Settings, themes: BTreeMap<String, Theme>,
     let looks = Looks::pick(&settings, &themes);
     let restyle = looks != s.looks || settings.font_size != s.settings.font_size;
     let rekey = settings.keys != s.settings.keys;
+    s.rex.confirm_close = settings.confirm_close;
     s.settings = settings;
     if rekey {
         s.keymap = keymap::Keymap::build(&s.settings.keys);
@@ -350,6 +355,8 @@ pub fn apply(s: &mut State, settings: Settings, themes: BTreeMap<String, Theme>,
         for sh in s.agents.values_mut().map(|p| &mut p.shard).chain(s.shards.iter_mut().filter(|sh| sh.chat.is_some())) {
             sh.refresh(&looks, dark);
         }
+        // The workspace list's and tab bar's tooltips name keys.
+        refresh(s, &["workspaces", "tabs"]);
     }
     s.themes = themes;
     s.looks = looks;
@@ -396,7 +403,9 @@ fn refresh_settings(s: &mut State) {
 /// Redraws built-in shards whose state is the app's (read through `@drovx/app` as they draw).
 fn refresh(s: &mut State, names: &[&str]) {
     let (looks, dark) = (s.looks.clone(), s.dark);
-    for sh in s.builtins.iter_mut().filter(|sh| names.contains(&sh.name.as_str())) {
+    // In `drovx check`, the built-in shard checked is among the shards.
+    let checked = s.shards.iter_mut().filter(|_| s.only.is_some());
+    for sh in s.builtins.iter_mut().chain(checked).filter(|sh| names.contains(&sh.name.as_str())) {
         sh.refresh(&looks, dark);
     }
 }
@@ -668,52 +677,91 @@ pub fn toggle_settings(s: &mut State) {
     }
 }
 
-/// Ctrl+Shift+A: a new agent pane.
-static AGENT_CHORD: std::sync::LazyLock<rex_rune::keymap::Chord> = std::sync::LazyLock::new(|| rex_rune::keymap::Chord::parse("ctrl+shift+a").expect("chord"));
+/// Keys the window takes before anything that has focus (a text field, the chat's composer): a
+/// key the settings sheet is recording, a pending confirmation's Enter or Escape (the rest wait),
+/// and the leader and the key after it.
+fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let input = keymap::Input { event: ev, code: tx.physical_key(), base: tx.key_base() };
+    if let Some(rec) = keymap::recording() {
+        record_key(s, rec, &input, tx);
+        return true;
+    }
+    if s.only.is_some() {
+        return false;
+    }
+    let modifier = matches!(ev.key, rune::Key::Modifier { .. });
+    if s.rex.confirm.is_some() {
+        s.rex.answer(&ev.key);
+        return !modifier;
+    }
+    if s.leader {
+        if modifier {
+            return false;
+        }
+        s.leader = false;
+        if s.keymap.is_leader(&input) {
+            // The leader twice: the pane gets the leader.
+            s.rex.key(ev, None, tx);
+        } else if let Some(action) = s.keymap.after_leader(&input) {
+            run(s, action, ev, tx);
+        }
+        // Escape, and a key with no action, only end the sequence.
+        return true;
+    }
+    if s.keymap.is_leader(&input) {
+        s.leader = true;
+        return true;
+    }
+    false
+}
 
-/// Keys nothing in the window took: a key the settings sheet is recording; the keymap's actions
-/// (the settings, else the Rex client's); Escape closes the settings; the rest goes to the Rex
-/// client (a pending confirmation, else the focused pane).
+/// Keys nothing in the window took: the keymap's direct actions; Escape closes the settings; the
+/// rest goes to the focused pane.
 fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let input = keymap::Input { event: ev, code: tx.physical_key(), base: tx.key_base() };
-    if let Some(action) = keymap::recording() {
-        record_key(s, action, &input, tx);
-        return true;
-    }
-    // Hard-coded for now (it moves into the keymap later): an agent pane beside the focused one.
-    if keymap::matches(&AGENT_CHORD, &input) {
-        s.rex.split_agent();
-        return true;
-    }
     match s.keymap.action(&input) {
-        Some(keymap::Action::Settings) => {
-            toggle_settings(s);
-            true
-        }
+        Some(action) => run(s, action, ev, tx),
         None if ev.key == rune::Key::Escape && s.settings_open => {
             close_settings(s);
             true
         }
-        action => s.rex.key(ev, action, tx),
+        None => s.rex.key(ev, None, tx),
     }
 }
 
-/// A press while the settings sheet records a key for `action`: Escape stops; a chord becomes the
-/// action's only key (saved and applied); a key programs need is refused, saying why.
-fn record_key(s: &mut State, action: keymap::Action, input: &keymap::Input, tx: &mut Tx) {
+/// Does a window action, pressed with `ev` (directly or after the leader).
+fn run(s: &mut State, action: keymap::Action, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    match action {
+        keymap::Action::Settings => {
+            toggle_settings(s);
+            true
+        }
+        action => s.rex.key(ev, Some(action), tx),
+    }
+}
+
+/// A press while the settings sheet records a key for an action: Escape stops; the leader starts
+/// a leader sequence (the next key completes it); a key becomes the action's only key (saved and
+/// applied); a key programs need is refused, saying why.
+fn record_key(s: &mut State, rec: keymap::Recording, input: &keymap::Input, tx: &mut Tx) {
     if input.event.key == rune::Key::Escape {
         keymap::record(None);
     } else {
-        match keymap::recorded(input, action) {
-            None => return,
-            Some(Err(why)) => {
-                if let Some(r) = keymap::RECORDING.lock().unwrap().as_mut() {
-                    r.note = Some(why);
-                }
+        let set = |f: &dyn Fn(&mut keymap::Recording)| {
+            if let Some(r) = keymap::RECORDING.lock().unwrap().as_mut() {
+                f(r)
             }
-            Some(Ok(chord)) => {
+        };
+        match keymap::recorded(&s.keymap, input, &rec) {
+            None => return,
+            Some(Err(why)) => set(&|r| r.note = Some(why.clone())),
+            Some(Ok(keymap::Recorded::Leader)) => set(&|r| {
+                r.after_leader = true;
+                r.note = None;
+            }),
+            Some(Ok(keymap::Recorded::Binding(b))) => {
                 keymap::record(None);
-                change_settings(s, tx, |next| keymap::set_override(&mut next.keys, action, Some(vec![chord.spelling()])));
+                change_settings(s, tx, |next| keymap::set_override(&mut next.keys, rec.action, Some(vec![b.spelling()])));
             }
         }
     }
@@ -918,10 +966,12 @@ fn main() {
     let (sans, mono) = families(&settings);
     let families: (&'static str, &'static str) = (Box::leak(sans.into_boxed_str()), Box::leak(mono.into_boxed_str()));
     let spec = AppSpec { setup: Some(setup), poll: Some(poll), on_key: Some(on_key), families, ..AppSpec::new("drovx", (1280., 800.), init, view) };
+    // The leader, a pending confirmation and a key being recorded come before any focused field.
     // Under WSLg, Rune's window loses its Wayland connection right after it maps ("Broken pipe")
     // unless it is borderless, so there drovx draws its own frame (frame.rs). (Through X11 the
     // normal frame works, but WSLg hides the mouse pointer over the window.)
     rune::App::new(spec)
+        .on_key_capture(on_key_capture)
         .args(rune_args)
         .color_scheme(settings.scheme())
         .window_options(rune::WindowOptions { borderless: own_frame(), ..Default::default() })

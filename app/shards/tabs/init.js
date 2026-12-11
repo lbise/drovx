@@ -5,6 +5,12 @@ const ui = require("@rune/ui");
 const kit = require("@drovx/kit");
 const app = require("@drovx/app");
 
+/** A tooltip with the action's key as the keymap has it now: "New tab (Leader C)". */
+function withKey(words, action) {
+  const a = app.keys().actions.find((x) => x.name === action);
+  return a && a.keys.length > 0 ? `${words} (${a.keys[0]})` : words;
+}
+
 function tab(t, i) {
   const words = t.label || `Tab ${i + 1}`;
   return ui.row({ key: t.id, h: "full", px: 12, align: "center", hover: "hover", cursor: "pointer", onPress: () => app.showTab(t.id) }, [
@@ -22,7 +28,7 @@ module.exports = {
       ui.row({ w: "full", h: kit.ROW + 12, pl: 8, pr: 8, gap: 2, align: "center", fill: "chrome" }, [
         ...tabs.map(tab),
         ui.box({ grow: 1 }, []),
-        kit.iconButton("plus", () => app.newTab(), { key: "new", help: "New tab (Ctrl+Shift+T)" }),
+        kit.iconButton("plus", () => app.newTab(), { key: "new", help: withKey("New tab", "tab.new") }),
       ]),
       kit.rule(),
     ]);
