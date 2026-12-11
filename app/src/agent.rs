@@ -12,7 +12,12 @@
 //! reads it through `@drovx/chat` (host.rs) and sends prompts, steering and queued messages
 //! (`chat/pendingMessageSet`) and cancels as AHP actions, and asks for `/` completions (AHP's
 //! `completions`). It also reads the root channel, which lists the models the agent can use; the
-//! chat's model and thinking level are its config values, set with `chat/configChanged`. The composer's unsent text (the draft) is kept on disk per agent pane,
+//! chat's model and thinking level are its config values, set with `chat/configChanged`. The
+//! conversation changes with drovx's own actions (agent-host's `pi.rs`): `drovx/newConversation`,
+//! `drovx/resumeConversation`, `drovx/forkConversation` and `drovx/compactConversation`, refused
+//! here at once while the agent works; the host's `drovx/conversationChanged` replaces the chat's
+//! turns, and `drovx/compactions` lists the compactions. AHP's `listSessions` lists the folder's
+//! conversations. The composer's unsent text (the draft) is kept on disk per agent pane,
 //! `<state>/drovx/drafts/<block>.txt`, until the pane goes.
 //!
 //! `drovx check chat --recording FILE` feeds a recorded conversation instead ([`Conversation::recorded`]):
@@ -34,6 +39,34 @@ use serde_json::{Value, json};
 
 /// The `_meta` key and action type of the host's report on its agent (agent-host's `hub.rs`).
 const AGENT_META: &str = "drovx/agent";
+
+/// The `_meta` key and action type of the conversation's compactions (agent-host's `hub.rs`).
+const COMPACTIONS: &str = "drovx/compactions";
+
+/// Applies the host's own chat actions as the host does (agent-host's `hub.rs` `apply_drovx`).
+fn apply_drovx(chat: &mut ChatState, raw: &Value) {
+    match raw["type"].as_str().unwrap_or("") {
+        AGENT_META => {
+            chat.meta.get_or_insert_with(Default::default).insert(AGENT_META.into(), json!({ "state": raw["state"], "message": raw["message"] }));
+        }
+        COMPACTIONS => {
+            chat.meta.get_or_insert_with(Default::default).insert(COMPACTIONS.into(), raw["compactions"].clone());
+        }
+        "drovx/conversationChanged" => {
+            chat.turns.clear();
+            chat.active_turn = None;
+            chat.queued_messages = None;
+            chat.steering_message = None;
+            if let Some(meta) = chat.meta.as_mut() {
+                meta.remove(COMPACTIONS);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Why the conversation cannot change while the agent works.
+const WORKING: &str = "The agent is working; stop it or wait for it to finish";
 
 /// The chat's config keys for its model and thinking level (agent-host's `pi.rs`).
 const MODEL: &str = "model";
@@ -109,6 +142,13 @@ pub struct View {
     completing: Option<(u64, String)>,
     /// A recording's completion items (AHP's), which its completions come from.
     recorded_items: Vec<Value>,
+    /// The folder's conversations as the chat reads them (`listSessions`), once listed.
+    pub conversations: Option<Vec<Value>>,
+    /// The `listSessions` request awaiting its answer, and why the last one failed.
+    listing: Option<u64>,
+    listing_error: Option<String>,
+    /// A recording's conversations (AHP's session summaries).
+    recorded_conversations: Option<Vec<Value>>,
     /// The composer's unsent text.
     pub draft: String,
 }
@@ -121,6 +161,14 @@ fn completion(item: &Value) -> Value {
         "insert": item["insertText"], "label": a["label"], "description": a["_meta"]["drovx/description"],
         "source": a["_meta"]["drovx/source"], "start": item["rangeStart"], "end": item["rangeEnd"],
     })
+}
+
+/// An AHP session summary as the chat reads it: the conversation's ID, title, last activity (ms
+/// since the epoch), message count and whether the agent is on it.
+fn conversation(item: &Value) -> Value {
+    let m = &item["_meta"];
+    let at = item["modifiedAt"].as_str().and_then(|a| a.parse::<jiff::Timestamp>().ok()).map(|t| t.as_millisecond());
+    json!({ "id": m["drovx/conversation"], "title": item["title"], "modifiedAt": at, "messages": m["drovx/messages"], "current": m["drovx/current"] == true })
 }
 
 /// Whether `text` is a `/` command's name being typed: what completes.
@@ -143,6 +191,16 @@ impl View {
         if msg["method"] == "action" {
             if let Ok(env) = serde_json::from_value::<ActionEnvelope>(msg["params"].clone()) {
                 self.apply(&env, me);
+            }
+            return Next::Nothing;
+        }
+        if self.listing.take_if(|id| msg["id"].as_u64() == Some(*id)).is_some() {
+            match msg["result"]["items"].as_array() {
+                Some(items) => {
+                    self.conversations = Some(items.iter().map(conversation).collect());
+                    self.listing_error = None;
+                }
+                None => self.listing_error = Some(msg["error"]["message"].as_str().unwrap_or("The agent host did not list the conversations").to_owned()),
             }
             return Next::Nothing;
         }
@@ -239,10 +297,13 @@ impl View {
             self.notice = None;
         }
         let _ = ahp::reducers::apply_action_to_chat(chat, &env.action);
-        if let StateAction::Unknown(raw) = &env.action
-            && raw["type"] == AGENT_META
-        {
-            chat.meta.get_or_insert_with(Default::default).insert(AGENT_META.into(), json!({ "state": raw["state"], "message": raw["message"] }));
+        if let StateAction::Unknown(raw) = &env.action {
+            apply_drovx(chat, raw);
+            if raw["type"] == "drovx/conversationChanged" {
+                // A prompt in flight went to the conversation left; the list's current one changed.
+                self.pending = None;
+                self.conversations = None;
+            }
         }
     }
 
@@ -278,6 +339,9 @@ impl View {
         pending.sort_by_key(|m| !steering(m));
         let pending: Vec<Value> = pending.iter().map(|m| json!({ "id": m.id, "kind": if steering(m) { "steering" } else { "queued" }, "text": m.message.text })).collect();
         let completions = self.completions.as_ref().map(|(text, items)| json!({ "text": text, "items": items }));
+        let conversations = (self.conversations.is_some() || self.listing.is_some() || self.listing_error.is_some())
+            .then(|| json!({ "loading": self.listing.is_some(), "error": self.listing_error, "items": self.conversations.clone().unwrap_or_default() }));
+        let compactions = self.chat.as_ref().and_then(|c| c.meta.as_ref()?.get(COMPACTIONS).cloned()).unwrap_or_else(|| json!([]));
         let model = self.current_model().map(|m| json!({ "id": m.id, "name": m.name, "provider": m.vendor }));
         let working = working || self.pending.is_some();
         let failed = matches!(agent["state"].as_str(), Some("exited" | "failed"))
@@ -288,7 +352,7 @@ impl View {
             "id": id, "title": title, "connected": self.connected, "ended": self.ended, "status": self.status,
             "loaded": self.chat.is_some(), "agent": agent, "agentStatus": agent_status, "notice": self.notice,
             "working": working, "turns": turns, "pending": pending,
-            "completions": completions, "draft": self.draft,
+            "completions": completions, "draft": self.draft, "conversations": conversations, "compactions": compactions,
             "model": model, "thinking": self.selected(THINKING), "thinkingLevels": self.thinking_levels(),
         })
     }
@@ -376,7 +440,8 @@ impl Conversation {
     fn new(id: &str, recorded: bool) -> Conversation {
         Conversation {
             id: id.to_owned(),
-            client_id: format!("drovx-{}-{}", std::process::id(), id.trim_start_matches("block:")),
+            // A recording's is fixed, so its lines can carry the chat's own refused actions.
+            client_id: if recorded { format!("drovx-recording-{id}") } else { format!("drovx-{}-{}", std::process::id(), id.trim_start_matches("block:")) },
             view: Mutex::new(View { status: "Connecting to the agent host…".into(), draft: std::fs::read_to_string(draft_path(id)).unwrap_or_default(), ..View::default() }),
             out: Mutex::new(None),
             recorded,
@@ -409,9 +474,14 @@ impl Conversation {
             let mut v = conv.view.lock().unwrap();
             for (i, line) in lines.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()) {
                 let msg: Value = serde_json::from_str(line).map_err(|e| format!("recording line {}: {e}", i + 1))?;
-                // A `completions` answer: what the recording completes `/` commands from.
+                // A `listSessions` answer (session summaries): the conversations it lists; a
+                // `completions` answer: what the recording completes `/` commands from.
                 if let Some(items) = msg["result"]["items"].as_array() {
-                    v.recorded_items = items.clone();
+                    if items.iter().any(|i| i.get("resource").is_some()) {
+                        v.recorded_conversations = Some(items.clone());
+                    } else {
+                        v.recorded_items = items.clone();
+                    }
                     continue;
                 }
                 if let Next::Subscribe(_) = v.take(&msg, &conv.client_id) {}
@@ -536,6 +606,65 @@ impl Conversation {
         self.view.lock().unwrap().models()
     }
 
+    /// Asks for the folder's conversations (`listSessions`): `state()`'s `conversations` once the
+    /// host answers. A recording lists its recorded ones.
+    pub fn list_conversations(&self) {
+        let mut v = self.view.lock().unwrap();
+        if v.listing.is_some() {
+            return;
+        }
+        let id = self.requests.fetch_add(1, Ordering::SeqCst) as u64;
+        let msg = json!({ "jsonrpc": "2.0", "id": id, "method": "listSessions", "params": { "channel": ahp_types::ROOT_RESOURCE_URI } });
+        if self.recorded {
+            crate::shard::CHECK_LOG.lock().unwrap().push(format!("chat sends: {msg}"));
+            v.conversations = Some(v.recorded_conversations.iter().flatten().map(conversation).collect());
+        } else if let Some(out) = self.out.lock().unwrap().as_ref() {
+            let _ = out.send(msg.to_string());
+            v.listing = Some(id);
+        } else {
+            v.listing_error = Some("Not connected to the agent host".into());
+        }
+        drop(v);
+        self.news.store(true, Ordering::SeqCst);
+    }
+
+    /// Sends a conversation action (new, resume, fork, compact); refused while the agent works.
+    fn converse(&self, action: Value) -> Result<(), String> {
+        let mut v = self.view.lock().unwrap();
+        let queued = v.chat.as_ref().is_some_and(|c| c.queued_messages.as_ref().is_some_and(|q| !q.is_empty()) || c.steering_message.is_some());
+        if v.pending.is_some() || v.chat.as_ref().is_some_and(|c| c.active_turn.is_some()) || queued {
+            return Err(WORKING.into());
+        }
+        let n = self.client_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        self.dispatch(&v.chat_uri, n, action)?;
+        v.notice = None;
+        Ok(())
+    }
+
+    /// Starts a new conversation.
+    pub fn new_conversation(&self) -> Result<(), String> {
+        self.converse(json!({ "type": "drovx/newConversation" }))
+    }
+
+    /// Switches the agent to the folder's conversation `id` (one of `state()`'s `conversations`).
+    pub fn resume(&self, id: &str) -> Result<(), String> {
+        self.converse(json!({ "type": "drovx/resumeConversation", "conversation": id }))
+    }
+
+    /// Starts a new conversation from turn `turn`'s message: the turns before it.
+    pub fn fork(&self, turn: &str) -> Result<(), String> {
+        self.converse(json!({ "type": "drovx/forkConversation", "turnId": turn }))
+    }
+
+    /// Compacts the conversation; `instructions` (may be empty) say what the summary should keep.
+    pub fn compact(&self, instructions: &str) -> Result<(), String> {
+        let mut action = json!({ "type": "drovx/compactConversation" });
+        if !instructions.trim().is_empty() {
+            action["instructions"] = instructions.trim().into();
+        }
+        self.converse(action)
+    }
+
     /// Sets the chat's config value `key` (the model or the thinking level): the host applies it
     /// once the agent has, or refuses it with why (the chat's notice).
     fn configure(&self, key: &str, value: &str) -> Result<(), String> {
@@ -608,8 +737,9 @@ impl Conversation {
                     v.connected = false;
                     v.status = "Lost the agent host; reconnecting…".into();
                     // A prompt in flight may be lost with the connection: the replay shows it
-                    // if the host took it.
+                    // if the host took it. A listing asked for is lost with it.
                     v.pending = None;
+                    v.listing = None;
                     drop(v);
                     self.changed(wake);
                 }
@@ -1136,6 +1266,64 @@ mod tests {
         let lines = [snapshot(), models_listed(4), configured(5, "openai/mini", "off")].map(|l| l.to_string()).join("\n");
         let conv = Conversation::recorded("test-no-levels", &lines).unwrap();
         assert!(conv.cycle_thinking().unwrap_err().contains("GPT mini"));
+        conv.close();
+    }
+
+    #[test]
+    fn a_changed_conversation_replaces_the_turns_and_compactions_show() {
+        let mut v = View::default();
+        v.take(&snapshot(), "me");
+        act(&mut v, 4, started("t1", "go"));
+        act(&mut v, 5, json!({ "type": "chat/turnComplete", "turnId": "t1", "duration": 5 }));
+        let running = json!([{ "id": "c1", "turns": 1, "state": "running" }]);
+        act(&mut v, 6, json!({ "type": "drovx/compactions", "compactions": running }));
+        assert_eq!(v.describe("x")["compactions"], running);
+        act(&mut v, 7, json!({ "type": "drovx/conversationChanged", "reason": "new" }));
+        let d = v.describe("x");
+        assert_eq!(d["turns"], json!([]), "the new conversation's turns only");
+        assert_eq!(d["compactions"], json!([]));
+    }
+
+    #[test]
+    fn the_folders_conversations_are_listed_as_the_host_answers() {
+        let mut v = View::default();
+        v.take(&snapshot(), "me");
+        v.listing = Some(101);
+        assert_eq!(v.describe("x")["conversations"]["loading"], true);
+        let item = json!({ "provider": "pi", "title": "Crate rename", "status": 1, "resource": "file:///s/a.jsonl", "createdAt": "2026-12-05T09:00:00Z",
+            "modifiedAt": "2026-12-05T09:01:00Z", "_meta": { "drovx/conversation": "abc", "drovx/messages": 2, "drovx/current": true } });
+        v.take(&json!({ "jsonrpc": "2.0", "id": 101, "result": { "items": [item] } }), "me");
+        let c = &v.describe("x")["conversations"];
+        assert_eq!(c["loading"], false);
+        assert_eq!(c["items"][0], json!({ "id": "abc", "title": "Crate rename", "modifiedAt": 1_796_461_260_000i64, "messages": 2, "current": true }));
+    }
+
+    #[test]
+    fn conversation_actions_go_as_drovx_actions_and_wait_while_the_agent_works() {
+        let lines = [snapshot(), action(4, started("t1", "hi"), Some("other")), action(5, json!({ "type": "chat/turnComplete", "turnId": "t1", "duration": 5 }), None)]
+            .map(|l| l.to_string())
+            .join("\n");
+        let conv = Conversation::recorded("test-converse", &lines).unwrap();
+        conv.new_conversation().unwrap();
+        conv.resume("abc").unwrap();
+        conv.fork("t1").unwrap();
+        conv.compact("  keep the API notes ").unwrap();
+        conv.compact("").unwrap();
+        let log = crate::shard::CHECK_LOG.lock().unwrap();
+        let sent: Vec<Value> = log.iter().filter_map(|l| l.split_once("chat sends: ")).map(|(_, m)| serde_json::from_str::<Value>(m).unwrap()).map(|m| m["params"]["action"].clone()).collect();
+        drop(log);
+        assert!(sent.ends_with(&[
+            json!({ "type": "drovx/newConversation" }),
+            json!({ "type": "drovx/resumeConversation", "conversation": "abc" }),
+            json!({ "type": "drovx/forkConversation", "turnId": "t1" }),
+            json!({ "type": "drovx/compactConversation", "instructions": "keep the API notes" }),
+            json!({ "type": "drovx/compactConversation" }),
+        ]), "{sent:?}");
+        conv.close();
+        let working = [snapshot(), action(4, started("t1", "hi"), Some("other"))].map(|l| l.to_string()).join("\n");
+        let conv = Conversation::recorded("test-converse-working", &working).unwrap();
+        assert_eq!(conv.new_conversation().unwrap_err(), WORKING);
+        assert_eq!(conv.compact("").unwrap_err(), WORKING);
         conv.close();
     }
 

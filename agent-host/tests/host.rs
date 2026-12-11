@@ -193,6 +193,21 @@ impl Client {
                 && let Some(chat) = &mut self.chat
             {
                 let _ = ahp::reducers::apply_action_to_chat(chat, &env.action);
+                // drovx's own actions, as drovx applies them.
+                if let StateAction::Unknown(raw) = &env.action {
+                    match raw["type"].as_str().unwrap_or("") {
+                        "drovx/compactions" => {
+                            chat.meta.get_or_insert_with(Default::default).insert("drovx/compactions".into(), raw["compactions"].clone());
+                        }
+                        "drovx/conversationChanged" => {
+                            (chat.turns, chat.active_turn, chat.queued_messages) = (vec![], None, None);
+                            if let Some(m) = chat.meta.as_mut() {
+                                m.remove("drovx/compactions");
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             }
             if env.channel == ahp_types::ROOT_RESOURCE_URI && env.rejection_reason.is_none()
                 && let Some(root) = &mut self.root
@@ -507,7 +522,7 @@ fn slash_completes_the_agents_commands_skills_and_prompts_with_descriptions() {
     };
     let all = complete("/");
     let names: Vec<&str> = all.iter().map(|i| i["insertText"].as_str().unwrap()).collect();
-    assert_eq!(names, ["/model ", "/skill:tdd ", "/fix-tests ", "/skill:research "], "drovx's own first");
+    assert_eq!(names, ["/new ", "/resume ", "/fork ", "/compact ", "/model ", "/skill:tdd ", "/fix-tests ", "/skill:research "], "drovx's own first");
     let skills = complete("/skill:");
     assert_eq!(skills.len(), 2);
     let tdd = &skills[0];
@@ -1150,9 +1165,228 @@ fn slash_model_is_a_built_in_command_of_the_host() {
         c.request("completions", json!({ "channel": chat, "kind": "userMessage", "text": text, "offset": offset }))["items"].as_array().unwrap().clone()
     };
     let all = complete("/");
-    assert_eq!(all[0]["insertText"], "/model ", "built-ins first");
-    assert_eq!(all[0]["attachment"]["_meta"]["drovx/source"], "drovx");
-    assert!(all[0]["attachment"]["_meta"]["drovx/description"].as_str().unwrap().contains("model"));
+    let model = all.iter().find(|i| i["insertText"] == "/model ").expect("/model");
+    assert_eq!(model["attachment"]["_meta"]["drovx/source"], "drovx");
+    assert!(model["attachment"]["_meta"]["drovx/description"].as_str().unwrap().contains("model"));
     assert_eq!(complete("/mo").len(), 1);
     assert!(complete("/skill").iter().all(|i| i["insertText"] != "/model "));
+}
+
+// ---- Conversations: list, new, resume, fork, compact ---------------------------------------------
+
+/// Writes a Pi session file `<stamp>_<id>.jsonl` into `folder`: its header (folder `cwd`), then
+/// `entries` (each a session entry; `message` entries get IDs `<id>-<n>`).
+fn session_file(folder: &Path, id: &str, cwd: &Path, stamp: &str, entries: &[Value]) -> PathBuf {
+    std::fs::create_dir_all(folder).unwrap();
+    let mut lines = vec![json!({ "type": "session", "version": 3, "id": id, "timestamp": stamp, "cwd": cwd })];
+    let mut parent = Value::Null;
+    for (n, e) in entries.iter().enumerate() {
+        let mut e = e.clone();
+        e["id"] = json!(format!("{id}-{n}"));
+        e["parentId"] = parent.clone();
+        e["timestamp"] = json!(stamp);
+        parent = e["id"].clone();
+        lines.push(e);
+    }
+    let path = folder.join(format!("{}_{id}.jsonl", stamp.replace([':', '.'], "-")));
+    std::fs::write(&path, lines.iter().map(Value::to_string).collect::<Vec<_>>().join("\n") + "\n").unwrap();
+    path
+}
+
+fn said(role: &str, text: &str, at: i64) -> Value {
+    let content = if role == "user" { json!(text) } else { json!([{ "type": "text", "text": text }]) };
+    json!({ "type": "message", "message": { "role": role, "content": content, "timestamp": at, "stopReason": "stop" } })
+}
+
+const OLDER: &str = "01a26000-0000-7000-8000-00000000000a";
+const NEWER: &str = "01a26000-0000-7000-8000-00000000000b";
+
+/// The host with its conversations in `<dir>/sessions`: an older one (two exchanges), a newer
+/// named one, and one of another folder.
+fn with_conversations(script: Value, client: &str) -> (Host, Client) {
+    let mut script = script;
+    script["sessionDir"] = json!("{cwd}/sessions");
+    let h = host(script, None, &[]);
+    let folder = h.dir.join("sessions");
+    session_file(&folder, OLDER, &h.dir, "2026-12-01T09:00:00.000Z", &[
+        json!({ "type": "model_change", "provider": "anthropic", "modelId": "claude-sonnet-4" }),
+        said("user", "fix the build", 1_796_115_600_000),
+        said("assistant", "Fixed.", 1_796_115_660_000),
+        said("user", "and the tests?", 1_796_115_720_000),
+        said("assistant", "Green.", 1_796_115_780_000),
+    ]);
+    session_file(&folder, NEWER, &h.dir, "2026-12-05T09:00:00.000Z", &[
+        said("user", "rename the crate", 1_796_461_200_000),
+        said("assistant", "Done.", 1_796_461_260_000),
+        json!({ "type": "session_info", "name": "Crate rename" }),
+    ]);
+    session_file(&folder, "01a26000-0000-7000-8000-00000000000c", Path::new("/elsewhere"), "2026-12-09T09:00:00.000Z", &[said("user", "not here", 1_796_806_800_000)]);
+    std::fs::write(folder.join("notes.txt"), "not a conversation").unwrap();
+    let mut c = Client::connect(&h.socket, client);
+    c.open();
+    (h, c)
+}
+
+/// What `listSessions` answers: (conversation ID, title, last activity, message count, current).
+fn conversations(c: &mut Client) -> Vec<(String, String, String, i64, bool)> {
+    let r = c.request("listSessions", json!({ "channel": "ahp-root://" }));
+    r["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| {
+            let m = &s["_meta"];
+            (m["drovx/conversation"].as_str().unwrap().to_owned(), s["title"].as_str().unwrap().to_owned(), s["modifiedAt"].as_str().unwrap().to_owned(),
+             m["drovx/messages"].as_i64().unwrap(), m["drovx/current"] == true)
+        })
+        .collect()
+}
+
+#[test]
+fn list_sessions_lists_the_folders_conversations_newest_first() {
+    let (_h, mut c) = with_conversations(json!({}), "list");
+    let list = conversations(&mut c);
+    assert_eq!(list, [
+        (NEWER.to_owned(), "Crate rename".to_owned(), "2026-12-05T09:01:00Z".to_owned(), 2, false),
+        (OLDER.to_owned(), "fix the build".to_owned(), "2026-12-01T09:03:00Z".to_owned(), 4, false),
+    ], "named ones by their name, others by their first message; another folder's left out");
+}
+
+/// A drovx conversation action from the client.
+fn converse(c: &mut Client, seq: i64, action: Value) -> ActionEnvelope {
+    c.dispatch(seq, action);
+    c.until("the answer", |e| e.origin.as_ref().is_some_and(|o| o.client_seq == seq))
+}
+
+#[test]
+fn a_new_conversation_starts_empty() {
+    let (h, mut c) = run(json!({ "reply": REPLY }), "new");
+    c.until("turn end", |e| kind(e) == "chat/turnComplete");
+    let echo = converse(&mut c, 2, json!({ "type": "drovx/newConversation" }));
+    assert!(echo.rejection_reason.is_none(), "{echo:?}");
+    c.until("the switch", |e| kind(e) == "drovx/conversationChanged");
+    assert!(c.chat().turns.is_empty(), "the chat shows the new conversation");
+    assert!(agent_commands(&h).iter().any(|c| c["type"] == "new_session"));
+    c.prompt("t2", "hello again");
+    c.until("turn end", |e| kind(e) == "chat/turnComplete");
+    assert_eq!(c.chat().turns.len(), 1);
+}
+
+#[test]
+fn resuming_a_conversation_switches_to_it_and_shows_its_turns() {
+    let (h, mut c) = with_conversations(json!({ "reply": ["Again."] }), "resume");
+    let echo = converse(&mut c, 2, json!({ "type": "drovx/resumeConversation", "conversation": OLDER }));
+    assert!(echo.rejection_reason.is_none(), "{echo:?}");
+    while c.chat().turns.len() < 2 {
+        let msg = c.read();
+        c.take(msg);
+    }
+    let chat = c.chat();
+    assert_eq!((chat.turns[0].message.text.as_str(), chat.turns[1].message.text.as_str()), ("fix the build", "and the tests?"));
+    assert_eq!(answer(chat, 1), "Green.");
+    let switched = agent_commands(&h).into_iter().find(|c| c["type"] == "switch_session").expect("switch_session");
+    assert!(switched["sessionPath"].as_str().unwrap().ends_with(&format!("_{OLDER}.jsonl")), "{switched}");
+    // It is the current conversation now.
+    assert!(conversations(&mut c).iter().any(|(id, .., current)| id == OLDER && *current));
+    let refused = converse(&mut c, 3, json!({ "type": "drovx/resumeConversation", "conversation": "nope" }));
+    assert!(refused.rejection_reason.unwrap().contains("No conversation nope in this folder"));
+}
+
+#[test]
+fn forking_from_a_message_starts_a_new_conversation_before_it() {
+    let (h, mut c) = run(json!({ "reply": ["Sure."] }), "fork");
+    c.until("turn end", |e| kind(e) == "chat/turnComplete");
+    c.dispatch(2, json!({ "type": "chat/turnStarted", "turnId": "t2", "startedAt": "2026-12-12T10:00:00Z", "message": { "text": "second", "origin": { "kind": "user" } } }));
+    c.until("second turn end", |e| matches!(&e.action, StateAction::ChatTurnComplete(a) if a.turn_id == "t2"));
+    let echo = converse(&mut c, 3, json!({ "type": "drovx/forkConversation", "turnId": "t2" }));
+    assert!(echo.rejection_reason.is_none(), "{echo:?}");
+    let changed = c.until("the switch", |e| kind(e) == "drovx/conversationChanged");
+    let changed = serde_json::to_value(&changed.action).unwrap();
+    assert_eq!((changed["reason"].as_str(), changed["text"].as_str()), (Some("fork"), Some("second")), "the message forked from comes back");
+    while c.chat().turns.is_empty() {
+        let msg = c.read();
+        c.take(msg);
+    }
+    // The saved turns come in one batch: a round trip after the first brings the rest.
+    c.request("ping", json!({}));
+    let texts: Vec<&str> = c.chat().turns.iter().map(|t| t.message.text.as_str()).collect();
+    assert_eq!(texts, ["go"], "the conversation up to the message forked from");
+    let forked = agent_commands(&h).into_iter().find(|c| c["type"] == "fork").expect("fork");
+    assert!(forked["entryId"].as_str().is_some_and(|e| e.starts_with('e')), "{forked}");
+    let refused = converse(&mut c, 4, json!({ "type": "drovx/forkConversation", "turnId": "nope" }));
+    assert!(refused.rejection_reason.unwrap().contains("No message nope"));
+}
+
+/// The chat's compactions (its `_meta["drovx/compactions"]`).
+fn compactions(chat: &ChatState) -> Vec<Value> {
+    chat.meta.as_ref().and_then(|m| m.get("drovx/compactions")).and_then(Value::as_array).cloned().unwrap_or_default()
+}
+
+#[test]
+fn compaction_shows_while_it_runs_then_what_it_saved() {
+    let (h, mut c) = run(json!({ "reply": REPLY, "compactDelay": 0.3 }), "compact");
+    c.until("turn end", |e| kind(e) == "chat/turnComplete");
+    c.dispatch(2, json!({ "type": "drovx/compactConversation", "instructions": "Keep the API notes" }));
+    c.until("running", |e| kind(e) == "drovx/compactions");
+    let running = compactions(c.chat());
+    assert_eq!((running[0]["state"].as_str(), running[0]["turns"].as_i64()), (Some("running"), Some(1)), "after the first turn: {running:?}");
+    // No new turn while it runs.
+    c.prompt("t2", "meanwhile");
+    let refused = c.until("refusal", |e| e.rejection_reason.is_some());
+    assert!(refused.rejection_reason.unwrap().contains("compacting"));
+    let echo = c.until("done", |e| e.origin.as_ref().is_some_and(|o| o.client_seq == 2));
+    assert!(echo.rejection_reason.is_none(), "{echo:?}");
+    let done = &compactions(c.chat())[0];
+    assert_eq!(done["state"], "done");
+    assert_eq!((done["tokensBefore"].as_i64(), done["tokensAfter"].as_i64()), (Some(150000), Some(32000)));
+    assert_eq!(done["summary"], "Summary. Instructions: Keep the API notes");
+    let sent = agent_commands(&h).into_iter().find(|c| c["type"] == "compact").expect("compact");
+    assert_eq!(sent["customInstructions"], "Keep the API notes");
+}
+
+#[test]
+fn a_failed_compaction_says_why() {
+    let (_h, mut c) = run(json!({ "reply": REPLY, "compactError": "No API key for anthropic" }), "compact-fail");
+    c.until("turn end", |e| kind(e) == "chat/turnComplete");
+    let refused = converse(&mut c, 2, json!({ "type": "drovx/compactConversation" }));
+    assert_eq!(refused.rejection_reason.as_deref(), Some("No API key for anthropic"));
+    let failed = &compactions(c.chat())[0];
+    assert_eq!((failed["state"].as_str(), failed["error"].as_str()), (Some("failed"), Some("No API key for anthropic")));
+}
+
+#[test]
+fn conversation_actions_are_refused_while_the_agent_works() {
+    let (h, mut c) = with_conversations(json!({ "reply": ["a", "b", "c", "d", "e", "f"], "delay": 0.3 }), "busy");
+    c.prompt("t1", "go");
+    c.until("first delta", |e| kind(e) == "chat/delta");
+    for (seq, action) in [
+        (2, json!({ "type": "drovx/newConversation" })),
+        (3, json!({ "type": "drovx/resumeConversation", "conversation": OLDER })),
+        (4, json!({ "type": "drovx/forkConversation", "turnId": "t1" })),
+        (5, json!({ "type": "drovx/compactConversation" })),
+    ] {
+        let refused = converse(&mut c, seq, action.clone());
+        assert!(refused.rejection_reason.as_deref().unwrap_or("").contains("The agent is working"), "{action}: {refused:?}");
+    }
+    let commands: Vec<Value> = agent_commands(&h);
+    assert!(!commands.iter().any(|c| ["new_session", "switch_session", "fork", "compact"].contains(&c["type"].as_str().unwrap_or(""))), "{commands:?}");
+}
+
+#[test]
+fn a_switch_an_extension_cancels_is_refused() {
+    let (_h, mut c) = with_conversations(json!({ "cancelSwitch": true }), "cancelled");
+    let refused = converse(&mut c, 2, json!({ "type": "drovx/newConversation" }));
+    assert!(refused.rejection_reason.unwrap().contains("cancelled"));
+}
+
+#[test]
+fn slash_lists_drovxs_conversation_commands() {
+    let h = host(json!({}), None, &[]);
+    let mut c = Client::connect(&h.socket, "builtins");
+    c.open();
+    let chat = c.chat_uri.clone();
+    let items = c.request("completions", json!({ "channel": chat, "kind": "userMessage", "text": "/", "offset": 1 }))["items"].as_array().unwrap().clone();
+    let drovx: Vec<&str> = items.iter().filter(|i| i["attachment"]["_meta"]["drovx/source"] == "drovx").map(|i| i["attachment"]["label"].as_str().unwrap()).collect();
+    assert_eq!(drovx, ["/new", "/resume", "/fork", "/compact", "/model"]);
+    assert!(items.iter().all(|i| !i["attachment"]["_meta"]["drovx/description"].as_str().unwrap_or("").is_empty()), "each says what it does");
 }

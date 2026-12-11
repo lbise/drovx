@@ -59,6 +59,7 @@ pub enum Action {
     ChatRecall,
     ChatModel,
     ChatThinking,
+    ChatConversations,
 }
 
 /// An action as the keymap knows it: its name in `settings.json`, what it does, where the
@@ -105,16 +106,18 @@ pub const ACTIONS: &[Spec] = &[
     Spec { action: Action::ChatRecall, name: "chat.recall", label: "Bring back the last message (empty composer)", group: CHAT, defaults: &["up"] },
     Spec { action: Action::ChatModel, name: "chat.model", label: "Pick the model", group: CHAT, defaults: &["ctrl+p"] },
     Spec { action: Action::ChatThinking, name: "chat.thinking", label: "Next thinking level", group: CHAT, defaults: &["shift+tab"] },
+    Spec { action: Action::ChatConversations, name: "chat.conversations", label: "Conversation menu: new, resume, fork, compact", group: CHAT, defaults: &["ctrl+shift+m"] },
 ];
 
 /// The chat's actions, by the names `@drovx/chat`'s `keys()` gives them.
-const CHAT_ACTIONS: [(Action, &str); 6] = [
+const CHAT_ACTIONS: [(Action, &str); 7] = [
     (Action::ChatSend, "send"),
     (Action::ChatFollowUp, "followUp"),
     (Action::ChatStop, "stop"),
     (Action::ChatRecall, "recall"),
     (Action::ChatModel, "model"),
     (Action::ChatThinking, "thinking"),
+    (Action::ChatConversations, "conversations"),
 ];
 
 /// The chat's keys as the keymap in use has them ([`Keymap::chat_keys`]), for `@drovx/chat`.
@@ -290,7 +293,7 @@ impl Keymap {
         self.chords(action).first().map(|b| caps(b))
     }
 
-    /// The chat's keys: `{ send, followUp, stop, recall, model, thinking }`, each `{ keys: [chord spelling],
+    /// The chat's keys: `{ send, followUp, stop, recall, model, thinking, conversations }`, each `{ keys: [chord spelling],
     /// label: "Alt+Enter" | null }`.
     pub fn chat_keys(&self) -> Value {
         let mut out = serde_json::Map::new();
@@ -831,6 +834,8 @@ mod tests {
         assert_eq!(keys["recall"]["keys"], json!(["up"]));
         assert_eq!(keys["model"], json!({ "keys": ["ctrl+p"], "label": "Ctrl+P" }), "Pi's key");
         assert_eq!(keys["thinking"], json!({ "keys": ["shift+tab"], "label": "Shift+Tab" }), "Pi's key");
+        assert_eq!(keys["conversations"], json!({ "keys": ["ctrl+shift+m"], "label": "Ctrl+Shift+M" }));
+        assert_eq!(action_of(&map, &press(Key::Command('m'), ctrl(true, false))), None, "Ctrl+Shift+M is the composer's");
         assert_eq!(action_of(&map, &press(Key::Command('p'), ctrl(false, false))), None, "Ctrl+P is the composer's");
         assert_eq!(action_of(&map, &press(Key::Tab, Mods { shift: true, ..Mods::default() })), None);
         assert_eq!(keys["close"]["label"], json!("Leader X"));

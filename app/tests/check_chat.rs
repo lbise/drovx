@@ -521,3 +521,153 @@ fn the_model_and_thinking_keys_rebind_in_settings_json() {
     assert_eq!(code, 0, "{stdout}");
     assert_eq!(configs(&stdout), [json!({ "thinkingLevel": "off" }), json!({ "model": "openai/gpt-4o-mini" })], "Ctrl+P no longer opens it: {stdout}");
 }
+
+// ---- Conversations: the menu, new, resume, fork, compact ---------------------------------------
+
+fn ctrl_shift(name: &str) -> (Value, f64) {
+    (json!({ "type": "key", "name": name, "ctrl": true, "shift": true }), 0.5)
+}
+
+/// drovx's own conversation actions among what the chat sent.
+fn drovx_actions(stdout: &str) -> Vec<Value> {
+    actions(stdout).into_iter().filter(|a| a["type"].as_str().is_some_and(|t| t.starts_with("drovx/"))).collect()
+}
+
+const OLDER: &str = "01a26000-0000-7000-8000-00000000000a";
+
+/// The host's answer to `listSessions`: two of the folder's conversations, newest first.
+fn conversations_listed() -> Value {
+    let item = |id: &str, title: &str, at: &str, messages: i64, current: bool| {
+        json!({ "provider": "pi", "title": title, "status": 1, "resource": format!("file:///s/{id}.jsonl"), "createdAt": at, "modifiedAt": at,
+                "_meta": { "drovx/conversation": id, "drovx/messages": messages, "drovx/current": current } })
+    };
+    json!({ "jsonrpc": "2.0", "id": 101, "result": { "items": [
+        item("01a26000-0000-7000-8000-00000000000b", "Crate rename", "2026-12-05T09:01:00Z", 2, true),
+        item(OLDER, "fix the build", "2026-12-01T09:03:00Z", 4, false),
+    ] } })
+}
+
+/// An action of the idle conversation's host (`conversation.jsonl`, chat `ahp-chat:/x`).
+fn idle_action(seq: u64, action: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "method": "action", "params": { "channel": "ahp-chat:/x", "serverSeq": seq, "action": action } })
+}
+
+#[test]
+fn ctrl_shift_m_opens_the_conversation_menu_and_new_starts_a_new_one() {
+    let rec = fixture("conversation.jsonl");
+    let (stdout, tree) = play("menu-open", &rec, &[ctrl_shift("m")]);
+    in_order(&tree, &["New conversation", "Resume", "Fork", "Compact"]);
+    assert!(actions(&stdout).is_empty(), "{stdout}");
+    let (stdout, tree) = play("menu-new", &rec, &[typed("a draft"), ctrl_shift("m"), key("Enter")]);
+    assert_eq!(actions(&stdout), [json!({ "type": "drovx/newConversation" })], "never a prompt: {stdout}");
+    assert_eq!(composer_text(&tree), "a draft", "the draft is back once the menu closes");
+    let (stdout, tree) = play("menu-escape", &rec, &[ctrl_shift("m"), key("Escape")]);
+    assert!(actions(&stdout).is_empty() && !tree.contains("New conversation"), "closed, nothing done");
+}
+
+#[test]
+fn resume_lists_the_folders_conversations_and_switches_to_the_one_picked() {
+    let rec = recording("resume", "conversation.jsonl", None, &[conversations_listed()]);
+    let (stdout, tree) = play("resume-list", &rec, &[ctrl_shift("m"), key("ArrowDown"), key("Enter")]);
+    assert!(sends(&stdout).iter().any(|m| m["method"] == "listSessions"), "asks the host: {stdout}");
+    in_order(&tree, &["Crate rename", "2 messages", "fix the build", "4 messages"]);
+    assert!(tree.contains(" ago"), "the last activity");
+    let (stdout, _) = play("resume-pick", &rec, &[ctrl_shift("m"), key("ArrowDown"), key("Enter"), key("ArrowDown"), key("Enter")]);
+    assert_eq!(drovx_actions(&stdout), [json!({ "type": "drovx/resumeConversation", "conversation": OLDER })], "{stdout}");
+    // `/resume NAME` opens the list on what NAME matches.
+    let (stdout, tree) = play("resume-slash", &rec, &[typed("/resume fix"), key("Enter")]);
+    let _ = std::fs::remove_file(&rec);
+    assert!(actions(&stdout).is_empty(), "{stdout}");
+    assert!(tree.contains("fix the build") && !tree.contains("Crate rename"), "the list on what was typed");
+}
+
+#[test]
+fn fork_lists_leos_messages_and_forks_from_the_one_picked() {
+    let rec = fixture("conversation.jsonl");
+    let (stdout, tree) = play("fork-pick", &rec, &[ctrl_shift("m"), key("ArrowDown"), key("ArrowDown"), key("Enter"), key("Enter")]);
+    assert_eq!(drovx_actions(&stdout), [json!({ "type": "drovx/forkConversation", "turnId": "t1" })], "{stdout}");
+    assert_eq!(composer_text(&tree), "Give me a tour of this repo", "the message forked from, to edit and send again");
+    // From the message itself.
+    let script = clicks(&["fork:t1"]);
+    let (code, stdout, _) = check_on(&rec, "fork-button", &["--script", script.to_str().unwrap()]);
+    let _ = std::fs::remove_file(&script);
+    assert_eq!(code, 0, "{stdout}");
+    assert_eq!(drovx_actions(&stdout), [json!({ "type": "drovx/forkConversation", "turnId": "t1" })], "{stdout}");
+}
+
+#[test]
+fn compact_takes_optional_instructions() {
+    let rec = fixture("conversation.jsonl");
+    let (stdout, _) = play("compact-menu", &rec, &[ctrl_shift("m"), key("ArrowUp"), key("Enter"), typed("Keep the API notes"), key("Enter")]);
+    assert_eq!(drovx_actions(&stdout), [json!({ "type": "drovx/compactConversation", "instructions": "Keep the API notes" })], "{stdout}");
+    let (stdout, _) = play("compact-slash", &rec, &[typed("/compact focus on the tests"), key("Enter")]);
+    assert_eq!(drovx_actions(&stdout), [json!({ "type": "drovx/compactConversation", "instructions": "focus on the tests" })], "{stdout}");
+    assert!(!actions(&stdout).iter().any(|a| a["type"] == "chat/turnStarted"));
+}
+
+#[test]
+fn a_compaction_shows_while_it_runs_then_what_it_saved_or_why_it_failed() {
+    let at = |state: Value| idle_action(900, json!({ "type": "drovx/compactions", "compactions": [state] }));
+    let rec = recording("compacting", "conversation.jsonl", None, &[at(json!({ "id": "c1", "turns": 1, "state": "running", "reason": "manual" }))]);
+    let (_, tree) = play("compacting", &rec, &[]);
+    in_order(&tree, &["Give me a tour of this repo", "Compacting the conversation"]);
+    let done = json!({ "id": "c1", "turns": 1, "state": "done", "reason": "manual", "tokensBefore": 150000, "tokensAfter": 32000, "summary": "The user toured the repo." });
+    let rec = recording("compacted", "conversation.jsonl", None, &[at(done)]);
+    let (_, tree) = play("compacted", &rec, &[]);
+    in_order(&tree, &["Give me a tour of this repo", "Compacted", "150k \u{2192} 32k tokens"]);
+    assert!(!tree.contains("The user toured the repo."), "the summary opens on demand");
+    let script = clicks(&["compaction:c1"]);
+    let (code, stdout, tree) = check_on(&rec, "compacted-open", &["--script", script.to_str().unwrap()]);
+    let _ = std::fs::remove_file(&script);
+    assert_eq!(code, 0, "{stdout}");
+    assert!(tree.contains("The user toured the repo."), "the summary, opened");
+    let rec = recording("compact-failed", "conversation.jsonl", None, &[at(json!({ "id": "c1", "turns": 1, "state": "failed", "error": "No API key for anthropic" }))]);
+    let (_, tree) = play("compact-failed", &rec, &[]);
+    in_order(&tree, &["Compaction failed", "No API key for anthropic"]);
+}
+
+/// The host's `/` completions: drovx's own commands, then one of the agent's.
+fn conversation_slash_items() -> Value {
+    let item = |name: &str, description: &str, source: &str| {
+        json!({ "insertText": format!("/{name} "), "rangeStart": 0, "rangeEnd": 1, "attachment": { "type": "simple", "label": format!("/{name}"), "displayKind": "command", "_meta": { "drovx/description": description, "drovx/source": source } } })
+    };
+    json!({ "jsonrpc": "2.0", "id": 100, "result": { "items": [
+        item("new", "Start a new conversation", "drovx"), item("resume", "Resume one of this folder's conversations", "drovx"),
+        item("fork", "Start a new conversation from one of your messages", "drovx"), item("compact", "Compact the conversation", "drovx"),
+        item("fix-tests", "Fix failing tests", "prompt"),
+    ] } })
+}
+
+#[test]
+fn slash_new_runs_drovxs_action_and_never_reaches_the_agent() {
+    let rec = recording("slash-new", "conversation.jsonl", None, &[conversation_slash_items(), conversations_listed()]);
+    let (_, tree) = play("slash-new-menu", &rec, &[typed("/")]);
+    in_order(&tree, &["/new", "Start a new conversation", "drovx", "/resume", "/fork", "/compact", "/fix-tests"]);
+    let (stdout, _) = play("slash-new", &rec, &[typed("/ne"), key("Enter")]);
+    assert_eq!(actions(&stdout), [json!({ "type": "drovx/newConversation" })], "the action, not a chat/turnStarted: {stdout}");
+    let (stdout, tree) = play("slash-resume", &rec, &[typed("/res"), key("Enter")]);
+    assert!(actions(&stdout).is_empty(), "{stdout}");
+    in_order(&tree, &["Crate rename", "fix the build"]);
+    let (stdout, tree) = play("slash-fork", &rec, &[typed("/fo"), key("Enter")]);
+    let _ = std::fs::remove_file(&rec);
+    assert!(actions(&stdout).is_empty(), "{stdout}");
+    assert!(tree.contains("forkrow:t1"), "Leo's messages to fork from");
+}
+
+#[test]
+fn refused_actions_and_errors_show_in_the_chat() {
+    // While the agent works: refused here, with why.
+    let rec = working("refuse-working", &[]);
+    let (stdout, tree) = play("refuse-working", &rec, &[typed("/new"), key("Enter"), ctrl_shift("m"), key("Enter")]);
+    let _ = std::fs::remove_file(&rec);
+    assert!(drovx_actions(&stdout).is_empty(), "{stdout}");
+    assert!(tree.contains("The agent is working; stop it or wait for it to finish"), "{tree}");
+    // The host refused one (as the recording's client: drovx-recording-check).
+    let mut refused = idle_action(900, json!({ "type": "drovx/resumeConversation", "conversation": "gone" }));
+    refused["params"]["origin"] = json!({ "clientId": "drovx-recording-check", "clientSeq": 1 });
+    refused["params"]["rejectionReason"] = json!("No conversation gone in this folder");
+    let rec = recording("refuse-host", "conversation.jsonl", None, &[refused]);
+    let (_, tree) = play("refuse-host", &rec, &[]);
+    let _ = std::fs::remove_file(&rec);
+    assert!(tree.contains("No conversation gone in this folder"), "{tree}");
+}

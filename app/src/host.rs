@@ -272,7 +272,17 @@ pub fn font_text_node(default_size: f32) -> rune_psychoscript::HostNode {
 /// - `setModel(id)`, `setThinking(level)`, `cycleThinking()` (the next level, after the last the
 ///   first) → null, or why not; the host applies them once the agent has, or refuses with why
 ///   (`state()`'s `notice`)
-/// - `keys()` → `{ send, followUp, stop, recall, model, thinking }`, each `{ keys: [chord], label: "Alt+Enter" | null }`:
+/// - `listConversations()`: asks for the folder's conversations: `state()`'s `conversations`
+///   becomes `{ loading, error, items: [{ id, title, modifiedAt (ms), messages, current }] }`
+///   (newest first) once the agent host answers
+/// - `newConversation()`, `resume(id)`, `fork(turnId)` (a new conversation of the turns before
+///   that turn's message), `compact(instructions)` (instructions may be empty) → null, or why not
+///   (the agent works); the host refuses with why (`notice`) what the agent cannot do. A new,
+///   resumed or forked conversation replaces `state()`'s turns; `state()`'s `compactions`
+///   (`[{ id, turns, state: "running" | "done" | "failed" | "stopped", reason, tokensBefore,
+///   tokensAfter, summary, error }]`) lists the conversation's compactions, each after its
+///   `turns` first turns
+/// - `keys()` → `{ send, followUp, stop, recall, model, thinking, conversations }`, each `{ keys: [chord], label: "Alt+Enter" | null }`:
 ///   the composer's keys as the keymap has them (`chat.*` in `settings.json`'s `keys`); and
 ///   `close: { label }`, the window's key that closes the pane
 /// - `close()`: closes the agent pane (asking first when the settings say so)
@@ -355,11 +365,38 @@ fn install_chat(host: &mut Host<'_>, id: &str) -> JsResult<()> {
         let r = crate::agent::get(&l).ok_or_else(|| missing(&l)).and_then(|c| c.cycle_thinking());
         answer(ctx, r)
     });
-    let module = ctx.new_object(14);
+    let (m, n, o, p, q) = (id.to_owned(), id.to_owned(), id.to_owned(), id.to_owned(), id.to_owned());
+    let list_conversations = ctx.new_local_fn("listConversations", move |_, _| {
+        if let Some(c) = crate::agent::get(&m) {
+            c.list_conversations();
+        }
+        Ok(Val::UNDEFINED)
+    });
+    let new_conversation = ctx.new_local_fn("newConversation", move |ctx, _| {
+        let r = crate::agent::get(&n).ok_or_else(|| missing(&n)).and_then(|c| c.new_conversation());
+        answer(ctx, r)
+    });
+    let resume = ctx.new_local_fn("resume", move |ctx, args| {
+        let conversation = ctx.as_str(args.get(0)).unwrap_or_default();
+        let r = crate::agent::get(&o).ok_or_else(|| missing(&o)).and_then(|c| c.resume(&conversation));
+        answer(ctx, r)
+    });
+    let fork = ctx.new_local_fn("fork", move |ctx, args| {
+        let turn = ctx.as_str(args.get(0)).unwrap_or_default();
+        let r = crate::agent::get(&p).ok_or_else(|| missing(&p)).and_then(|c| c.fork(&turn));
+        answer(ctx, r)
+    });
+    let compact = ctx.new_local_fn("compact", move |ctx, args| {
+        let instructions = ctx.as_str(args.get(0)).unwrap_or_default();
+        let r = crate::agent::get(&q).ok_or_else(|| missing(&q)).and_then(|c| c.compact(&instructions));
+        answer(ctx, r)
+    });
+    let module = ctx.new_object(19);
     for (name, f) in [
         ("state", state), ("step", step), ("send", send), ("cancel", cancel),
         ("steer", steer), ("followUp", follow_up), ("complete", complete), ("setDraft", set_draft), ("keys", keys),
         ("close", close), ("models", models), ("setModel", set_model), ("setThinking", set_thinking), ("cycleThinking", cycle_thinking),
+        ("listConversations", list_conversations), ("newConversation", new_conversation), ("resume", resume), ("fork", fork), ("compact", compact),
     ] {
         ctx.obj_set_str(module, name, f);
     }

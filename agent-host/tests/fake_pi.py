@@ -33,7 +33,18 @@ as the run ends). `clear_queue` empties both queues.
 A tool with `hang` runs until an `abort` (then ends as Pi's tools do: an error, "Command
 aborted"). `{cwd}` anywhere in SCRIPT is the agent's folder. `error` fails the last message. An `abort` stops the stream and settles as aborted.
 Other commands get a success response.
+
+Conversations: the fake keeps the current conversation's messages (each with an entry ID; `history`
+when started with `--session`, then each run's user message and last answer). `sessionDir`: the
+folder its conversation files are in (`get_state`'s `sessionFile`; none without it).
+`new_session` starts an empty one; `switch_session` loads a Pi session file (its message
+entries); `get_fork_messages` lists the user messages; `fork` starts a new conversation with the
+messages before the one forked from and answers its text. `compact` reports `compaction_start`,
+waits `compactDelay` seconds, then `compaction_end` and its answer: `compact` (the result: summary,
+tokensBefore, estimatedTokensAfter; the summary names the instructions) or, with `compactError`,
+a failure. `cancelSwitch`: an extension cancels new_session, switch_session and fork.
 """
+import itertools
 import json
 import os
 import sys
@@ -51,6 +62,42 @@ abort = threading.Event()
 # Pi's queues (texts) and whether a run streams.
 steering, follow_ups = [], []
 running = threading.Event()
+# The current conversation: its ID, and its messages as [entry ID, message].
+ids = itertools.count(1)
+conversation = {"id": session or script.get("sessionId", "01a26000-0000-7000-8000-000000000000"),
+                "entries": [[f"h{n}", m] for n, m in enumerate(script.get("history", []))] if session else []}
+
+
+def remember(message):
+    with lock:
+        conversation["entries"].append([f"e{next(ids)}", message])
+
+
+def text_of(message):
+    content = message.get("content", "")
+    return content if isinstance(content, str) else "\n".join(b.get("text", "") for b in content if b.get("type") == "text")
+
+
+def session_file():
+    folder = script.get("sessionDir")
+    return f"{folder}/2026-12-12T10-00-00-000Z_{conversation['id']}.jsonl" if folder else None
+
+
+def compact(command):
+    """Pi's manual compaction: its events, then its answer."""
+    reply = {"type": "response", "command": "compact", "success": True, "id": command.get("id")}
+    out({"type": "compaction_start", "reason": "manual"})
+    time.sleep(script.get("compactDelay", 0.0))
+    if script.get("compactError"):
+        out({"type": "compaction_end", "reason": "manual", "aborted": False, "willRetry": False, "errorMessage": script["compactError"]})
+        reply.update(success=False, error=script["compactError"])
+    else:
+        result = dict(script.get("compact", {"tokensBefore": 150000, "estimatedTokensAfter": 32000}))
+        result.setdefault("summary", f"Summary. Instructions: {command.get('customInstructions', 'none')}")
+        result.setdefault("firstKeptEntryId", "e1")
+        out({"type": "compaction_end", "reason": "manual", "result": result, "aborted": False, "willRetry": False})
+        reply["data"] = result
+    out(reply)
 
 
 def out(record):
@@ -155,6 +202,7 @@ def run(text):
     out({"type": "turn_start"})
     out({"type": "message_start", "message": user})
     out({"type": "message_end", "message": user})
+    remember(user)
     script_messages = script.get("messages") or [{"text": script.get("reply", ["Hello"])}]
     messages = list(script_messages)
     aborted = False
@@ -178,6 +226,8 @@ def run(text):
         elif n == len(messages) and follow_ups and not script.get("keepQueue"):
             deliver(follow_ups)
             messages.extend(script_messages)
+    if final:
+        remember(final)
     running.clear()
     out({"type": "agent_end", "messages": [final], "willRetry": False})
     out({"type": "agent_settled", "aborted": aborted})
@@ -253,8 +303,10 @@ for line in sys.stdin:
         abort.set()
         out(reply)
     elif kind == "get_state":
-        reply["data"] = {"sessionId": session or script.get("sessionId", "01a26000-0000-7000-8000-000000000000"), "isStreaming": False, "messageCount": 0,
+        reply["data"] = {"sessionId": conversation["id"], "isStreaming": False, "messageCount": len(conversation["entries"]),
                          "model": find_model(current["model"]), "thinkingLevel": current["level"]}
+        if session_file():
+            reply["data"]["sessionFile"] = session_file()
         out(reply)
     elif kind == "get_available_models":
         reply["data"] = {"models": models}
@@ -278,7 +330,35 @@ for line in sys.stdin:
         set_level(command.get("level", "off"))
         out(reply)
     elif kind == "get_messages":
-        reply["data"] = {"messages": script.get("history", []) if session else []}
+        reply["data"] = {"messages": [m for _, m in conversation["entries"]]}
         out(reply)
+    elif kind in ("new_session", "switch_session", "fork") and script.get("cancelSwitch"):
+        reply["data"] = {"cancelled": True}
+        out(reply)
+    elif kind == "new_session":
+        conversation.update(id=f"01a26000-0000-7000-8000-{next(ids):012d}", entries=[])
+        reply["data"] = {"cancelled": False}
+        out(reply)
+    elif kind == "switch_session":
+        try:
+            lines = [json.loads(l) for l in open(command["sessionPath"]) if l.strip()]
+            conversation.update(id=lines[0]["id"], entries=[[e["id"], e["message"]] for e in lines[1:] if e.get("type") == "message"])
+            reply["data"] = {"cancelled": False}
+        except OSError as e:
+            reply.update(success=False, error=f"Cannot open session: {e}")
+        out(reply)
+    elif kind == "get_fork_messages":
+        reply["data"] = {"messages": [{"entryId": i, "text": text_of(m)} for i, m in conversation["entries"] if m.get("role") == "user"]}
+        out(reply)
+    elif kind == "fork":
+        at = next((n for n, (i, _) in enumerate(conversation["entries"]) if i == command.get("entryId")), None)
+        if at is None:
+            reply.update(success=False, error="Invalid entry ID for forking")
+        else:
+            reply["data"] = {"text": text_of(conversation["entries"][at][1]), "cancelled": False}
+            conversation.update(id=f"01a26000-0000-7000-8000-{next(ids):012d}", entries=conversation["entries"][:at])
+        out(reply)
+    elif kind == "compact":
+        threading.Thread(target=compact, args=(command,), daemon=True).start()
     else:
         out(reply)

@@ -17,6 +17,16 @@
 // Shift+Tab (`chat.thinking`) goes to the model's next thinking level. drovx's own `/` commands
 // (source `drovx`) run in the chat and never reach the agent.
 //
+// Ctrl+Shift+M (`chat.conversations`, or the header's button) opens the conversation menu over
+// the composer: New conversation; Resume, the folder's conversations newest first (title, last
+// activity, message count); Fork, Leo's messages newest first (a new conversation of the turns
+// before the one picked, its text back in the composer; each message also has its own fork
+// button); Compact, whose field takes optional instructions. The field filters the lists; Up,
+// Down, Enter or Tab, Esc as in the model picker. `/new`, `/resume [NAME]`, `/fork [TEXT]` and
+// `/compact [INSTRUCTIONS]` do the same. While the agent works they are refused, with why. A
+// compaction shows in the conversation where it happened: running, then the tokens it saved
+// (it opens to the summary), or why it failed.
+//
 // Each turn reads as Leo's message, one work line for the agent's work (its steps counted by
 // kind, the step running now while it works, how long it took), then the answer as Markdown.
 // The work line opens to the steps in order, thinking included; a step opens to its input and
@@ -34,8 +44,12 @@ let picked = 0;
 let dismissed = null;
 // Why the last send did not go (the host's own refusals come in `notice`).
 let refused = null;
-// The model picker, while open: what is typed to filter it, and the row Enter takes.
+// The picker over the composer, while open: which (`model`, `menu`, `resume`, `fork`,
+// `compact`), what is typed in its field (a filter, or compact's instructions), and the row
+// Enter takes.
 let picker = null;
+// The compactions opened to their summary.
+let openCompactions = {};
 // The turns whose work line is open, and the steps open (`turn/step`).
 let openWork = {};
 let openSteps = {};
@@ -74,18 +88,22 @@ function setDraft(text) {
 
 // ---- The model picker and drovx's own commands -------------------------------------------------
 
-function openPicker(filter) {
-  picker = { filter: filter || "", at: 0 };
+function openPicker(kind, filter) {
+  picker = { kind, filter: filter || "", at: 0 };
   refused = null;
+  if (kind === "resume") chat.listConversations();
+}
+
+// Whether `said` has every word of `filter`.
+function matches(said, filter) {
+  const words = filter.toLowerCase().split(/\s+/).filter(Boolean);
+  const text = said.toLowerCase();
+  return words.every((w) => text.includes(w));
 }
 
 // The models whose name, ID or provider has every word of `filter`.
 function modelsMatching(filter) {
-  const words = filter.toLowerCase().split(/\s+/).filter(Boolean);
-  return chat.models().filter((m) => {
-    const said = `${m.name} ${m.id} ${m.provider || ""}`.toLowerCase();
-    return words.every((w) => said.includes(w));
-  });
+  return chat.models().filter((m) => matches(`${m.name} ${m.id} ${m.provider || ""}`, filter));
 }
 
 function chooseModel(m) {
@@ -93,16 +111,103 @@ function chooseModel(m) {
   if (!m.current) refused = chat.setModel(m.id);
 }
 
+// ---- Conversations -------------------------------------------------------------------------------
+
+function newConversation() {
+  picker = null;
+  refused = chat.newConversation();
+}
+
+function resume(c) {
+  picker = null;
+  if (!c.current) refused = chat.resume(c.id);
+}
+
+// Forks from turn `t`'s message: its text comes back to the composer, unless a draft is there.
+function forkFrom(t) {
+  picker = null;
+  refused = chat.fork(t.id);
+  if (refused === null && !draft) setDraft(t.user);
+}
+
+function compact(instructions) {
+  picker = null;
+  refused = chat.compact(instructions || "");
+}
+
+// The conversation menu's rows.
+const MENU = [
+  { key: "menu:new", icon: "plus", label: "New conversation", detail: "Start again, empty", run: () => newConversation() },
+  { key: "menu:resume", icon: "clock-counter-clockwise", label: "Resume…", detail: "One of this folder's conversations", run: () => openPicker("resume") },
+  { key: "menu:fork", icon: "git-fork", label: "Fork…", detail: "A new conversation from one of your messages", run: () => openPicker("fork") },
+  { key: "menu:compact", icon: "arrows-in-simple", label: "Compact…", detail: "Summarize the conversation to free the context", run: () => openPicker("compact") },
+];
+
+// Leo's messages to fork from, newest first.
+function forkable(st) {
+  return st.turns.filter((t) => t.user && t.state !== "sending" && t.state !== "running").reverse();
+}
+
+// The open picker's rows, its filter applied: { key, label, detail, aside, current, run }.
+function pickerRows(st) {
+  const f = picker.filter;
+  if (picker.kind === "model") {
+    return modelsMatching(f).map((m) => ({ key: `model:${m.id}`, label: m.name, aside: m.provider, current: m.current, run: () => chooseModel(m) }));
+  }
+  if (picker.kind === "menu") return MENU.filter((m) => matches(m.label, f));
+  if (picker.kind === "resume") {
+    const list = (st.conversations && st.conversations.items) || [];
+    return list.filter((c) => matches(c.title, f)).map((c) => ({
+      key: `conversation:${c.id}`, label: c.title, current: c.current, run: () => resume(c),
+      detail: [c.modifiedAt != null && kit.ago(c.modifiedAt), `${c.messages} message${c.messages === 1 ? "" : "s"}`].filter(Boolean).join(" · "),
+    }));
+  }
+  if (picker.kind === "fork") {
+    return forkable(st).filter((t) => matches(t.user, f)).map((t) => ({ key: `forkrow:${t.id}`, label: t.user.split("\n")[0], run: () => forkFrom(t) }));
+  }
+  return [];
+}
+
+// What the picker says when it has no rows.
+function pickerEmpty(st) {
+  const f = picker.filter;
+  if (picker.kind === "model") return chat.models().length === 0 ? "The agent has not listed its models yet" : `No model matches "${f}"`;
+  if (picker.kind === "resume") {
+    const c = st.conversations;
+    if (c && c.error) return c.error;
+    if (!c || (c.loading && c.items.length === 0)) return "Reading the folder's conversations…";
+    return c.items.length === 0 ? "No conversations in this folder yet" : `No conversation matches "${f}"`;
+  }
+  if (picker.kind === "fork") return forkable(st).length === 0 ? "No message to fork from yet" : `No message matches "${f}"`;
+  return `Nothing matches "${f}"`;
+}
+
+const PLACEHOLDERS = {
+  model: "Filter the models · Enter picks · Esc closes",
+  menu: "Filter · Enter picks · Esc closes",
+  resume: "Filter the conversations · Enter resumes · Esc closes",
+  fork: "Filter your messages · Enter forks · Esc closes",
+  compact: "What the summary should keep (optional) · Enter compacts · Esc closes",
+};
+
+const LABELS = { model: "Filter the models", menu: "Filter the conversation menu", resume: "Filter the conversations", fork: "Filter your messages", compact: "What the summary should keep" };
+
 // drovx's own `/` commands (the host lists them with source `drovx`): run here, never sent.
 const BUILTINS = {
+  new: () => newConversation(),
+  // `/resume`: the folder's conversations; `/resume NAME`: those NAME matches.
+  resume: (arg) => openPicker("resume", arg),
+  fork: (arg) => openPicker("fork", arg),
+  // The rest of the line says what the summary should keep.
+  compact: (arg) => compact(arg),
   // `/model`: the picker; `/model NAME`: the one model NAME is (or matches), else the picker on it.
   model(arg) {
-    if (!arg) return openPicker("");
+    if (!arg) return openPicker("model");
     const q = arg.toLowerCase();
     const exact = chat.models().filter((m) => m.id.toLowerCase() === q || m.name.toLowerCase() === q);
     const found = exact.length === 1 ? exact : modelsMatching(arg);
     if (found.length === 1) chooseModel(found[0]);
-    else openPicker(arg);
+    else openPicker("model", arg);
   },
 };
 
@@ -173,26 +278,39 @@ const MENU_KEYS = ["up", "down", "tab", "enter", "escape"];
 
 // The keys the composer handles itself, now (`K`: the keymap's, from chat.keys()).
 function composerKeys(st, items, K) {
-  if (picker) return [...MENU_KEYS, ...K.model.keys];
-  const keys = [...K.send.keys, ...K.followUp.keys, ...K.model.keys, ...K.thinking.keys];
+  if (picker) return [...MENU_KEYS, ...K.model.keys, ...K.conversations.keys];
+  const keys = [...K.send.keys, ...K.followUp.keys, ...K.model.keys, ...K.thinking.keys, ...K.conversations.keys];
   if (items.length) keys.push(...MENU_KEYS);
   if (st.working) keys.push(...K.stop.keys);
   if (draft === "") keys.push(...K.recall.keys);
   return keys;
 }
 
-// A key while the picker is open: its rows' keys; Esc or the picker's own key closes it.
-function onPickerKey(e, K) {
-  const models = modelsMatching(picker.filter);
-  if (e.chord === "escape" || K.model.keys.includes(e.chord)) picker = null;
-  else if (models.length === 0) return;
-  else if (e.chord === "up" || e.chord === "down") picker.at = (Math.min(picker.at, models.length - 1) + (e.chord === "up" ? models.length - 1 : 1)) % models.length;
-  else chooseModel(models[Math.min(picker.at, models.length - 1)]);
+// A key while the picker is open: its rows' keys (compact's Enter compacts); Esc or the
+// picker's own key closes it, the other picker's key opens that one.
+function onPickerKey(e, st, K) {
+  const model = picker.kind === "model";
+  if (e.chord === "escape" || (model ? K.model : K.conversations).keys.includes(e.chord)) {
+    picker = null;
+    return;
+  }
+  if (K.model.keys.includes(e.chord)) return openPicker("model");
+  if (K.conversations.keys.includes(e.chord)) return openPicker("menu");
+  if (picker.kind === "compact") {
+    if (e.chord === "enter" || e.chord === "tab") compact(picker.filter);
+    return;
+  }
+  const rows = pickerRows(st);
+  if (rows.length === 0) return;
+  const at = Math.min(picker.at, rows.length - 1);
+  if (e.chord === "up" || e.chord === "down") picker.at = (at + (e.chord === "up" ? rows.length - 1 : 1)) % rows.length;
+  else rows[at].run();
 }
 
 function onKey(e, st, items, K) {
-  if (picker) return onPickerKey(e, K);
-  if (K.model.keys.includes(e.chord)) return openPicker("");
+  if (picker) return onPickerKey(e, st, K);
+  if (K.model.keys.includes(e.chord)) return openPicker("model");
+  if (K.conversations.keys.includes(e.chord)) return openPicker("menu");
   if (K.thinking.keys.includes(e.chord)) {
     refused = chat.cycleThinking();
     return;
@@ -251,11 +369,12 @@ function header(st) {
     ui.row({ w: "full", h: kit.ROW, pl: kit.PAD, pr: kit.PAD - 6, gap: 6, align: "center" }, [
       kit.icon("robot", { color: "muted" }),
       kit.body(st.title || "Agent", { weight: "semibold", truncate: true, grow: 1, minW: 0 }),
-      st.model && headerControl("model", "cpu", st.model.name, () => openPicker(""), withKey(`${st.model.name} (${st.model.provider}): pick the model`, K.model), { shrink: true, minW: 0, maxW: 200 }),
+      st.model && headerControl("model", "cpu", st.model.name, () => openPicker("model"), withKey(`${st.model.name} (${st.model.provider}): pick the model`, K.model), { shrink: true, minW: 0, maxW: 200 }),
       st.thinking && headerControl("thinking", "brain", st.thinking, levels.length > 1 ? () => { refused = chat.cycleThinking(); } : null,
         levels.length > 1 ? withKey(`Thinking: ${st.thinking}; next level`, K.thinking) : "This model does not think"),
       st.loaded && kit.chip(status[0], status[1], { key: "status" }),
       st.working && kit.iconButton("stop", () => stop(st), { key: "stop", help: "Stop the agent (Esc)" }),
+      kit.iconButton("chats", () => openPicker("menu"), { key: "conversations", help: withKey("New, resume, fork or compact the conversation", K.conversations) }),
       kit.iconButton("x", () => chat.close(), { key: "close", help: close && close.label ? `Close the pane (${close.label})` : "Close the pane" }),
     ]),
     kit.rule(),
@@ -263,8 +382,10 @@ function header(st) {
 }
 
 function userMessage(t) {
-  return ui.row({ w: "full", justify: "end" }, [
-    ui.box({ shrink: true, minW: 0, ml: 48, fill: "surface", radius: 6, px: 12, py: 8 }, [
+  const done = t.state !== "sending" && t.state !== "running";
+  return ui.row({ w: "full", pl: 48, justify: "end", align: "center", gap: 4 }, [
+    done && kit.iconButton("git-fork", () => forkFrom(t), { key: `fork:${t.id}`, help: "Fork: a new conversation from this message" }),
+    ui.box({ key: "bubble", shrink: true, minW: 0, fill: "surface", radius: 6, px: 12, py: 8 }, [
       ui.text(t.user, { size: kit.size.md, color: "text", selectable: true }),
     ]),
   ]);
@@ -371,16 +492,56 @@ function answer(t) {
   return ui.col({ key: "answer", w: "full", gap: 8 }, parts);
 }
 
+// Tokens as the line says them: 150k.
+function tokens(n) {
+  return n >= 1000 ? `${Math.round(n / 1000)}k` : `${n}`;
+}
+
+// A compaction where it happened in the conversation: a quiet divider saying it runs, what it
+// saved (it opens to the summary), or why it failed.
+function compactionLine(c) {
+  const open = !!openCompactions[c.id];
+  const auto = c.reason === "threshold" || c.reason === "overflow" ? " (automatic)" : "";
+  const said = c.state === "running" ? [{ text: `Compacting the conversation${auto}…`, color: "muted" }]
+    : c.state === "done" ? [{ text: `Compacted${auto}`, color: "muted" }, c.tokensBefore != null && { text: ` · ${tokens(c.tokensBefore)}${c.tokensAfter != null ? ` → ${tokens(c.tokensAfter)}` : ""} tokens`, color: "dim" }]
+    : c.state === "failed" ? [{ text: "Compaction failed", color: "danger" }, c.error && { text: `: ${c.error}`, color: "danger" }]
+    : [{ text: "Compaction stopped", color: "warning" }];
+  const icon = c.state === "running" ? ui.box({ key: "spin", center: true, loop: "spin:1" }, [kit.icon("circle-notch", { size: kit.size.sm, color: "accent" })])
+    : kit.icon(c.state === "failed" ? "warning" : "arrows-in-simple", { key: "icon", size: kit.size.sm, color: c.state === "failed" ? "danger" : "dim" });
+  const line = (key) => ui.box({ key, h: 1, grow: 1, minW: 16, fill: "border" }, []);
+  const summary = c.state === "done" && c.summary;
+  return ui.col({ key: `compaction-${c.id}`, w: "full", gap: 6, enter: "fade" }, [
+    ui.row({ w: "full", gap: 8, align: "center" }, [
+      line("before"),
+      ui.row(Object.assign({ key: `compaction:${c.id}`, shrink: true, minW: 0, gap: 6, px: 6, align: "center", radius: 4 },
+        summary && { hover: "hover", cursor: "pointer", help: open ? "Hide the summary" : "Show the summary", onPress: () => { openCompactions[c.id] = !open; } }), [
+        icon,
+        ui.rich(said.filter(Boolean).map((r) => Object.assign({ size: kit.size.xs }, r)), { truncate: true, minW: 0 }),
+      ]),
+      line("after"),
+    ]),
+    open && summary && ui.box({ key: "summary", w: "full", fill: "surface", radius: 6, px: 12, py: 8 }, [ui.markdown(c.summary, { key: "text" })]),
+  ]);
+}
+
 function transcript(st) {
   if (!st.loaded) return ui.col({ key: "loading", grow: 1, minH: 0, w: "full", center: true }, []);
-  if (st.turns.length === 0) {
+  const compactions = st.compactions || [];
+  if (st.turns.length === 0 && compactions.length === 0) {
     return ui.col({ key: "empty", grow: 1, minH: 0, w: "full", center: true }, [
       kit.empty(`Ask ${st.title ? "about " + st.title : "the agent"}`, "Enter sends · Shift+Enter starts a new line · / for commands"),
     ]);
   }
   return ui.col({ key: "transcript", grow: 1, minH: 0, w: "full", scrollY: true, stickBottom: true }, [
-    ui.col({ w: "full", px: kit.PAD, py: 12, gap: 16 },
-      st.turns.map((t) => ui.col({ key: t.id, w: "full", gap: 10, enter: "fade" }, [userMessage(t), t.work && workLine(t), answer(t)]))),
+    ui.col({ w: "full", px: kit.PAD, py: 12, gap: 16 }, [
+      ...compactions.filter((c) => !c.turns).map(compactionLine),
+      ...st.turns.flatMap((t, i) => [
+        ui.col({ key: t.id, w: "full", gap: 10, enter: "fade" }, [userMessage(t), t.work && workLine(t), answer(t)]),
+        ...compactions.filter((c) => c.turns === i + 1).map(compactionLine),
+      ]),
+      // Any after the turns shown (a turn still on its way).
+      ...compactions.filter((c) => c.turns > st.turns.length).map(compactionLine),
+    ]),
   ]);
 }
 
@@ -397,25 +558,31 @@ function pendingList(st) {
   }));
 }
 
-// The model picker: each model the picker's filter matches, with its provider; the current one
-// checked, the one Enter takes raised.
-function modelPicker() {
-  const models = modelsMatching(picker.filter);
-  const at = Math.min(picker.at, models.length - 1);
-  const empty = chat.models().length === 0 ? "The agent has not listed its models yet" : `No model matches "${picker.filter}"`;
-  return ui.col({ key: "models", w: "full", fill: "popover", border: "border", borderWidth: 1, radius: 6, py: 4, maxH: 280, scrollY: true, shadow: "md" },
-    models.length === 0 ? [ui.box({ key: "none", w: "full", px: 10, py: 6 }, [kit.meta(empty, { color: "dim" })])]
-    : models.map((m, i) => ui.row(Object.assign({
-      key: `model:${m.id}`, w: "full", minH: kit.CONTROL, align: "center", cursor: "pointer", hover: "raised",
-      onPress: () => chooseModel(m),
-    }, i === at && { fill: "raised" }), [
-      ui.box(Object.assign({ key: "band", w: 3, h: "full" }, i === at && { fill: "accent" }), []),
-      ui.row({ key: "words", grow: 1, minW: 0, pl: 7, pr: 10, gap: 10, align: "center" }, [
-        ui.text(m.name, { size: kit.size.sm, color: "text", truncate: true, grow: 1, minW: 0 }),
-        m.provider && ui.text(m.provider, { size: kit.size.xs, color: "muted", noWrap: true }),
-        m.current ? kit.icon("check", { key: "current", size: kit.size.sm, color: "accent" }) : ui.box({ key: "current", w: kit.size.sm }, []),
-      ]),
-    ])));
+// The picker over the composer: its rows (each with what it is, and the current one checked),
+// the one Enter takes raised; compact's says what Enter does instead.
+function pickerView(st) {
+  const box = (children) => ui.col({ key: `picker-${picker.kind}`, w: "full", fill: "popover", border: "border", borderWidth: 1, radius: 6, py: 4, maxH: 280, scrollY: true, shadow: "md" }, children);
+  if (picker.kind === "compact") {
+    return box([ui.row({ key: "compact", w: "full", px: 10, py: 6, gap: 8, align: "center" }, [
+      kit.icon("arrows-in-simple", { size: kit.size.sm, color: "muted" }),
+      kit.meta("Compact the conversation: the agent summarizes it to free its context. Say what the summary should keep, or just press Enter.", { color: "muted", noWrap: false }),
+    ])]);
+  }
+  const rows = pickerRows(st);
+  const at = Math.min(picker.at, rows.length - 1);
+  if (rows.length === 0) return box([ui.box({ key: "none", w: "full", px: 10, py: 6 }, [kit.meta(pickerEmpty(st), { color: "dim" })])]);
+  return box(rows.map((r, i) => ui.row(Object.assign({
+    key: r.key, w: "full", minH: kit.CONTROL, align: "center", cursor: "pointer", hover: "raised", onPress: r.run,
+  }, i === at && { fill: "raised" }), [
+    ui.box(Object.assign({ key: "band", w: 3, h: "full" }, i === at && { fill: "accent" }), []),
+    ui.row({ key: "words", grow: 1, minW: 0, pl: 7, pr: 10, gap: 10, align: "center" }, [
+      r.icon && kit.icon(r.icon, { key: "icon", size: kit.size.sm, color: "muted" }),
+      ui.text(r.label, { size: kit.size.sm, color: "text", truncate: true, grow: 1, minW: 0 }),
+      r.detail && ui.text(r.detail, { key: "detail", size: kit.size.xs, color: "muted", noWrap: true }),
+      r.aside && ui.text(r.aside, { key: "aside", size: kit.size.xs, color: "muted", noWrap: true }),
+      r.current ? kit.icon("check", { key: "current", size: kit.size.sm, color: "accent" }) : ui.box({ key: "current", w: kit.size.sm }, []),
+    ]),
+  ])));
 }
 
 // The `/` menu: each command, skill or prompt template with what it does.
@@ -448,18 +615,18 @@ function composer(st) {
     line && ui.row({ key: "agent", w: "full", gap: 6, align: "center" }, [kit.chip(line.text, line.tone)]),
     notice && ui.box({ key: "notice", w: "full" }, [kit.meta(notice, { color: "warning", noWrap: false })]),
     pendingList(st),
-    picker ? modelPicker() : items.length > 0 && commandMenu(items),
+    picker ? pickerView(st) : items.length > 0 && commandMenu(items),
     // While the picker is open, the field filters it (the draft waits).
     ui.box({ key: "field", w: "full", fill: "surface", border: "border", borderWidth: 1, radius: 6, px: 10, py: 8, maxH: 240, scrollY: true }, [
       ui.input({
         key: `composer:${st.id}`,
         value: picker ? picker.filter : draft,
-        label: picker ? "Filter the models" : "Message to the agent",
-        placeholder: picker ? "Filter the models · Enter picks · Esc closes" : hint(st, K),
+        label: picker ? LABELS[picker.kind] : "Message to the agent",
+        placeholder: picker ? PLACEHOLDERS[picker.kind] : hint(st, K),
         keys: composerKeys(st, items, K),
         onKey: (e) => onKey(e, st, items, K),
         onChange: (e) => {
-          if (picker) picker = { filter: e.value, at: 0 };
+          if (picker) picker = { kind: picker.kind, filter: e.value, at: 0 };
           else setDraft(e.value);
         },
         newlineOnEnter: !picker && !enterSends,
@@ -479,7 +646,7 @@ module.exports = {
     return ui.col({ w: "full", h: "full", fill: "canvas" }, [header(st), transcript(st), kit.rule(), composer(st)]);
   },
   saveHotState() {
-    return { draft, lastSent, openWork, openSteps };
+    return { draft, lastSent, openWork, openSteps, openCompactions };
   },
   loadHotState(s) {
     if (!s) return;
@@ -487,5 +654,6 @@ module.exports = {
     if (typeof s.lastSent === "string") lastSent = s.lastSent;
     if (s.openWork) openWork = s.openWork;
     if (s.openSteps) openSteps = s.openSteps;
+    if (s.openCompactions) openCompactions = s.openCompactions;
   },
 };

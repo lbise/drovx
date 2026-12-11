@@ -7,8 +7,11 @@
 //!
 //! drovx's own additions travel as namespaced actions other AHP clients ignore (their reducers
 //! treat unknown actions as no-ops): `drovx/agent` says whether the agent runs (also kept in the
-//! chat's `_meta`, so snapshots carry it). A finished tool call's `_meta` may carry `drovx/diff`
-//! (an edit's unified patch) and `drovx/durationMs` (`steps.rs`).
+//! chat's `_meta`, so snapshots carry it); `drovx/compactions` lists the conversation's
+//! compactions (`_meta["drovx/compactions"]`, `pi.rs`); `drovx/conversationChanged` says the chat
+//! now shows another conversation (new, resumed or forked): its turns, pending messages and
+//! compactions go, and the new conversation's turns follow. A finished tool call's `_meta` may
+//! carry `drovx/diff` (an edit's unified patch) and `drovx/durationMs` (`steps.rs`).
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::mpsc::Sender;
@@ -23,6 +26,36 @@ pub const REPLAY: usize = 20_000;
 
 /// The `_meta` key (on the chat) and the action type of drovx's agent report.
 pub const AGENT_META: &str = "drovx/agent";
+
+/// The `_meta` key (on the chat) and the action type of the conversation's compactions.
+pub const COMPACTIONS: &str = "drovx/compactions";
+
+/// The action type that says the chat shows another conversation.
+pub const CONVERSATION_CHANGED: &str = "drovx/conversationChanged";
+
+/// Applies drovx's own chat actions (`raw`), which AHP's reducer leaves alone. drovx's client
+/// applies them the same way (`app/src/agent.rs`).
+pub fn apply_drovx(chat: &mut ChatState, raw: &Value) {
+    match raw["type"].as_str().unwrap_or("") {
+        AGENT_META => {
+            let meta = chat.meta.get_or_insert_with(Default::default);
+            meta.insert(AGENT_META.into(), json!({ "state": raw["state"], "message": raw["message"] }));
+        }
+        COMPACTIONS => {
+            chat.meta.get_or_insert_with(Default::default).insert(COMPACTIONS.into(), raw["compactions"].clone());
+        }
+        CONVERSATION_CHANGED => {
+            chat.turns.clear();
+            chat.active_turn = None;
+            chat.queued_messages = None;
+            chat.steering_message = None;
+            if let Some(meta) = chat.meta.as_mut() {
+                meta.remove(COMPACTIONS);
+            }
+        }
+        _ => {}
+    }
+}
 
 pub struct Client {
     pub id: u64,
@@ -77,11 +110,8 @@ impl Hub {
     pub fn emit(&mut self, channel: &str, action: StateAction, origin: Option<ActionOrigin>) -> u64 {
         if channel == self.chat_uri {
             let _ = ahp::reducers::apply_action_to_chat(&mut self.chat, &action);
-            if let StateAction::Unknown(raw) = &action
-                && raw["type"] == AGENT_META
-            {
-                let meta = self.chat.meta.get_or_insert_with(Default::default);
-                meta.insert(AGENT_META.into(), json!({ "state": raw["state"], "message": raw["message"] }));
+            if let StateAction::Unknown(raw) = &action {
+                apply_drovx(&mut self.chat, raw);
             }
             self.report_status();
         } else if channel == ahp_types::ROOT_RESOURCE_URI {

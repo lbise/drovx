@@ -50,6 +50,14 @@ _Avoid_: Interrupt
 A message Leo queues while the agent works, delivered when it finishes; it then starts its own turn. Steering messages and follow-ups are **pending** until the agent takes them.
 _Avoid_: Queued prompt (AHP calls it a queued message, fine in code)
 
+**Fork**:
+A new conversation made from an earlier one up to one of Leo's messages, which comes back to the composer to edit and send again; the earlier conversation stays as it was.
+_Avoid_: Branch (Pi's tree of one conversation), clone
+
+**Compaction**:
+The agent summarizing a conversation's older turns to free its context, asked for or on its own when the context fills up; the chat shows where it happened and the tokens it saved.
+_Avoid_: Summary (the text it makes), truncation
+
 **Draft**:
 What Leo has typed in the chat's composer and not sent; kept per agent pane across drovx restarts.
 

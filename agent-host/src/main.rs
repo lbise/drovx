@@ -13,8 +13,11 @@
 //! of the host: `_meta["drovx/instance"]`), and takes `chat/turnStarted` (a prompt),
 //! `chat/pendingMessageSet` (a steering or queued message while the agent works) and
 //! `chat/turnCancelled` (abort) and `chat/configChanged` (the model or the thinking level, `pi.rs`)
-//! from clients; other actions are refused with a reason. The root channel lists the agent's
-//! models. The `completions` command completes `/` commands (`completionTriggerCharacters`).
+//! from clients, and drovx's own conversation actions (`drovx/newConversation`,
+//! `drovx/resumeConversation`, `drovx/forkConversation`, `drovx/compactConversation`, `pi.rs`);
+//! other actions are refused with a reason. The root channel lists the agent's models. The
+//! `completions` command completes `/` commands (`completionTriggerCharacters`); `listSessions`
+//! lists the folder's conversations (`sessions.rs`), newest first.
 //! `--session ID` resumes a conversation: the agent starts on it and its turns are loaded.
 //!
 //! The agent is started with the user's own setup, in the pane's folder: Pi loads its
@@ -22,6 +25,7 @@
 
 mod hub;
 mod pi;
+mod sessions;
 mod steps;
 mod term;
 
@@ -206,6 +210,13 @@ fn handle(h: &mut Host, client: &mut Option<(u64, String)>, tx: &std::sync::mpsc
     if method == "completions" {
         return complete(h, tx, id, params);
     }
+    if method == "listSessions" {
+        if !h.agent.running {
+            return Some(Err((-32603, format!("The agent is not running: {}", h.agent.down.as_deref().unwrap_or("it has not started")))));
+        }
+        h.agent.list(tx.clone(), id?.clone());
+        return None;
+    }
     Some(respond(h, client, tx, method, params))
 }
 
@@ -354,6 +365,10 @@ fn dispatch(h: &mut Host, client_id: &str, params: &Value) {
                 h.hub.reject(&channel, action, origin, "No turn is running");
             }
         },
+        StateAction::Unknown(raw) if raw["type"].as_str().is_some_and(|t| t.starts_with("drovx/") && t.ends_with("Conversation")) => {
+            let raw = raw.clone();
+            h.agent.converse(&mut h.hub, action, origin, &raw);
+        }
         _ => {
             h.hub.reject(&channel, action, origin, "drovx's agent host does not take this action yet");
         }

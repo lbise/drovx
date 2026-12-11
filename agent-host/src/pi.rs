@@ -34,6 +34,21 @@
 //!   `chat/configChanged`: a model once Pi has switched to it (`set_model`; refused with Pi's
 //!   reason, such as no API key), its levels then asked again (Pi clamps the level to them); a
 //!   level only among the current model's.
+//! - Conversations, as drovx's own actions (AHP has none of these): `drovx/newConversation`
+//!   (Pi's `new_session`), `drovx/resumeConversation` with a conversation ID (`switch_session`
+//!   with its file, found in Pi's session folder: the folder of `get_state`'s `sessionFile`),
+//!   `drovx/forkConversation` with a turn ID (the user message `get_fork_messages` lists for the
+//!   turn's message, then `fork`) and `drovx/compactConversation` with optional `instructions`
+//!   (`compact`). Each is published once Pi has done it, or refused with Pi's reason (or an
+//!   extension's cancel); refused at once while the agent works, compacts or changes
+//!   conversations. A new, resumed or forked conversation replaces the chat's
+//!   (`drovx/conversationChanged`, with the forked message's text), its saved turns loaded as at
+//!   start. `listSessions` lists the folder's conversations (`sessions.rs`).
+//! - Compaction (asked for, or Pi's own when the context fills up): `compaction_start` and
+//!   `compaction_end` are the chat's compactions (`drovx/compactions`: where in the conversation,
+//!   running, done with the tokens before and after and the summary, failed with why, or
+//!   stopped). No turn starts while one runs. A resumed conversation's compaction summary shows
+//!   as a done one.
 //! - Extension dialogs are refused (cancelled) for now; answering them comes with the chat's cards.
 //! - After each run the host asks which conversation the agent is on (`get_state`) and tells Rex
 //!   how to bring it back (`term::resume`); started with `--session`, it loads the conversation's
@@ -109,10 +124,50 @@ pub struct Agent {
     levels: Vec<String>,
     /// A client's model changes sent to the agent: (request ID, the action, its origin).
     setting: Vec<(String, StateAction, Option<ActionOrigin>)>,
+    /// A client's conversation actions sent to the agent, until it answers.
+    ops: Vec<Op>,
+    /// The agent's conversation file (`get_state`'s `sessionFile`): its folder has the others.
+    session_file: Option<PathBuf>,
+    /// The conversation the agent is on (`get_state`'s `sessionId`).
+    session_id: Option<String>,
+    /// `listSessions` requests waiting for the agent's state: (request ID, where the answer goes,
+    /// the JSON-RPC ID).
+    listing: Vec<(String, Out<String>, Value)>,
+    /// The conversation's compactions, as the chat's `_meta["drovx/compactions"]` has them.
+    compactions: Vec<Value>,
+    /// The agent is compacting the conversation.
+    compacting: bool,
 }
 
 /// drovx's own `/` commands, which the chat runs itself: (name, description).
-pub const BUILTINS: &[(&str, &str)] = &[("model", "Pick the model the agent answers with")];
+pub const BUILTINS: &[(&str, &str)] = &[
+    ("new", "Start a new conversation"),
+    ("resume", "Resume one of this folder's conversations"),
+    ("fork", "Start a new conversation from one of your messages"),
+    ("compact", "Compact the conversation; what follows says what the summary should keep"),
+    ("model", "Pick the model the agent answers with"),
+];
+
+/// A client's conversation action, sent to the agent: what it asked for, and the action to
+/// publish or refuse when the agent answers.
+struct Op {
+    request: String,
+    kind: OpKind,
+    action: StateAction,
+    origin: Option<ActionOrigin>,
+}
+
+enum OpKind {
+    New,
+    /// Finding conversation `id`'s file: in the folder of the agent's own (`get_state`).
+    ResumeFrom(String),
+    Resume,
+    /// Finding the user message to fork from: the turn's text, and how many later turns have
+    /// the same text.
+    ForkFrom { text: String, later: usize },
+    Fork,
+    Compact,
+}
 
 /// The ID of the `get_state` asked for the model and thinking level only.
 const CONFIG_STATE: &str = "drovx-config";
@@ -334,7 +389,153 @@ impl Agent {
         if self.run.is_some() {
             return Some("The agent is working; wait for it to finish".into());
         }
+        self.refuse_busy()
+    }
+
+    /// Why nothing new can start now while the agent compacts or changes conversations.
+    fn refuse_busy(&self) -> Option<String> {
+        if self.compacting || self.ops.iter().any(|o| matches!(o.kind, OpKind::Compact)) {
+            return Some("The agent is compacting the conversation; wait for it to finish".into());
+        }
+        if !self.ops.is_empty() {
+            return Some("The agent is changing conversations; wait for it to finish".into());
+        }
         None
+    }
+
+    /// Why the conversation cannot change now (new, resume, fork, compact), if it cannot.
+    fn refuse_conversation(&self) -> Option<String> {
+        if !self.running {
+            return Some(format!("The agent is not running: {}", self.down.as_deref().unwrap_or("it has not started")));
+        }
+        if self.run.is_some() || !self.pending.is_empty() {
+            return Some("The agent is working; stop it or wait for it to finish".into());
+        }
+        self.refuse_busy()
+    }
+
+    /// A client's conversation action (`raw`, `drovx/…Conversation`): sent to the agent, and
+    /// published or refused once it answers; refused at once when it cannot run now.
+    pub fn converse(&mut self, hub: &mut crate::hub::Hub, action: StateAction, origin: Option<ActionOrigin>, raw: &Value) {
+        let chat = hub.chat_uri.clone();
+        let refuse = |hub: &mut crate::hub::Hub, action: StateAction, origin: Option<ActionOrigin>, why: &str| {
+            hub.reject(&chat, action, origin, why);
+        };
+        if let Some(why) = self.refuse_conversation() {
+            return refuse(hub, action, origin, &why);
+        }
+        let (kind, record) = match raw["type"].as_str().unwrap_or("") {
+            "drovx/newConversation" => (OpKind::New, json!({ "type": "new_session" })),
+            "drovx/resumeConversation" => {
+                let id = raw["conversation"].as_str().unwrap_or("").to_owned();
+                (OpKind::ResumeFrom(id), json!({ "type": "get_state" }))
+            }
+            "drovx/forkConversation" => {
+                let turn = raw["turnId"].as_str().unwrap_or("");
+                let turns = &hub.chat.turns;
+                let Some(at) = turns.iter().position(|t| t.id == turn) else {
+                    return refuse(hub, action, origin, &format!("No message {turn} in this conversation"));
+                };
+                let text = turns[at].message.text.clone();
+                let later = turns[at + 1..].iter().filter(|t| t.message.text == text).count();
+                (OpKind::ForkFrom { text, later }, json!({ "type": "get_fork_messages" }))
+            }
+            "drovx/compactConversation" => {
+                let mut record = json!({ "type": "compact" });
+                if let Some(i) = raw["instructions"].as_str().map(str::trim).filter(|i| !i.is_empty()) {
+                    record["customInstructions"] = i.into();
+                }
+                (OpKind::Compact, record)
+            }
+            _ => return refuse(hub, action, origin, "drovx's agent host does not take this action yet"),
+        };
+        self.op(kind, record, action, origin);
+    }
+
+    /// Sends `record` to the agent for a client's conversation action.
+    fn op(&mut self, kind: OpKind, mut record: Value, action: StateAction, origin: Option<ActionOrigin>) {
+        self.requests += 1;
+        let request = format!("drovx-op-{}", self.requests);
+        record["id"] = request.clone().into();
+        self.send(record);
+        self.ops.push(Op { request, kind, action, origin });
+    }
+
+    /// The agent's answer to a conversation action: refused with its reason (or an extension's
+    /// cancel); else, the fork's message found, then forked; a compaction published (its
+    /// progress came as events); a new, resumed or forked conversation shown in the chat.
+    fn answered(&mut self, hub: &mut crate::hub::Hub, op: Op, v: &Value) {
+        let chat = hub.chat_uri.clone();
+        if v["success"] == false || v["data"]["cancelled"] == true {
+            let why = v["error"].as_str().unwrap_or("An extension of the agent cancelled it");
+            log(&format!("error: {} refused: {why}", v["command"].as_str().unwrap_or("command")));
+            hub.reject(&chat, op.action, op.origin, why);
+            return self.flush(hub);
+        }
+        let reason = match op.kind {
+            OpKind::ResumeFrom(id) => {
+                self.session_file = v["data"]["sessionFile"].as_str().map(PathBuf::from);
+                let Some(dir) = self.session_file.as_deref().and_then(std::path::Path::parent) else {
+                    hub.reject(&chat, op.action, op.origin, "The agent keeps no conversations (it has no session folder)");
+                    return;
+                };
+                let Some(path) = crate::sessions::find(dir, &id) else {
+                    hub.reject(&chat, op.action, op.origin, &format!("No conversation {id} in this folder"));
+                    return;
+                };
+                return self.op(OpKind::Resume, json!({ "type": "switch_session", "sessionPath": path }), op.action, op.origin);
+            }
+            OpKind::ForkFrom { text, later } => {
+                let same: Vec<&Value> = v["data"]["messages"].as_array().into_iter().flatten().filter(|m| m["text"].as_str().map(str::trim) == Some(text.trim())).collect();
+                let entry = same.len().checked_sub(later + 1).and_then(|i| same[i]["entryId"].as_str());
+                let Some(entry) = entry else {
+                    hub.reject(&chat, op.action, op.origin, "The agent has no such message to fork from");
+                    return;
+                };
+                return self.op(OpKind::Fork, json!({ "type": "fork", "entryId": entry }), op.action, op.origin);
+            }
+            OpKind::Compact => {
+                hub.emit(&chat, op.action, op.origin);
+                return self.flush(hub);
+            }
+            OpKind::New => "new",
+            OpKind::Resume => "resume",
+            OpKind::Fork => "fork",
+        };
+        log(&format!("conversation: {reason}"));
+        hub.emit(&chat, op.action, op.origin);
+        let mut changed = json!({ "type": crate::hub::CONVERSATION_CHANGED, "reason": reason });
+        if let Some(text) = v["data"]["text"].as_str() {
+            changed["text"] = text.into();
+        }
+        hub.emit(&chat, StateAction::Unknown(changed), None);
+        self.compactions.clear();
+        hub.loaded = 0;
+        // Its saved turns, model and thinking level; a resumed one is saved: Rex may bring it back.
+        self.send(json!({ "id": "drovx-history", "type": "get_messages" }));
+        self.send(json!({ "id": if reason == "resume" { "drovx-state" } else { CONFIG_STATE }, "type": "get_state" }));
+        self.levels.clear();
+        self.send(json!({ "id": "drovx-levels", "type": "get_available_thinking_levels" }));
+    }
+
+    /// A `listSessions` request: answered on `out` with the folder's conversations once the agent
+    /// says where they are and which it is on.
+    pub fn list(&mut self, out: Out<String>, id: Value) {
+        self.requests += 1;
+        let request = format!("drovx-list-{}", self.requests);
+        self.send(json!({ "id": request, "type": "get_state" }));
+        self.listing.push((request, out, id));
+    }
+
+    /// Publishes the chat's compactions.
+    fn publish_compactions(&self, hub: &mut crate::hub::Hub) {
+        let action = json!({ "type": crate::hub::COMPACTIONS, "compactions": self.compactions });
+        hub.emit(&hub.chat_uri.clone(), StateAction::Unknown(action), None);
+    }
+
+    /// Where a compaction shows: after the turns so far (the one running included).
+    fn turns_so_far(hub: &crate::hub::Hub) -> usize {
+        hub.chat.turns.len() + usize::from(hub.chat.active_turn.is_some())
     }
 
     /// A turn drovx started (already published): send it to the agent.
@@ -376,7 +577,7 @@ impl Agent {
         if self.pending.iter().any(|p| p.id == id) {
             return Some("This message is already pending; a sent message cannot change".into());
         }
-        None
+        self.refuse_busy()
     }
 
     /// A message to deliver while the agent works (its `chat/pendingMessageSet` published).
@@ -407,7 +608,7 @@ impl Agent {
                 }
             }
             Some(_) => {}
-            None if self.running => {
+            None if self.running && self.refuse_busy().is_none() => {
                 // Messages Pi queued and will not deliver now (its run ended early, or before it
                 // took them): out of its queue, to be started in turn.
                 if self.pending.iter().any(|p| p.queued) {
@@ -622,6 +823,11 @@ impl Agent {
         if let Some(i) = setting {
             return self.model_set(hub, i, v);
         }
+        let op = v["id"].as_str().and_then(|id| self.ops.iter().position(|o| o.request == id)).filter(|_| v["type"] == "response");
+        if let Some(i) = op {
+            let op = self.ops.remove(i);
+            return self.answered(hub, op, v);
+        }
         match v["type"].as_str().unwrap_or("") {
             "response" if v["command"] == "get_commands" => self.commands(v),
             "response" if v["success"] == false => {
@@ -640,9 +846,20 @@ impl Agent {
                 }
             }
             "response" if v["command"] == "get_state" => {
+                self.session_file = v["data"]["sessionFile"].as_str().map(PathBuf::from);
+                self.session_id = v["data"]["sessionId"].as_str().map(str::to_owned);
                 // After a run (the conversation is saved by then), not before the first message.
-                if let Some(id) = v["data"]["sessionId"].as_str().filter(|_| v["id"] != CONFIG_STATE) {
+                if let Some(id) = v["data"]["sessionId"].as_str().filter(|_| v["id"] == "drovx-state") {
                     self.resumable(id);
+                }
+                if let Some(i) = self.listing.iter().position(|l| v["id"].as_str() == Some(l.0.as_str())) {
+                    let (_, out, id) = self.listing.remove(i);
+                    let (dir, cwd, current) = (self.session_file.as_deref().and_then(std::path::Path::parent).map(PathBuf::from), self.launch.cwd.clone(), self.session_id.clone());
+                    // Off the lock: a folder of long conversations takes a while to read.
+                    std::thread::spawn(move || {
+                        let items = dir.map(|d| crate::sessions::list(&d, &cwd, current.as_deref())).unwrap_or_default();
+                        let _ = out.send(crate::hub::result(&id, json!({ "items": items })));
+                    });
                 }
                 let model = model_id(&v["data"]["model"]);
                 self.configure(hub, MODEL, model.as_deref());
@@ -661,10 +878,36 @@ impl Agent {
             "response" if v["command"] == "get_messages" => {
                 let messages = v["data"]["messages"].as_array().cloned().unwrap_or_default();
                 self.history(hub, &messages);
-                // The agent found the conversation: Rex may bring it back again.
-                if let Some(id) = self.launch.session.clone() {
+                // The agent found the conversation it started on: Rex may bring it back again.
+                if let Some(id) = self.launch.session.take() {
                     self.resumable(&id);
                 }
+            }
+            "compaction_start" => {
+                self.compacting = true;
+                log("compacting the conversation");
+                let at = Self::turns_so_far(hub);
+                self.compactions.push(json!({ "id": format!("compaction-{}", hub.seq() + 1), "turns": at, "state": "running", "reason": v["reason"], "startedAt": crate::hub::now() }));
+                self.publish_compactions(hub);
+            }
+            "compaction_end" => {
+                self.compacting = false;
+                let r = &v["result"];
+                let Some(c) = self.compactions.iter_mut().rev().find(|c| c["state"] == "running") else { return };
+                if r.is_object() {
+                    c["state"] = "done".into();
+                    (c["tokensBefore"], c["tokensAfter"], c["summary"]) = (r["tokensBefore"].clone(), r["estimatedTokensAfter"].clone(), r["summary"].clone());
+                    log(&format!("compacted: {} → {} tokens", r["tokensBefore"], r["estimatedTokensAfter"]));
+                } else if v["aborted"] == true {
+                    c["state"] = "stopped".into();
+                    log("compaction stopped");
+                } else {
+                    c["state"] = "failed".into();
+                    c["error"] = v["errorMessage"].as_str().unwrap_or("the compaction failed").into();
+                    log(&format!("error: compaction failed: {}", c["error"].as_str().unwrap_or("")));
+                }
+                self.publish_compactions(hub);
+                self.flush(hub);
             }
             "message_start" if v["message"]["role"] == "user" => {
                 let text = text_of(&v["message"]["content"]);
@@ -869,6 +1112,10 @@ impl Agent {
                     *last = at(m);
                     *answer = m.clone();
                 }
+                "compactionSummary" => {
+                    let at = Self::turns_so_far(hub);
+                    self.compactions.push(json!({ "id": format!("past-compaction-{n}"), "turns": at, "state": "done", "tokensBefore": m["tokensBefore"], "summary": m["summary"] }));
+                }
                 "toolResult" => {
                     let Some((id, _, last, _)) = turn.as_mut() else { continue };
                     let call = m["toolCallId"].as_str().unwrap_or("");
@@ -881,6 +1128,9 @@ impl Agent {
             }
         }
         end(hub, turn);
+        if !self.compactions.is_empty() {
+            self.publish_compactions(hub);
+        }
         log(&format!("loaded {} earlier turns", hub.chat.turns.len()));
     }
 }
