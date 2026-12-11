@@ -2,6 +2,16 @@
 
 What changed in each drovx release, from the commits (`scripts/release.sh`).
 
+## 0.2.0 (2026-12-11)
+
+### Features
+
+- **chat**: The agent's questions as ask cards
+- **rex**: Tabs in the top bar; agents in a new tab or a split
+
+### Maintenance
+
+- **install**: Name install folders by git describe alone
 ## 0.1.0 (2026-12-11)
 
 ### Documentation
