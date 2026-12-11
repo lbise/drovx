@@ -11,7 +11,8 @@
 //! ended, and drovx keeps trying, since Rex may bring the host back (ADR 0005). The chat shard
 //! reads it through `@drovx/chat` (host.rs) and sends prompts, steering and queued messages
 //! (`chat/pendingMessageSet`) and cancels as AHP actions, and asks for `/` completions (AHP's
-//! `completions`). The composer's unsent text (the draft) is kept on disk per agent pane,
+//! `completions`). It also reads the root channel, which lists the models the agent can use; the
+//! chat's model and thinking level are its config values, set with `chat/configChanged`. The composer's unsent text (the draft) is kept on disk per agent pane,
 //! `<state>/drovx/drafts/<block>.txt`, until the pane goes.
 //!
 //! `drovx check chat --recording FILE` feeds a recorded conversation instead ([`Conversation::recorded`]):
@@ -28,11 +29,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ahp_types::actions::{ActionEnvelope, StateAction};
-use ahp_types::state::ChatState;
+use ahp_types::state::{ChatState, RootState};
 use serde_json::{Value, json};
 
 /// The `_meta` key and action type of the host's report on its agent (agent-host's `hub.rs`).
 const AGENT_META: &str = "drovx/agent";
+
+/// The chat's config keys for its model and thinking level (agent-host's `pi.rs`).
+const MODEL: &str = "model";
+const THINKING: &str = "thinkingLevel";
 
 /// `<state>/drovx/agents`: where agent hosts put their sockets (the host's own rule).
 pub fn agents_dir() -> PathBuf {
@@ -81,6 +86,8 @@ pub fn host_program() -> String {
 pub struct View {
     pub chat_uri: String,
     pub chat: Option<ChatState>,
+    /// The root channel: the agent and the models it can use.
+    pub root: Option<RootState>,
     /// The last server sequence seen (for `reconnect`).
     pub seq: i64,
     pub connected: bool,
@@ -154,6 +161,10 @@ impl View {
         }
         if let Some(chat) = r["_meta"]["drovx/chat"].as_str() {
             self.seq = r["serverSeq"].as_i64().unwrap_or(0);
+            // The root's, asked for at once.
+            for s in r["snapshots"].as_array().into_iter().flatten() {
+                self.snapshot(s);
+            }
             if self.chat_uri != chat {
                 self.chat = None;
             }
@@ -182,6 +193,12 @@ impl View {
     }
 
     fn snapshot(&mut self, s: &Value) {
+        if s["resource"] == ahp_types::ROOT_RESOURCE_URI {
+            if let Ok(root) = serde_json::from_value::<RootState>(s["state"].clone()) {
+                self.root = Some(root);
+            }
+            return;
+        }
         // A chat's snapshot (the root's has no turns).
         if s["state"]["turns"].is_array()
             && let Ok(chat) = serde_json::from_value::<ChatState>(s["state"].clone())
@@ -206,6 +223,12 @@ impl View {
             if mine {
                 self.notice = Some(why.clone());
             }
+            return;
+        }
+        if env.channel == ahp_types::ROOT_RESOURCE_URI {
+            // A recording may have no root snapshot.
+            let root = self.root.get_or_insert_with(|| serde_json::from_value(json!({ "agents": [] })).expect("an empty root"));
+            let _ = ahp::reducers::apply_action_to_root(root, &env.action);
             return;
         }
         if env.channel != self.chat_uri {
@@ -255,12 +278,48 @@ impl View {
         pending.sort_by_key(|m| !steering(m));
         let pending: Vec<Value> = pending.iter().map(|m| json!({ "id": m.id, "kind": if steering(m) { "steering" } else { "queued" }, "text": m.message.text })).collect();
         let completions = self.completions.as_ref().map(|(text, items)| json!({ "text": text, "items": items }));
+        let model = self.current_model().map(|m| json!({ "id": m.id, "name": m.name, "provider": m.vendor }));
+        let working = working || self.pending.is_some();
+        let failed = matches!(agent["state"].as_str(), Some("exited" | "failed"))
+            || self.chat.as_ref().and_then(|c| c.turns.last()).is_some_and(|t| t.state == ahp_types::state::TurnState::Error);
+        // Messages waiting for the agent keep it working; a finished turn on screen is seen.
+        let agent_status = if working || !pending.is_empty() { "working" } else if failed { "error" } else { "idle" };
         json!({
             "id": id, "title": title, "connected": self.connected, "ended": self.ended, "status": self.status,
-            "loaded": self.chat.is_some(), "agent": agent, "notice": self.notice,
-            "working": working || self.pending.is_some(), "turns": turns, "pending": pending,
+            "loaded": self.chat.is_some(), "agent": agent, "agentStatus": agent_status, "notice": self.notice,
+            "working": working, "turns": turns, "pending": pending,
             "completions": completions, "draft": self.draft,
+            "model": model, "thinking": self.selected(THINKING), "thinkingLevels": self.thinking_levels(),
         })
+    }
+
+    /// The chat's model or thinking level (its config value `key`).
+    fn selected(&self, key: &str) -> Option<String> {
+        self.chat.as_ref()?.config.as_ref()?.values.get(key)?.as_str().map(str::to_owned)
+    }
+
+    /// The models the agent can use (the root's first agent's).
+    fn model_list(&self) -> &[ahp_types::state::SessionModelInfo] {
+        self.root.as_ref().and_then(|r| r.agents.first()).map(|a| a.models.as_slice()).unwrap_or_default()
+    }
+
+    fn current_model(&self) -> Option<&ahp_types::state::SessionModelInfo> {
+        let id = self.selected(MODEL)?;
+        self.model_list().iter().find(|m| m.id == id)
+    }
+
+    /// The current model's thinking levels (its config schema's `thinkingLevel`).
+    fn thinking_levels(&self) -> Vec<String> {
+        let Some(schema) = self.current_model().and_then(|m| m.config_schema.as_ref()) else { return vec![] };
+        let levels = schema.properties.get(THINKING).and_then(|p| p.r#enum.as_ref());
+        levels.into_iter().flatten().filter_map(|l| serde_json::to_value(l).ok()?.as_str().map(str::to_owned)).collect()
+    }
+
+    /// The models for the picker (`@drovx/chat`'s `models()`): `[{ id, name, provider, current }]`.
+    pub fn models(&self) -> Value {
+        let current = self.selected(MODEL);
+        let list: Vec<Value> = self.model_list().iter().map(|m| json!({ "id": m.id, "name": m.name, "provider": m.vendor, "current": current.as_deref() == Some(m.id.as_str()) })).collect();
+        Value::Array(list)
     }
 
     /// Step `step` of turn `turn`, opened (`@drovx/chat`'s `step()`): `null` when there is none.
@@ -473,6 +532,43 @@ impl Conversation {
         }
     }
 
+    pub fn models(&self) -> Value {
+        self.view.lock().unwrap().models()
+    }
+
+    /// Sets the chat's config value `key` (the model or the thinking level): the host applies it
+    /// once the agent has, or refuses it with why (the chat's notice).
+    fn configure(&self, key: &str, value: &str) -> Result<(), String> {
+        let mut v = self.view.lock().unwrap();
+        let n = self.client_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        self.dispatch(&v.chat_uri, n, json!({ "type": "chat/configChanged", "config": { key: value } }))?;
+        v.notice = None;
+        Ok(())
+    }
+
+    /// Switches the agent to model `id` (one of [`Conversation::models`]).
+    pub fn set_model(&self, id: &str) -> Result<(), String> {
+        self.configure(MODEL, id)
+    }
+
+    pub fn set_thinking(&self, level: &str) -> Result<(), String> {
+        self.configure(THINKING, level)
+    }
+
+    /// The current model's next thinking level, after the last its first.
+    pub fn cycle_thinking(&self) -> Result<(), String> {
+        let (levels, now, model) = {
+            let v = self.view.lock().unwrap();
+            (v.thinking_levels(), v.selected(THINKING), v.current_model().map(|m| m.name.clone()))
+        };
+        if levels.len() < 2 {
+            return Err(format!("{} has no thinking levels to choose from", model.as_deref().unwrap_or("The model")));
+        }
+        let at = now.and_then(|l| levels.iter().position(|x| *x == l));
+        let next = at.map_or(0, |i| (i + 1) % levels.len());
+        self.set_thinking(&levels[next])
+    }
+
     /// Stops the turn the agent is working on.
     pub fn cancel(&self) -> Result<(), String> {
         let v = self.view.lock().unwrap();
@@ -551,7 +647,7 @@ impl Conversation {
         {
             let v = self.view.lock().unwrap();
             let first = if v.chat.is_some() {
-                request(1, "reconnect", json!({ "channel": "ahp-root://", "clientId": self.client_id, "lastSeenServerSeq": v.seq, "subscriptions": [v.chat_uri], "_meta": { "drovx/instance": v.instance } }))
+                request(1, "reconnect", json!({ "channel": "ahp-root://", "clientId": self.client_id, "lastSeenServerSeq": v.seq, "subscriptions": [ahp_types::ROOT_RESOURCE_URI, v.chat_uri], "_meta": { "drovx/instance": v.instance } }))
             } else {
                 request(1, "initialize", json!({ "channel": "ahp-root://", "protocolVersions": [ahp_types::PROTOCOL_VERSION], "clientId": self.client_id, "initialSubscriptions": ["ahp-root://"] }))
             };
@@ -955,6 +1051,91 @@ mod tests {
         assert_eq!(labels, ["/skill:tdd"], "a recording completes from its recorded commands");
         conv.complete("not a command");
         assert!(conv.describe()["completions"].is_null());
+        conv.close();
+    }
+
+    fn root_action(seq: u64, action: Value) -> Value {
+        json!({ "jsonrpc": "2.0", "method": "action", "params": { "channel": "ahp-root://", "serverSeq": seq, "action": action } })
+    }
+
+    /// The agent's models as the host lists them, the current one (`sonnet`) with its levels.
+    fn models_listed(seq: u64) -> Value {
+        let levels = json!({ "type": "object", "properties": { "thinkingLevel": { "type": "string", "title": "Thinking level", "enum": ["off", "low", "high"] } } });
+        root_action(seq, json!({ "type": "root/agentsChanged", "agents": [{ "provider": "pi", "displayName": "Pi", "description": "", "models": [
+            { "id": "anthropic/sonnet", "provider": "pi", "name": "Claude Sonnet", "vendor": "anthropic", "configSchema": levels },
+            { "id": "openai/mini", "provider": "pi", "name": "GPT mini", "vendor": "openai" },
+        ] }] }))
+    }
+
+    fn configured(seq: u64, model: &str, level: &str) -> Value {
+        action(seq, json!({ "type": "chat/configChanged", "config": { "model": model, "thinkingLevel": level } }), None)
+    }
+
+    #[test]
+    fn the_model_and_thinking_level_come_from_the_chat_and_the_models_from_the_root() {
+        let mut v = View::default();
+        let root = json!({ "resource": "ahp-root://", "fromSeq": 1, "state": { "agents": [{ "provider": "pi", "displayName": "Pi", "description": "", "models": [] }] } });
+        let init = json!({ "jsonrpc": "2.0", "id": 1, "result": { "protocolVersion": "1.1.0", "serverSeq": 2, "_meta": { "drovx/chat": "ahp-chat:/x" }, "snapshots": [root] } });
+        v.take(&init, "me");
+        v.take(&snapshot(), "me");
+        assert_eq!(v.describe("x")["model"], Value::Null, "none known yet");
+        v.take(&models_listed(4), "me");
+        v.take(&configured(5, "anthropic/sonnet", "high"), "me");
+        let d = v.describe("x");
+        assert_eq!(d["model"], json!({ "id": "anthropic/sonnet", "name": "Claude Sonnet", "provider": "anthropic" }));
+        assert_eq!(d["thinking"], "high");
+        assert_eq!(d["thinkingLevels"], json!(["off", "low", "high"]));
+        let models = v.models();
+        assert_eq!(models, json!([
+            { "id": "anthropic/sonnet", "name": "Claude Sonnet", "provider": "anthropic", "current": true },
+            { "id": "openai/mini", "name": "GPT mini", "provider": "openai", "current": false },
+        ]));
+    }
+
+    #[test]
+    fn the_agent_status_is_working_error_or_idle() {
+        let mut v = View::default();
+        v.take(&snapshot(), "me");
+        assert_eq!(v.describe("x")["agentStatus"], "idle");
+        act(&mut v, 4, started("t1", "go"));
+        assert_eq!(v.describe("x")["agentStatus"], "working");
+        act(&mut v, 5, json!({ "type": "chat/error", "turnId": "t1", "duration": 5, "part": { "kind": "error", "error": { "errorType": "agent", "message": "529" } } }));
+        assert_eq!(v.describe("x")["agentStatus"], "error");
+        act(&mut v, 6, started("t2", "again"));
+        act(&mut v, 7, json!({ "type": "chat/turnComplete", "turnId": "t2", "duration": 5 }));
+        assert_eq!(v.describe("x")["agentStatus"], "idle", "a finished turn in view is seen");
+        act(&mut v, 8, json!({ "type": "drovx/agent", "state": "exited", "message": "the agent exited" }));
+        assert_eq!(v.describe("x")["agentStatus"], "error");
+    }
+
+    #[test]
+    fn the_model_and_thinking_level_are_set_as_config_changes_and_the_level_cycles() {
+        let lines = [snapshot(), models_listed(4), configured(5, "anthropic/sonnet", "low")].map(|l| l.to_string()).join("\n");
+        let conv = Conversation::recorded("test-config", &lines).unwrap();
+        conv.set_model("openai/mini").unwrap();
+        conv.cycle_thinking().unwrap();
+        conv.set_thinking("off").unwrap();
+        let log = crate::shard::CHECK_LOG.lock().unwrap();
+        let sent: Vec<Value> = log.iter().filter_map(|l| l.split_once("chat sends: ")).map(|(_, m)| serde_json::from_str::<Value>(m).unwrap()).filter(|m| m["params"]["channel"] == "ahp-chat:/x").collect();
+        drop(log);
+        let configs: Vec<Value> = sent.iter().filter(|m| m["params"]["action"]["type"] == "chat/configChanged").map(|m| m["params"]["action"]["config"].clone()).collect();
+        assert!(configs.ends_with(&[json!({ "model": "openai/mini" }), json!({ "thinkingLevel": "high" }), json!({ "thinkingLevel": "off" })]), "{configs:?}");
+        // At the last level, the cycle starts again.
+        let lines = [snapshot(), models_listed(4), configured(5, "anthropic/sonnet", "high")].map(|l| l.to_string()).join("\n");
+        let conv2 = Conversation::recorded("test-config-2", &lines).unwrap();
+        conv2.cycle_thinking().unwrap();
+        let log = crate::shard::CHECK_LOG.lock().unwrap();
+        assert!(log.iter().rev().find(|l| l.contains("chat/configChanged")).unwrap().contains(r#""thinkingLevel":"off""#));
+        drop(log);
+        conv.close();
+        conv2.close();
+    }
+
+    #[test]
+    fn a_model_without_thinking_levels_has_nothing_to_cycle() {
+        let lines = [snapshot(), models_listed(4), configured(5, "openai/mini", "off")].map(|l| l.to_string()).join("\n");
+        let conv = Conversation::recorded("test-no-levels", &lines).unwrap();
+        assert!(conv.cycle_thinking().unwrap_err().contains("GPT mini"));
         conv.close();
     }
 

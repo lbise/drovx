@@ -10,6 +10,13 @@
 // (Up, Down, Tab or Enter to pick, Esc to close). Up in an empty composer brings back the last
 // message sent. The draft outlives drovx (@drovx/chat keeps it).
 //
+// The header shows the agent's model, its thinking level and its status (Idle, Working, Error).
+// Ctrl+P (`chat.model`, or `/model`) opens the model picker over the composer, whose field then
+// filters it (Up, Down, Enter or Tab to pick, Esc to close; the draft comes back after);
+// `/model NAME` picks the one model NAME matches, else opens the picker on what it matches.
+// Shift+Tab (`chat.thinking`) goes to the model's next thinking level. drovx's own `/` commands
+// (source `drovx`) run in the chat and never reach the agent.
+//
 // Each turn reads as Leo's message, one work line for the agent's work (its steps counted by
 // kind, the step running now while it works, how long it took), then the answer as Markdown.
 // The work line opens to the steps in order, thinking included; a step opens to its input and
@@ -27,6 +34,8 @@ let picked = 0;
 let dismissed = null;
 // Why the last send did not go (the host's own refusals come in `notice`).
 let refused = null;
+// The model picker, while open: what is typed to filter it, and the row Enter takes.
+let picker = null;
 // The turns whose work line is open, and the steps open (`turn/step`).
 let openWork = {};
 let openSteps = {};
@@ -63,9 +72,56 @@ function setDraft(text) {
   picked = 0;
 }
 
-// Sends `text`: `how` is send (a new turn), steer or followUp.
+// ---- The model picker and drovx's own commands -------------------------------------------------
+
+function openPicker(filter) {
+  picker = { filter: filter || "", at: 0 };
+  refused = null;
+}
+
+// The models whose name, ID or provider has every word of `filter`.
+function modelsMatching(filter) {
+  const words = filter.toLowerCase().split(/\s+/).filter(Boolean);
+  return chat.models().filter((m) => {
+    const said = `${m.name} ${m.id} ${m.provider || ""}`.toLowerCase();
+    return words.every((w) => said.includes(w));
+  });
+}
+
+function chooseModel(m) {
+  picker = null;
+  if (!m.current) refused = chat.setModel(m.id);
+}
+
+// drovx's own `/` commands (the host lists them with source `drovx`): run here, never sent.
+const BUILTINS = {
+  // `/model`: the picker; `/model NAME`: the one model NAME is (or matches), else the picker on it.
+  model(arg) {
+    if (!arg) return openPicker("");
+    const q = arg.toLowerCase();
+    const exact = chat.models().filter((m) => m.id.toLowerCase() === q || m.name.toLowerCase() === q);
+    const found = exact.length === 1 ? exact : modelsMatching(arg);
+    if (found.length === 1) chooseModel(found[0]);
+    else openPicker(arg);
+  },
+};
+
+// The built-in `text` runs, if it is one (`/name args`).
+function builtin(text) {
+  const m = /^\/(\S+)(?:\s+([\s\S]*))?$/.exec(text.trim());
+  const run = m && Object.prototype.hasOwnProperty.call(BUILTINS, m[1]) && BUILTINS[m[1]];
+  return run ? () => run((m[2] || "").trim()) : null;
+}
+
+// Sends `text`: `how` is send (a new turn), steer or followUp. A built-in runs instead.
 function send(text, how) {
   if (!text.trim()) return;
+  const run = builtin(text);
+  if (run) {
+    setDraft("");
+    run();
+    return;
+  }
   const why = how === "steer" ? chat.steer(text) : how === "followUp" ? chat.followUp(text) : chat.send(text);
   if (why === null) {
     lastSent = text.trim();
@@ -85,6 +141,14 @@ function menuItems(st) {
 }
 
 function pick(it) {
+  if (it.source === "drovx") {
+    const run = builtin(it.label || "");
+    if (run) {
+      setDraft("");
+      run();
+      return;
+    }
+  }
   const start = it.start != null ? it.start : 0;
   const end = it.end != null ? it.end : draft.length;
   setDraft(draft.slice(0, start) + it.insert + draft.slice(end));
@@ -109,14 +173,30 @@ const MENU_KEYS = ["up", "down", "tab", "enter", "escape"];
 
 // The keys the composer handles itself, now (`K`: the keymap's, from chat.keys()).
 function composerKeys(st, items, K) {
-  const keys = [...K.send.keys, ...K.followUp.keys];
+  if (picker) return [...MENU_KEYS, ...K.model.keys];
+  const keys = [...K.send.keys, ...K.followUp.keys, ...K.model.keys, ...K.thinking.keys];
   if (items.length) keys.push(...MENU_KEYS);
   if (st.working) keys.push(...K.stop.keys);
   if (draft === "") keys.push(...K.recall.keys);
   return keys;
 }
 
+// A key while the picker is open: its rows' keys; Esc or the picker's own key closes it.
+function onPickerKey(e, K) {
+  const models = modelsMatching(picker.filter);
+  if (e.chord === "escape" || K.model.keys.includes(e.chord)) picker = null;
+  else if (models.length === 0) return;
+  else if (e.chord === "up" || e.chord === "down") picker.at = (Math.min(picker.at, models.length - 1) + (e.chord === "up" ? models.length - 1 : 1)) % models.length;
+  else chooseModel(models[Math.min(picker.at, models.length - 1)]);
+}
+
 function onKey(e, st, items, K) {
+  if (picker) return onPickerKey(e, K);
+  if (K.model.keys.includes(e.chord)) return openPicker("");
+  if (K.thinking.keys.includes(e.chord)) {
+    refused = chat.cycleThinking();
+    return;
+  }
   if (items.length && MENU_KEYS.includes(e.chord)) {
     if (e.chord === "up" || e.chord === "down") picked = (picked + (e.chord === "up" ? items.length - 1 : 1)) % items.length;
     else if (e.chord === "escape") dismissed = draft;
@@ -148,13 +228,33 @@ function agentLine(st) {
   return null;
 }
 
+// The agent status as the header shows it: its word and tone (Working in the theme's working
+// colour, Error in danger).
+const STATUS = { idle: ["Idle", "neutral"], working: ["Working", "warning"], error: ["Error", "danger"] };
+
+// A quiet control in the header: words (and an icon), pressable, with its key in the help.
+function headerControl(key, iconName, words, onPress, help, props) {
+  return ui.row(Object.assign({ key, h: kit.CONTROL, px: 6, gap: 4, align: "center", radius: 4, help },
+    onPress && { hover: "raised", press: "selected", cursor: "pointer", onPress }, props), [
+    kit.icon(iconName, { size: kit.size.sm, color: "dim" }),
+    ui.text(words, { size: kit.size.xs, color: "muted", truncate: true, minW: 0 }),
+  ]);
+}
+
 function header(st) {
-  const close = chat.keys().close;
+  const K = chat.keys();
+  const close = K.close;
+  const withKey = (words, k) => (k && k.label ? `${words} (${k.label})` : words);
+  const status = STATUS[st.agentStatus] || STATUS.idle;
+  const levels = st.thinkingLevels || [];
   return ui.col({ key: "header", w: "full" }, [
-    ui.row({ w: "full", h: kit.ROW, pl: kit.PAD, pr: kit.PAD - 6, gap: 8, align: "center" }, [
+    ui.row({ w: "full", h: kit.ROW, pl: kit.PAD, pr: kit.PAD - 6, gap: 6, align: "center" }, [
       kit.icon("robot", { color: "muted" }),
       kit.body(st.title || "Agent", { weight: "semibold", truncate: true, grow: 1, minW: 0 }),
-      st.working && kit.chip("working", "accent"),
+      st.model && headerControl("model", "cpu", st.model.name, () => openPicker(""), withKey(`${st.model.name} (${st.model.provider}): pick the model`, K.model), { shrink: true, minW: 0, maxW: 200 }),
+      st.thinking && headerControl("thinking", "brain", st.thinking, levels.length > 1 ? () => { refused = chat.cycleThinking(); } : null,
+        levels.length > 1 ? withKey(`Thinking: ${st.thinking}; next level`, K.thinking) : "This model does not think"),
+      st.loaded && kit.chip(status[0], status[1], { key: "status" }),
       st.working && kit.iconButton("stop", () => stop(st), { key: "stop", help: "Stop the agent (Esc)" }),
       kit.iconButton("x", () => chat.close(), { key: "close", help: close && close.label ? `Close the pane (${close.label})` : "Close the pane" }),
     ]),
@@ -297,6 +397,27 @@ function pendingList(st) {
   }));
 }
 
+// The model picker: each model the picker's filter matches, with its provider; the current one
+// checked, the one Enter takes raised.
+function modelPicker() {
+  const models = modelsMatching(picker.filter);
+  const at = Math.min(picker.at, models.length - 1);
+  const empty = chat.models().length === 0 ? "The agent has not listed its models yet" : `No model matches "${picker.filter}"`;
+  return ui.col({ key: "models", w: "full", fill: "popover", border: "border", borderWidth: 1, radius: 6, py: 4, maxH: 280, scrollY: true, shadow: "md" },
+    models.length === 0 ? [ui.box({ key: "none", w: "full", px: 10, py: 6 }, [kit.meta(empty, { color: "dim" })])]
+    : models.map((m, i) => ui.row(Object.assign({
+      key: `model:${m.id}`, w: "full", minH: kit.CONTROL, align: "center", cursor: "pointer", hover: "raised",
+      onPress: () => chooseModel(m),
+    }, i === at && { fill: "raised" }), [
+      ui.box(Object.assign({ key: "band", w: 3, h: "full" }, i === at && { fill: "accent" }), []),
+      ui.row({ key: "words", grow: 1, minW: 0, pl: 7, pr: 10, gap: 10, align: "center" }, [
+        ui.text(m.name, { size: kit.size.sm, color: "text", truncate: true, grow: 1, minW: 0 }),
+        m.provider && ui.text(m.provider, { size: kit.size.xs, color: "muted", noWrap: true }),
+        m.current ? kit.icon("check", { key: "current", size: kit.size.sm, color: "accent" }) : ui.box({ key: "current", w: kit.size.sm }, []),
+      ]),
+    ])));
+}
+
 // The `/` menu: each command, skill or prompt template with what it does.
 function commandMenu(items) {
   const at = Math.min(picked, items.length - 1);
@@ -327,17 +448,21 @@ function composer(st) {
     line && ui.row({ key: "agent", w: "full", gap: 6, align: "center" }, [kit.chip(line.text, line.tone)]),
     notice && ui.box({ key: "notice", w: "full" }, [kit.meta(notice, { color: "warning", noWrap: false })]),
     pendingList(st),
-    items.length > 0 && commandMenu(items),
+    picker ? modelPicker() : items.length > 0 && commandMenu(items),
+    // While the picker is open, the field filters it (the draft waits).
     ui.box({ key: "field", w: "full", fill: "surface", border: "border", borderWidth: 1, radius: 6, px: 10, py: 8, maxH: 240, scrollY: true }, [
       ui.input({
         key: `composer:${st.id}`,
-        value: draft,
-        label: "Message to the agent",
-        placeholder: hint(st, K),
+        value: picker ? picker.filter : draft,
+        label: picker ? "Filter the models" : "Message to the agent",
+        placeholder: picker ? "Filter the models · Enter picks · Esc closes" : hint(st, K),
         keys: composerKeys(st, items, K),
         onKey: (e) => onKey(e, st, items, K),
-        onChange: (e) => setDraft(e.value),
-        newlineOnEnter: !enterSends,
+        onChange: (e) => {
+          if (picker) picker = { filter: e.value, at: 0 };
+          else setDraft(e.value);
+        },
+        newlineOnEnter: !picker && !enterSends,
       }),
     ]),
   ]);

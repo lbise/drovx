@@ -15,7 +15,11 @@ MESSAGE is one assistant message, streamed block by block, then its tool calls r
 
 `sessionId`: the conversation `get_state` reports; `history`: the messages `get_messages` returns
 when started with `--session ID` (Pi's saved messages: user, assistant, toolResult); `commands`:
-what `get_commands` lists (Pi's: name, description, source). At start the fake writes its command
+what `get_commands` lists (Pi's: name, description, source). `models`: what
+`get_available_models` lists (Pi's model objects, each with the `levels` its thinking supports),
+`model` ("provider/id") and `thinkingLevel` the agent starts on; `noKey`: providers `set_model`
+fails for (no API key). `set_model` clamps the thinking level to the new model's levels as Pi
+does, and a level that changes is reported (`thinking_level_changed`). At start the fake writes its command
 line and whether it saw Rex's resume token to `agent.json` in its folder, and each command it
 reads to `commands.jsonl` there.
 
@@ -179,6 +183,32 @@ def run(text):
     out({"type": "agent_settled", "aborted": aborted})
 
 
+ALL_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+DEFAULT_MODELS = [
+    {"provider": "anthropic", "id": "claude-sonnet-4", "name": "Claude Sonnet 4", "reasoning": True, "input": ["text", "image"],
+     "contextWindow": 200000, "maxTokens": 64000, "levels": ["off", "minimal", "low", "medium", "high"]},
+]
+models = script.get("models", DEFAULT_MODELS)
+current = {"model": script.get("model", f"{models[0]['provider']}/{models[0]['id']}"), "level": script.get("thinkingLevel", "medium")}
+
+
+def find_model(key):
+    return next((m for m in models if f"{m['provider']}/{m['id']}" == key), None)
+
+
+def set_level(level):
+    """Pi's setThinkingLevel: clamped to the model's levels (the nearest above, else below)."""
+    levels = find_model(current["model"])["levels"]
+    if level not in levels:
+        at = ALL_LEVELS.index(level) if level in ALL_LEVELS else 0
+        above = [l for l in ALL_LEVELS[at:] if l in levels]
+        below = [l for l in reversed(ALL_LEVELS[:at]) if l in levels]
+        level = (above or below or ["off"])[0]
+    if level != current["level"]:
+        current["level"] = level
+        out({"type": "thinking_level_changed", "level": level})
+
+
 DEFAULT_COMMANDS = [
     {"name": "skill:tdd", "description": "Test-driven development", "source": "skill"},
     {"name": "fix-tests", "description": "Fix failing tests", "source": "prompt"},
@@ -223,7 +253,29 @@ for line in sys.stdin:
         abort.set()
         out(reply)
     elif kind == "get_state":
-        reply["data"] = {"sessionId": session or script.get("sessionId", "01a26000-0000-7000-8000-000000000000"), "isStreaming": False, "messageCount": 0}
+        reply["data"] = {"sessionId": session or script.get("sessionId", "01a26000-0000-7000-8000-000000000000"), "isStreaming": False, "messageCount": 0,
+                         "model": find_model(current["model"]), "thinkingLevel": current["level"]}
+        out(reply)
+    elif kind == "get_available_models":
+        reply["data"] = {"models": models}
+        out(reply)
+    elif kind == "get_available_thinking_levels":
+        reply["data"] = {"levels": find_model(current["model"])["levels"]}
+        out(reply)
+    elif kind == "set_model":
+        key = f"{command.get('provider')}/{command.get('modelId')}"
+        model = find_model(key)
+        if model is None:
+            reply.update(success=False, error=f"Model not found: {key}")
+        elif model["provider"] in script.get("noKey", []):
+            reply.update(success=False, error=f"No API key for {key}")
+        else:
+            current["model"] = key
+            set_level(current["level"])
+            reply["data"] = model
+        out(reply)
+    elif kind == "set_thinking_level":
+        set_level(command.get("level", "off"))
         out(reply)
     elif kind == "get_messages":
         reply["data"] = {"messages": script.get("history", []) if session else []}

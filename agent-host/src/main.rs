@@ -12,8 +12,9 @@
 //! buffer for `reconnect` (a fresh snapshot when the client is further behind, or knew another run
 //! of the host: `_meta["drovx/instance"]`), and takes `chat/turnStarted` (a prompt),
 //! `chat/pendingMessageSet` (a steering or queued message while the agent works) and
-//! `chat/turnCancelled` (abort) from clients; other actions are refused with a reason. The
-//! `completions` command completes `/` commands (`completionTriggerCharacters`).
+//! `chat/turnCancelled` (abort) and `chat/configChanged` (the model or the thinking level, `pi.rs`)
+//! from clients; other actions are refused with a reason. The root channel lists the agent's
+//! models. The `completions` command completes `/` commands (`completionTriggerCharacters`).
 //! `--session ID` resumes a conversation: the agent starts on it and its turns are loaded.
 //!
 //! The agent is started with the user's own setup, in the pane's folder: Pi loads its
@@ -340,6 +341,10 @@ fn dispatch(h: &mut Host, client_id: &str, params: &Value) {
                 h.agent.queue(&mut h.hub, &id, steering, &text);
             }
         },
+        StateAction::ChatConfigChanged(a) => {
+            let config = a.config.clone();
+            h.agent.set_config(&mut h.hub, action, origin, &config);
+        }
         StateAction::ChatTurnCancelled(a) => match h.agent.cancel(&mut h.hub, &a.turn_id) {
             Some(duration) => {
                 let action = pi::act(json!({ "type": "chat/turnCancelled", "turnId": a.turn_id, "duration": duration }));

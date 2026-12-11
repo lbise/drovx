@@ -15,7 +15,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 
 use ahp_types::actions::{ActionEnvelope, StateAction};
-use ahp_types::state::{ChatState, ResponsePart, ToolCallState, ToolResultContent, TurnState};
+use ahp_types::state::{ChatState, ResponsePart, RootState, ToolCallState, ToolResultContent, TurnState};
 use serde_json::{Value, json};
 
 static N: AtomicUsize = AtomicUsize::new(0);
@@ -148,6 +148,8 @@ struct Client {
     client_id: String,
     chat_uri: String,
     chat: Option<ChatState>,
+    /// The root channel's state (the agents and their models).
+    root: Option<RootState>,
     /// Every action envelope received, in order.
     seen: Vec<ActionEnvelope>,
     /// The run of the host `initialize` named.
@@ -168,7 +170,7 @@ impl Client {
         };
         stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         let reader = BufReader::new(stream.try_clone().unwrap());
-        Client { stream, reader, next: 1, seq: 0, client_id: client_id.into(), chat_uri: String::new(), chat: None, seen: Vec::new(), instance: String::new(), init: Value::Null }
+        Client { stream, reader, next: 1, seq: 0, client_id: client_id.into(), chat_uri: String::new(), chat: None, root: None, seen: Vec::new(), instance: String::new(), init: Value::Null }
     }
 
     fn send(&mut self, v: Value) {
@@ -191,6 +193,11 @@ impl Client {
                 && let Some(chat) = &mut self.chat
             {
                 let _ = ahp::reducers::apply_action_to_chat(chat, &env.action);
+            }
+            if env.channel == ahp_types::ROOT_RESOURCE_URI && env.rejection_reason.is_none()
+                && let Some(root) = &mut self.root
+            {
+                let _ = ahp::reducers::apply_action_to_root(root, &env.action);
             }
             self.seen.push(env);
             None
@@ -218,6 +225,8 @@ impl Client {
         self.seq = self.seq.max(snap["fromSeq"].as_i64().unwrap_or(0));
         if snap["resource"] == self.chat_uri.as_str() {
             self.chat = Some(serde_json::from_value(snap["state"].clone()).unwrap());
+        } else if snap["resource"] == ahp_types::ROOT_RESOURCE_URI {
+            self.root = Some(serde_json::from_value(snap["state"].clone()).unwrap());
         }
     }
 
@@ -227,6 +236,9 @@ impl Client {
         self.seq = init["serverSeq"].as_i64().unwrap();
         self.chat_uri = init["_meta"]["drovx/chat"].as_str().expect("the chat's URI").to_owned();
         self.instance = init["_meta"]["drovx/instance"].as_str().unwrap_or("").to_owned();
+        for snap in init["snapshots"].as_array().cloned().unwrap_or_default() {
+            self.snapshot(&snap);
+        }
         self.init = init;
         let sub = self.request("subscribe", json!({ "channel": self.chat_uri }));
         self.snapshot(&sub["snapshot"]);
@@ -261,6 +273,7 @@ impl Client {
         let mut back = Client::connect(socket, &self.client_id);
         back.chat_uri = self.chat_uri.clone();
         back.chat = self.chat.take();
+        back.root = self.root.take();
         back.instance = self.instance.clone();
         back.seq = self.seq;
         let params = json!({ "channel": "ahp-root://", "clientId": self.client_id, "lastSeenServerSeq": self.seq, "subscriptions": ["ahp-root://", self.chat_uri], "_meta": { "drovx/instance": self.instance } });
@@ -494,7 +507,7 @@ fn slash_completes_the_agents_commands_skills_and_prompts_with_descriptions() {
     };
     let all = complete("/");
     let names: Vec<&str> = all.iter().map(|i| i["insertText"].as_str().unwrap()).collect();
-    assert_eq!(names, ["/skill:tdd ", "/fix-tests ", "/skill:research "]);
+    assert_eq!(names, ["/model ", "/skill:tdd ", "/fix-tests ", "/skill:research "], "drovx's own first");
     let skills = complete("/skill:");
     assert_eq!(skills.len(), 2);
     let tdd = &skills[0];
@@ -1007,4 +1020,139 @@ fn a_conversation_the_agent_cannot_find_is_not_offered_to_rex_again() {
     let why = c.chat().meta.as_ref().unwrap()["drovx/agent"]["message"].as_str().unwrap().to_owned();
     assert!(why.ends_with(&format!("No session found matching '{SESSION}'")), "the pane says why: {why}");
     assert!(osc(&h.terminal(), "7577").is_empty(), "nothing for Rex to bring back");
+}
+
+// ---- Model and thinking level ------------------------------------------------------------------
+
+/// Two models: one that thinks (off to high), one that does not.
+fn two_models() -> Value {
+    json!({
+        "models": [
+            { "provider": "anthropic", "id": "claude-sonnet-4", "name": "Claude Sonnet 4", "reasoning": true, "input": ["text", "image"],
+              "contextWindow": 200000, "maxTokens": 64000, "levels": ["off", "minimal", "low", "medium", "high"] },
+            { "provider": "openai", "id": "gpt-4o-mini", "name": "GPT-4o mini", "reasoning": false, "input": ["text"],
+              "contextWindow": 128000, "maxTokens": 16384, "levels": ["off"] },
+            { "provider": "google", "id": "gemini-3-pro", "name": "Gemini 3 Pro", "reasoning": true, "input": ["text"], "levels": ["off", "low", "high"] },
+        ],
+        "model": "anthropic/claude-sonnet-4", "thinkingLevel": "high", "noKey": ["google"],
+    })
+}
+
+/// The chat's model and thinking level (its config values).
+fn selection(chat: &ChatState) -> (String, String) {
+    let values = chat.config.as_ref().map(|c| c.values.clone()).unwrap_or_default();
+    let s = |k: &str| values.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
+    (s("model"), s("thinkingLevel"))
+}
+
+/// The agent's models as the root lists them: (id, name, vendor).
+fn models(c: &Client) -> Vec<(String, String, String)> {
+    let root = c.root.as_ref().expect("subscribed to the root");
+    root.agents[0].models.iter().map(|m| (m.id.clone(), m.name.clone(), m.vendor.clone().unwrap_or_default())).collect()
+}
+
+/// The thinking levels the root lists for model `id` (its config schema's `thinkingLevel`).
+fn levels(c: &Client, id: &str) -> Vec<String> {
+    let root = c.root.as_ref().expect("subscribed to the root");
+    let model = root.agents[0].models.iter().find(|m| m.id == id).unwrap_or_else(|| panic!("no model {id}"));
+    let Some(schema) = &model.config_schema else { return vec![] };
+    schema.properties["thinkingLevel"].r#enum.iter().flatten().map(|v| serde_json::to_value(v).unwrap().as_str().unwrap_or("").to_owned()).collect()
+}
+
+/// Opens a client and waits until the host has the agent's models and its selection.
+fn configured(script: Value, client: &str) -> (Host, Client) {
+    let h = host(script, None, &[]);
+    let mut c = Client::connect(&h.socket, client);
+    c.open();
+    while c.root.as_ref().is_none_or(|r| r.agents[0].models.is_empty()) || selection(c.chat()).0.is_empty() || levels(&c, &selection(c.chat()).0).is_empty() {
+        let msg = c.read();
+        c.take(msg);
+    }
+    (h, c)
+}
+
+fn config(c: &mut Client, seq: i64, values: Value) {
+    c.dispatch(seq, json!({ "type": "chat/configChanged", "config": values }));
+}
+
+#[test]
+fn the_agents_models_its_model_and_thinking_level_are_in_the_state() {
+    let (_h, c) = configured(two_models(), "models");
+    assert_eq!(models(&c), [
+        ("anthropic/claude-sonnet-4".to_owned(), "Claude Sonnet 4".to_owned(), "anthropic".to_owned()),
+        ("openai/gpt-4o-mini".to_owned(), "GPT-4o mini".to_owned(), "openai".to_owned()),
+        ("google/gemini-3-pro".to_owned(), "Gemini 3 Pro".to_owned(), "google".to_owned()),
+    ]);
+    assert_eq!(selection(c.chat()), ("anthropic/claude-sonnet-4".to_owned(), "high".to_owned()));
+    assert_eq!(levels(&c, "anthropic/claude-sonnet-4"), ["off", "minimal", "low", "medium", "high"], "the current model's levels");
+    let sonnet = &c.root.as_ref().unwrap().agents[0].models[0];
+    assert_eq!((sonnet.max_context_window, sonnet.supports_vision), (Some(200000), Some(true)));
+}
+
+#[test]
+fn setting_the_model_applies_it_and_clamps_a_level_the_new_model_does_not_support() {
+    let (h, mut c) = configured(two_models(), "set-model");
+    config(&mut c, 2, json!({ "model": "openai/gpt-4o-mini" }));
+    let echo = c.until("the model set", |e| kind(e) == "chat/configChanged" && e.origin.is_some());
+    assert!(echo.rejection_reason.is_none(), "{echo:?}");
+    while levels(&c, "openai/gpt-4o-mini").is_empty() {
+        let msg = c.read();
+        c.take(msg);
+    }
+    assert_eq!(selection(c.chat()), ("openai/gpt-4o-mini".to_owned(), "off".to_owned()), "its only level");
+    assert_eq!(levels(&c, "openai/gpt-4o-mini"), ["off"]);
+    assert!(levels(&c, "anthropic/claude-sonnet-4").is_empty(), "levels are known for the current model");
+    let set: Vec<Value> = agent_commands(&h).into_iter().filter(|c| c["type"] == "set_model").collect();
+    assert_eq!((set[0]["provider"].as_str(), set[0]["modelId"].as_str()), (Some("openai"), Some("gpt-4o-mini")));
+    // A level it does not support is refused, and never reaches the agent.
+    config(&mut c, 3, json!({ "thinkingLevel": "high" }));
+    let refused = c.until("refusal", |e| e.rejection_reason.is_some());
+    assert!(refused.rejection_reason.as_ref().unwrap().contains("GPT-4o mini does not support thinking level \"high\""), "{refused:?}");
+    assert_eq!(selection(c.chat()).1, "off");
+    assert!(!agent_commands(&h).iter().any(|c| c["type"] == "set_thinking_level"));
+}
+
+#[test]
+fn setting_the_thinking_level_applies_it() {
+    let (h, mut c) = configured(two_models(), "set-level");
+    config(&mut c, 2, json!({ "thinkingLevel": "low" }));
+    let echo = c.until("the level set", |e| kind(e) == "chat/configChanged" && e.origin.is_some());
+    assert!(echo.rejection_reason.is_none(), "{echo:?}");
+    assert_eq!(selection(c.chat()).1, "low");
+    let end = Instant::now() + Duration::from_secs(5);
+    while !agent_commands(&h).iter().any(|c| c["type"] == "set_thinking_level" && c["level"] == "low") {
+        assert!(Instant::now() < end, "the agent never got the level");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_model_that_cannot_be_set_is_refused_with_why() {
+    let (_h, mut c) = configured(two_models(), "refuse-model");
+    let refusal = |c: &mut Client, seq: i64, values: Value| {
+        config(c, seq, values);
+        c.until("refusal", |e| e.rejection_reason.is_some() && e.origin.as_ref().is_some_and(|o| o.client_seq == seq)).rejection_reason.unwrap()
+    };
+    assert!(refusal(&mut c, 2, json!({ "model": "acme/nope" })).contains("acme/nope is not one of the agent's models"));
+    assert!(refusal(&mut c, 3, json!({ "model": "google/gemini-3-pro" })).contains("No API key for google/gemini-3-pro"), "the agent's own reason");
+    assert!(refusal(&mut c, 4, json!({ "temperature": 1 })).contains("model and thinkingLevel"));
+    assert_eq!(selection(c.chat()), ("anthropic/claude-sonnet-4".to_owned(), "high".to_owned()), "unchanged");
+}
+
+#[test]
+fn slash_model_is_a_built_in_command_of_the_host() {
+    let h = host(json!({}), None, &[]);
+    let mut c = Client::connect(&h.socket, "builtin");
+    c.open();
+    let chat = c.chat_uri.clone();
+    let mut complete = |text: &str| {
+        let offset = text.encode_utf16().count();
+        c.request("completions", json!({ "channel": chat, "kind": "userMessage", "text": text, "offset": offset }))["items"].as_array().unwrap().clone()
+    };
+    let all = complete("/");
+    assert_eq!(all[0]["insertText"], "/model ", "built-ins first");
+    assert_eq!(all[0]["attachment"]["_meta"]["drovx/source"], "drovx");
+    assert!(all[0]["attachment"]["_meta"]["drovx/description"].as_str().unwrap().contains("model"));
+    assert_eq!(complete("/mo").len(), 1);
+    assert!(complete("/skill").iter().all(|i| i["insertText"] != "/model "));
 }

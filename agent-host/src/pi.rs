@@ -22,8 +22,18 @@
 //!   starts a turn at once. Messages Pi queued and will not deliver (its run ended early) are
 //!   cleared from its queue and started in turn. A cancel drops them all (`clear_queue` before
 //!   `abort`, which would go on with them; the chat gives Leo their text back).
-//! - `/` completions (AHP's `completions`) list Pi's commands, skills and prompt templates
-//!   (`get_commands`) whose name starts with what was typed.
+//! - `/` completions (AHP's `completions`) list drovx's own commands first ([`BUILTINS`], source
+//!   `drovx`: the chat runs them, they never reach the agent), then Pi's commands, skills and
+//!   prompt templates (`get_commands`), whose name starts with what was typed.
+//! - Model and thinking level: the models Pi has credentials for (`get_available_models`) are the
+//!   root's agent's `models` (`root/agentsChanged`; ID `provider/id`, `vendor` Pi's provider);
+//!   the current model's thinking levels (`get_available_thinking_levels`) are its config
+//!   schema's `thinkingLevel` enum (Pi lists them for the current model only). The current model
+//!   and level are the chat's config values `model` and `thinkingLevel` (`chat/configChanged`),
+//!   from `get_state` and `thinking_level_changed`. A client sets either with
+//!   `chat/configChanged`: a model once Pi has switched to it (`set_model`; refused with Pi's
+//!   reason, such as no API key), its levels then asked again (Pi clamps the level to them); a
+//!   level only among the current model's.
 //! - Extension dialogs are refused (cancelled) for now; answering them comes with the chat's cards.
 //! - After each run the host asks which conversation the agent is on (`get_state`) and tells Rex
 //!   how to bring it back (`term::resume`); started with `--session`, it loads the conversation's
@@ -36,7 +46,7 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc::{Sender, channel};
 use std::time::Instant;
 
-use ahp_types::actions::StateAction;
+use ahp_types::actions::{ActionOrigin, StateAction};
 use serde_json::{Value, json};
 use std::sync::mpsc::Sender as Out;
 
@@ -94,6 +104,26 @@ pub struct Agent {
     completing: Vec<Completing>,
     /// Numbers the host's own requests to the agent.
     requests: u64,
+    /// The models the agent can use (Pi's model objects), and the current one's thinking levels.
+    models: Vec<Value>,
+    levels: Vec<String>,
+    /// A client's model changes sent to the agent: (request ID, the action, its origin).
+    setting: Vec<(String, StateAction, Option<ActionOrigin>)>,
+}
+
+/// drovx's own `/` commands, which the chat runs itself: (name, description).
+pub const BUILTINS: &[(&str, &str)] = &[("model", "Pick the model the agent answers with")];
+
+/// The ID of the `get_state` asked for the model and thinking level only.
+const CONFIG_STATE: &str = "drovx-config";
+
+/// The chat's config keys for the model and the thinking level.
+const MODEL: &str = "model";
+const THINKING: &str = "thinkingLevel";
+
+/// A Pi model's ID as AHP carries it: `provider/id`.
+fn model_id(model: &Value) -> Option<String> {
+    Some(format!("{}/{}", model["provider"].as_str()?, model["id"].as_str()?))
 }
 
 /// A message Leo sent while the agent worked (AHP's pending message).
@@ -222,6 +252,10 @@ pub fn start(shared: &Shared, launch: Launch) {
             log(&format!("resuming conversation {id}"));
             h.agent.send(json!({ "id": "drovx-history", "type": "get_messages" }));
         }
+        // Its models, the one it is on and its thinking levels.
+        h.agent.send(json!({ "id": "drovx-models", "type": "get_available_models" }));
+        h.agent.send(json!({ "id": CONFIG_STATE, "type": "get_state" }));
+        h.agent.send(json!({ "id": "drovx-levels", "type": "get_available_thinking_levels" }));
     }
     let stdout = child.stdout.take().expect("piped");
     let reader = shared.clone();
@@ -442,10 +476,9 @@ impl Agent {
             let _ = c.out.send(crate::hub::error(&c.id, -32603, v["error"].as_str().unwrap_or("the agent did not list its commands")));
             return;
         }
-        let items: Vec<Value> = v["data"]["commands"]
-            .as_array()
-            .into_iter()
-            .flatten()
+        let builtins = BUILTINS.iter().map(|(name, description)| json!({ "name": name, "description": description, "source": "drovx" }));
+        let items: Vec<Value> = builtins
+            .chain(v["data"]["commands"].as_array().into_iter().flatten().cloned())
             .filter_map(|cmd| {
                 let name = format!("/{}", cmd["name"].as_str()?);
                 name.starts_with(&c.prefix).then(|| {
@@ -474,12 +507,120 @@ impl Agent {
         self.flush(hub);
     }
 
+    /// The chat's model and thinking level now (its config values).
+    fn selected(hub: &crate::hub::Hub, key: &str) -> Option<String> {
+        hub.chat.config.as_ref()?.values.get(key)?.as_str().map(str::to_owned)
+    }
+
+    /// The current model's name, for messages.
+    fn model_name(&self, hub: &crate::hub::Hub) -> String {
+        let id = Self::selected(hub, MODEL);
+        let model = self.models.iter().find(|m| model_id(m) == id);
+        model.and_then(|m| m["name"].as_str()).map(str::to_owned).or(id).unwrap_or_else(|| "The model".into())
+    }
+
+    /// Publishes the chat's model or thinking level as the agent has it now, when it changed.
+    fn configure(&mut self, hub: &mut crate::hub::Hub, key: &str, value: Option<&str>) {
+        let Some(value) = value.filter(|v| Self::selected(hub, key).as_deref() != Some(*v)) else { return };
+        log(&format!("{}: {value}", if key == MODEL { "model" } else { "thinking level" }));
+        hub.emit(&hub.chat_uri.clone(), act(json!({ "type": "chat/configChanged", "config": { key: value } })), None);
+    }
+
+    /// Publishes the agent's models (the root's agent's), the current one with its thinking
+    /// levels, when they changed.
+    fn publish_models(&mut self, hub: &mut crate::hub::Hub) {
+        let current = Self::selected(hub, MODEL);
+        let models: Vec<Value> = self
+            .models
+            .iter()
+            .filter_map(|m| {
+                let id = model_id(m)?;
+                let mut info = json!({ "id": id, "provider": "pi", "name": m["name"].as_str().unwrap_or(&id), "vendor": m["provider"] });
+                if let Some(n) = m["contextWindow"].as_i64() {
+                    info["maxContextWindow"] = n.into();
+                }
+                if let Some(n) = m["maxTokens"].as_i64() {
+                    info["maxOutputTokens"] = n.into();
+                }
+                if let Some(input) = m["input"].as_array() {
+                    info["supportsVision"] = input.iter().any(|i| i == "image").into();
+                }
+                if current.as_deref() == Some(id.as_str()) && !self.levels.is_empty() {
+                    let level = json!({ "type": "string", "title": "Thinking level", "enum": self.levels });
+                    info["configSchema"] = json!({ "type": "object", "properties": { THINKING: level } });
+                }
+                Some(info)
+            })
+            .collect();
+        let mut agents = serde_json::to_value(&hub.root.agents).unwrap_or_else(|_| json!([]));
+        if agents[0]["models"] == json!(models) {
+            return;
+        }
+        agents[0]["models"] = json!(models);
+        hub.emit(ahp_types::ROOT_RESOURCE_URI, act(json!({ "type": "root/agentsChanged", "agents": agents })), None);
+    }
+
+    /// A client's `chat/configChanged` (`config`, the values it sets): the model, set once the
+    /// agent has switched to it, or the thinking level, among the current model's. Published or
+    /// refused here (a model, when the agent answers).
+    pub fn set_config(&mut self, hub: &mut crate::hub::Hub, action: StateAction, origin: Option<ActionOrigin>, config: &serde_json::Map<String, Value>) {
+        let chat = hub.chat_uri.clone();
+        let refuse = |hub: &mut crate::hub::Hub, why: String| {
+            hub.reject(&chat, action.clone(), origin.clone(), &why);
+        };
+        if !self.running {
+            return refuse(hub, format!("The agent is not running: {}", self.down.as_deref().unwrap_or("it has not started")));
+        }
+        let (key, value) = match config.iter().next() {
+            Some((k, Value::String(v))) if config.len() == 1 && (k == MODEL || k == THINKING) => (k.as_str(), v.as_str()),
+            _ => return refuse(hub, "drovx's agent host sets the model and thinkingLevel, one at a time, as text".into()),
+        };
+        if key == THINKING {
+            if !self.levels.iter().any(|l| l == value) {
+                return refuse(hub, format!("{} does not support thinking level {value:?} (it supports {})", self.model_name(hub), self.levels.join(", ")));
+            }
+            hub.emit(&chat, action, origin);
+            self.send(json!({ "type": "set_thinking_level", "level": value }));
+            return;
+        }
+        let Some(model) = self.models.iter().find(|m| model_id(m).as_deref() == Some(value)) else {
+            return refuse(hub, format!("{value} is not one of the agent's models"));
+        };
+        self.requests += 1;
+        let request = format!("drovx-model-{}", self.requests);
+        self.send(json!({ "id": request, "type": "set_model", "provider": model["provider"], "modelId": model["id"] }));
+        self.setting.push((request, action, origin));
+    }
+
+    /// The agent's answer to a client's model change `i`: published, then the new model's levels
+    /// asked for; or refused with the agent's reason.
+    fn model_set(&mut self, hub: &mut crate::hub::Hub, i: usize, v: &Value) {
+        let (_, action, origin) = self.setting.remove(i);
+        let chat = hub.chat_uri.clone();
+        if v["success"] == false {
+            let why = v["error"].as_str().unwrap_or("the agent did not switch models");
+            log(&format!("error: model refused: {why}"));
+            hub.reject(&chat, action, origin, why);
+            return;
+        }
+        log(&format!("model: {}", model_id(&v["data"]).unwrap_or_default()));
+        hub.emit(&chat, action, origin);
+        // The old model's levels are no longer the current one's.
+        self.levels.clear();
+        self.send(json!({ "id": "drovx-levels", "type": "get_available_thinking_levels" }));
+        self.send(json!({ "id": CONFIG_STATE, "type": "get_state" }));
+    }
+
     /// One record from the agent.
     pub fn record(&mut self, hub: &mut crate::hub::Hub, v: &Value) {
         let chat = hub.chat_uri.clone();
         let pending = v["id"].as_str().and_then(|id| self.pending.iter().position(|p| p.id == id)).filter(|_| v["type"] == "response");
         if let Some(i) = pending {
             return self.sent(hub, i, v);
+        }
+        let setting = v["id"].as_str().and_then(|id| self.setting.iter().position(|s| s.0 == id)).filter(|_| v["type"] == "response");
+        if let Some(i) = setting {
+            return self.model_set(hub, i, v);
         }
         match v["type"].as_str().unwrap_or("") {
             "response" if v["command"] == "get_commands" => self.commands(v),
@@ -499,10 +640,24 @@ impl Agent {
                 }
             }
             "response" if v["command"] == "get_state" => {
-                if let Some(id) = v["data"]["sessionId"].as_str() {
+                // After a run (the conversation is saved by then), not before the first message.
+                if let Some(id) = v["data"]["sessionId"].as_str().filter(|_| v["id"] != CONFIG_STATE) {
                     self.resumable(id);
                 }
+                let model = model_id(&v["data"]["model"]);
+                self.configure(hub, MODEL, model.as_deref());
+                self.configure(hub, THINKING, v["data"]["thinkingLevel"].as_str());
+                self.publish_models(hub);
             }
+            "response" if v["command"] == "get_available_models" => {
+                self.models = v["data"]["models"].as_array().cloned().unwrap_or_default();
+                self.publish_models(hub);
+            }
+            "response" if v["command"] == "get_available_thinking_levels" => {
+                self.levels = v["data"]["levels"].as_array().into_iter().flatten().filter_map(|l| l.as_str().map(str::to_owned)).collect();
+                self.publish_models(hub);
+            }
+            "thinking_level_changed" => self.configure(hub, THINKING, v["level"].as_str()),
             "response" if v["command"] == "get_messages" => {
                 let messages = v["data"]["messages"].as_array().cloned().unwrap_or_default();
                 self.history(hub, &messages);

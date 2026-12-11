@@ -395,3 +395,129 @@ fn the_composer_keys_are_the_keymaps_and_settings_json_rebinds_them() {
     assert_eq!(sent.len(), 1, "{stdout}");
     assert_eq!(sent[0]["message"]["text"], "one\ntwo");
 }
+
+// ---- Model and thinking level ------------------------------------------------------------------
+
+/// What the host says of the agent's models (on the root) and of the chat's model and thinking
+/// level, as recording lines for chat `chat`: on Claude Sonnet 4, thinking `level`.
+fn models_lines(chat: &str, level: &str) -> Vec<Value> {
+    let levels = json!({ "type": "object", "properties": { "thinkingLevel": { "type": "string", "title": "Thinking level", "enum": ["off", "minimal", "low", "medium", "high"] } } });
+    let model = |id: &str, name: &str, vendor: &str| json!({ "id": id, "provider": "pi", "name": name, "vendor": vendor });
+    let mut sonnet = model("anthropic/claude-sonnet-4", "Claude Sonnet 4", "anthropic");
+    sonnet["configSchema"] = levels;
+    let agents = json!([{ "provider": "pi", "displayName": "Pi", "description": "", "models": [
+        sonnet, model("openai/gpt-4o-mini", "GPT-4o mini", "openai"), model("google/gemini-3-pro", "Gemini 3 Pro", "google"),
+    ] }]);
+    vec![
+        json!({ "jsonrpc": "2.0", "method": "action", "params": { "channel": "ahp-root://", "serverSeq": 800, "action": { "type": "root/agentsChanged", "agents": agents } } }),
+        json!({ "jsonrpc": "2.0", "method": "action", "params": { "channel": chat, "serverSeq": 801, "action": { "type": "chat/configChanged", "config": { "model": "anthropic/claude-sonnet-4", "thinkingLevel": level } } } }),
+    ]
+}
+
+/// The idle conversation, on Claude Sonnet 4 thinking `high`, with `extra` lines after.
+fn idle_with_models(name: &str, extra: &[Value]) -> PathBuf {
+    let mut lines = models_lines("ahp-chat:/x", "high");
+    lines.extend(extra.iter().cloned());
+    recording(name, "conversation.jsonl", None, &lines)
+}
+
+fn ctrl(name: &str) -> (Value, f64) {
+    (json!({ "type": "key", "name": name, "ctrl": true }), 0.5)
+}
+
+/// The `chat/configChanged` values the chat sent.
+fn configs(stdout: &str) -> Vec<Value> {
+    actions(stdout).into_iter().filter(|a| a["type"] == "chat/configChanged").map(|a| a["config"].clone()).collect()
+}
+
+#[test]
+fn the_header_shows_the_model_the_thinking_level_and_the_agent_status() {
+    let rec = idle_with_models("header", &[]);
+    let (_, tree) = play("header", &rec, &[]);
+    let _ = std::fs::remove_file(&rec);
+    in_order(&tree, &["drovx", "Claude Sonnet 4", "high", "Idle"]);
+    // While the agent works.
+    let rec = working("header-working", &models_lines(&work_chat(), "medium"));
+    let (_, tree) = play("header-working", &rec, &[]);
+    let _ = std::fs::remove_file(&rec);
+    in_order(&tree, &["Claude Sonnet 4", "medium", "Working"]);
+}
+
+/// The chat of the work recording.
+fn work_chat() -> String {
+    host_action(0, json!({}))["params"]["channel"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn ctrl_p_opens_the_model_picker_typing_filters_it_and_enter_picks() {
+    let rec = idle_with_models("picker", &[]);
+    let (_, tree) = play("picker-open", &rec, &[ctrl("p")]);
+    in_order(&tree, &["Claude Sonnet 4", "anthropic", "GPT-4o mini", "openai", "Gemini 3 Pro", "google"]);
+    let (_, tree) = play("picker-filter", &rec, &[ctrl("p"), typed("4o")]);
+    assert!(tree.contains("model:openai/gpt-4o-mini") && !tree.contains("model:google/gemini-3-pro"), "narrowed to what is typed");
+    let (stdout, tree) = play("picker-pick", &rec, &[typed("a draft"), ctrl("p"), typed("gem"), key("Enter")]);
+    let _ = std::fs::remove_file(&rec);
+    assert_eq!(configs(&stdout), [json!({ "model": "google/gemini-3-pro" })], "{stdout}");
+    assert!(!actions(&stdout).iter().any(|a| a["type"] == "chat/turnStarted"), "nothing sent to the agent");
+    assert_eq!(composer_text(&tree), "a draft", "the draft is back once the picker closes");
+}
+
+#[test]
+fn escape_closes_the_picker_and_arrows_move_in_it() {
+    let rec = idle_with_models("picker-keys", &[]);
+    let (stdout, tree) = play("picker-escape", &rec, &[ctrl("p"), key("Escape")]);
+    assert!(configs(&stdout).is_empty() && !tree.contains("model:google/gemini-3-pro"), "closed, nothing picked");
+    let (stdout, _) = play("picker-down", &rec, &[ctrl("p"), key("ArrowDown"), key("Enter")]);
+    let _ = std::fs::remove_file(&rec);
+    assert_eq!(configs(&stdout), [json!({ "model": "openai/gpt-4o-mini" })], "{stdout}");
+}
+
+#[test]
+fn shift_tab_cycles_the_thinking_level() {
+    let rec = idle_with_models("thinking", &[]);
+    let (stdout, _) = play("thinking", &rec, &[(json!({ "type": "key", "name": "Tab", "shift": true }), 0.5)]);
+    let _ = std::fs::remove_file(&rec);
+    assert_eq!(configs(&stdout), [json!({ "thinkingLevel": "off" })], "after the last level, the first: {stdout}");
+}
+
+/// The host's `/` completions: drovx's `/model`, then one of the agent's.
+fn slash_items() -> Value {
+    let item = |name: &str, description: &str, source: &str| {
+        json!({ "insertText": format!("/{name} "), "rangeStart": 0, "rangeEnd": 1, "attachment": { "type": "simple", "label": format!("/{name}"), "displayKind": "command", "_meta": { "drovx/description": description, "drovx/source": source } } })
+    };
+    json!({ "jsonrpc": "2.0", "id": 100, "result": { "items": [item("model", "Pick the model the agent answers with", "drovx"), item("fix-tests", "Fix failing tests", "prompt")] } })
+}
+
+#[test]
+fn slash_model_opens_the_picker_and_with_a_name_picks_it() {
+    let rec = idle_with_models("slash-model", &[slash_items()]);
+    let (stdout, tree) = play("slash-model-menu", &rec, &[typed("/mo"), key("Enter")]);
+    assert!(actions(&stdout).is_empty(), "never sent to the agent: {stdout}");
+    in_order(&tree, &["model:anthropic/claude-sonnet-4", "model:openai/gpt-4o-mini", "model:google/gemini-3-pro"]);
+    assert_eq!(composer_text(&tree), "", "the picker's filter, empty");
+    let (stdout, _) = play("slash-model-name", &rec, &[typed("/model gpt"), key("Enter")]);
+    assert_eq!(actions(&stdout), [json!({ "type": "chat/configChanged", "config": { "model": "openai/gpt-4o-mini" } })], "{stdout}");
+    // A name that matches more than one model opens the picker on them.
+    let (stdout, tree) = play("slash-model-many", &rec, &[typed("/model g"), key("Enter")]);
+    let _ = std::fs::remove_file(&rec);
+    assert!(actions(&stdout).is_empty(), "{stdout}");
+    assert!(tree.contains("model:openai/gpt-4o-mini") && tree.contains("model:google/gemini-3-pro"), "the picker on the two");
+    assert!(!tree.contains("model:anthropic/claude-sonnet-4"), "not on the others");
+}
+
+#[test]
+fn the_model_and_thinking_keys_rebind_in_settings_json() {
+    let dir = std::env::temp_dir().join(format!("drovx-check-chat-{}-rebind-model", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join(".config/drovx")).unwrap();
+    std::fs::write(dir.join(".config/drovx/settings.json"), r#"{ "keys": { "chat.model": "alt+m", "chat.thinking": "ctrl+t" } }"#).unwrap();
+    let rec = idle_with_models("rebind-model", &[]);
+    let (script, end) = keys_script("rebind-model", &[ctrl("t"), ctrl("p"), (json!({ "type": "key", "name": "m", "alt": true }), 0.5), key("ArrowDown"), key("Enter")]);
+    let wait = format!("{}", end + 1.0);
+    let (code, stdout, _) = check_in(&dir, &rec, &["--script", script.to_str().unwrap(), "--wait", &wait]);
+    let _ = std::fs::remove_file(&script);
+    let _ = std::fs::remove_file(&rec);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(code, 0, "{stdout}");
+    assert_eq!(configs(&stdout), [json!({ "thinkingLevel": "off" }), json!({ "model": "openai/gpt-4o-mini" })], "Ctrl+P no longer opens it: {stdout}");
+}

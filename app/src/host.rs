@@ -266,7 +266,13 @@ pub fn font_text_node(default_size: f32) -> rune_psychoscript::HostNode {
 ///   `{ text, items: [{ insert, label, description, source, start, end }] }` (insert `insert`
 ///   over `[start, end)`) once the agent host answers
 /// - `setDraft(text)`: keeps the composer's unsent text, across drovx restarts (`state()`'s `draft`)
-/// - `keys()` → `{ send, followUp, stop, recall }`, each `{ keys: [chord], label: "Alt+Enter" | null }`:
+/// - `state()`'s `model` (`{ id, name, provider }` or null), `thinking` (the level, or null),
+///   `thinkingLevels` (the current model's) and `agentStatus` (`idle`, `working`, `error`)
+/// - `models()` → `[{ id, name, provider, current }]`: the models the agent can use
+/// - `setModel(id)`, `setThinking(level)`, `cycleThinking()` (the next level, after the last the
+///   first) → null, or why not; the host applies them once the agent has, or refuses with why
+///   (`state()`'s `notice`)
+/// - `keys()` → `{ send, followUp, stop, recall, model, thinking }`, each `{ keys: [chord], label: "Alt+Enter" | null }`:
 ///   the composer's keys as the keymap has them (`chat.*` in `settings.json`'s `keys`); and
 ///   `close: { label }`, the window's key that closes the pane
 /// - `close()`: closes the agent pane (asking first when the settings say so)
@@ -330,11 +336,30 @@ fn install_chat(host: &mut Host<'_>, id: &str) -> JsResult<()> {
         crate::request(crate::Request::Rex(crate::rex::client::Action::ClosePane(block.clone())));
         Ok(Val::UNDEFINED)
     });
-    let module = ctx.new_object(10);
+    let (i, j, k, l) = (id.to_owned(), id.to_owned(), id.to_owned(), id.to_owned());
+    let models = ctx.new_local_fn("models", move |ctx, _| {
+        let value = crate::agent::get(&i).map(|c| c.models()).unwrap_or_else(|| serde_json::json!([]));
+        ctx.parse_json(&value.to_string())
+    });
+    let set_model = ctx.new_local_fn("setModel", move |ctx, args| {
+        let model = ctx.as_str(args.get(0)).unwrap_or_default();
+        let r = crate::agent::get(&j).ok_or_else(|| missing(&j)).and_then(|c| c.set_model(&model));
+        answer(ctx, r)
+    });
+    let set_thinking = ctx.new_local_fn("setThinking", move |ctx, args| {
+        let level = ctx.as_str(args.get(0)).unwrap_or_default();
+        let r = crate::agent::get(&k).ok_or_else(|| missing(&k)).and_then(|c| c.set_thinking(&level));
+        answer(ctx, r)
+    });
+    let cycle_thinking = ctx.new_local_fn("cycleThinking", move |ctx, _| {
+        let r = crate::agent::get(&l).ok_or_else(|| missing(&l)).and_then(|c| c.cycle_thinking());
+        answer(ctx, r)
+    });
+    let module = ctx.new_object(14);
     for (name, f) in [
         ("state", state), ("step", step), ("send", send), ("cancel", cancel),
         ("steer", steer), ("followUp", follow_up), ("complete", complete), ("setDraft", set_draft), ("keys", keys),
-        ("close", close),
+        ("close", close), ("models", models), ("setModel", set_model), ("setThinking", set_thinking), ("cycleThinking", cycle_thinking),
     ] {
         ctx.obj_set_str(module, name, f);
     }
