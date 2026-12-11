@@ -2,11 +2,14 @@
 //! chat instead of a terminal (ADR 0004).
 //!
 //! drovx finds an agent pane by its socket: the host serves the conversation over AHP on
-//! `<state>/drovx/agents/<block>.sock`, named by the block's ID (the same rule as the host's). For
-//! each, a [`Conversation`] keeps an AHP client connected: it initializes, subscribes to the chat
-//! the host names, applies the actions it receives with the shared `ahp` reducers, and reconnects
-//! (`reconnect`, from the last action it saw) when the connection drops. The chat shard reads it
-//! through `@drovx/chat` (host.rs) and sends prompts and cancels as AHP actions.
+//! `<state>/drovx/agents/<block>.sock`, named by the block's ID (the same rule as the host's).
+//! Every agent pane of every workspace gets a [`Conversation`] (main.rs), which keeps an AHP
+//! client connected: it initializes, subscribes to the chat the host names, applies the actions
+//! it receives with the shared `ahp` reducers, and reconnects (`reconnect`, from the last action
+//! it saw and the run of the host it knew) when the connection drops; a reply still streaming
+//! comes back whole. A socket nobody listens on is a host that is gone: the pane says its agent
+//! ended, and drovx keeps trying, since Rex may bring the host back (ADR 0005). The chat shard
+//! reads it through `@drovx/chat` (host.rs) and sends prompts and cancels as AHP actions.
 //!
 //! `drovx check chat --recording FILE` feeds a recorded conversation instead ([`Conversation::recorded`]):
 //! the lines the host sent (snapshots and actions), one JSON message per line; what the chat
@@ -38,6 +41,22 @@ pub fn socket_for(block: &str) -> PathBuf {
     agents_dir().join(format!("{}.sock", block.trim_start_matches("block:")))
 }
 
+/// What an agent pane whose host is gone says.
+const ENDED: &str = "The agent ended: its agent host is no longer running (the program stopped, or Rex restarted without bringing it back). Close the pane, or start a new agent.";
+
+/// Removes the dead sockets (nobody listens) in `dir` whose panes are gone: no block of that name
+/// among `blocks`, every block of every workspace. A live host's socket and an ended pane's stay.
+pub fn sweep(dir: &Path, blocks: &std::collections::HashSet<String>) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_stem().and_then(|n| n.to_str()).filter(|_| path.extension().is_some_and(|e| e == "sock")) else { continue };
+        let gone = !blocks.iter().any(|b| b.trim_start_matches("block:") == name);
+        if gone && UnixStream::connect(&path).is_err() {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
 /// The key of an agent pane's composer (`ui.input` in the chat shard), to focus it.
 pub fn composer_key(block: &str) -> String {
     format!("composer:{block}")
@@ -62,6 +81,12 @@ pub struct View {
     /// The last server sequence seen (for `reconnect`).
     pub seq: i64,
     pub connected: bool,
+    /// The host is gone: its socket is there but nobody listens (it was closed, crashed, or Rex
+    /// restarted without bringing it back).
+    pub ended: bool,
+    /// The run of the host the view comes from (`_meta["drovx/instance"]`): a reconnect to
+    /// another run gets a fresh snapshot.
+    pub instance: String,
     /// Why there is no connection, or what it is doing.
     pub status: String,
     /// Why the host refused what the chat last sent.
@@ -93,6 +118,9 @@ impl View {
             return Next::Nothing;
         }
         let r = msg.get("result").unwrap_or(msg);
+        if let Some(run) = r["_meta"]["drovx/instance"].as_str() {
+            self.instance = run.to_owned();
+        }
         if let Some(chat) = r["_meta"]["drovx/chat"].as_str() {
             self.seq = r["serverSeq"].as_i64().unwrap_or(0);
             if self.chat_uri != chat {
@@ -100,6 +128,11 @@ impl View {
             }
             self.chat_uri = chat.to_owned();
             return Next::Subscribe(chat.to_owned());
+        }
+        if r["type"] == "snapshot" {
+            // A fresh start (too far behind, or another run of the host): its sequence rules.
+            self.seq = 0;
+            self.pending = None;
         }
         if r.get("snapshot").is_some() {
             self.snapshot(&r["snapshot"]);
@@ -186,7 +219,7 @@ impl View {
             turns.push(json!({ "id": turn, "user": text, "work": null, "parts": [], "state": "sending" }));
         }
         json!({
-            "id": id, "title": title, "connected": self.connected, "status": self.status,
+            "id": id, "title": title, "connected": self.connected, "ended": self.ended, "status": self.status,
             "loaded": self.chat.is_some(), "agent": agent, "notice": self.notice,
             "working": working || self.pending.is_some(), "turns": turns,
         })
@@ -357,8 +390,13 @@ impl Conversation {
                 }
                 Err(e) => {
                     tries += 1;
+                    // After a second (the time Rex takes to bring a pane's program back), say why.
                     if tries == 10 {
-                        self.view.lock().unwrap().status = format!("Cannot reach the agent host: {e}");
+                        let mut v = self.view.lock().unwrap();
+                        // Locally, a socket nobody listens on means its host is gone for good.
+                        v.ended = matches!(e.kind(), std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound);
+                        v.status = if v.ended { ENDED.into() } else { format!("Cannot reach the agent host: {e}") };
+                        drop(v);
                         self.changed(wake);
                     }
                 }
@@ -384,7 +422,7 @@ impl Conversation {
         {
             let v = self.view.lock().unwrap();
             let first = if v.chat.is_some() {
-                request(1, "reconnect", json!({ "channel": "ahp-root://", "clientId": self.client_id, "lastSeenServerSeq": v.seq, "subscriptions": [v.chat_uri] }))
+                request(1, "reconnect", json!({ "channel": "ahp-root://", "clientId": self.client_id, "lastSeenServerSeq": v.seq, "subscriptions": [v.chat_uri], "_meta": { "drovx/instance": v.instance } }))
             } else {
                 request(1, "initialize", json!({ "channel": "ahp-root://", "protocolVersions": [ahp_types::PROTOCOL_VERSION], "clientId": self.client_id, "initialSubscriptions": ["ahp-root://"] }))
             };
@@ -404,6 +442,7 @@ impl Conversation {
                 }
                 if v.chat.is_some() && !v.connected {
                     v.connected = true;
+                    v.ended = false;
                     v.status.clear();
                 }
                 drop(v);
@@ -600,7 +639,7 @@ mod tests {
                         let msg: Value = serde_json::from_str(&line).unwrap();
                         let reply = |result: Value| json!({ "jsonrpc": "2.0", "id": msg["id"], "result": result });
                         let out = match msg["method"].as_str().unwrap() {
-                            "initialize" => Some(reply(json!({ "protocolVersion": "1.1.0", "serverSeq": 3, "_meta": { "drovx/chat": "ahp-chat:/x" }, "snapshots": [] }))),
+                            "initialize" => Some(reply(json!({ "protocolVersion": "1.1.0", "serverSeq": 3, "_meta": { "drovx/chat": "ahp-chat:/x", "drovx/instance": "run-1" }, "snapshots": [] }))),
                             "subscribe" => Some(snapshot()),
                             "reconnect" => Some(reply(json!({ "type": "replay", "actions": [action(5, json!({ "type": "chat/turnComplete", "turnId": "t1", "duration": 5 }), None)["params"]], "missing": [] }))),
                             _ => None,
@@ -651,8 +690,68 @@ mod tests {
         w.shutdown(std::net::Shutdown::Both).unwrap();
         let (again, _) = next("reconnect");
         assert_eq!(again["params"]["lastSeenServerSeq"], 4);
+        assert_eq!(again["params"]["_meta"]["drovx/instance"], "run-1", "the run of the host it knew");
         wait("the replay", || conv.view.lock().unwrap().chat.as_ref().is_some_and(|c| c.turns.len() == 1));
         conv.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_run_of_the_host_replaces_the_conversation_and_its_sequence() {
+        let mut v = View::default();
+        let init = json!({ "jsonrpc": "2.0", "id": 1, "result": { "protocolVersion": "1.1.0", "serverSeq": 2, "_meta": { "drovx/chat": "ahp-chat:/x", "drovx/instance": "run-1" }, "snapshots": [] } });
+        v.take(&init, "me");
+        v.take(&snapshot(), "me");
+        for seq in 4..50 {
+            act(&mut v, seq, json!({ "type": "drovx/agent", "state": "running", "message": "" }));
+        }
+        assert_eq!((v.seq, v.instance.as_str()), (49, "run-1"));
+        // Rex brought the pane's program back: the new run answers `reconnect` with a snapshot.
+        let mut snap = snapshot()["result"]["snapshot"].clone();
+        snap["fromSeq"] = json!(5);
+        snap["state"]["title"] = json!("again");
+        v.take(&json!({ "jsonrpc": "2.0", "id": 1, "result": { "type": "snapshot", "snapshots": [snap], "_meta": { "drovx/instance": "run-2" } } }), "me");
+        assert_eq!(v.seq, 5, "the next reconnect asks from the new run's sequence");
+        assert_eq!(v.instance, "run-2");
+        assert_eq!(v.describe("x")["title"], "again");
+    }
+
+    #[test]
+    fn a_pane_whose_host_is_gone_says_its_agent_ended() {
+        let dir = std::env::temp_dir().join(format!("drovx-agent-ended-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("x.sock");
+        let _ = std::fs::remove_file(&socket);
+        // A dead host's socket: the file, nobody listening (Rex restarted and did not bring it back).
+        drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+        let conv = Conversation::connect("test-ended", socket.clone(), || {});
+        wait("the agent ended", || conv.describe()["ended"] == true);
+        let d = conv.describe();
+        assert!(d["status"].as_str().unwrap().contains("ended"), "{d}");
+        // The pane's program comes back after all (Rex resumed it): the chat reconnects.
+        let _ = std::fs::remove_file(&socket);
+        let requests = fake_host(&socket);
+        requests.recv_timeout(Duration::from_secs(5)).expect("it connects again");
+        wait("connected", || conv.describe()["connected"] == true);
+        assert_eq!(conv.describe()["ended"], false);
+        conv.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_sweep_removes_dead_sockets_of_panes_that_are_gone() {
+        let dir = std::env::temp_dir().join(format!("drovx-agent-sweep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _live = std::os::unix::net::UnixListener::bind(dir.join("live.sock")).unwrap();
+        for dead in ["gone", "ended"] {
+            drop(std::os::unix::net::UnixListener::bind(dir.join(format!("{dead}.sock"))).unwrap());
+        }
+        let blocks: std::collections::HashSet<String> = ["ended".to_owned(), "terminal".to_owned()].into();
+        sweep(&dir, &blocks);
+        let mut left: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, ["ended.sock", "live.sock"], "a live host's socket and an ended pane's stay");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

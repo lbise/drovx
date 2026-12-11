@@ -2,7 +2,8 @@
 //! replay buffer for `reconnect`, and the connected clients. Every change goes through
 //! [`Hub::emit`], which runs the shared `ahp` reducer on the state the host serves, numbers the
 //! action and sends it to the clients subscribed to its channel; so a snapshot plus the actions
-//! after it always equals the live state.
+//! after it always equals the live state. Each change of the chat also tells Rex the agent's
+//! status (`term.rs`).
 //!
 //! drovx's own additions travel as namespaced actions other AHP clients ignore (their reducers
 //! treat unknown actions as no-ops): `drovx/agent` says whether the agent runs (also kept in the
@@ -40,6 +41,12 @@ pub struct Hub {
     replay_cap: usize,
     pub clients: Vec<Client>,
     next_client: u64,
+    /// The turns a resumed conversation had when the host loaded it (its status counts only the
+    /// turns after them).
+    pub loaded: usize,
+    /// This run of the host, for clients that reconnect: another run's server sequence means
+    /// nothing here, so they get a fresh snapshot (`_meta["drovx/instance"]`).
+    pub instance: String,
 }
 
 pub fn now() -> String {
@@ -57,7 +64,8 @@ impl Hub {
             "_meta": { AGENT_META: { "state": "starting" } },
         }))
         .expect("chat state");
-        Hub { chat_uri: chat_uri.to_owned(), root, chat, seq: 0, buffer: VecDeque::new(), replay_cap, clients: Vec::new(), next_client: 1 }
+        let instance = format!("{}-{}", std::process::id(), jiff::Timestamp::now().as_nanosecond());
+        Hub { chat_uri: chat_uri.to_owned(), root, chat, seq: 0, buffer: VecDeque::new(), replay_cap, clients: Vec::new(), next_client: 1, loaded: 0, instance }
     }
 
     pub fn seq(&self) -> u64 {
@@ -75,6 +83,7 @@ impl Hub {
                 let meta = self.chat.meta.get_or_insert_with(Default::default);
                 meta.insert(AGENT_META.into(), json!({ "state": raw["state"], "message": raw["message"] }));
             }
+            self.report_status();
         } else if channel == ahp_types::ROOT_RESOURCE_URI {
             let _ = ahp::reducers::apply_action_to_root(&mut self.root, &action);
         }
@@ -96,6 +105,13 @@ impl Hub {
             self.buffer.pop_front();
         }
         self.seq
+    }
+
+    /// Tells Rex the agent's status (OSC 7501), when it changed.
+    pub fn report_status(&self) {
+        let agent = self.chat.meta.as_ref().and_then(|m| m.get(AGENT_META)).cloned().unwrap_or_default();
+        let agent = (agent["state"].as_str().unwrap_or("starting"), agent["message"].as_str().unwrap_or(""));
+        crate::term::status(crate::term::Status::of(&self.chat, agent, self.loaded));
     }
 
     /// The agent's state for drovx (`starting`, `running`, `exited`, `failed`) and a message.

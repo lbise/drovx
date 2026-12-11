@@ -16,3 +16,10 @@ ahp-types = "=1.1.0"
 # Times for AHP (UTC) and the status log (local, from the system's zoneinfo).
 jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 serde_json = "1"
+# OSC 7501 messages and OSC 7577 resume reports (base64 fields, a SHA-256 MAC).
+base64 = "0.22"
+sha2 = "0.10"
+
+[dev-dependencies]
+base64 = "0.22"
+sha2 = "0.10"

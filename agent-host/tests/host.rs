@@ -2,12 +2,17 @@
 //! in place of `pi --mode rpc` and an AHP test client. Only what goes in and comes out over AHP
 //! is checked.
 
-use std::io::{BufRead, BufReader, Write};
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
 
 use ahp_types::actions::{ActionEnvelope, StateAction};
 use ahp_types::state::{ChatState, ResponsePart, ToolCallState, ToolResultContent, TurnState};
@@ -19,19 +24,83 @@ struct Host {
     child: Child,
     dir: PathBuf,
     socket: PathBuf,
+    /// What the host wrote to its terminal (its stderr), so far.
+    terminal: Arc<Mutex<Vec<u8>>>,
+    /// Remove `dir` on drop (a second host in the same folder leaves it to the first).
+    owns_dir: bool,
 }
 
 impl Drop for Host {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let _ = std::fs::remove_dir_all(&self.dir);
+        if self.owns_dir {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
     }
+}
+
+impl Host {
+    /// Ends the host as a Rex server restart does: killed, its folder and socket left behind.
+    fn kill(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+
+    /// The host's terminal output so far, as text.
+    fn terminal(&self) -> String {
+        String::from_utf8_lossy(&self.terminal.lock().unwrap()).into_owned()
+    }
+
+    /// The program status reports (OSC 7501) the host wrote to its terminal so far, in order,
+    /// each as its pairs (`msg` decoded).
+    fn statuses(&self) -> Vec<BTreeMap<String, String>> {
+        osc(&self.terminal(), "7501")
+            .into_iter()
+            .map(|body| {
+                body.split(':')
+                    .filter_map(|p| p.split_once('='))
+                    .map(|(k, v)| (k.to_owned(), if k == "msg" { String::from_utf8(BASE64.decode(v).unwrap()).unwrap() } else { v.to_owned() }))
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// The states of [`Host::statuses`].
+    fn states(&self) -> Vec<String> {
+        self.statuses().iter().map(|s| s["state"].clone()).collect()
+    }
+
+    /// Waits until the host's status reports satisfy `done`.
+    fn wait_states(&self, what: &str, done: impl Fn(&[String]) -> bool) -> Vec<String> {
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            let states = self.states();
+            if done(&states) {
+                return states;
+            }
+            assert!(Instant::now() < end, "no {what} in {states:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+/// The bodies of the OSC `code` sequences in `out` (ESC ] code ; body ST).
+fn osc(out: &str, code: &str) -> Vec<String> {
+    let start = format!("\x1b]{code};");
+    out.split(start.as_str()).skip(1).filter_map(|rest| rest.split_once("\x1b\\").map(|(body, _)| body.to_owned())).collect()
 }
 
 /// Starts the host with the fake agent playing `script` (or `agent` instead of the fake).
 fn host(script: Value, agent: Option<&[&str]>, extra: &[&str]) -> Host {
     let dir = std::env::temp_dir().join(format!("drovx-host-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+    host_in(&dir, script, agent, extra, &[])
+}
+
+/// [`host`] in folder `dir`, with `env` added to the host's environment.
+fn host_in(dir: &Path, script: Value, agent: Option<&[&str]>, extra: &[&str], env: &[(&str, &str)]) -> Host {
+    let owns_dir = !dir.exists();
+    let dir = dir.to_path_buf();
     std::fs::create_dir_all(&dir).unwrap();
     let script_path = dir.join("script.json");
     std::fs::write(&script_path, script.to_string()).unwrap();
@@ -49,11 +118,25 @@ fn host(script: Value, agent: Option<&[&str]>, extra: &[&str]) -> Host {
         .args(extra)
         .arg("--")
         .args(&agent)
+        .env_remove("OSC7577_TOKEN")
+        .envs(env.iter().copied())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .expect("start the host");
-    Host { child, dir, socket }
+    let mut child = child;
+    let terminal = Arc::new(Mutex::new(Vec::new()));
+    let (mut err, sink) = (child.stderr.take().unwrap(), terminal.clone());
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = err.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            sink.lock().unwrap().extend_from_slice(&buf[..n]);
+        }
+    });
+    Host { child, dir, socket, terminal, owns_dir }
 }
 
 /// An AHP client over the host's socket: JSON-RPC lines, chat actions reduced as drovx does.
@@ -67,6 +150,8 @@ struct Client {
     chat: Option<ChatState>,
     /// Every action envelope received, in order.
     seen: Vec<ActionEnvelope>,
+    /// The run of the host `initialize` named.
+    instance: String,
 }
 
 impl Client {
@@ -81,7 +166,7 @@ impl Client {
         };
         stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         let reader = BufReader::new(stream.try_clone().unwrap());
-        Client { stream, reader, next: 1, seq: 0, client_id: client_id.into(), chat_uri: String::new(), chat: None, seen: Vec::new() }
+        Client { stream, reader, next: 1, seq: 0, client_id: client_id.into(), chat_uri: String::new(), chat: None, seen: Vec::new(), instance: String::new() }
     }
 
     fn send(&mut self, v: Value) {
@@ -139,6 +224,7 @@ impl Client {
         let init = self.request("initialize", json!({ "channel": "ahp-root://", "protocolVersions": ["1.1.0"], "clientId": self.client_id, "initialSubscriptions": ["ahp-root://"] }));
         self.seq = init["serverSeq"].as_i64().unwrap();
         self.chat_uri = init["_meta"]["drovx/chat"].as_str().expect("the chat's URI").to_owned();
+        self.instance = init["_meta"]["drovx/instance"].as_str().unwrap_or("").to_owned();
         let sub = self.request("subscribe", json!({ "channel": self.chat_uri }));
         self.snapshot(&sub["snapshot"]);
     }
@@ -164,6 +250,37 @@ impl Client {
             }
             assert!(self.seen.len() < 10_000, "no {what}");
         }
+    }
+
+    /// Comes back after a drop as drovx does: `reconnect` from the last action seen, with the
+    /// host run it knew; applies the replay or the fresh snapshot. Returns the reply's type.
+    fn reconnect(&mut self, socket: &Path) -> String {
+        let mut back = Client::connect(socket, &self.client_id);
+        back.chat_uri = self.chat_uri.clone();
+        back.chat = self.chat.take();
+        back.instance = self.instance.clone();
+        back.seq = self.seq;
+        let params = json!({ "channel": "ahp-root://", "clientId": self.client_id, "lastSeenServerSeq": self.seq, "subscriptions": ["ahp-root://", self.chat_uri], "_meta": { "drovx/instance": self.instance } });
+        let r = back.request("reconnect", params);
+        match r["type"].as_str() {
+            Some("replay") => {
+                for a in r["actions"].as_array().unwrap() {
+                    back.take(json!({ "method": "action", "params": a }));
+                }
+            }
+            Some("snapshot") => {
+                back.seq = 0;
+                for s in r["snapshots"].as_array().unwrap() {
+                    back.snapshot(s);
+                }
+            }
+            other => panic!("reconnect replied {other:?}: {r}"),
+        }
+        if let Some(i) = r["_meta"]["drovx/instance"].as_str() {
+            back.instance = i.to_owned();
+        }
+        *self = back;
+        r["type"].as_str().unwrap().to_owned()
     }
 
     fn chat(&self) -> &ChatState {
@@ -254,41 +371,14 @@ fn a_client_that_reconnects_mid_stream_catches_up_to_one_that_never_left() {
     left.open();
     left.prompt("t1", "count");
     left.until("first delta", |e| kind(e) == "chat/delta");
-    let last_seen = left.seq;
-    let chat_uri = left.chat_uri.clone();
-    let mut chat = left.chat.take();
-    drop(left);
+    left.stream.shutdown(std::net::Shutdown::Both).unwrap();
     // Away while the agent streams on.
     std::thread::sleep(Duration::from_millis(400));
-    let mut back = Client::connect(&h.socket, "left");
-    back.chat_uri = chat_uri.clone();
-    back.chat = chat.take();
-    let r = back.request("reconnect", json!({ "channel": "ahp-root://", "clientId": "left", "lastSeenServerSeq": last_seen, "subscriptions": ["ahp-root://", chat_uri] }));
-    assert_eq!(r["type"], "replay");
-    for a in r["actions"].as_array().unwrap() {
-        back.take(json!({ "method": "action", "params": a }));
-    }
-    back.until("turn end", |e| kind(e) == "chat/turnComplete");
+    assert_eq!(left.reconnect(&h.socket), "replay");
+    left.until("turn end", |e| kind(e) == "chat/turnComplete");
     stayed.until("turn end", |e| kind(e) == "chat/turnComplete");
-    assert_eq!(back.chat().turns, stayed.chat().turns);
-    assert_eq!(answer(back.chat(), 0), "one two three four five");
-}
-
-#[test]
-fn a_client_too_far_behind_gets_a_fresh_snapshot() {
-    let h = host(json!({ "reply": ["a", "b", "c", "d", "e", "f", "g", "h"] }), None, &["--replay", "3"]);
-    let mut c = Client::connect(&h.socket, "behind");
-    c.open();
-    c.prompt("t1", "go");
-    c.until("turn end", |e| kind(e) == "chat/turnComplete");
-    let chat_uri = c.chat_uri.clone();
-    drop(c);
-    let mut back = Client::connect(&h.socket, "behind");
-    back.chat_uri = chat_uri.clone();
-    let r = back.request("reconnect", json!({ "channel": "ahp-root://", "clientId": "behind", "lastSeenServerSeq": 1, "subscriptions": [chat_uri] }));
-    assert_eq!(r["type"], "snapshot");
-    back.snapshot(&r["snapshots"][0]);
-    assert_eq!(answer(back.chat(), 0), "abcdefgh");
+    assert_eq!(left.chat().turns, stayed.chat().turns);
+    assert_eq!(answer(left.chat(), 0), "one two three four five");
 }
 
 #[test]
@@ -508,4 +598,255 @@ fn the_socket_folder_is_the_users_only() {
     let _c = Client::connect(&h.socket, "test-f");
     let mode = std::fs::metadata(h.socket.parent().unwrap()).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o700);
+}
+
+#[test]
+fn the_host_reports_its_agent_status_to_rex_on_its_terminal() {
+    let h = host(json!({ "reply": REPLY }), None, &[]);
+    let mut c = Client::connect(&h.socket, "status");
+    c.open();
+    h.wait_states("idle once the agent runs", |s| s == ["idle"]);
+    c.prompt("t1", "say hello");
+    c.until("turn end", |e| kind(e) == "chat/turnComplete");
+    let states = h.wait_states("done", |s| s.last().map(String::as_str) == Some("done"));
+    assert_eq!(states, ["idle", "working", "done"], "one report per change");
+    let working = &h.statuses()[1];
+    assert_eq!(working["app"], "pi", "Rex names the program");
+    assert_eq!(working["msg"], h.dir.file_name().unwrap().to_str().unwrap(), "the conversation's title, never the prompt");
+    // Other Rex clients read a short status log in the pane, between the reports.
+    let mut text = h.terminal();
+    while let Some(at) = text.find("\x1b]") {
+        let end = text[at..].find("\x1b\\").map_or(text.len(), |e| at + e + 2);
+        text.replace_range(at..end, "");
+    }
+    let log: Vec<String> = text.lines().map(|l| l.get(9..).unwrap_or("").to_owned()).collect();
+    for line in ["this is an agent pane: drovx shows it as a chat", "status connected", "working: say hello"] {
+        assert!(log.iter().any(|l| l == line), "{line:?} in {log:?}");
+    }
+    assert!(log.iter().any(|l| l.starts_with("done in ")), "{log:?}");
+}
+
+#[test]
+fn a_failed_turn_reports_error_with_why_and_a_stopped_one_idle() {
+    let h = host(json!({ "reply": ["Partial"], "error": "529 overloaded" }), None, &[]);
+    let mut c = Client::connect(&h.socket, "status-error");
+    c.open();
+    c.prompt("t1", "go");
+    c.until("error", |e| kind(e) == "chat/error");
+    h.wait_states("error", |s| s.last().map(String::as_str) == Some("error"));
+    assert_eq!(h.statuses().last().unwrap()["msg"], "529 overloaded");
+
+    let h = host(json!({ "reply": ["a", "b", "c", "d"], "delay": 0.3 }), None, &[]);
+    let mut c = Client::connect(&h.socket, "status-cancel");
+    c.open();
+    c.prompt("t1", "go");
+    c.until("first delta", |e| kind(e) == "chat/delta");
+    c.dispatch(2, json!({ "type": "chat/turnCancelled", "turnId": "t1", "duration": 0 }));
+    c.until("cancel", |e| kind(e) == "chat/turnCancelled");
+    assert_eq!(h.wait_states("idle", |s| s.len() == 3), ["idle", "working", "idle"]);
+}
+
+#[test]
+fn an_agent_that_cannot_start_or_exits_reports_error() {
+    let h = host(json!({}), Some(&["/nonexistent/drovx-test-agent"]), &[]);
+    let _c = Client::connect(&h.socket, "status-missing");
+    h.wait_states("error", |s| s == ["error"]);
+    assert!(h.statuses()[0]["msg"].contains("not installed"), "{:?}", h.statuses());
+
+    let h = host(json!({}), Some(&["sh", "-c", "sleep 0.3; echo \"No session found matching 'x'\" >&2; exit 1"]), &[]);
+    let mut c = Client::connect(&h.socket, "status-exit");
+    assert_eq!(h.wait_states("error", |s| s.len() == 2), ["idle", "error"]);
+    assert!(h.terminal().contains("the agent exited"), "the status log says so: {}", h.terminal());
+    let why = "the agent exited (exit status: 1): No session found matching 'x'";
+    assert_eq!(h.statuses()[1]["msg"], why, "with the agent's last word");
+    c.open();
+    assert_eq!(c.chat().meta.as_ref().unwrap()["drovx/agent"]["message"], why, "the chat says it too");
+}
+
+#[test]
+fn a_client_too_far_behind_mid_stream_gets_a_snapshot_and_catches_up() {
+    let h = host(json!({ "reply": ["one ", "two ", "three ", "four ", "five ", "six"], "delay": 0.15 }), None, &["--replay", "2"]);
+    let mut stayed = Client::connect(&h.socket, "stayed-s");
+    stayed.open();
+    let mut left = Client::connect(&h.socket, "left-s");
+    left.open();
+    left.prompt("t1", "count");
+    left.until("first delta", |e| kind(e) == "chat/delta");
+    left.stream.shutdown(std::net::Shutdown::Both).unwrap();
+    // Away while the agent streams on, longer than the host keeps actions for.
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(left.reconnect(&h.socket), "snapshot");
+    assert!(left.chat().active_turn.is_some(), "the snapshot carries the reply still streaming");
+    left.until("turn end", |e| kind(e) == "chat/turnComplete");
+    stayed.until("turn end", |e| kind(e) == "chat/turnComplete");
+    assert_eq!(left.chat().turns, stayed.chat().turns);
+    assert_eq!(answer(left.chat(), 0), "one two three four five six");
+}
+
+#[test]
+fn a_client_of_an_earlier_host_run_gets_a_snapshot_of_the_new_one() {
+    let dir = std::env::temp_dir().join(format!("drovx-host-{}-restart", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut first = host_in(&dir, json!({ "reply": REPLY }), None, &[], &[]);
+    let mut c = Client::connect(&first.socket, "drovx");
+    c.open();
+    c.prompt("t1", "first run");
+    c.until("turn end", |e| kind(e) == "chat/turnComplete");
+    first.kill();
+    // The pane's program comes back (Rex resumed it): a new run on the same socket, further
+    // along than the first by the time drovx reconnects.
+    let second = host_in(&dir, json!({ "reply": ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"] }), None, &[], &[]);
+    let mut other = Client::connect(&second.socket, "other");
+    other.open();
+    other.prompt("t9", "second run");
+    other.until("turn end", |e| kind(e) == "chat/turnComplete");
+    assert!(other.seq > c.seq, "the new run's sequence passed the old one");
+    assert_eq!(c.reconnect(&second.socket), "snapshot", "the old run's sequence means nothing to the new one");
+    assert_eq!(c.chat().turns, other.chat().turns);
+    drop(second);
+    drop(first);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+const SESSION: &str = "01a2608d-14a5-77d3-93ca-3c269d78602a";
+
+/// The fake agent's command line and whether it saw Rex's resume token (`agent.json`).
+fn agent_seen(h: &Host) -> Value {
+    let path = h.dir.join("agent.json");
+    let end = Instant::now() + Duration::from_secs(5);
+    while !path.exists() {
+        assert!(Instant::now() < end, "the fake agent never started");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+/// The resume reports (OSC 7577) the host wrote, each as its pairs (`argv` and `cwd` decoded,
+/// `argv` joined by spaces); each report's MAC is checked against `token`.
+fn resumes(h: &Host, token: &str) -> Vec<BTreeMap<String, String>> {
+    use sha2::Digest;
+    osc(&h.terminal(), "7577")
+        .into_iter()
+        .map(|body| {
+            let (signed, mac) = body.rsplit_once(":mac=").expect("a MAC");
+            let want: String = sha2::Sha256::digest(format!("{signed}:{token}").as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+            assert_eq!(mac, want, "the report is signed with Rex's token");
+            let text = |v: &str| String::from_utf8(BASE64.decode(v).unwrap()).unwrap();
+            signed
+                .split(':')
+                .filter_map(|p| p.split_once('='))
+                .map(|(k, v)| (k.to_owned(), match k {
+                    "argv" => v.split(',').map(text).collect::<Vec<_>>().join(" "),
+                    "cwd" => text(v),
+                    _ => v.to_owned(),
+                }))
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn once_the_conversation_is_saved_the_host_tells_rex_how_to_bring_it_back() {
+    let dir = std::env::temp_dir().join(format!("drovx-host-{}-resume", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let h = host_in(&dir, json!({ "reply": REPLY, "sessionId": SESSION }), None, &[], &[("OSC7577_TOKEN", "s3cret")]);
+    let mut c = Client::connect(&h.socket, "resume");
+    c.open();
+    assert_eq!(agent_seen(&h)["token"], Value::Null, "the agent never sees Rex's token");
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(resumes(&h, "s3cret").is_empty(), "nothing to bring back before the first message");
+    c.prompt("t1", "hello");
+    c.until("turn end", |e| kind(e) == "chat/turnComplete");
+    let end = Instant::now() + Duration::from_secs(5);
+    while resumes(&h, "s3cret").is_empty() {
+        assert!(Instant::now() < end, "no resume report in {:?}", h.terminal());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let r = &resumes(&h, "s3cret")[0];
+    let exe = env!("CARGO_BIN_EXE_drovx-agent-host");
+    assert!(r["argv"].starts_with(&format!("{exe} --session {SESSION} -- python3 ")), "{}", r["argv"]);
+    assert_eq!(r["cwd"], dir.display().to_string());
+    assert_eq!(r["pid"], h.child.id().to_string(), "the host reports for itself");
+    drop(c);
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_host_brought_back_on_a_conversation_resumes_it_with_its_turns() {
+    let history = json!([
+        { "role": "user", "content": "fix the build", "timestamp": 1_000 },
+        { "role": "assistant", "stopReason": "toolUse", "timestamp": 2_000, "content": [
+            { "type": "thinking", "thinking": "Look first." },
+            { "type": "toolCall", "id": "c1", "name": "bash", "arguments": { "command": "make" } } ] },
+        { "role": "toolResult", "toolCallId": "c1", "toolName": "bash", "isError": false, "timestamp": 3_000,
+          "content": [{ "type": "text", "text": "ok" }] },
+        { "role": "assistant", "stopReason": "stop", "timestamp": 4_000, "content": [{ "type": "text", "text": "Fixed." }] },
+        { "role": "user", "content": [{ "type": "text", "text": "and now?" }], "timestamp": 5_000 },
+        { "role": "assistant", "stopReason": "error", "errorMessage": "529 overloaded", "timestamp": 6_000, "content": [] },
+    ]);
+    let dir = std::env::temp_dir().join(format!("drovx-host-{}-resumed", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let h = host_in(&dir, json!({ "history": history, "reply": ["Again."] }), None, &["--session", SESSION], &[("OSC7577_TOKEN", "t")]);
+    let argv = agent_seen(&h)["argv"].clone();
+    assert_eq!(argv.as_array().unwrap()[1..], [json!("--session"), json!(SESSION)], "the agent resumes the conversation");
+    let mut c = Client::connect(&h.socket, "resumed");
+    let end = Instant::now() + Duration::from_secs(5);
+    loop {
+        c.open();
+        if c.chat().turns.len() == 2 {
+            break;
+        }
+        assert!(Instant::now() < end, "the earlier turns never loaded: {:?}", c.chat().turns);
+        c = Client::connect(&h.socket, "resumed");
+    }
+    let chat = c.chat().clone();
+    assert_eq!(chat.turns[0].message.text, "fix the build");
+    assert_eq!(chat.turns[0].state, TurnState::Complete);
+    assert_eq!(chat.turns[0].duration, Some(3_000));
+    assert_eq!(answer(&chat, 0), "Fixed.");
+    let ToolCallState::Completed(t) = tool_call(&chat, 0, "c1") else { panic!("completed") };
+    assert_eq!(plain(&t.past_tense_message), "bash make");
+    assert_eq!(texts(&t.content), "ok");
+    assert!(matches!(&chat.turns[0].response_parts[0], ResponsePart::Reasoning(r) if r.content == "Look first."));
+    assert_eq!(chat.turns[1].message.text, "and now?");
+    assert_eq!(chat.turns[1].state, TurnState::Error);
+    assert_eq!(h.states().last().map(String::as_str), Some("idle"), "a resumed conversation's last turn is no news");
+    let r = &resumes(&h, "t")[0];
+    assert!(r["argv"].contains(&format!("--session {SESSION}")), "Rex can bring it back again: {}", r["argv"]);
+    // And it goes on.
+    c.prompt("t3", "again");
+    c.until("turn end", |e| kind(e) == "chat/turnComplete");
+    assert_eq!(answer(c.chat(), 2), "Again.");
+    drop(c);
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn another_panes_dead_socket_stays_to_say_its_agent_ended() {
+    let dir = std::env::temp_dir().join(format!("drovx-host-{}-stale", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("agents")).unwrap();
+    let dead = dir.join("agents").join("other-block.sock");
+    drop(std::os::unix::net::UnixListener::bind(&dead).unwrap());
+    let h = host_in(&dir, json!({}), None, &[], &[]);
+    let _c = Client::connect(&h.socket, "stale");
+    assert!(dead.exists(), "drovx removes it once the pane is gone");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_conversation_the_agent_cannot_find_is_not_offered_to_rex_again() {
+    let agent = ["sh", "-c", "echo \"No session found matching '$2'\" >&2; exit 1", "sh"];
+    let dir = std::env::temp_dir().join(format!("drovx-host-{}-gone", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let h = host_in(&dir, json!({}), Some(&agent), &["--session", SESSION], &[("OSC7577_TOKEN", "t")]);
+    let mut c = Client::connect(&h.socket, "gone");
+    h.wait_states("error", |s| s.last().map(String::as_str) == Some("error"));
+    c.open();
+    let why = c.chat().meta.as_ref().unwrap()["drovx/agent"]["message"].as_str().unwrap().to_owned();
+    assert!(why.ends_with(&format!("No session found matching '{SESSION}'")), "the pane says why: {why}");
+    assert!(osc(&h.terminal(), "7577").is_empty(), "nothing for Rex to bring back");
 }

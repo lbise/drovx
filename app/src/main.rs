@@ -64,6 +64,8 @@ pub struct State {
     pub inputs: std::collections::HashMap<String, rune::TextEdit>,
     /// Agent panes, by block: each one's conversation and the chat shard showing it.
     pub agents: BTreeMap<String, AgentPane>,
+    /// When the dead sockets of gone panes were last removed (`agent::sweep`).
+    pub agents_swept: std::time::Instant,
     /// The text field (`ui.input`) that has the keyboard focus, if one has.
     pub input_focus: Option<String>,
 }
@@ -278,6 +280,7 @@ fn init() -> State {
         symbols_loaded: false,
         inputs: Default::default(),
         agents: BTreeMap::new(),
+        agents_swept: std::time::Instant::now(),
         input_focus: None,
     };
     s.rex.restyle(s.settings.font_size, s.looks.for_dark(s.dark));
@@ -551,21 +554,28 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed
 }
 
-/// Agent panes come and go with their blocks: a block with an agent host's socket is one (its
-/// conversation opens and the chat shows it), and one whose block is gone closes. The chat
-/// redraws when its conversation has news; the focused agent pane's composer takes the keys.
+/// Agent panes come and go with their blocks, in every workspace: a block with an agent host's
+/// socket is one (its conversation opens, so it is whole when shown, also after drovx restarts),
+/// and one whose block is gone closes once every workspace's layout is known (so a Rex restart,
+/// whose blocks come back, closes nothing). Every few seconds, the dead sockets of panes that are
+/// gone are removed. The chat on screen redraws when its conversation has news; the focused
+/// agent pane's composer takes the keys.
 fn sync_agents(s: &mut State, tx: &mut Tx) -> bool {
     let mut changed = false;
-    let blocks = &s.rex.terms;
+    let (blocks, complete) = s.rex.blocks();
     s.agents.retain(|block, p| {
-        let keep = blocks.contains_key(block);
+        let keep = !complete || blocks.contains(block);
         if !keep {
             p.conversation.close();
             changed = true;
         }
         keep
     });
-    let new: Vec<String> = blocks.keys().filter(|b| !s.agents.contains_key(*b) && agent::socket_for(b).exists()).cloned().collect();
+    if complete && s.agents_swept.elapsed() > std::time::Duration::from_secs(10) {
+        s.agents_swept = std::time::Instant::now();
+        agent::sweep(&agent::agents_dir(), &blocks);
+    }
+    let new: Vec<String> = blocks.iter().filter(|b| !s.agents.contains_key(*b) && agent::socket_for(b).exists()).cloned().collect();
     for block in new {
         let Some(waker) = s.waker.clone() else { break };
         let conversation = agent::Conversation::open(&block, move || waker());
@@ -575,8 +585,9 @@ fn sync_agents(s: &mut State, tx: &mut Tx) -> bool {
         s.agents.insert(block, AgentPane { conversation, shard: sh });
         changed = true;
     }
-    let (looks, dark) = (s.looks.clone(), s.dark);
-    for p in s.agents.values_mut() {
+    // Off screen, a chat keeps its news for when it is shown.
+    let (looks, dark, shown) = (s.looks.clone(), s.dark, s.rex.shown());
+    for (_, p) in s.agents.iter_mut().filter(|(b, _)| shown.contains(*b)) {
         if p.conversation.news.swap(false, std::sync::atomic::Ordering::SeqCst) {
             p.shard.refresh(&looks, dark);
             changed = true;

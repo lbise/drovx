@@ -1,14 +1,18 @@
 //! drovx's agent host: the program an agent pane's Rex block runs. It starts one agent headless
 //! as its child (`pi --mode rpc` for Pi) and serves the agent's conversation over Microsoft's
-//! Agent Host Protocol (AHP) on a Unix socket, for drovx (ADR 0004). Its terminal shows a short
-//! status log for other Rex clients.
+//! Agent Host Protocol (AHP) on a Unix socket, for drovx (ADR 0004). The agent works on while no
+//! client is connected. Its terminal is what other Rex clients see (`term.rs`): a short status
+//! log, the agent's status (OSC 7501) and, once the conversation is saved, the command that
+//! brings the pane back after a Rex server restart (OSC 7577, ADR 0005).
 //!
 //! The socket is `<state>/drovx/agents/<block>.sock` (`$XDG_STATE_HOME`, else `~/.local/state`;
 //! the folder is the user's only, mode 700), named by the block's ID (`$REX_BLOCK`) so drovx
 //! finds it from the pane. The wire is AHP's JSON-RPC, one message per line. The host serves the
 //! root channel and one chat (its URI is in `initialize`'s `_meta["drovx/chat"]`), keeps a replay
-//! buffer for `reconnect`, and takes `chat/turnStarted` (a prompt) and `chat/turnCancelled`
-//! (abort) from clients; other actions are refused with a reason.
+//! buffer for `reconnect` (a fresh snapshot when the client is further behind, or knew another run
+//! of the host: `_meta["drovx/instance"]`), and takes `chat/turnStarted` (a prompt) and
+//! `chat/turnCancelled` (abort) from clients; other actions are refused with a reason.
+//! `--session ID` resumes a conversation: the agent starts on it and its turns are loaded.
 //!
 //! The agent is started with the user's own setup, in the pane's folder: Pi loads its
 //! extensions, skills, prompts, AGENTS.md and settings as its TUI does.
@@ -16,6 +20,7 @@
 mod hub;
 mod pi;
 mod steps;
+mod term;
 
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
@@ -36,21 +41,20 @@ pub struct Host {
 
 pub type Shared = Arc<Mutex<Host>>;
 
-/// One line of the status log, on the host's terminal.
-pub fn log(line: &str) {
-    let now = jiff::Zoned::now();
-    eprintln!("{} {line}", now.strftime("%H:%M:%S"));
-}
+pub use term::log;
 
-const USAGE: &str = "usage: drovx-agent-host [--socket PATH] [--cwd DIR] [--title TITLE] [-- AGENT [ARGS]...]
+const USAGE: &str = "usage: drovx-agent-host [--socket PATH] [--cwd DIR] [--title TITLE] [--session ID] [-- AGENT [ARGS]...]
 Runs AGENT (default: pi --mode rpc) headless and serves its conversation over AHP on a Unix socket
-(default: <state>/drovx/agents/<$REX_BLOCK>.sock).";
+(default: <state>/drovx/agents/<$REX_BLOCK>.sock). --session resumes conversation ID (passed to
+the agent as --session ID).";
 
 struct Args {
     socket: PathBuf,
     cwd: PathBuf,
     title: String,
+    /// The agent's command as given (`-- AGENT...`), empty for Pi's default.
     agent: Vec<String>,
+    session: Option<String>,
     replay: usize,
 }
 
@@ -64,12 +68,13 @@ fn agents_dir() -> PathBuf {
 
 fn parse_args() -> Result<Args, String> {
     let mut args = std::env::args().skip(1);
-    let (mut socket, mut cwd, mut title, mut agent, mut replay) = (None, None, None, Vec::new(), hub::REPLAY);
+    let (mut socket, mut cwd, mut title, mut agent, mut session, mut replay) = (None, None, None, Vec::new(), None, hub::REPLAY);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--socket" => socket = args.next().map(PathBuf::from),
             "--cwd" => cwd = args.next().map(PathBuf::from),
             "--title" => title = args.next(),
+            "--session" => session = args.next(),
             // How many actions to keep for `reconnect` (tests use a small one).
             "--replay" => replay = args.next().and_then(|n| n.parse().ok()).unwrap_or(hub::REPLAY),
             "--version" => {
@@ -95,28 +100,26 @@ fn parse_args() -> Result<Args, String> {
         }
     };
     let cwd = cwd.or_else(|| std::env::current_dir().ok()).unwrap_or_else(|| PathBuf::from("/"));
-    if agent.is_empty() {
-        agent = vec!["pi".into(), "--mode".into(), "rpc".into()];
-    }
     let title = title.unwrap_or_else(|| cwd.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Pi".into()));
-    Ok(Args { socket, cwd, title, agent, replay })
+    Ok(Args { socket, cwd, title, agent, session, replay })
 }
 
-/// Makes the socket's folder (only the user may enter it) and removes sockets nobody serves.
+/// Makes the socket's folder (only the user may enter it) and removes this block's old socket
+/// (an earlier run's, before a Rex restart). Other panes' dead sockets stay: they tell drovx that
+/// those panes' agents ended, and drovx removes them with their panes.
 fn prepare(socket: &Path) -> std::io::Result<()> {
     let dir = socket.parent().unwrap_or(Path::new("."));
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-    for entry in std::fs::read_dir(dir)?.flatten() {
-        let path = entry.path();
-        if path.extension().is_some_and(|e| e == "sock") && (path == socket || UnixStream::connect(&path).is_err()) {
-            let _ = std::fs::remove_file(&path);
-        }
+    if UnixStream::connect(socket).is_ok() {
+        return Err(std::io::Error::other("another agent host serves this block"));
     }
+    let _ = std::fs::remove_file(socket);
     Ok(())
 }
 
 fn main() {
+    term::take_token();
     let args = match parse_args() {
         Ok(a) => a,
         Err(e) => {
@@ -137,9 +140,10 @@ fn main() {
     };
     let chat = format!("ahp-chat:/{}", args.socket.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "main".into()));
     let shared: Shared = Arc::new(Mutex::new(Host { hub: Hub::new(&chat, &args.title, args.replay), agent: pi::Agent::default() }));
-    log(&format!("drovx agent host {}: `{}` in {}", env!("CARGO_PKG_VERSION"), args.agent.join(" "), args.cwd.display()));
+    let launch = pi::Launch { agent: args.agent, session: args.session, cwd: args.cwd };
+    log(&format!("drovx agent host {}: `{}` in {}", env!("CARGO_PKG_VERSION"), launch.argv().join(" "), launch.cwd.display()));
     log("this is an agent pane: drovx shows it as a chat");
-    pi::start(&shared, &args.agent, &args.cwd);
+    pi::start(&shared, launch);
     for stream in listener.incoming().flatten() {
         let shared = shared.clone();
         std::thread::spawn(move || serve(shared, stream));
@@ -181,9 +185,15 @@ fn serve(shared: Shared, stream: UnixStream) {
         }
         drop(h);
     }
-    if let Some((id, _)) = client {
+    if let Some((id, who)) = client {
         shared.lock().unwrap().hub.drop_client(id);
+        log(&format!("{} left", name(&who)));
     }
+}
+
+/// A client as the status log names it: drovx, or the ID it gave.
+fn name(client_id: &str) -> &str {
+    if client_id.starts_with("drovx-") { "drovx" } else { client_id }
 }
 
 type Reply = Result<Value, (i64, String)>;
@@ -203,7 +213,7 @@ fn handle(h: &mut Host, client: &mut Option<(u64, String)>, tx: &std::sync::mpsc
                 "protocolVersion": version,
                 "serverSeq": h.hub.seq(),
                 "serverInfo": { "name": "drovx-agent-host", "version": env!("CARGO_PKG_VERSION") },
-                "_meta": { "drovx/chat": h.hub.chat_uri },
+                "_meta": { "drovx/chat": h.hub.chat_uri, "drovx/instance": h.hub.instance },
                 "snapshots": snapshots,
             });
             register(h, client, tx, client_id, subs, value)
@@ -217,11 +227,15 @@ fn handle(h: &mut Host, client: &mut Option<(u64, String)>, tx: &std::sync::mpsc
                 let missing = wanted.iter().filter(|s| !known.contains(*s)).cloned().collect();
                 (known, missing)
             };
-            let value = match h.hub.replay(last, &subs) {
-                Some(actions) => json!({ "type": "replay", "actions": actions, "missing": missing }),
+            // A client of an earlier run of the host (the pane's program came back after a Rex
+            // restart) gets a fresh snapshot: that run's sequence numbers mean nothing here.
+            let same_run = params["_meta"]["drovx/instance"].as_str().is_none_or(|i| i == h.hub.instance);
+            let meta = json!({ "drovx/instance": h.hub.instance });
+            let value = match h.hub.replay(last, &subs).filter(|_| same_run) {
+                Some(actions) => json!({ "type": "replay", "actions": actions, "missing": missing, "_meta": meta }),
                 None => {
                     let snapshots: Vec<Value> = subs.iter().filter_map(|s| h.hub.snapshot(s)).map(|s| serde_json::to_value(s).unwrap_or(Value::Null)).collect();
-                    json!({ "type": "snapshot", "snapshots": snapshots })
+                    json!({ "type": "snapshot", "snapshots": snapshots, "_meta": meta })
                 }
             };
             register(h, client, tx, client_id, subs, value)
@@ -254,8 +268,9 @@ fn handle(h: &mut Host, client: &mut Option<(u64, String)>, tx: &std::sync::mpsc
 /// Registers the client (replacing an earlier registration of this connection); `value` is the
 /// reply.
 fn register(h: &mut Host, client: &mut Option<(u64, String)>, tx: &std::sync::mpsc::Sender<String>, client_id: String, subs: HashSet<String>, value: Value) -> Reply {
-    if let Some((old, _)) = client.take() {
-        h.hub.drop_client(old);
+    match client.take() {
+        Some((old, _)) => h.hub.drop_client(old),
+        None => log(&format!("{} connected", name(&client_id))),
     }
     let id = h.hub.add_client(client_id.clone(), subs, tx.clone());
     *client = Some((id, client_id));

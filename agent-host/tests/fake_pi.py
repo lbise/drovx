@@ -13,6 +13,11 @@ MESSAGE is one assistant message, streamed block by block, then its tool calls r
                 "result": {"content": [...], "details": {...}, "structuredContent": {...}},
                 "isError": false, "durationMs": 12, "hang": false}]}
 
+`sessionId`: the conversation `get_state` reports; `history`: the messages `get_messages` returns
+when started with `--session ID` (Pi's saved messages: user, assistant, toolResult). At start
+the fake writes its command line and whether it saw Rex's resume token to `agent.json` in its
+folder.
+
 A tool with `hang` runs until an `abort` (then ends as Pi's tools do: an error, "Command
 aborted"). `{cwd}` anywhere in SCRIPT is the agent's folder. `error` fails the last message. An `abort` stops the stream and settles as aborted.
 Other commands get a success response.
@@ -25,6 +30,10 @@ import time
 
 # `{cwd}` in the script: the folder the agent runs in.
 script = json.loads(open(sys.argv[1]).read().replace("{cwd}", os.getcwd())) if len(sys.argv) > 1 else {}
+args = sys.argv[2:]
+session = args[args.index("--session") + 1] if "--session" in args else None
+with open("agent.json", "w") as f:
+    json.dump({"argv": sys.argv[1:], "token": os.environ.get("OSC7577_TOKEN")}, f)
 lock = threading.Lock()
 abort = threading.Event()
 
@@ -144,6 +153,12 @@ for line in sys.stdin:
         threading.Thread(target=run, args=(command.get("message", ""),), daemon=True).start()
     elif kind == "abort":
         abort.set()
+        out(reply)
+    elif kind == "get_state":
+        reply["data"] = {"sessionId": session or script.get("sessionId", "01a26000-0000-7000-8000-000000000000"), "isStreaming": False, "messageCount": 0}
+        out(reply)
+    elif kind == "get_messages":
+        reply["data"] = {"messages": script.get("history", []) if session else []}
         out(reply)
     else:
         out(reply)

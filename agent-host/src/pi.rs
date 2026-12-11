@@ -13,10 +13,13 @@
 //!   it is an error. A step still running when the turn is cancelled ends cancelled.
 //! - `agent_settled` ends the turn: complete, cancelled (aborted) or error (the provider's error).
 //! - Extension dialogs are refused (cancelled) for now; answering them comes with the chat's cards.
+//! - After each run the host asks which conversation the agent is on (`get_state`) and tells Rex
+//!   how to bring it back (`term::resume`); started with `--session`, it loads the conversation's
+//!   saved messages (`get_messages`) as finished turns.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{Sender, channel};
 use std::time::Instant;
@@ -25,6 +28,40 @@ use ahp_types::actions::StateAction;
 use serde_json::{Value, json};
 
 use crate::{Shared, log, steps};
+
+/// How the agent is started, and started again after a Rex server restart.
+#[derive(Default)]
+pub struct Launch {
+    /// The agent's command as given to the host, empty for Pi's default (`pi --mode rpc`).
+    pub agent: Vec<String>,
+    /// The conversation to resume.
+    pub session: Option<String>,
+    /// The agent's folder (labels show paths inside it relative to it).
+    pub cwd: PathBuf,
+}
+
+impl Launch {
+    /// The agent's command line, with `--session ID` when it resumes a conversation.
+    pub fn argv(&self) -> Vec<String> {
+        let mut argv = if self.agent.is_empty() { ["pi", "--mode", "rpc"].map(String::from).to_vec() } else { self.agent.clone() };
+        if let Some(id) = &self.session {
+            argv.extend(["--session".into(), id.clone()]);
+        }
+        argv
+    }
+
+    /// The host's own command that brings this agent pane back on conversation `session`: what
+    /// Rex runs after a restart (the agent's own command follows when it is not Pi's default).
+    fn relaunch(&self, session: &str) -> Option<Vec<String>> {
+        let exe = std::env::current_exe().ok()?;
+        let mut argv = vec![exe.display().to_string(), "--session".into(), session.into()];
+        if !self.agent.is_empty() {
+            argv.push("--".into());
+            argv.extend(self.agent.iter().cloned());
+        }
+        Some(argv)
+    }
+}
 
 /// What the adapter knows of the agent between records.
 #[derive(Default)]
@@ -35,8 +72,9 @@ pub struct Agent {
     /// Why the agent is not running, when it is not.
     pub down: Option<String>,
     run: Option<Run>,
-    /// The agent's folder (labels show paths inside it relative to it).
-    cwd: PathBuf,
+    launch: Launch,
+    /// The conversation Rex was last told to resume.
+    resumable: Option<String>,
 }
 
 /// A content block of the current assistant message, as the conversation shows it.
@@ -94,10 +132,12 @@ fn text_of(content: &Value) -> String {
     }
 }
 
-/// Starts the agent (`argv` in `cwd`), with a reader for its records and a watcher for its exit.
-pub fn start(shared: &Shared, argv: &[String], cwd: &Path) {
-    shared.lock().unwrap().agent.cwd = cwd.to_path_buf();
-    let child = Command::new(&argv[0]).args(&argv[1..]).current_dir(cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
+/// Starts the agent, with a reader for its records and a watcher for its exit. A resumed
+/// conversation's history is loaded into the chat.
+pub fn start(shared: &Shared, launch: Launch) {
+    let (argv, cwd) = (launch.argv(), launch.cwd.clone());
+    shared.lock().unwrap().agent.launch = launch;
+    let child = Command::new(&argv[0]).args(&argv[1..]).current_dir(&cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
     let mut child = match child {
         Ok(c) => c,
         Err(e) => {
@@ -128,6 +168,10 @@ pub fn start(shared: &Shared, argv: &[String], cwd: &Path) {
         h.agent.running = true;
         h.agent.down = None;
         h.hub.agent("running", "");
+        if let Some(id) = h.agent.launch.session.clone() {
+            log(&format!("resuming conversation {id}"));
+            h.agent.send(json!({ "id": "drovx-history", "type": "get_messages" }));
+        }
     }
     let stdout = child.stdout.take().expect("piped");
     let reader = shared.clone();
@@ -147,17 +191,27 @@ pub fn start(shared: &Shared, argv: &[String], cwd: &Path) {
         }
     });
     let stderr = child.stderr.take().expect("piped");
+    // The agent's last word on stderr: why it exited, often ("No session found matching …").
+    let last = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let said = last.clone();
     std::thread::spawn(move || {
         for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            log(&format!("{}: {line}", "agent"));
+            log(&format!("agent: {line}"));
+            if !line.trim().is_empty() {
+                *said.lock().unwrap() = line.trim().to_owned();
+            }
         }
     });
     let watcher = shared.clone();
     std::thread::spawn(move || {
         let status = child.wait();
+        // Its last lines may still be on their way.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let last = last.lock().unwrap().clone();
         let why = match status {
             Ok(s) if s.success() => "the agent exited".to_owned(),
-            Ok(s) => format!("the agent exited ({s})"),
+            Ok(s) if last.is_empty() => format!("the agent exited ({s})"),
+            Ok(s) => format!("the agent exited ({s}): {last}"),
             Err(e) => format!("the agent is gone: {e}"),
         };
         log(&why);
@@ -176,6 +230,16 @@ impl Agent {
         if let Some(tx) = &self.stdin {
             let _ = tx.send(record.to_string());
         }
+    }
+
+    /// The agent's conversation is `id` (saved): Rex is told how to bring it back, once per
+    /// conversation.
+    fn resumable(&mut self, id: &str) {
+        if self.resumable.as_deref() == Some(id) {
+            return;
+        }
+        self.resumable = Some(id.to_owned());
+        crate::term::resume(self.launch.relaunch(id).as_deref(), &self.launch.cwd);
     }
 
     /// Why a new turn cannot start now, if it cannot.
@@ -224,6 +288,19 @@ impl Agent {
                 log(&format!("error: {} failed: {why}", v["command"].as_str().unwrap_or("command")));
                 if ours {
                     self.fail(hub, &why);
+                }
+            }
+            "response" if v["command"] == "get_state" => {
+                if let Some(id) = v["data"]["sessionId"].as_str() {
+                    self.resumable(id);
+                }
+            }
+            "response" if v["command"] == "get_messages" => {
+                let messages = v["data"]["messages"].as_array().cloned().unwrap_or_default();
+                self.history(hub, &messages);
+                // The agent found the conversation: Rex may bring it back again.
+                if let Some(id) = self.launch.session.clone() {
+                    self.resumable(&id);
                 }
             }
             "message_start" if v["message"]["role"] == "user" && self.run.is_none() => {
@@ -280,7 +357,7 @@ impl Agent {
                         let id = call["id"].as_str().unwrap_or("").to_owned();
                         if let Some(c) = run.calls.get_mut(&id) {
                             c.args = call["arguments"].clone();
-                            let label = steps::invocation(&c.name, &c.args, &self.cwd);
+                            let label = steps::invocation(&c.name, &c.args, &self.launch.cwd);
                             hub.emit(&chat, act(json!({ "type": "chat/toolCallDelta", "turnId": run.turn, "toolCallId": id, "invocationMessage": label })), None);
                         }
                     }
@@ -296,7 +373,7 @@ impl Agent {
                 if let Some(c) = run.calls.get_mut(id) {
                     c.args = args.clone();
                 }
-                let label = steps::invocation(name, args, &self.cwd);
+                let label = steps::invocation(name, args, &self.launch.cwd);
                 let input = serde_json::to_string(args).unwrap_or_default();
                 let ready = json!({ "type": "chat/toolCallReady", "turnId": run.turn, "toolCallId": id, "invocationMessage": label, "toolInput": input, "confirmed": "not-needed" });
                 hub.emit(&chat, act(ready), None);
@@ -317,7 +394,7 @@ impl Agent {
                 let id = v["toolCallId"].as_str().unwrap_or("");
                 let name = v["toolName"].as_str().unwrap_or("tool");
                 let args = run.calls.get(id).map(|c| c.args.clone()).unwrap_or(Value::Null);
-                let action = steps::complete(&run.turn, id, name, &args, v, &self.cwd);
+                let action = steps::complete(&run.turn, id, name, &args, v, &self.launch.cwd);
                 log(&format!("  {}", action["result"]["pastTenseMessage"].as_str().unwrap_or(name)));
                 hub.emit(&chat, act(action), None);
             }
@@ -330,6 +407,8 @@ impl Agent {
                 }
             }
             "agent_settled" => {
+                // The conversation is saved now (its first message at the latest): which is it?
+                self.send(json!({ "id": "drovx-state", "type": "get_state" }));
                 let Some(run) = self.run.take() else { return };
                 if run.cancelled {
                     return;
@@ -354,6 +433,81 @@ impl Agent {
             }
             _ => {}
         }
+    }
+}
+
+impl Agent {
+    /// A resumed conversation's saved messages (Pi's `get_messages`) as finished turns: each user
+    /// message starts one; the assistant's text, thinking and tool calls (with their results)
+    /// are its parts; its last answer's stop reason ends it. The status counts only later turns.
+    fn history(&mut self, hub: &mut crate::hub::Hub, messages: &[Value]) {
+        let chat = hub.chat_uri.clone();
+        hub.loaded = hub.chat.turns.len() + messages.iter().filter(|m| m["role"] == "user").count();
+        let at = |m: &Value| m["timestamp"].as_i64().unwrap_or(0);
+        // The turn being rebuilt: its ID, when it started and last changed, and its last answer.
+        let mut turn: Option<(String, i64, i64, Value)> = None;
+        let mut calls: HashMap<String, (String, Value)> = HashMap::new();
+        let end = |hub: &mut crate::hub::Hub, turn: Option<(String, i64, i64, Value)>| {
+            let Some((id, started, last, answer)) = turn else { return };
+            let duration = (last - started).max(0);
+            let action = match answer["stopReason"].as_str() {
+                Some("error") => error_action(&id, duration, answer["errorMessage"].as_str().unwrap_or("the model failed")),
+                Some("aborted") => act(json!({ "type": "chat/turnCancelled", "turnId": id, "duration": duration })),
+                _ => act(json!({ "type": "chat/turnComplete", "turnId": id, "duration": duration })),
+            };
+            hub.emit(&hub.chat_uri.clone(), action, None);
+        };
+        for (n, m) in messages.iter().enumerate() {
+            match m["role"].as_str().unwrap_or("") {
+                "user" => {
+                    end(hub, turn.take());
+                    let id = format!("past-{n}");
+                    let started = jiff::Timestamp::from_millisecond(at(m)).map(|t| t.to_string()).unwrap_or_else(|_| crate::hub::now());
+                    let message = user_message(&text_of(&m["content"]));
+                    hub.emit(&chat, act(json!({ "type": "chat/turnStarted", "turnId": id, "startedAt": started, "message": message })), None);
+                    turn = Some((id, at(m), at(m), Value::Null));
+                }
+                "assistant" => {
+                    let Some((id, _, last, answer)) = turn.as_mut() else { continue };
+                    for (i, block) in m["content"].as_array().into_iter().flatten().enumerate() {
+                        let part = format!("{id}-m{n}-{i}");
+                        match block["type"].as_str().unwrap_or("") {
+                            "text" => {
+                                let part = json!({ "kind": "markdown", "id": part, "content": block["text"] });
+                                hub.emit(&chat, act(json!({ "type": "chat/responsePart", "turnId": id, "part": part })), None);
+                            }
+                            "thinking" if block["thinking"].as_str().is_some_and(|t| !t.trim().is_empty()) => {
+                                let part = json!({ "kind": "reasoning", "id": part, "content": block["thinking"] });
+                                hub.emit(&chat, act(json!({ "type": "chat/responsePart", "turnId": id, "part": part })), None);
+                            }
+                            "toolCall" => {
+                                let (call, name, args) = (block["id"].as_str().unwrap_or(""), block["name"].as_str().unwrap_or("tool"), &block["arguments"]);
+                                let label = steps::invocation(name, args, &self.launch.cwd);
+                                hub.emit(&chat, act(json!({ "type": "chat/toolCallStart", "turnId": id, "toolCallId": call, "toolName": name, "displayName": name })), None);
+                                let input = serde_json::to_string(args).unwrap_or_default();
+                                let ready = json!({ "type": "chat/toolCallReady", "turnId": id, "toolCallId": call, "invocationMessage": label, "toolInput": input, "confirmed": "not-needed" });
+                                hub.emit(&chat, act(ready), None);
+                                calls.insert(call.to_owned(), (name.to_owned(), args.clone()));
+                            }
+                            _ => {}
+                        }
+                    }
+                    *last = at(m);
+                    *answer = m.clone();
+                }
+                "toolResult" => {
+                    let Some((id, _, last, _)) = turn.as_mut() else { continue };
+                    let call = m["toolCallId"].as_str().unwrap_or("");
+                    let Some((name, args)) = calls.get(call) else { continue };
+                    let end = json!({ "result": { "content": m["content"], "details": m["details"] }, "isError": m["isError"] });
+                    hub.emit(&chat, act(steps::complete(id, call, name, args, &end, &self.launch.cwd)), None);
+                    *last = at(m);
+                }
+                _ => {}
+            }
+        }
+        end(hub, turn);
+        log(&format!("loaded {} earlier turns", hub.chat.turns.len()));
     }
 }
 

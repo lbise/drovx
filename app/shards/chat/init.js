@@ -52,10 +52,11 @@ function send(text) {
   }
 }
 
-// The agent's state, when it is not simply there: starting, gone or failed.
+// The agent's state, when it is not simply there: starting, gone or failed. A pane whose host
+// is gone (`ended`) says so; one reconnecting says it is on its way back.
 function agentLine(st) {
   const a = st.agent || {};
-  if (!st.connected) return { tone: "warning", text: st.status || "Connecting to the agent host…" };
+  if (!st.connected) return { tone: st.ended ? "danger" : "warning", text: st.status || "Connecting to the agent host…" };
   if (a.state === "failed" || a.state === "exited") return { tone: "danger", text: a.message || `The agent ${a.state}` };
   if (a.state === "starting") return { tone: "neutral", text: "Starting the agent…" };
   return null;

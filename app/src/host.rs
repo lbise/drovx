@@ -246,7 +246,7 @@ pub fn font_text_node(default_size: f32) -> rune_psychoscript::HostNode {
 }
 
 /// `@drovx/chat`, for the chat shard of an agent pane: its conversation (`agent.rs`).
-/// - `state()` → `{ id, title, connected, status, loaded, agent: { state, message }, notice, working,
+/// - `state()` → `{ id, title, connected, ended, status, loaded, agent: { state, message }, notice, working,
 ///   turns: [{ id, user, state, work, parts: [{ kind: "markdown" | "error", id, text }] }] }`; turn
 ///   states: `sending`, `running`, `complete`, `cancelled`, `error`. `parts` is the answer;
 ///   `work` (null when the turn has no steps) is `{ summary, current, failed, cancelled, duration,

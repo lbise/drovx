@@ -204,6 +204,21 @@ impl Client {
         self.send(HostCommand::Claim { session, blocks });
     }
 
+    /// Every block of every workspace whose layout the client has read, and whether that is all
+    /// of them (connected, with workspaces, each one read: Rex-rune reads them all in the
+    /// background).
+    pub fn blocks(&self) -> (HashSet<String>, bool) {
+        let m = &self.model;
+        let blocks = m.views.values().flat_map(|v| &v.windows).flat_map(|w| &w.layers).flat_map(|l| &l.blocks).filter_map(|b| b.block_id.clone()).collect();
+        let complete = m.connected && !m.sessions.is_empty() && m.sessions.iter().all(|s| m.views.contains_key(&s.session_id));
+        (blocks, complete)
+    }
+
+    /// The blocks of the tab on screen.
+    pub fn shown(&self) -> HashSet<String> {
+        self.model.window().into_iter().flat_map(|w| &w.layers).flat_map(|l| &l.blocks).filter_map(|b| b.block_id.clone()).collect()
+    }
+
     pub fn focused(&self) -> Option<String> {
         self.model.focused().map(str::to_owned)
     }
