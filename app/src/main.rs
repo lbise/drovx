@@ -519,16 +519,17 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         tx.add_font(SYMBOLS.to_vec());
     }
     let mut changed = s.rex.poll();
+    changed |= sync_agents(s, tx);
     // The workspace list and tab bar redraw when what they show changed, not for terminal output.
     if changed {
-        let now = s.rex.snapshot();
+        let agents = &s.agents;
+        let now = s.rex.snapshot(|block| agents.get(block).map(|p| p.conversation.title()));
         if now != s.rex_seen {
             *rex::client::SNAPSHOT.lock().unwrap() = now.clone();
             s.rex_seen = now;
             refresh(s, &["workspaces", "tabs"]);
         }
     }
-    changed |= sync_agents(s, tx);
     let requests = std::mem::take(&mut *REQUESTS.lock().unwrap());
     for r in requests {
         match r {
@@ -731,6 +732,10 @@ fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.keymap.is_leader(&input) {
         s.leader = true;
         return true;
+    }
+    // Going to a tab (Ctrl+1 to 9) works from a text field too: no field types those keys.
+    if let Some(action @ keymap::Action::GoTab(_)) = s.keymap.action(&input) {
+        return run(s, action, ev, tx);
     }
     false
 }

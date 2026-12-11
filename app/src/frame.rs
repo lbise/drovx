@@ -1,4 +1,5 @@
-//! The bar on top of the window: drovx's name and the settings button; where the window is
+//! The bar on top of the window: drovx's name, the workspace's tabs (the `tabs` shard) and the
+//! settings button; where the window is
 //! borderless (WSLg, see `main`), also the window's frame: it moves the window (a double click
 //! maximizes), minimize / maximize / close buttons, and resize edges.
 
@@ -16,7 +17,7 @@ pub fn wrap(body: El, s: &State, own_frame: bool, cx: &mut Cx<State>) -> El {
         .w_full()
         .h_full()
         .fill(s.theme().c("canvas"))
-        .child(bar(s, own_frame, maximized))
+        .child(bar(s, own_frame, maximized, cx))
         .child(col().w_full().grow(1.).min_h(0.).child(body));
     if own_frame && !maximized {
         for (edge, l, t, r, b, w, h) in edges() {
@@ -48,7 +49,7 @@ fn edges() -> [(ResizeEdge, Option<f32>, Option<f32>, Option<f32>, Option<f32>, 
     ]
 }
 
-fn bar(s: &State, own_frame: bool, maximized: bool) -> El {
+fn bar(s: &State, own_frame: bool, maximized: bool, cx: &mut Cx<State>) -> El {
     let t = s.theme();
     let (icon, hover) = (t.c("muted"), t.c("hover"));
     let clear = Color { r: 0., g: 0., b: 0., a: 0. };
@@ -69,8 +70,8 @@ fn bar(s: &State, own_frame: bool, maximized: bool) -> El {
         .items_center()
         .fill(t.c("chrome"))
         .border_sides([0., 0., 1., 0.], t.c("border"))
-        .child(el().pl(14.).child(text("drovx").font(rune::TextStyle::new((s.settings.font_size * 0.8).round(), 600.)).color(icon)))
-        .child(el().grow(1.))
+        .child(el().pl(14.).pr(10.).child(text("drovx").font(rune::TextStyle::new((s.settings.font_size * 0.8).round(), 600.)).color(icon)))
+        .child(crate::rex::client::tabs(s, cx))
         .child(gear);
     if own_frame {
         let minimize = button(el().size(10., 1.).fill(icon), hover, |tx| tx.minimize());

@@ -529,6 +529,11 @@ impl Conversation {
         self.view.lock().unwrap().describe(&self.id)
     }
 
+    /// The conversation's title (empty until it has one): the top bar names its tab by it.
+    pub fn title(&self) -> String {
+        self.view.lock().unwrap().chat.as_ref().map(|c| c.title.clone()).unwrap_or_default()
+    }
+
     pub fn step(&self, turn: &str, step: &str) -> Value {
         self.view.lock().unwrap().step(turn, step)
     }

@@ -21,9 +21,12 @@
 //!   (Escape stops; `recordKey(null)` too); `unbindKey(name)`, `resetKey(name)` (back to its defaults): each saved
 //!   to `settings.json`'s `keys` and applied
 //! - `close()`: closes the sheet the shard is shown in
-//! - `rex()` → `{ connected, status, workspaces: [{ id, label, picked }], tabs: [{ id, label|null, picked }] }`:
-//!   the Rex client's workspaces and the tabs of the one on screen; the shard redraws when it changes
-//! - `showWorkspace(id)`, `showTab(id)`, `newWorkspace()`, `newTab()`, `closeWorkspace(id)` (asks first)
+//! - `rex()` → `{ connected, status, workspaces: [{ id, label, picked }], tabs: [{ id, label, picked }] }`:
+//!   the Rex client's workspaces and the tabs of the one on screen (a tab's label is its name, else
+//!   its focused pane's: an agent's conversation title, a terminal's program and folder); the shard
+//!   redraws when it changes
+//! - `showWorkspace(id)`, `showTab(id)`, `newWorkspace()`, `newTab()`, `closeWorkspace(id)`
+//!   (asks first), `closeTab(id)` (every pane in it; asks first when the settings say so)
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -203,11 +206,13 @@ fn install_app(host: &mut Host<'_>) -> JsResult<()> {
     let close_workspace = ctx.new_local_fn("closeWorkspace", move |ctx, args| ask(Action::CloseWorkspace(id(ctx, args.get(0), "closeWorkspace")?)));
     let new_workspace = ctx.new_local_fn("newWorkspace", move |_, _| ask(Action::NewWorkspace));
     let new_tab = ctx.new_local_fn("newTab", move |_, _| ask(Action::NewTab));
-    let module = ctx.new_object(15);
+    let close_tab = ctx.new_local_fn("closeTab", move |ctx, args| ask(Action::CloseTab(id(ctx, args.get(0), "closeTab")?)));
+    let module = ctx.new_object(16);
     for (name, f) in [
         ("settings", settings), ("themes", themes), ("fonts", fonts), ("set", set), ("close", close), ("rex", rex),
         ("keys", keys), ("recordKey", record_key), ("unbindKey", unbind_key), ("resetKey", reset_key),
         ("showWorkspace", show_workspace), ("showTab", show_tab), ("newWorkspace", new_workspace), ("newTab", new_tab), ("closeWorkspace", close_workspace),
+        ("closeTab", close_tab),
     ] {
         ctx.obj_set_str(module, name, f);
     }
@@ -307,9 +312,7 @@ fn json_of(d: &Data) -> serde_json::Value {
 ///   tokensAfter, summary, error }]`) lists the conversation's compactions, each after its
 ///   `turns` first turns
 /// - `keys()` → `{ send, followUp, stop, recall, model, thinking, conversations }`, each `{ keys: [chord], label: "Alt+Enter" | null }`:
-///   the composer's keys as the keymap has them (`chat.*` in `settings.json`'s `keys`); and
-///   `close: { label }`, the window's key that closes the pane
-/// - `close()`: closes the agent pane (asking first when the settings say so)
+///   the composer's keys as the keymap has them (`chat.*` in `settings.json`'s `keys`)
 fn install_chat(host: &mut Host<'_>, id: &str) -> JsResult<()> {
     let ctx = host.ctx();
     let (a, b, c, d) = (id.to_owned(), id.to_owned(), id.to_owned(), id.to_owned());
@@ -364,11 +367,6 @@ fn install_chat(host: &mut Host<'_>, id: &str) -> JsResult<()> {
     let keys = ctx.new_local_fn("keys", move |ctx, _| {
         let keys = crate::keymap::CHAT_KEYS.lock().unwrap().clone().unwrap_or_else(|| crate::keymap::Keymap::build(&serde_json::Value::Null).chat_keys());
         ctx.parse_json(&keys.to_string())
-    });
-    let block = id.to_owned();
-    let close = ctx.new_local_fn("close", move |_, _| {
-        crate::request(crate::Request::Rex(crate::rex::client::Action::ClosePane(block.clone())));
-        Ok(Val::UNDEFINED)
     });
     let (i, j, k, l) = (id.to_owned(), id.to_owned(), id.to_owned(), id.to_owned());
     let models = ctx.new_local_fn("models", move |ctx, _| {
@@ -427,11 +425,11 @@ fn install_chat(host: &mut Host<'_>, id: &str) -> JsResult<()> {
         let r = crate::agent::get(&t).ok_or_else(|| missing(&t)).and_then(|c| c.dismiss(&request));
         answer(ctx, r)
     });
-    let module = ctx.new_object(21);
+    let module = ctx.new_object(20);
     for (name, f) in [
         ("state", state), ("step", step), ("send", send), ("cancel", cancel),
         ("steer", steer), ("followUp", follow_up), ("complete", complete), ("setDraft", set_draft), ("keys", keys),
-        ("close", close), ("models", models), ("setModel", set_model), ("setThinking", set_thinking), ("cycleThinking", cycle_thinking),
+        ("models", models), ("setModel", set_model), ("setThinking", set_thinking), ("cycleThinking", cycle_thinking),
         ("listConversations", list_conversations), ("newConversation", new_conversation), ("resume", resume), ("fork", fork), ("compact", compact),
         ("answer", answer_ask), ("dismiss", dismiss),
     ] {

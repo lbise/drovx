@@ -261,27 +261,45 @@ impl Client {
         self.open_terminal("session.new_window", json!({"window_label": DEFAULT_TAB_LABEL, "layout": self.new_terminal(), "focus": true}));
     }
 
-    /// An agent pane beside the focused pane, in its folder: the block runs drovx's agent host
-    /// (`agent.rs`), which starts Pi in it; the pane shows the chat once the host is up.
-    pub fn split_agent(&self) {
+    /// An agent pane's layout: the block runs drovx's agent host (`agent.rs`), which starts Pi in
+    /// it; the pane shows the chat once the host is up.
+    fn new_agent_layout(&self) -> Value {
         let mut layout = self.new_terminal();
         layout["block"]["options"]["command"] = json!([crate::agent::host_program()]);
-        match self.focused() {
-            Some(block) => self.open_terminal("session.new_split", json!({"anchor_id": block, "direction": "horizontal", "side": "after", "layout": layout, "focus": true})),
-            None => self.open_terminal("session.new_window", json!({"window_label": DEFAULT_TAB_LABEL, "layout": layout, "focus": true})),
+        layout
+    }
+
+    /// An agent pane in a new tab, in the focused pane's folder.
+    pub fn new_agent(&self) {
+        self.open_terminal("session.new_window", json!({"window_label": DEFAULT_TAB_LABEL, "layout": self.new_agent_layout(), "focus": true}));
+    }
+
+    /// Splits the focused pane with a terminal, or an agent: `right` beside it, else below it.
+    /// With no pane yet, it opens in a new tab.
+    pub fn split(&self, right: bool, agent: bool) {
+        let layout = if agent { self.new_agent_layout() } else { self.new_terminal() };
+        let Some(block) = self.focused() else {
+            return self.open_terminal("session.new_window", json!({"window_label": DEFAULT_TAB_LABEL, "layout": layout, "focus": true}));
+        };
+        let direction = if right { "horizontal" } else { "vertical" };
+        self.open_terminal("session.new_split", json!({"anchor_id": block, "direction": direction, "side": "after", "layout": layout, "focus": true}));
+    }
+
+    /// The workspace's tabs, in the order the top bar shows them.
+    fn tab_ids(&self) -> Vec<String> {
+        self.model.view().map(|v| v.windows.iter().filter_map(|w| w.window_id.clone()).collect()).unwrap_or_default()
+    }
+
+    /// Shows tab `n` (from 1), if there is one.
+    fn go_tab(&mut self, n: u8) {
+        let id = self.tab_ids().into_iter().nth(usize::from(n).saturating_sub(1));
+        if let (Some(session), Some(id)) = (self.model.selected.clone(), id) {
+            self.show(session, Some(id));
         }
     }
 
-    /// Splits the focused pane: `right` beside it, else below it.
-    pub fn split(&self, right: bool) {
-        let Some(block) = self.focused() else { return };
-        let direction = if right { "horizontal" } else { "vertical" };
-        self.open_terminal("session.new_split", json!({"anchor_id": block, "direction": direction, "side": "after", "layout": self.new_terminal(), "focus": true}));
-    }
-
     fn step_tab(&mut self, forward: bool) {
-        let Some(view) = self.model.view() else { return };
-        let ids: Vec<String> = view.windows.iter().filter_map(|w| w.window_id.clone()).collect();
+        let ids = self.tab_ids();
         let current = self.model.window().and_then(|w| w.window_id.clone());
         let Some(i) = ids.iter().position(|id| Some(id) == current.as_ref()) else { return };
         let next = if forward { (i + 1) % ids.len() } else { (i + ids.len() - 1) % ids.len() };
@@ -297,6 +315,17 @@ impl Client {
         let command = HostCommand::Close { kind: HumanClose::Pane, payload: json!({"session_id": session, "block_id": block}), epoch: None };
         if self.confirm_close {
             self.confirm = Some(Confirm { question: "Close this pane? Its program ends.".into(), command });
+        } else {
+            self.send(command);
+        }
+    }
+
+    /// Closes tab `window` with every pane in it, after asking when the settings say so.
+    pub fn close_tab(&mut self, window: String) {
+        let Some(session) = self.model.selected.clone() else { return };
+        let command = HostCommand::Close { kind: HumanClose::Tab, payload: json!({"session_id": session, "window_id": window}), epoch: None };
+        if self.confirm_close {
+            self.confirm = Some(Confirm { question: "Close this tab? Every program in it ends.".into(), command });
         } else {
             self.send(command);
         }
@@ -325,9 +354,9 @@ impl Client {
     }
 
     /// What the built-in `workspaces` and `tabs` shards draw (`@drovx/app`'s `rex()`), as JSON:
-    /// `{ connected, status, workspaces: [{ id, label, picked }], tabs: [{ id, label, picked }] }`
-    /// (`label` is null for a tab Rex names by default).
-    pub fn snapshot(&self) -> String {
+    /// `{ connected, status, workspaces: [{ id, label, picked }], tabs: [{ id, label, picked }] }`.
+    /// `agent` gives an agent pane's conversation title (`None`: not an agent pane).
+    pub fn snapshot(&self, agent: impl Fn(&str) -> Option<String>) -> String {
         let m = &self.model;
         let workspaces: Vec<Value> = m
             .sessions
@@ -342,7 +371,8 @@ impl Client {
             .iter()
             .filter_map(|w| {
                 let id = w.window_id.clone()?;
-                let label = w.label.clone().filter(|l| !l.is_empty() && l != DEFAULT_TAB_LABEL);
+                let blocks = w.layers.iter().flat_map(|l| &l.blocks).filter_map(|b| b.block_id.as_deref()).collect();
+                let label = tab_name(m, w.label.as_deref(), w.focused_block_id.as_deref(), blocks, &agent);
                 Some(json!({ "id": id, "label": label, "picked": current.as_ref() == Some(&id) }))
             })
             .collect();
@@ -363,7 +393,7 @@ impl Client {
             Action::NewWorkspace => self.new_workspace(),
             Action::NewTab => self.new_tab(),
             Action::CloseWorkspace(id) => self.ask_close_workspace(id),
-            Action::ClosePane(block) => self.close_pane(Some(block)),
+            Action::CloseTab(id) => self.close_tab(id),
         }
     }
 
@@ -375,13 +405,16 @@ impl Client {
         match action {
             // The window's own (main.rs).
             A::Settings | A::Leader => return false,
-            A::NewAgent => self.split_agent(),
+            A::NewAgent => self.new_agent(),
+            A::SplitAgentRight => self.split(true, true),
+            A::SplitAgentDown => self.split(false, true),
+            A::GoTab(n) => self.go_tab(n),
             // The composer's (`Keymap::action` never gives them): the key is the pane's.
             A::ChatSend | A::ChatFollowUp | A::ChatStop | A::ChatRecall | A::ChatModel | A::ChatThinking | A::ChatConversations => return self.type_key(ev, tx),
             A::NewWorkspace => self.new_workspace(),
             A::NewTab => self.new_tab(),
-            A::SplitRight => self.split(true),
-            A::SplitDown => self.split(false),
+            A::SplitRight => self.split(true, false),
+            A::SplitDown => self.split(false, false),
             A::ClosePane => self.close_pane(None),
             A::Zoom => {
                 if let Some(block) = self.focused() {
@@ -469,8 +502,26 @@ pub enum Action {
     NewTab,
     /// Asks first: every program in it ends.
     CloseWorkspace(String),
-    /// A pane, by block (the chat's close button); asks first when the settings say so.
-    ClosePane(String),
+    /// A tab and every pane in it (its close button in the top bar); asks first when the
+    /// settings say so.
+    CloseTab(String),
+}
+
+/// What the top bar calls a tab: the name it was given, else what its focused pane shows: an
+/// agent's conversation title (`Agent` before it has one), a terminal's program and folder.
+fn tab_name(m: &HostModel, label: Option<&str>, focused: Option<&str>, blocks: Vec<&str>, agent: &impl Fn(&str) -> Option<String>) -> String {
+    // Rex's default labels: drovx's own, and `Window <last 8 of the ID>`.
+    if let Some(label) = label.filter(|l| !l.is_empty() && *l != DEFAULT_TAB_LABEL && !l.starts_with("Window ")) {
+        return label.to_owned();
+    }
+    let Some(block) = focused.filter(|f| blocks.contains(f)).or_else(|| blocks.first().copied()) else {
+        return "Terminal".into();
+    };
+    match agent(block) {
+        Some(title) if !title.is_empty() => title,
+        Some(_) => "Agent".into(),
+        None => m.shown_title(block, true).map(|t| t.into_owned()).unwrap_or_else(|| "Terminal".into()),
+    }
 }
 
 fn small(s: &State) -> TextStyle {
@@ -481,12 +532,13 @@ fn body(s: &State, weight: f32) -> TextStyle {
     TextStyle::new(s.settings.font_size, weight)
 }
 
-/// The window's Rex part: the workspace list (the built-in `workspaces` shard) beside the tab bar
-/// (the `tabs` shard) over the tab on screen. The panes stay here, in Rust.
+/// The window's Rex part: the workspace list (the built-in `workspaces` shard) beside the tab on
+/// screen, which fills the rest (the tabs are in the top bar: [`tabs`]). The panes stay here, in
+/// Rust.
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let t = s.theme();
     let c = &s.rex;
-    let mut main = col().grow(1.).min_w(0.).h_full().min_h(0.).child(tabs(s, cx)).child(panes(s, cx));
+    let mut main = col().grow(1.).min_w(0.).h_full().min_h(0.).child(panes(s, cx));
     if let Some(confirm) = &c.confirm {
         main = main.child(
             row()
@@ -563,10 +615,11 @@ fn sidebar(s: &State, cx: &mut Cx<State>) -> El {
     }
 }
 
-/// The tab bar: the `tabs` shard, as high as it draws itself (nothing with one tab).
-fn tabs(s: &State, cx: &mut Cx<State>) -> El {
-    match s.builtin("tabs") {
-        Some(sh) if sh.failure().is_none() => col().key("tabs").w_full().child(sh.script.view(cx)),
+/// The workspace's tabs, in the top bar (`frame.rs`): the `tabs` shard.
+pub fn tabs(s: &State, cx: &mut Cx<State>) -> El {
+    let bar = row().key("tabs").grow(1.).min_w(0.).h_full().clip_soft(0.);
+    bar.child(match s.builtin("tabs") {
+        Some(sh) if sh.failure().is_none() => sh.script.view(cx),
         other => {
             let current = s.rex.model.window().and_then(|w| w.window_id.clone());
             let windows = s.rex.model.view().map(|v| v.windows.as_slice()).unwrap_or_default();
@@ -577,7 +630,7 @@ fn tabs(s: &State, cx: &mut Cx<State>) -> El {
             });
             fallback(s, "Tabs", other, list.collect()).row()
         }
-    }
+    })
 }
 
 /// What stands in for a failed built-in shard: why, and its items as plain words to press, so a
@@ -690,41 +743,13 @@ fn agent_pane(s: &State, p: &Placement, aw: f32, ah: f32, outlined: bool, agent:
     card
 }
 
-/// A pane's close button, in the gutter right of its grid (never over the terminal's text).
-fn close_button(s: &State, block: &str) -> El {
-    let t = s.theme();
-    let icon = crate::icons::get("x", "bold").expect("bundled icon");
-    let help = match s.keymap.label(keymap::Action::ClosePane) {
-        Some(keys) => format!("Close the pane ({keys})"),
-        None => "Close the pane".into(),
-    };
-    let block = block.to_owned();
-    row()
-        .key("close")
-        .pin(None, Some(CLOSE_INSET), Some(CLOSE_INSET), None)
-        .size(CLOSE, CLOSE)
-        .center()
-        .radius(4.)
-        .hover(t.c("hover"))
-        .cursor(Cursor::Pointer)
-        .help(help)
-        .label("Close the pane")
-        .child(rune::icon(icon, 12.).color(t.c("muted")))
-        .on_press_tx(move |s: &mut State, _: &mut Tx| s.rex.close_pane(Some(block.clone())))
-}
-
-/// The close button's size, and its inset from the pane's top-right corner; the grid keeps clear
-/// of it.
-const CLOSE: f32 = 20.;
-const CLOSE_INSET: f32 = 4.;
-
 fn pane(s: &State, p: &Placement, aw: f32, ah: f32, outlined: bool) -> El {
     let t = s.theme();
     let c = &s.rex;
     let [x, y, w, h] = p.rect.map(|v| v as f32);
-    let card = el().key(format!("pane:{}", p.block)).absolute(x * aw, y * ah).size(w * aw, h * ah).padding(PAD).pr(CLOSE + 2. * CLOSE_INSET);
+    let card = el().key(format!("pane:{}", p.block)).absolute(x * aw, y * ah).size(w * aw, h * ah).padding(PAD);
     let Some(term) = c.terms.get(&p.block) else {
-        return card.child(empty(s, "Opening…", "")).child(close_button(s, &p.block));
+        return card.child(empty(s, "Opening…", ""));
     };
     let focused = c.focused().as_deref() == Some(p.block.as_str());
     let look = GridLook { cursor: Some(if focused { CursorLook::Block } else { CursorLook::Hollow }), cursor_force: None, ime: None, colors: c.colors };
@@ -757,7 +782,7 @@ fn pane(s: &State, p: &Placement, aw: f32, ah: f32, outlined: bool) -> El {
             true
         })
         .child(term::grid(&format!("g{block}"), term, &c.metrics, look));
-    let mut card = card.fill(super::theme::rgb(term.body(&c.colors))).child(grid).child(close_button(s, &p.block));
+    let mut card = card.fill(super::theme::rgb(term.body(&c.colors))).child(grid);
     if outlined {
         card = card.outline(1., -1., t.c("accent").alpha(0.7));
     }

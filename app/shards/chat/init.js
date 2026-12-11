@@ -569,7 +569,6 @@ function headerControl(key, iconName, words, onPress, help, props) {
 
 function header(st) {
   const K = chat.keys();
-  const close = K.close;
   const withKey = (words, k) => (k && k.label ? `${words} (${k.label})` : words);
   const status = STATUS[st.agentStatus] || STATUS.idle;
   const levels = st.thinkingLevels || [];
@@ -583,7 +582,6 @@ function header(st) {
       st.loaded && kit.chip(status[0], status[1], { key: "status" }),
       st.working && kit.iconButton("stop", () => stop(st), { key: "stop", help: "Stop the agent (Esc)" }),
       kit.iconButton("chats", () => openPicker("menu"), { key: "conversations", help: withKey("New, resume, fork or compact the conversation", K.conversations) }),
-      kit.iconButton("x", () => chat.close(), { key: "close", help: close && close.label ? `Close the pane (${close.label})` : "Close the pane" }),
     ]),
     kit.rule(),
   ]);

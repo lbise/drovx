@@ -40,9 +40,13 @@ pub enum Action {
     NewTab,
     NextTab,
     PreviousTab,
+    /// Shows the workspace's tab N (1 to 9), as the top bar numbers them.
+    GoTab(u8),
     SplitRight,
     SplitDown,
     NewAgent,
+    SplitAgentRight,
+    SplitAgentDown,
     ClosePane,
     Zoom,
     FocusLeft,
@@ -87,9 +91,20 @@ pub const ACTIONS: &[Spec] = &[
     Spec { action: Action::NewTab, name: "tab.new", label: "New tab", group: TABS, defaults: &["leader+c"] },
     Spec { action: Action::NextTab, name: "tab.next", label: "Next tab", group: TABS, defaults: &["leader+n"] },
     Spec { action: Action::PreviousTab, name: "tab.previous", label: "Previous tab", group: TABS, defaults: &["leader+p"] },
+    Spec { action: Action::GoTab(1), name: "tab.go_1", label: "Go to tab 1", group: TABS, defaults: &["ctrl+1"] },
+    Spec { action: Action::GoTab(2), name: "tab.go_2", label: "Go to tab 2", group: TABS, defaults: &["ctrl+2"] },
+    Spec { action: Action::GoTab(3), name: "tab.go_3", label: "Go to tab 3", group: TABS, defaults: &["ctrl+3"] },
+    Spec { action: Action::GoTab(4), name: "tab.go_4", label: "Go to tab 4", group: TABS, defaults: &["ctrl+4"] },
+    Spec { action: Action::GoTab(5), name: "tab.go_5", label: "Go to tab 5", group: TABS, defaults: &["ctrl+5"] },
+    Spec { action: Action::GoTab(6), name: "tab.go_6", label: "Go to tab 6", group: TABS, defaults: &["ctrl+6"] },
+    Spec { action: Action::GoTab(7), name: "tab.go_7", label: "Go to tab 7", group: TABS, defaults: &["ctrl+7"] },
+    Spec { action: Action::GoTab(8), name: "tab.go_8", label: "Go to tab 8", group: TABS, defaults: &["ctrl+8"] },
+    Spec { action: Action::GoTab(9), name: "tab.go_9", label: "Go to tab 9", group: TABS, defaults: &["ctrl+9"] },
     Spec { action: Action::SplitRight, name: "pane.split_right", label: "Split right", group: PANES, defaults: &["leader+v"] },
     Spec { action: Action::SplitDown, name: "pane.split_down", label: "Split down", group: PANES, defaults: &["leader+s"] },
-    Spec { action: Action::NewAgent, name: "pane.new_agent", label: "New agent beside the pane", group: PANES, defaults: &["leader+a"] },
+    Spec { action: Action::NewAgent, name: "pane.new_agent", label: "New agent, in a new tab", group: PANES, defaults: &["leader+a"] },
+    Spec { action: Action::SplitAgentRight, name: "pane.split_agent_right", label: "Split right with an agent", group: PANES, defaults: &["leader+shift+v"] },
+    Spec { action: Action::SplitAgentDown, name: "pane.split_agent_down", label: "Split down with an agent", group: PANES, defaults: &["leader+shift+s"] },
     Spec { action: Action::ClosePane, name: "pane.close", label: "Close the pane", group: PANES, defaults: &["leader+x"] },
     Spec { action: Action::Zoom, name: "pane.zoom", label: "Zoom the pane", group: PANES, defaults: &["leader+z"] },
     Spec { action: Action::FocusLeft, name: "pane.focus_left", label: "Focus the pane on the left", group: PANES, defaults: &["leader+h", "leader+left"] },
@@ -302,8 +317,6 @@ impl Keymap {
             let keys: Vec<String> = chords.iter().map(|b| b.spelling()).collect();
             out.insert(name.into(), json!({ "keys": keys, "label": chords.first().map(|b| caps(b)) }));
         }
-        // Not the composer's: for the chat's close button.
-        out.insert("close".into(), json!({ "label": self.label(Action::ClosePane) }));
         Value::Object(out)
     }
 
@@ -663,6 +676,8 @@ mod tests {
             (press(Key::Command('v'), ctrl(true, false)), Action::Paste),
             (press(Key::PageUp, Mods { shift: true, ..Mods::default() }), Action::PageUp),
             (press(Key::PageDown, Mods { shift: true, ..Mods::default() }), Action::PageDown),
+            (press(Key::Command('1'), ctrl(false, false)), Action::GoTab(1)),
+            (press(Key::Command('9'), ctrl(false, false)), Action::GoTab(9)),
         ];
         for (ev, want) in cases {
             assert_eq!(action_of(&map, &ev), Some(want), "{ev:?}");
@@ -685,6 +700,8 @@ mod tests {
             (plain("v"), Action::SplitRight),
             (plain("s"), Action::SplitDown),
             (plain("a"), Action::NewAgent),
+            (press(Key::Text("V".into()), Mods { shift: true, ..Mods::default() }), Action::SplitAgentRight),
+            (press(Key::Text("S".into()), Mods { shift: true, ..Mods::default() }), Action::SplitAgentDown),
             (plain("z"), Action::Zoom),
             (plain("c"), Action::NewTab),
             (plain("n"), Action::NextTab),
@@ -838,7 +855,6 @@ mod tests {
         assert_eq!(action_of(&map, &press(Key::Command('m'), ctrl(true, false))), None, "Ctrl+Shift+M is the composer's");
         assert_eq!(action_of(&map, &press(Key::Command('p'), ctrl(false, false))), None, "Ctrl+P is the composer's");
         assert_eq!(action_of(&map, &press(Key::Tab, Mods { shift: true, ..Mods::default() })), None);
-        assert_eq!(keys["close"]["label"], json!("Leader X"));
         let map = Keymap::build(&json!({ "chat.send": "ctrl+enter", "chat.recall": null }));
         assert_eq!(map.problems, vec![]);
         let keys = map.chat_keys();
