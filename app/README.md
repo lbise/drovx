@@ -3,10 +3,11 @@
 A window of **shards**: panels an agent writes in JavaScript (PsychoScript, on Rune) and the window hot-reloads in place. How to write one is the agent's skill, [`skills/drovx-ui/SKILL.md`](../skills/drovx-ui/SKILL.md).
 
 ```sh
-cargo build -p drovx
-ln -sf "$PWD/target/debug/drovx" ~/.local/bin/drovx                          # the agent runs `drovx check`
+scripts/install.sh                                                           # release build, ~/.local/bin/drovx
 ln -sfn "$PWD/skills/drovx-ui" ~/.agents/skills/drovx-ui                     # the skill (or: drovx --skill)
 drovx                                                                        # the window
+./run.sh                                                                     # the development build, own config ($DROVX_HOME)
+drovx --version                                                              # 0.1.0 (v0.1.0-2-gabc1234)
 drovx check <shard>                                                          # headless PNG + log
 drovx --skill                                                                # print the agent skill
 drovx dev --snap x.png --size 1280x800 --at 2                                # Rune's developer tools

@@ -1,3 +1,12 @@
+## Commits and releases
+
+Commit messages are [Conventional Commits](https://www.conventionalcommits.org): `type(scope): summary`, with type `feat`, `fix`, `perf`, `refactor`, `docs`, `test`, `build`, `ci` or `chore`, and the area as scope (`chat`, `rex`, `agent-host`, `kit`, `settings`, ...), e.g. `feat(chat): conversation menu (new, resume, fork, compact)`. A breaking change gets a `!` (`feat(agent-host)!: ...`) or a `BREAKING CHANGE:` footer. `CHANGELOG.md` and the version come from them (`cliff.toml`); do not edit either by hand.
+
+- `scripts/install.sh`: release build into `~/.local/opt/drovx/<version>-<build>/`, `~/.local/bin/drovx` pointed at it. Leo runs this drovx day to day.
+- `run.sh`: the development build, with its own config and state (`DROVX_HOME=~/.local/state/drovx-dev`); it shares the Rex server and agent sockets with the installed one.
+- `scripts/release.sh [version]`: bumps the workspace version (`[workspace.package]`), regenerates `CHANGELOG.md`, commits `chore(release): vX.Y.Z` and tags it. Only Leo pushes.
+- drovx and the agent host from different builds can meet on one Rex server: a change to what they say to each other must keep working with the other side's last release, or change the protocol version they agree on.
+
 ## Agent skills
 
 ### Issue tracker

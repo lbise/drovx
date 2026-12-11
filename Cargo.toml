@@ -2,6 +2,10 @@
 members = ["app", "agent-host", "spike/rune"]
 resolver = "3"
 
+# drovx's version, shared by the app and the agent host; `scripts/release.sh` bumps it.
+[workspace.package]
+version = "0.1.0"
+
 # rex-rune at the 0.16.5 release, and the Rune revision it pins. Rex-rune's own [patch] table only
 # applies inside its repository, so it is repeated here: its vendored crates (rexrs with the newer API
 # revisions, ghostty-vt, fontique, Rune's packaging copy) come from its repository at the same commit,
@@ -31,3 +35,6 @@ debug = 1
 [profile.dev.package."*"]
 debug = false
 opt-level = 2
+
+[profile.release]
+lto = "thin"

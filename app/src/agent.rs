@@ -72,9 +72,10 @@ const WORKING: &str = "The agent is working; stop it or wait for it to finish";
 const MODEL: &str = "model";
 const THINKING: &str = "thinkingLevel";
 
-/// `<state>/drovx/agents`: where agent hosts put their sockets (the host's own rule).
+/// `<state>/drovx/agents`: where agent hosts put their sockets (the host's own rule, so not under
+/// `$DROVX_HOME`).
 pub fn agents_dir() -> PathBuf {
-    crate::state_dir().join("agents")
+    crate::shared_state_dir().join("agents")
 }
 
 /// The socket of the agent host in `block`, if it is an agent pane.

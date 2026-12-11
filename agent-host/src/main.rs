@@ -85,7 +85,7 @@ fn parse_args() -> Result<Args, String> {
             // How many actions to keep for `reconnect` (tests use a small one).
             "--replay" => replay = args.next().and_then(|n| n.parse().ok()).unwrap_or(hub::REPLAY),
             "--version" => {
-                println!("drovx-agent-host {}", env!("CARGO_PKG_VERSION"));
+                println!("drovx-agent-host {} ({})", env!("CARGO_PKG_VERSION"), option_env!("DROVX_BUILD").unwrap_or("dev"));
                 std::process::exit(0);
             }
             "--help" | "-h" => {

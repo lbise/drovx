@@ -114,9 +114,15 @@ fn home() -> PathBuf {
     std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp"))
 }
 
-/// `~/.config/drovx`: settings, themes, shards, lib.
+/// `$DROVX_HOME`: a home of its own for drovx's files (`config/`, `state/`), so a development
+/// build (`run.sh`) does not touch the installed drovx's settings, kit and drafts.
+fn drovx_home() -> Option<PathBuf> {
+    std::env::var_os("DROVX_HOME").filter(|h| !h.is_empty()).map(PathBuf::from)
+}
+
+/// `~/.config/drovx` (`$DROVX_HOME/config`): settings, themes, shards, lib.
 pub fn config_dir() -> PathBuf {
-    home().join(".config/drovx")
+    drovx_home().map(|h| h.join("config")).unwrap_or_else(|| home().join(".config/drovx"))
 }
 
 /// The kit's built-in source, copied to `~/.config/drovx/kit/kit.js` when that is missing.
@@ -143,9 +149,22 @@ fn read_kit() -> String {
     live.unwrap_or_else(|| KIT.to_owned())
 }
 
-/// `<state>/drovx` (`$XDG_STATE_HOME`, else `~/.local/state`): logs, built-in shards' files.
+/// `<state>/drovx` (`$XDG_STATE_HOME`, else `~/.local/state`; `$DROVX_HOME/state`): logs,
+/// built-in shards' files, drafts.
 pub fn state_dir() -> PathBuf {
+    drovx_home().map(|h| h.join("state")).unwrap_or_else(shared_state_dir)
+}
+
+/// `<state>/drovx` whatever `$DROVX_HOME` says: what drovx shares with the agent hosts, which do
+/// not see drovx's environment (Rex starts them).
+pub fn shared_state_dir() -> PathBuf {
     std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".local/state")).join("drovx")
+}
+
+/// `0.1.0 (v0.1.0-3-gfb22508)`: the version, and the build's `git describe` (`$DROVX_BUILD` when
+/// it was built, set by `scripts/install.sh`), else `dev`.
+pub fn version() -> String {
+    format!("{} ({})", env!("CARGO_PKG_VERSION"), option_env!("DROVX_BUILD").unwrap_or("dev"))
 }
 
 /// The installed font families (fontconfig's), for the font pickers: interface (proportional,
@@ -894,9 +913,11 @@ usage:
   drovx check <shard> [...]  render one shard headless, print its log (drovx check --help)
   drovx --skill              print the agent skill for building shards (Markdown)
   drovx dev <flags>          Rune's developer tools: --snap, --script, --tree, ... (drovx dev --help)
+  drovx --version            the version and build
   drovx --help               this help
 
-Files: ~/.config/drovx/ (settings.json, shards/, themes/, kit/, lib/); logs in ~/.local/state/drovx/logs/.";
+Files: ~/.config/drovx/ (settings.json, shards/, themes/, kit/, lib/); logs in ~/.local/state/drovx/logs/.
+$DROVX_HOME moves both to $DROVX_HOME/config and $DROVX_HOME/state (a development build's own).";
 
 /// The agent skill: how to build shards (`drovx --skill`), the repository's `skills/drovx-ui`.
 const SKILL: &str = include_str!("../../skills/drovx-ui/SKILL.md");
@@ -907,6 +928,10 @@ fn main() {
         None | Some("dev") => None,
         Some("--help" | "-h" | "help") => {
             println!("{USAGE}");
+            std::process::exit(0);
+        }
+        Some("--version" | "-V") => {
+            println!("drovx {}", version());
             std::process::exit(0);
         }
         Some("--skill") => {
