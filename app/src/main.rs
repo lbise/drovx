@@ -6,7 +6,7 @@
 //!
 //! The command line is [`USAGE`]: the window, `check` (one shard headless: its `--wait` is the
 //! shard's own simulated time; commands it runs are awaited for real, up to 30 s, or faked with
-//! `--mock`), `--skill`, and `dev`, which hands its arguments to Rune's developer tools.
+//! `--mock`), `snap` (the live window offscreen, through `dev --snap`), `--skill`, and `dev`, which hands its arguments to Rune's developer tools.
 
 mod agent;
 mod ask;
@@ -911,15 +911,7 @@ fn parse_check(args: &[String]) -> Result<Check, String> {
 /// the render in a child, and passes on only what concerns the shard (not Rune's frame stats).
 fn check_outer(mut c: Check) -> ! {
     if c.out.as_os_str().is_empty() {
-        let tmp = std::env::temp_dir();
-        let prefix = format!("drovx-check-{}-", c.name);
-        for old in std::fs::read_dir(&tmp).into_iter().flatten().flatten() {
-            if old.file_name().to_string_lossy().starts_with(&prefix) {
-                let _ = std::fs::remove_file(old.path());
-            }
-        }
-        let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
-        c.out = tmp.join(format!("{prefix}{ms}.png"));
+        c.out = fresh_png(&format!("drovx-check-{}-", c.name));
     }
     let mut args = vec!["check".to_owned(), c.name.clone(), "--out".into(), c.out.display().to_string(), "--wait".into(), c.wait.clone(), "--size".into(), c.size.clone()];
     for (key, answer) in &c.mocks {
@@ -960,6 +952,67 @@ fn check_outer(mut c: Check) -> ! {
     std::process::exit(code);
 }
 
+/// A new PNG path in /tmp named `<prefix><ms>.png`, after removing the older ones with that prefix.
+fn fresh_png(prefix: &str) -> PathBuf {
+    let tmp = std::env::temp_dir();
+    for old in std::fs::read_dir(&tmp).into_iter().flatten().flatten() {
+        if old.file_name().to_string_lossy().starts_with(prefix) {
+            let _ = std::fs::remove_file(old.path());
+        }
+    }
+    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    tmp.join(format!("{prefix}{ms}.png"))
+}
+
+const SNAP_USAGE: &str = "usage: drovx snap [--out x.png] [--wait seconds] [--size WxH]
+Draws what the drovx window shows right now to a PNG and prints its path: a second drovx,
+offscreen, on the same Rex server, so Leo's live workspaces, tabs and panes (terminals, a
+terminal-browser page) are in it; not his window's size or which pane has the focus.
+  --wait  seconds to connect and draw before the snapshot (default 5)
+  --out   the PNG (default: a new file in /tmp each run)
+  --size  the window's size in points (default 1600x1000); drawn at scale 1";
+
+/// `drovx snap`: runs `drovx dev --snap` in a child, keeping Rune's and the GPU driver's chatter
+/// out unless it fails.
+fn snap(args: &[String]) -> ! {
+    let (mut out, mut wait, mut size) = (None, "5".to_owned(), "1600x1000".to_owned());
+    let mut rest = args.iter();
+    while let Some(flag) = rest.next() {
+        if flag == "--help" || flag == "-h" {
+            println!("{SNAP_USAGE}");
+            std::process::exit(0);
+        }
+        let Some(value) = rest.next().cloned() else {
+            eprintln!("{flag} needs a value\n{SNAP_USAGE}");
+            std::process::exit(2);
+        };
+        match flag.as_str() {
+            "--out" => out = Some(PathBuf::from(value)),
+            "--wait" => wait = value,
+            "--size" => size = value,
+            _ => {
+                eprintln!("unknown flag {flag}\n{SNAP_USAGE}");
+                std::process::exit(2);
+            }
+        }
+    }
+    let out = out.unwrap_or_else(|| fresh_png("drovx-snap-"));
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("drovx"));
+    let args = ["dev", "--snap", &out.display().to_string(), "--at", &wait, "--size", &size, "--scale", "1"].map(String::from);
+    match std::process::Command::new(exe).args(args).env("RUNE_PERF_WARN", "0").output() {
+        Ok(o) if o.status.success() && out.is_file() => {
+            println!("{}", out.display());
+            std::process::exit(0);
+        }
+        Ok(o) => {
+            eprint!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+            eprintln!("drovx snap: no picture ({})", o.status);
+        }
+        Err(e) => eprintln!("drovx snap: cannot run drovx: {e}"),
+    }
+    std::process::exit(1);
+}
+
 /// The shard's JavaScript time during a check: (calls, total, renders), for the report.
 static CHECK_METRICS: Mutex<(u64, std::time::Duration, u64)> = Mutex::new((0, std::time::Duration::ZERO, 0));
 
@@ -968,6 +1021,7 @@ const USAGE: &str = "drovx: a window of panels (shards) that your agent writes i
 usage:
   drovx                      open the window
   drovx check <shard> [...]  render one shard headless, print its log (drovx check --help)
+  drovx snap [...]           draw what the window shows now (live panes) to a PNG (drovx snap --help)
   drovx --skill              print the agent skill for building shards (Markdown)
   drovx dev <flags>          Rune's developer tools: --snap, --script, --tree, ... (drovx dev --help)
   drovx --version            the version and build
@@ -995,6 +1049,7 @@ fn main() {
             print!("{SKILL}");
             std::process::exit(0);
         }
+        Some("snap") => snap(&args[1..]),
         Some("check") if args.get(1).is_some_and(|a| a == "--help" || a == "-h") => {
             println!("{CHECK_USAGE}");
             std::process::exit(0);
