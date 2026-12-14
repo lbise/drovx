@@ -593,9 +593,8 @@ function setupCard(st) {
   ]);
 }
 
-// The agent status as the header shows it: its word and tone (Working in the theme's working
-// colour, Needs you in its blocked colour, Error in danger).
-const STATUS = { idle: ["Idle", "neutral"], working: ["Working", "warning"], needs: ["Needs you", "danger"], error: ["Error", "danger"] };
+// The agent status as the pane header shows it, in the theme's working, blocked, done and danger colours.
+const STATUS = { idle: ["Idle", "neutral"], working: ["Working", "warning"], needs: ["Needs you", "danger"], done: ["Done", "success"], error: ["Error", "danger"] };
 
 // A quiet control in the header: words (and an icon), pressable, with its key in the help.
 function headerControl(key, iconName, words, onPress, help, props) {
@@ -611,7 +610,7 @@ function header(st) {
   const withKey = (words, k) => (k && k.label ? `${words} (${k.label})` : words);
   const status = STATUS[st.agentStatus] || STATUS.idle;
   const levels = st.thinkingLevels || [];
-  return ui.col({ key: "header", w: "full" }, [
+  return ui.col({ key: "header", w: "full", fill: "chrome" }, [
     ui.row({ w: "full", h: kit.ROW, pl: kit.PAD, pr: kit.PAD - 6, gap: 6, align: "center" }, [
       kit.icon("robot", { color: "muted" }),
       kit.body(st.title || "Agent", { weight: "semibold", truncate: true, grow: 1, minW: 0 }),

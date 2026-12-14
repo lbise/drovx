@@ -104,6 +104,21 @@ const label = (words, props) =>
 
 const TONES = ["neutral", "accent", "success", "warning", "danger", "info"];
 
+const AGENT_MARKS = {
+  needs: ["bell-ringing", "danger", "Needs you"],
+  error: ["warning-circle", "danger", "Error"],
+  working: ["circle", "warning", "Working"],
+  done: ["check-circle", "success", "Done"],
+};
+
+/** A mark for a workspace or tab's most urgent agent status; Idle has no mark. */
+function agentMark(status, help) {
+  const mark = AGENT_MARKS[status];
+  return mark && ui.box({ key: `status:${status}`, center: true, help: help(mark[2]) }, [
+    icon(mark[0], { size: S.sm, color: mark[1], weight: "fill" }),
+  ]);
+}
+
 /** A small status pill. tone: neutral, accent, success, warning, danger, info. */
 function chip(words, tone, props) {
   const t = TONES.includes(tone) ? tone : "neutral";
@@ -338,7 +353,7 @@ function panel(o, children) {
 module.exports = {
   ago, runJSON, resource, status,
   title, body, meta, label,
-  chip, button, icon, iconButton, segmented, stepper, field, item, rule,
+  chip, agentMark, button, icon, iconButton, segmented, stepper, field, item, rule,
   card, section, skeleton, empty, failure, states, header, panel,
   size: S, ROW, CONTROL, PAD,
 };

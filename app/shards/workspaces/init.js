@@ -1,5 +1,6 @@
 // The workspace list: a built-in shard beside the panes. Workspaces are Rex sessions; the app
-// reads them for us (@drovx/app's rex()) and redraws this shard when they change.
+// reads them for us (@drovx/app's rex()) and redraws this shard when they change. Each one is
+// marked with the most urgent agent status in it (w.status: needs, error, working, done, idle).
 const ui = require("@rune/ui");
 const kit = require("@drovx/kit");
 const app = require("@drovx/app");
@@ -13,6 +14,7 @@ function withKey(words, action) {
 function row(w) {
   return kit.item({ key: w.id, picked: w.picked, onPress: () => app.showWorkspace(w.id) }, [
     ui.text(w.label, { size: kit.size.md, weight: w.picked ? "semibold" : "regular", color: w.picked ? "text" : "muted", grow: 1, minW: 0, truncate: true }),
+    kit.agentMark(w.status, (word) => `${word}: the most urgent agent here`),
     w.picked && kit.iconButton("x", () => app.closeWorkspace(w.id), { key: "close", size: kit.CONTROL - 4, help: "Close workspace" }),
   ]);
 }

@@ -662,7 +662,10 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         return body;
     }
     // A paste no text field takes goes to the focused pane.
-    frame::wrap(body, s, own_frame(), cx).on_paste(|s: &mut State, text: &str, _: &mut Tx| s.rex.paste(text))
+    // The window's focus says whether the tab on screen is seen (agent status: Done until seen).
+    frame::wrap(body, s, own_frame(), cx)
+        .on_paste(|s: &mut State, text: &str, _: &mut Tx| s.rex.paste(text))
+        .on_window_focus(|s: &mut State, focused, _: &mut Tx| s.rex.window_focus(focused))
 }
 
 fn panels(s: &State, cx: &mut Cx<State>) -> El {
@@ -812,10 +815,13 @@ struct Check {
     /// Rune's input script to replay, and where to write the element tree.
     script: Option<PathBuf>,
     tree: Option<PathBuf>,
+    /// The built-in workspace list and tab bar: the `rex()` snapshot to show.
+    rex: Option<PathBuf>,
 }
 
 const CHECK_USAGE: &str = "usage: drovx check <shard> [--mock KEY=ANSWER]... [--mode dark|light] [--out x.png] [--wait seconds] [--size WxH] [--script in.json] [--tree out.json]
        drovx check chat --recording conversation.jsonl [...]
+       drovx check workspaces|tabs --rex snapshot.json [...]
 Renders the shard headless (no window) to a PNG, prints its JavaScript time and log; exits 1 on
 errors or warnings (hard-coded colours and sizes among them). A built-in shard (settings) works too.
   --wait             the shard's own time before the snapshot, in seconds (default 3); commands it
@@ -830,12 +836,15 @@ errors or warnings (hard-coded colours and sizes among them). A built-in shard (
   --tree             write the element tree (JSON)
   --recording        the chat only: a recorded AHP conversation to show, the messages an agent host
                      sent, one JSON message per line (a snapshot, then actions); what the chat sends
-                     (prompts, cancels) is printed in the log as `chat sends: ...`";
+                     (prompts, cancels) is printed in the log as `chat sends: ...`
+  --rex              what @drovx/app's rex() gives the shard (JSON: { connected, status,
+                     workspaces: [{ id, label, picked, status }], tabs: [...] }), for the
+                     workspace list and the tab bar; else no workspaces";
 
 fn parse_check(args: &[String]) -> Result<Check, String> {
     let name = args.first().filter(|n| !n.starts_with('-')).ok_or(CHECK_USAGE)?;
     let width = Manifest::read(&shard::dir(&shards_root(), name)).width.unwrap_or(520.);
-    let mut check = Check { name: name.clone(), out: PathBuf::new(), wait: "3".into(), size: format!("{}x800", width as u32), mocks: Vec::new(), mode: None, recording: None, script: None, tree: None };
+    let mut check = Check { name: name.clone(), out: PathBuf::new(), wait: "3".into(), size: format!("{}x800", width as u32), mocks: Vec::new(), mode: None, recording: None, script: None, tree: None, rex: None };
     let mut rest = args[1..].iter();
     while let Some(flag) = rest.next() {
         let value = rest.next().ok_or(format!("{flag} needs a value\n{CHECK_USAGE}"))?.clone();
@@ -847,6 +856,7 @@ fn parse_check(args: &[String]) -> Result<Check, String> {
             "--recording" => return Err("--recording is for the chat only (drovx check chat)".into()),
             "--script" => check.script = Some(PathBuf::from(value)),
             "--tree" => check.tree = Some(PathBuf::from(value)),
+            "--rex" => check.rex = Some(PathBuf::from(value)),
             "--mode" if value == "dark" || value == "light" => check.mode = Some(value),
             "--mode" => return Err(format!("--mode takes dark or light, got {value:?}")),
             "--mock" => {
@@ -855,6 +865,9 @@ fn parse_check(args: &[String]) -> Result<Check, String> {
             }
             _ => return Err(format!("unknown flag {flag}\n{CHECK_USAGE}")),
         }
+    }
+    if check.rex.is_some() && !matches!(name.as_str(), "workspaces" | "tabs") {
+        return Err("--rex is for the workspaces and tabs shards (drovx check workspaces|tabs --rex snapshot.json)".into());
     }
     let dir = shard::dir(&shards_root(), name);
     if !dir.join("init.js").is_file() {
@@ -886,7 +899,7 @@ fn check_outer(mut c: Check) -> ! {
         args.push("--mode".into());
         args.push(mode.clone());
     }
-    for (flag, path) in [("--recording", &c.recording), ("--script", &c.script), ("--tree", &c.tree)] {
+    for (flag, path) in [("--recording", &c.recording), ("--script", &c.script), ("--tree", &c.tree), ("--rex", &c.rex)] {
         if let Some(path) = path {
             args.push(flag.into());
             args.push(path.display().to_string());
@@ -985,6 +998,16 @@ fn main() {
                 if let Err(e) = agent::Conversation::recorded("check", &lines) {
                     eprintln!("{}: {e}", c.recording.as_ref().map(|p| p.display().to_string()).unwrap_or_default());
                     std::process::exit(2);
+                }
+            }
+            if let Some(path) = &c.rex {
+                let snapshot = std::fs::read_to_string(path).map_err(|e| e.to_string()).and_then(|t| serde_json::from_str::<serde_json::Value>(&t).map_err(|e| e.to_string()));
+                match snapshot {
+                    Ok(v) => *rex::client::SNAPSHOT.lock().unwrap() = v.to_string(),
+                    Err(e) => {
+                        eprintln!("cannot read {}: {e}", path.display());
+                        std::process::exit(2);
+                    }
                 }
             }
             let mut rune = vec!["--snap".into(), c.out.display().to_string(), "--size".into(), c.size.clone(), "--at".into(), c.wait.clone()];

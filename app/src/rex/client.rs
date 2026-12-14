@@ -20,6 +20,7 @@ use rune::{Cursor, Cx, El, Key, KeyEvent, Mods, Phase, PointerButton, TextStyle,
 use serde_json::{Value, json};
 
 use super::keys;
+use super::status::{self, Seen, Status};
 use super::term::{self, CursorLook, GridLook, Metrics, MouseGesture, Term, TermColors};
 use super::theme::{Palette, STILL};
 use crate::State;
@@ -69,6 +70,13 @@ pub struct Client {
     /// Closing a pane asks first (the settings' `confirm_close`).
     pub confirm_close: bool,
     navigation: u64,
+    /// The window has the system's focus: the tab on screen is seen (Done reads Idle).
+    window_focused: bool,
+    /// Each tab's agent status, by tab, as of the last poll.
+    statuses: std::collections::HashMap<String, Status>,
+    seen: Seen,
+    /// The connection's `activity_epoch` the statuses were last read under.
+    activity_epoch: u64,
 }
 
 /// `#rrggbb` as `0xrrggbb`.
@@ -106,6 +114,10 @@ impl Client {
             confirm: None,
             confirm_close: true,
             navigation: 0,
+            window_focused: false,
+            statuses: Default::default(),
+            seen: Seen::default(),
+            activity_epoch: 0,
         }
     }
 
@@ -185,7 +197,45 @@ impl Client {
         }
         self.model = model;
         self.claim_visible();
+        self.track();
         true
+    }
+
+    /// The window gained or lost the system's focus: the tab on screen is seen, or no longer.
+    pub fn window_focus(&mut self, focused: bool) {
+        if self.window_focused != focused {
+            self.window_focused = focused;
+            self.news.store(true, Ordering::SeqCst);
+            if let Some(w) = &self.waker {
+                w();
+            }
+        }
+    }
+
+    /// Reads each tab's agent status from what its panes' programs report to Rex (the most
+    /// urgent), Done lasting until the tab is seen (`status.rs`).
+    fn track(&mut self) {
+        let m = &self.model;
+        if m.activity_epoch != self.activity_epoch {
+            self.activity_epoch = m.activity_epoch;
+            self.seen.forget();
+        }
+        let tabs: Vec<_> = m
+            .views
+            .values()
+            .flat_map(|v| &v.windows)
+            .filter_map(|w| {
+                let records = w.layers.iter().flat_map(|l| &l.blocks).filter_map(|b| m.activity.get(b.block_id.as_deref()?)).flat_map(|r| r.values());
+                Some((w.window_id.clone()?, records.map(|r| r.state).max().unwrap_or_default()))
+            })
+            .collect();
+        let on_screen = m.window().and_then(|w| w.window_id.clone()).filter(|_| self.window_focused);
+        self.statuses = self.seen.update(&tabs, on_screen.as_deref());
+    }
+
+    /// Tab `id`'s agent status (Idle when unknown).
+    fn status_of(&self, id: &str) -> Status {
+        self.statuses.get(id).copied().unwrap_or_default()
     }
 
     /// Takes size ownership of the panes on screen, once each, as rex-rune does: only the owner
@@ -386,14 +436,20 @@ impl Client {
     }
 
     /// What the built-in `workspaces` and `tabs` shards draw (`@drovx/app`'s `rex()`), as JSON:
-    /// `{ connected, status, workspaces: [{ id, label, picked }], tabs: [{ id, label, picked }] }`.
+    /// `{ connected, status, workspaces: [{ id, label, picked, status }], tabs: [{ id, label,
+    /// picked, status }] }`; a workspace's or tab's `status` is its most urgent agent status
+    /// (`idle`, `done`, `working`, `error`, `needs`).
     /// `agent` gives an agent pane's conversation title (`None`: not an agent pane).
     pub fn snapshot(&self, agent: impl Fn(&str) -> Option<String>) -> String {
         let m = &self.model;
         let workspaces: Vec<Value> = m
             .sessions
             .iter()
-            .map(|w| json!({ "id": w.session_id, "label": w.label, "picked": m.selected.as_deref() == Some(w.session_id.as_str()) }))
+            .map(|w| {
+                let tabs = m.views.get(&w.session_id).into_iter().flat_map(|v| &v.windows).filter_map(|t| t.window_id.as_deref());
+                let status = status::rollup(tabs.map(|t| self.status_of(t)));
+                json!({ "id": w.session_id, "label": w.label, "picked": m.selected.as_deref() == Some(w.session_id.as_str()), "status": status.name() })
+            })
             .collect();
         let current = m.window().and_then(|w| w.window_id.clone());
         let tabs: Vec<Value> = m
@@ -405,7 +461,7 @@ impl Client {
                 let id = w.window_id.clone()?;
                 let blocks = w.layers.iter().flat_map(|l| &l.blocks).filter_map(|b| b.block_id.as_deref()).collect();
                 let label = tab_name(m, w.label.as_deref(), w.focused_block_id.as_deref(), blocks, &agent);
-                Some(json!({ "id": id, "label": label, "picked": current.as_ref() == Some(&id) }))
+                Some(json!({ "id": id, "label": label, "picked": current.as_ref() == Some(&id), "status": self.status_of(&id).name() }))
             })
             .collect();
         // Before the worker connects, `connected` is false and the status says why.

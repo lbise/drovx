@@ -21,10 +21,11 @@
 //!   (Escape stops; `recordKey(null)` too); `unbindKey(name)`, `resetKey(name)` (back to its defaults): each saved
 //!   to `settings.json`'s `keys` and applied
 //! - `close()`: closes the sheet the shard is shown in
-//! - `rex()` → `{ connected, status, workspaces: [{ id, label, picked }], tabs: [{ id, label, picked }] }`:
+//! - `rex()` → `{ connected, status, workspaces: [{ id, label, picked, status }], tabs: [{ id, label, picked, status }] }`:
 //!   the Rex client's workspaces and the tabs of the one on screen (a tab's label is its name, else
-//!   its focused pane's: an agent's conversation title, a terminal's program and folder); the shard
-//!   redraws when it changes
+//!   its focused pane's: an agent's conversation title, a terminal's program and folder); each one's
+//!   `status` is its most urgent agent status (`needs`, `error`, `working`, `done`, `idle`); the
+//!   shard redraws when it changes. `drovx check --rex snapshot.json` shows a snapshot of its own
 //! - `showWorkspace(id)`, `showTab(id)`, `newWorkspace()`, `newTab()`, `closeWorkspace(id)`
 //!   (asks first), `closeTab(id)` (every pane in it; asks first when the settings say so)
 
