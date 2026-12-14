@@ -1142,8 +1142,10 @@ function filesChanged(t) {
           kit.icon(open ? "caret-down" : "file-code", { key: "icon", size: kit.size.sm, color: "dim" }),
           ui.text(f.path, { key: "path", size: kit.size.xs, mono: true, color: "text", truncate: true, grow: 1, minW: 0 }),
           onHover("copy", [copyButton(`path:${k}`, "Copy the path", f.path)]),
-          ui.rich([{ text: `+${f.added}`, color: "success" }, f.removed > 0 && { text: `  −${f.removed}`, color: "danger" }].filter(Boolean)
-            .map((r) => Object.assign({ size: kit.size.xs, mono: true }, r)), { key: "lines" }),
+          f.added == null
+            ? kit.meta("written", { key: "lines", color: "dim", help: "Written whole: no lines counted" })
+            : ui.rich([{ text: `+${f.added}`, color: "success" }, f.removed > 0 && { text: `  −${f.removed}`, color: "danger" }].filter(Boolean)
+              .map((r) => Object.assign({ size: kit.size.xs, mono: true }, r)), { key: "lines" }),
         ]),
         open && ui.col({ key: "diff", w: "full", pl: 6, pb: 6, enter: "fade" }, [ui.markdown("```diff\n" + diffs(f.path).join("\n") + "\n```", { key: "md" })]),
       ]);
