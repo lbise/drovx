@@ -238,6 +238,10 @@ def message(spec, last):
     elif last and script.get("error"):
         final["stopReason"] = "error"
         final["errorMessage"] = script["error"]
+    if "usage" in spec:
+        # What the message used, as Pi reports it (with its cost), and who answered.
+        final["usage"] = spec["usage"]
+        final["provider"], final["model"] = script.get("model", "anthropic/claude-sonnet-4").split("/", 1)
     out({"type": "message_end", "message": final})
     return final, aborted
 

@@ -410,7 +410,7 @@ impl View {
                 let state = serde_json::to_value(t.state).unwrap_or(Value::Null);
                 let at = ms(t.started_at.as_deref());
                 let (work, parts) = crate::work::turn(&t.response_parts, false, t.duration, at, cwd);
-                turns.push(json!({ "id": t.id, "user": t.message.text, "at": at, "duration": t.duration, "work": work, "parts": parts, "state": state, "asks": asks(&t.response_parts) }));
+                turns.push(json!({ "id": t.id, "user": t.message.text, "at": at, "duration": t.duration, "work": work, "parts": parts, "state": state, "asks": asks(&t.response_parts), "usage": self.usage(t.usage.as_ref()) }));
             }
             if let Some(t) = &chat.active_turn {
                 working = true;
@@ -418,7 +418,7 @@ impl View {
                 let (work, parts) = crate::work::turn(&t.response_parts, true, None, at, cwd);
                 // The question open now is the card over the composer, not part of the turn yet.
                 let past: Vec<Value> = asks(&t.response_parts).into_iter().filter(|a| a["state"] != "open").collect();
-                turns.push(json!({ "id": t.id, "user": t.message.text, "at": at, "work": work, "parts": parts, "state": "running", "asks": past }));
+                turns.push(json!({ "id": t.id, "user": t.message.text, "at": at, "work": work, "parts": parts, "state": "running", "asks": past, "usage": self.usage(t.usage.as_ref()) }));
                 ask = t.response_parts.iter().find_map(|p| match p {
                     ResponsePart::InputRequest(r) if r.response.is_none() && self.answered.as_deref() != Some(r.request.id.as_str()) => Some(crate::ask::describe(r)),
                     _ => None,
@@ -481,6 +481,24 @@ impl View {
     /// The models the agent can use (the root's first agent's).
     fn model_list(&self) -> &[ahp_types::state::SessionModelInfo] {
         self.root.as_ref().and_then(|r| r.agents.first()).map(|a| a.models.as_slice()).unwrap_or_default()
+    }
+
+    /// What a turn used, as the chat shows it on the reply: `{ model, name, provider, thinking,
+    /// input, cacheRead, cacheWrite, output, cost }` (the model's name from the agent's list,
+    /// else its ID; null for what the host did not say). Null without usage (a host from before
+    /// drovx reported it, or a turn that has not answered yet).
+    fn usage(&self, u: Option<&ahp_types::state::UsageInfo>) -> Value {
+        let Some(u) = u else { return Value::Null };
+        let meta = |k: &str| u.meta.as_ref().and_then(|m| m.get(k)).cloned().unwrap_or(Value::Null);
+        let known = u.model.as_ref().and_then(|id| self.model_list().iter().find(|m| &m.id == id));
+        let name = known.map(|m| m.name.clone()).or_else(|| u.model.as_ref().map(|id| id.rsplit('/').next().unwrap_or(id).to_owned()));
+        let provider = meta("drovx/provider");
+        let provider = if provider.is_null() { json!(known.and_then(|m| m.vendor.clone())) } else { provider };
+        json!({
+            "model": u.model, "name": name, "provider": provider, "thinking": meta("drovx/thinking"),
+            "input": u.input_tokens, "cacheRead": u.cache_read_tokens, "cacheWrite": meta("drovx/cacheWriteTokens"), "output": u.output_tokens,
+            "cost": meta("drovx/cost"),
+        })
     }
 
     fn current_model(&self) -> Option<&ahp_types::state::SessionModelInfo> {

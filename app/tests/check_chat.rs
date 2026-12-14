@@ -97,7 +97,7 @@ fn enter_in_the_composer_sends_the_prompt_as_an_ahp_action() {
     assert_eq!(msg["params"]["channel"], "ahp-chat:/x");
     assert_eq!(msg["params"]["action"]["type"], "chat/turnStarted");
     assert_eq!(msg["params"]["action"]["message"]["text"], "What does the host do?");
-    assert!(tree.contains("Sending"), "the prompt shows as sending until the host echoes it");
+    assert!(tree.contains("sending"), "the prompt shows as sending until the host echoes it");
 }
 
 /// A script of clicks on elements by key, one every half second.
@@ -142,7 +142,7 @@ fn each_turn_shows_its_message_then_a_reply_with_the_work_folded_and_the_files_c
         "1 FILE CHANGED",
         "src/parse.c",
         "Now run the benchmarks",
-        "Stopped",
+        "stopped",
         "2 steps",
         "9 s",
     ]);
@@ -193,7 +193,7 @@ fn opening_a_step_shows_its_input_output_diff_and_picture() {
 #[test]
 fn a_stopped_turn_marks_its_running_step_stopped() {
     let (_, tree) = work("stopped", &["work:t2"]);
-    in_order(&tree, &["Now run the benchmarks", "Stopped", "$ make bench", "stopped"]);
+    in_order(&tree, &["Now run the benchmarks", "stopped", "$ make bench", "stopped"]);
 }
 
 #[test]
@@ -525,6 +525,40 @@ fn status_stays_in_the_header_and_model_provider_and_effort_follow_the_composer(
 /// The chat of the work recording.
 fn work_chat() -> String {
     host_action(0, json!({}))["params"]["channel"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn each_reply_names_its_model_provider_and_thinking_level_and_what_it_used_and_cost() {
+    // The work recording with what each turn used, said before it ends (as the host says it).
+    let usage = |turn: &str, input: i64, output: i64, cost: f64, thinking: &str| host_action(0, json!({ "type": "chat/usage", "turnId": turn, "usage": {
+        "inputTokens": input, "outputTokens": output, "cacheReadTokens": 38200, "model": "anthropic/claude-sonnet-4",
+        "_meta": { "drovx/cost": cost, "drovx/cacheWriteTokens": 0, "drovx/provider": "anthropic", "drovx/thinking": thinking },
+    } })).to_string();
+    let mut lines: Vec<String> = models_lines(&work_chat(), "high").iter().map(Value::to_string).collect();
+    for l in include_str!("fixtures/work.jsonl").lines() {
+        if l.contains("chat/turnComplete") && l.contains("\"t1\"") {
+            lines.push(usage("t1", 12400, 1820, 0.0843, "high"));
+        }
+        if l.contains("chat/turnCancelled") && l.contains("\"t2\"") {
+            lines.push(usage("t2", 2100, 240, 0.0312, "medium"));
+        }
+        lines.push(l.to_owned());
+    }
+    let rec = std::env::temp_dir().join(format!("drovx-chat-rec-{}-usage.jsonl", std::process::id()));
+    std::fs::write(&rec, lines.join("\n")).unwrap();
+    let (_, tree) = play("usage", &rec, &[]);
+    let _ = std::fs::remove_file(&rec);
+    in_order(&tree, &[
+        // The conversation's cost in the header.
+        "$0.115", "2 turns",
+        "Fix the failing parser test",
+        // The model's name from the agent's list, the provider, the level; tokens in (cache
+        // included) and out, and the cost.
+        "Claude Sonnet 4", "anthropic", "high", "50.6k \u{2192} 1.8k", "$0.084",
+        "Now run the benchmarks",
+        "Claude Sonnet 4", "anthropic", "medium", "stopped", "$0.031",
+    ]);
+    assert!(tree.contains("12,400 input tokens, 38,200 read from the cache, 1,820 output"), "exact counts on hover");
 }
 
 #[test]

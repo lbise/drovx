@@ -40,9 +40,11 @@
 // branch's summary shows where it was made, as a compaction does.
 //
 // Each turn reads as two boxes. Leo's message (when he sent it; copy and fork on hover), then the
-// reply: a strip saying what the agent does or did and how long it took (copy the answer on
-// hover); while it works, a live timeline of its steps (a node per step, what it did to what: a
-// file and its lines, a command line and its exit code, a search pattern, an edit's +/− lines;
+// reply: a strip naming the model that answered, its provider and thinking level, the tokens the
+// turn read (cache included) and wrote and what it cost (as the agent prices it; so far while it
+// works; exact counts on hover), stopped or failed when it was, and copy the answer on hover;
+// while it works, a live timeline of its steps (a node per step, what it did to what: a file and
+// its lines, a command line and its exit code, a search pattern, an edit's +/− lines;
 // the step running now spins and shows its last lines of output or thinking; only the last 8
 // steps until opened); once done, the timeline folds into one work line (the steps counted by
 // kind, the lines edited, failures, how long) that opens to every step again. Then the agent's
@@ -50,7 +52,7 @@
 // opening to its diff. A step opens to its input, output, diff or picture, each with a copy
 // button. Selecting Markdown copies its source. Failed and stopped steps are marked.
 //
-// The header: the agent status, the conversation's turns and how long the agent worked. The
+// The header: the agent status, the conversation's cost, its turns and how long the agent worked. The
 // composer's toolbar: model and provider, thinking level, what the keys do now, the context meter
 // (used of the most; warning from 80 %; a click opens Compact), Stop while the agent works, Send.
 // Alt+Up and Alt+Down (`chat.previous_message`, `chat.next_message`) go from one of Leo's
@@ -779,6 +781,13 @@ function tokens(n) {
   return `${n}`;
 }
 
+// Dollars as the chat says them: $0.084, $1.27.
+function dollars(c) {
+  if (c >= 1) return `$${c.toFixed(2)}`;
+  if (c > 0 && c < 0.001) return "<$0.001";
+  return `$${c.toFixed(3)}`;
+}
+
 // The time of day of `ms` (14:02); the date too when it is not today.
 function clock(ms) {
   if (ms == null) return null;
@@ -826,6 +835,8 @@ function header(st) {
   const status = STATUS[st.agentStatus] || STATUS.idle;
   const turns = st.turns.filter((t) => t.state !== "sending").length;
   const ms = worked(st);
+  const priced = st.turns.filter((t) => t.usage && t.usage.cost != null);
+  const cost = priced.reduce((sum, t) => sum + t.usage.cost, 0);
   return ui.col({ key: "header", w: "full", fill: "chrome" }, [
     ui.row({ w: "full", minH: kit.ROW + 4, py: 4, pl: kit.PAD, pr: kit.PAD - 6, gap: 10, align: "center" }, [
       kit.icon("robot", { size: kit.size.lg, color: "accent", weight: "fill" }),
@@ -835,7 +846,8 @@ function header(st) {
         kit.meta(status[0], { color: status[1], weight: "medium" }),
       ]),
       turns > 0 && ui.box({ key: "bar", w: 1, h: kit.size.md, fill: "border" }, []),
-      turns > 0 && ui.row({ key: "totals", gap: 8, align: "center", help: "This conversation: its turns, and how long the agent worked" }, [
+      turns > 0 && ui.row({ key: "totals", gap: 8, align: "center", help: `This conversation: ${priced.length ? "what it cost (as the agent prices it), " : ""}its turns, and how long the agent worked` }, [
+        priced.length > 0 && kit.meta(dollars(cost), { key: "cost", color: "text", weight: "medium" }),
         kit.meta(`${turns} turn${turns === 1 ? "" : "s"}`),
         ms > 0 && kit.meta(seconds(ms), { key: "worked", color: "dim" }),
       ]),
@@ -1155,16 +1167,48 @@ const answerText = (t) => t.parts.filter((p) => p.kind !== "error").map((p) => p
 
 // The reply box: a strip (what the agent is doing or did, how long, copy), the work (a live
 // timeline while it runs, folded after), the questions it asked, the answer, the files changed.
+// The reply's strip: who answered (model, provider, thinking level: what the turn used, else
+// while it runs the chat's model now), its state when news, what it used and cost (so far, while
+// it runs), how long while it runs, and copy the answer.
+function replyStrip(st, t, o) {
+  const u = t.usage;
+  const running = t.state === "running";
+  const now = !u && o.live ? st.model : null;
+  const name = u ? u.name : now ? now.name : null;
+  const provider = u ? u.provider : now ? now.provider : null;
+  const thinking = u ? u.thinking : now ? st.thinking : null;
+  const state = t.state === "sending" ? ["sending", "neutral"] : t.state === "cancelled" ? ["stopped", "warning"] : o.failed ? ["failed", "danger"] : null;
+  const prompt = u ? (u.input || 0) + (u.cacheRead || 0) + (u.cacheWrite || 0) : 0;
+  const used = u && [
+    `${count(u.input || 0)} input tokens`,
+    u.cacheRead ? `${count(u.cacheRead)} read from the cache` : null,
+    u.cacheWrite ? `${count(u.cacheWrite)} written to it` : null,
+    `${count(u.output || 0)} output`,
+  ].filter(Boolean).join(", ") + (u.cost != null ? `\n${dollars(u.cost)} as the agent prices it${running ? ", so far" : ""}` : "");
+  return ui.row({ key: "strip", w: "full", h: kit.CONTROL + 6, pl: 14, pr: 8, gap: 8, align: "center", fill: "surface" }, [
+    o.live ? spinner(kit.size.sm, "accent") : kit.icon("robot", { key: "mark", size: kit.size.sm, color: "accent", weight: "fill" }),
+    kit.meta(name || "Agent", { key: "name", color: "text", weight: "semibold", truncate: true, shrink: true, minW: 0, help: u && u.model ? u.model : name || undefined }),
+    provider && kit.meta(provider, { key: "provider", color: "muted", noWrap: true }),
+    thinking && kit.chip(thinking, "neutral", { key: "thinking", help: "Thinking level" }),
+    state && kit.chip(state[0], state[1], { key: "state" }),
+    ui.spacer(),
+    u && ui.row({ key: "used", gap: 8, align: "center", help: used }, [
+      kit.meta(running ? `${tokens(prompt)} in` : `${tokens(prompt)} \u2192 ${tokens(u.output || 0)}`, { key: "tokens", color: "dim" }),
+      u.cost != null && kit.meta(running ? `${dollars(u.cost)} so far` : dollars(u.cost), { key: "cost", color: running ? "dim" : "text", weight: running ? "regular" : "medium" }),
+    ]),
+    // Once done, the work line says how long it took.
+    o.ms != null && o.ms >= 1000 && (o.live || !t.work) && kit.meta(seconds(o.ms), { key: "took", color: "dim" }),
+    !o.live && o.answer && onHover("actions", [copyButton(`a:${t.id}`, "Copy the answer (Markdown)", o.answer)]),
+  ]);
+}
+
 function replyBox(st, t) {
   const running = t.state === "running";
-  const sending = t.state === "sending";
   const w = t.work;
   const parts = answerParts(t);
-  const live = running || sending;
+  const live = running || t.state === "sending";
   const ms = w && w.duration != null ? w.duration : t.duration != null ? t.duration : live && t.at != null ? Date.now() - t.at : null;
   const failed = t.state === "error" || t.parts.some((p) => p.kind === "error");
-  const state = sending ? ["Sending", "dim"] : running ? [w && w.current ? "Working" : t.parts.length ? "Writing" : "Thinking", "accent"]
-    : t.state === "cancelled" ? ["Stopped", "warning"] : failed ? ["Failed", "danger"] : null;
   const answer = answerText(t);
   const sections = [];
   if (w) sections.push(running ? timeline(t) : workLine(t));
@@ -1174,14 +1218,7 @@ function replyBox(st, t) {
   if (!running) sections.push(filesChanged(t));
   const body = sections.filter(Boolean);
   return ui.col({ key: `r:${st.id}:${t.id}`, w: "full", fill: "card", border: "border", borderWidth: 1, radius: 8, clip: 8, hoverGroup: true, layout: true, enter: "fade slide-up" }, [
-    ui.row({ key: "strip", w: "full", h: kit.CONTROL + 6, pl: 14, pr: 8, gap: 8, align: "center", fill: "surface" }, [
-      live ? spinner(kit.size.sm, "accent") : kit.icon("robot", { key: "mark", size: kit.size.sm, color: "accent", weight: "fill" }),
-      kit.meta(state ? state[0] : "Agent", { key: "state", color: state ? state[1] : "text", weight: "semibold" }),
-      ui.spacer(),
-      // Once done, the work line says how long it took.
-      ms != null && ms >= 1000 && (live || !w) && kit.meta(seconds(ms), { key: "took", color: "dim" }),
-      !live && answer && onHover("actions", [copyButton(`a:${t.id}`, "Copy the answer (Markdown)", answer)]),
-    ]),
+    replyStrip(st, t, { live, ms, failed, answer }),
     // A hairline between each part of the box.
     ...body.flatMap((b, i) => [ui.box({ key: `rule-${i}`, w: "full", h: 1, fill: "border" }, []), b]),
   ]);

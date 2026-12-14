@@ -58,6 +58,12 @@
 //!   running, done with the tokens before and after and the summary, failed with why, or
 //!   stopped). No turn starts while one runs. A resumed conversation's compaction summary shows
 //!   as a done one.
+//! - What a turn used: each assistant message's `usage` (Pi's tokens and cost) and the model
+//!   that answered, summed over the turn and published after each message as `chat/usage`
+//!   (`inputTokens`, `outputTokens`, `cacheReadTokens`, `model` as `provider/id`; in `_meta`,
+//!   `drovx/cost`, `drovx/cacheWriteTokens`, `drovx/provider` and `drovx/thinking`, the level the
+//!   turn ran at). A resumed conversation's turns get theirs from the saved messages, without
+//!   the level, which Pi does not keep with them.
 //! - Extension dialogs and `ask_user` are the chat's input requests (`dialogs.rs`); they end with
 //!   the turn.
 //! - Before Pi's own command runs, `pi --version` says Pi is there and no older than [`MIN_PI`];
@@ -309,11 +315,68 @@ struct Run {
     /// The agent took the turn's own message (its user message started): it now takes pending
     /// messages, and the next user message is one of them.
     asked: bool,
+    /// What the turn's assistant messages used so far.
+    usage: Usage,
 }
 
 impl Run {
     fn new(turn: &str, asked: bool) -> Run {
-        Run { turn: turn.to_owned(), started: Instant::now(), message: 0, parts: HashMap::new(), calls: HashMap::new(), error: None, cancelled: false, asked }
+        Run { turn: turn.to_owned(), started: Instant::now(), message: 0, parts: HashMap::new(), calls: HashMap::new(), error: None, cancelled: false, asked, usage: Usage::default() }
+    }
+}
+
+/// What a turn used, summed over its assistant messages (each of Pi's carries its `usage`, with
+/// its `cost`, and the `provider` and `model` that answered).
+#[derive(Default)]
+struct Usage {
+    input: i64,
+    output: i64,
+    cache_read: i64,
+    cache_write: i64,
+    cost: f64,
+    /// The model that answered last, as the chat's `model` config names it (`provider/id`).
+    model: Option<String>,
+    provider: Option<String>,
+    any: bool,
+}
+
+impl Usage {
+    /// Adds assistant message `m`'s usage; false when it has none.
+    fn add(&mut self, m: &Value) -> bool {
+        let u = &m["usage"];
+        if !u.is_object() {
+            return false;
+        }
+        let n = |k: &str| u[k].as_i64().unwrap_or(0);
+        self.input += n("input");
+        self.output += n("output");
+        self.cache_read += n("cacheRead");
+        self.cache_write += n("cacheWrite");
+        self.cost += u["cost"]["total"].as_f64().unwrap_or(0.0);
+        if let (Some(provider), Some(model)) = (m["provider"].as_str(), m["model"].as_str()) {
+            self.model = Some(format!("{provider}/{model}"));
+            self.provider = Some(provider.to_owned());
+        }
+        self.any = true;
+        true
+    }
+
+    /// AHP's `chat/usage` for `turn`, drovx's additions in `_meta`: `drovx/cost` (in dollars, as
+    /// Pi prices it), `drovx/cacheWriteTokens`, `drovx/provider` and `drovx/thinking` (the level
+    /// the turn ran at, when known).
+    fn action(&self, turn: &str, thinking: Option<&str>) -> Value {
+        let mut meta = serde_json::Map::new();
+        meta.insert("drovx/cost".into(), json!(self.cost));
+        meta.insert("drovx/cacheWriteTokens".into(), json!(self.cache_write));
+        if let Some(p) = &self.provider {
+            meta.insert("drovx/provider".into(), json!(p));
+        }
+        if let Some(t) = thinking {
+            meta.insert("drovx/thinking".into(), json!(t));
+        }
+        json!({ "type": "chat/usage", "turnId": turn, "usage": {
+            "inputTokens": self.input, "outputTokens": self.output, "cacheReadTokens": self.cache_read, "model": self.model, "_meta": meta,
+        } })
     }
 }
 
@@ -1277,10 +1340,15 @@ impl Agent {
                 if v["message"]["stopReason"] == "toolUse" {
                     self.request_context();
                 }
+                let thinking = Self::selected(hub, THINKING);
                 if let Some(run) = &mut self.run {
                     let m = &v["message"];
                     if m["stopReason"] == "error" {
                         run.error = Some(m["errorMessage"].as_str().unwrap_or("the model failed").to_owned());
+                    }
+                    // What the turn used so far, after each of its messages.
+                    if !run.cancelled && run.usage.add(m) {
+                        hub.emit(&chat, act(run.usage.action(&run.turn, thinking.as_deref())), None);
                     }
                 }
             }
@@ -1324,12 +1392,19 @@ impl Agent {
         let chat = hub.chat_uri.clone();
         hub.loaded = hub.chat.turns.len() + messages.iter().filter(|m| m["role"] == "user").count();
         let at = |m: &Value| m["timestamp"].as_i64().unwrap_or(0);
-        // The turn being rebuilt: its ID, when it started and last changed, and its last answer.
+        // The turn being rebuilt: its ID, when it started and last changed, and its last answer;
+        // what its answers used.
         let mut turn: Option<(String, i64, i64, Value)> = None;
+        let mut usage = Usage::default();
         let mut calls: HashMap<String, (String, Value)> = HashMap::new();
-        let end = |hub: &mut crate::hub::Hub, turn: Option<(String, i64, i64, Value)>| {
+        let end = |hub: &mut crate::hub::Hub, turn: Option<(String, i64, i64, Value)>, usage: &mut Usage| {
             let Some((id, started, last, answer)) = turn else { return };
             let duration = (last - started).max(0);
+            // What it used (the thinking level it ran at is not saved with the messages).
+            let used = std::mem::take(usage);
+            if used.any {
+                hub.emit(&hub.chat_uri.clone(), act(used.action(&id, None)), None);
+            }
             let action = match answer["stopReason"].as_str() {
                 Some("error") => error_action(&id, duration, answer["errorMessage"].as_str().unwrap_or("the model failed")),
                 Some("aborted") => act(json!({ "type": "chat/turnCancelled", "turnId": id, "duration": duration })),
@@ -1340,7 +1415,7 @@ impl Agent {
         for (n, m) in messages.iter().enumerate() {
             match m["role"].as_str().unwrap_or("") {
                 "user" => {
-                    end(hub, turn.take());
+                    end(hub, turn.take(), &mut usage);
                     let id = format!("past-{n}");
                     let started = jiff::Timestamp::from_millisecond(at(m)).map(|t| t.to_string()).unwrap_or_else(|_| crate::hub::now());
                     let message = user_message(&text_of(&m["content"]));
@@ -1374,6 +1449,7 @@ impl Agent {
                     }
                     *last = at(m);
                     *answer = m.clone();
+                    usage.add(m);
                 }
                 "compactionSummary" => {
                     let at = Self::turns_so_far(hub);
@@ -1398,7 +1474,7 @@ impl Agent {
                 _ => {}
             }
         }
-        end(hub, turn);
+        end(hub, turn, &mut usage);
         if !self.compactions.is_empty() {
             self.publish_compactions(hub);
         }

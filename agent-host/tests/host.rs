@@ -988,6 +988,64 @@ fn once_the_conversation_is_saved_the_host_tells_rex_how_to_bring_it_back() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Pi's usage of one message: `input` new tokens, `cached` read from the cache, `output`, `cost`.
+fn pi_usage(input: i64, cached: i64, output: i64, cost: f64) -> Value {
+    json!({ "input": input, "output": output, "cacheRead": cached, "cacheWrite": 10, "totalTokens": input + cached + output, "cost": { "total": cost } })
+}
+
+#[test]
+fn a_turn_reports_what_its_messages_used_and_cost_summed_as_they_end() {
+    let script = json!({ "messages": [
+        { "text": ["Checking."], "tools": [{ "id": "c1", "name": "bash", "args": { "command": "make" } }], "usage": pi_usage(1000, 5000, 100, 0.01) },
+        { "text": ["Done."], "usage": pi_usage(200, 6000, 50, 0.005) },
+    ] });
+    let (_h, mut c) = run(script, "usage");
+    // After the first message: what it used so far.
+    c.until("first usage", |e| kind(e) == "chat/usage");
+    let so_far = c.chat().active_turn.as_ref().and_then(|t| t.usage.clone()).expect("usage while it runs");
+    assert_eq!(so_far.input_tokens, Some(1000));
+    c.until("turn end", |e| kind(e) == "chat/turnComplete");
+    let u = c.chat().turns[0].usage.clone().expect("the turn's usage");
+    assert_eq!((u.input_tokens, u.cache_read_tokens, u.output_tokens), (Some(1200), Some(11000), Some(150)));
+    assert_eq!(u.model.as_deref(), Some("anthropic/claude-sonnet-4"));
+    let meta = u.meta.unwrap();
+    assert!((meta["drovx/cost"].as_f64().unwrap() - 0.015).abs() < 1e-9, "{meta:?}");
+    assert_eq!(meta["drovx/cacheWriteTokens"], 20);
+    assert_eq!(meta["drovx/provider"], "anthropic");
+    assert!(meta["drovx/thinking"].is_string(), "the level the turn ran at: {meta:?}");
+}
+
+#[test]
+fn a_resumed_conversation_keeps_what_each_turn_used() {
+    let answer = |text: &str, usage: Value, at: i64| json!({ "role": "assistant", "stopReason": "stop", "timestamp": at, "provider": "anthropic", "model": "claude-sonnet-4",
+        "usage": usage, "content": [{ "type": "text", "text": text }] });
+    let history = json!([
+        { "role": "user", "content": "one", "timestamp": 1_000 }, answer("A.", pi_usage(100, 0, 10, 0.002), 2_000),
+        { "role": "user", "content": "two", "timestamp": 3_000 }, answer("B.", pi_usage(300, 100, 30, 0.004), 4_000),
+    ]);
+    let dir = std::env::temp_dir().join(format!("drovx-host-{}-resumed-usage", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let h = host_in(&dir, json!({ "history": history }), None, &["--session", SESSION], &[]);
+    let mut c = Client::connect(&h.socket, "resumed-usage");
+    let end = Instant::now() + Duration::from_secs(5);
+    loop {
+        c.open();
+        if c.chat().turns.len() == 2 {
+            break;
+        }
+        assert!(Instant::now() < end, "the earlier turns never loaded");
+        c = Client::connect(&h.socket, "resumed-usage");
+    }
+    let used: Vec<_> = c.chat().turns.iter().map(|t| t.usage.clone().map(|u| (u.input_tokens, u.cache_read_tokens, u.output_tokens))).collect();
+    assert_eq!(used, [Some((Some(100), Some(0), Some(10))), Some((Some(300), Some(100), Some(30)))], "each turn its own");
+    let meta = c.chat().turns[1].usage.clone().unwrap().meta.unwrap();
+    assert_eq!(meta["drovx/cost"], 0.004);
+    assert!(meta.get("drovx/thinking").is_none(), "the level is not saved with the messages");
+    drop(c);
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_host_brought_back_on_a_conversation_resumes_it_with_its_turns() {
     let history = json!([
