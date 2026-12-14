@@ -10,5 +10,5 @@ At work, Defender blocks unsigned Windows programs, also after the fact: an unsi
 
 ## Consequences
 
-- Ubuntu's Mesa has no Vulkan driver for the Windows GPU (dozen), so under WSLg the app renders on the CPU (lavapipe). Idle cost is nil; check scrolling and large transcripts during the Rune spike.
+- Ubuntu's Mesa has no Vulkan driver for the Windows GPU (dozen), so under WSLg the app renders on the CPU (lavapipe): about 100 ms of CPU a frame for a full window, so every animation lags. With kisak-mesa's Mesa (`ppa:kisak/kisak-mesa`), which has dozen, drovx draws on the GPU (about 3 ms a frame) and starts again on lavapipe if it fails there; `DROVX_GPU=cpu` keeps lavapipe.
 - With systemd on, WSLg's Wayland socket is not in `XDG_RUNTIME_DIR`; the shell links it there (`leo_dotfiles: dot/.zsh_work`). The app should report a missing display instead of exiting silently.

@@ -102,6 +102,37 @@ pub fn wsl() -> bool {
     std::fs::read_to_string("/proc/sys/kernel/osrelease").is_ok_and(|r| r.to_lowercase().contains("microsoft"))
 }
 
+/// Mesa's Vulkan driver over Direct3D 12 (dzn, "dozen"): WSL's way to the Windows GPU. Ubuntu's
+/// Mesa leaves it out; kisak-mesa's has it.
+const DZN_ICDS: [&str; 2] = ["/usr/share/vulkan/icd.d/dzn_icd.json", "/usr/local/share/vulkan/icd.d/dzn_icd.json"];
+
+/// Under WSL, draws on the GPU through dzn when it is installed: Mesa's other Vulkan driver there,
+/// lavapipe, paints every frame on the CPU (about 100 ms a frame, against 3 on the GPU). Only dzn
+/// is handed to the Vulkan loader: Rune takes a non-conformant driver like dzn only when no
+/// conformant one is there. Not when the user chose drivers (`VK_DRIVER_FILES`,
+/// `VK_ICD_FILENAMES`) or the CPU (`DROVX_GPU=cpu`, also how a failed start comes back).
+/// Must run before any thread starts. True when dzn was chosen.
+fn choose_wsl_gpu() -> bool {
+    let set = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+    if !wsl() || set("VK_DRIVER_FILES") || set("VK_ICD_FILENAMES") || std::env::var("DROVX_GPU").is_ok_and(|v| v == "cpu") {
+        return false;
+    }
+    let Some(icd) = DZN_ICDS.into_iter().find(|p| std::path::Path::new(p).is_file()) else { return false };
+    // SAFETY: called first thing in `main`, before drovx or Rune start a thread.
+    unsafe { std::env::set_var("VK_DRIVER_FILES", icd) };
+    true
+}
+
+/// The window could not start on dzn: drovx starts again on the CPU, saying why.
+fn restart_on_cpu(error: &str) -> ! {
+    use std::os::unix::process::CommandExt;
+    eprintln!("drovx: the GPU (dzn) failed: {error}\ndrovx: starting again on the CPU (lavapipe)");
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("drovx"));
+    let e = std::process::Command::new(exe).args(std::env::args_os().skip(1)).env("DROVX_GPU", "cpu").env_remove("VK_DRIVER_FILES").exec();
+    eprintln!("drovx: cannot start again: {e}");
+    std::process::exit(1);
+}
+
 /// In `drovx check` (one shard, headless).
 pub fn checking() -> bool {
     ONLY.lock().unwrap().is_some()
@@ -1021,6 +1052,8 @@ fn main() {
         }
         None => args.into_iter().skip(1).collect(),
     };
+    // The window only: a check keeps the CPU's pixels, the same on every machine.
+    let dzn = check.is_none() && rune_args.is_empty() && choose_wsl_gpu();
     // Fonts are the settings' when installed, else the bundled Inter and the system monospace;
     // a change applies at once (`apply`).
     let settings = Settings::read();
@@ -1031,16 +1064,22 @@ fn main() {
     // Under WSLg, Rune's window loses its Wayland connection right after it maps ("Broken pipe")
     // unless it is borderless, so there drovx draws its own frame (frame.rs). (Through X11 the
     // normal frame works, but WSLg hides the mouse pointer over the window.)
-    rune::App::new(spec)
+    let app = rune::App::new(spec)
         .on_key_capture(on_key_capture)
         .args(rune_args)
         .color_scheme(settings.scheme())
         .window_options(rune::WindowOptions { borderless: own_frame(), ..Default::default() })
-        // WSLg's GPU is a software one (llvmpipe): Rune would stay on its CPU painter and hand
-        // over to the GPU on the first frame that needs it, and that path never redraws only
-        // what changed. Opening on the GPU, a keystroke repaints a cell, not the window.
-        .cpu_first(if wsl() { rune::CpuFirst::Off } else { rune::CpuFirst::default() })
-        .run();
+        // Without dzn, WSLg's GPU is a software one (lavapipe): Rune would stay on its CPU painter
+        // and hand over to the GPU on the first frame that needs it, and that path never redraws
+        // only what changed. Opening on the GPU, a keystroke repaints a cell, not the window.
+        .cpu_first(if wsl() { rune::CpuFirst::Off } else { rune::CpuFirst::default() });
+    if dzn {
+        if let Err(e) = app.try_run() {
+            restart_on_cpu(&e);
+        }
+    } else {
+        app.run();
+    }
     if let Some(c) = check {
         for warning in shard::hex_warnings(&shard::dir(&shards_root(), &c.name)) {
             shard::CHECK_LOG.lock().unwrap().push(format!("check Warn: {warning}"));
