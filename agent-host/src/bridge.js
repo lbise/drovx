@@ -1,0 +1,39 @@
+// drovx's bridge into Pi, loaded with `pi --mode rpc -e <this file>` by drovx's agent host
+// (pi.rs). It gives the host what Pi's RPC mode lacks: a jump in the conversation's tree (the
+// TUI's /tree), which only an extension can make (`ctx.navigateTree`).
+//
+// `/drovx-tree {"entryId": ID, "summarize": BOOL, "instructions": TEXT}` (the host sends it as a
+// `prompt`; it never reaches the model) moves the conversation to entry ID as Pi's /tree does: a
+// user message goes back to just before it, and its text is what comes back to the composer.
+// `summarize` has the model summarize the branch left, with `instructions` if any. The outcome
+// goes to the host as the status `drovx-tree` (an `extension_ui_request` setStatus) before the
+// prompt's response: `{"text": TEXT}` once there, `{"cancelled": true}` when an extension
+// cancelled it, or `{"error": WHY}`.
+
+function textOf(content) {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content.filter((b) => b && b.type === "text").map((b) => b.text).join("\n");
+}
+
+export default function (pi) {
+  pi.registerCommand("drovx-tree", {
+    description: "drovx: go to a point of the conversation's tree (drovx's chat runs it)",
+    handler: async (args, ctx) => {
+      let report;
+      try {
+        const o = JSON.parse(args);
+        const entry = ctx.sessionManager.getEntry(o.entryId);
+        if (!entry) throw new Error(`No entry ${o.entryId} in this conversation`);
+        const options = { summarize: !!o.summarize };
+        if (o.summarize && o.instructions) options.customInstructions = o.instructions;
+        const r = await ctx.navigateTree(o.entryId, options);
+        const user = entry.type === "message" && entry.message.role === "user";
+        report = r.cancelled ? { cancelled: true } : { text: user ? textOf(entry.message.content) : "" };
+      } catch (e) {
+        report = { error: e && e.message ? e.message : String(e) };
+      }
+      ctx.ui.setStatus("drovx-tree", JSON.stringify(report));
+    },
+  });
+}

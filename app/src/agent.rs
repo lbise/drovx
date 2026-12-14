@@ -17,7 +17,10 @@
 //! `drovx/resumeConversation`, `drovx/forkConversation` and `drovx/compactConversation`, refused
 //! here at once while the agent works; the host's `drovx/conversationChanged` replaces the chat's
 //! turns, and `drovx/compactions` lists the compactions. AHP's `listSessions` lists the folder's
-//! conversations. The agent's questions (AHP input requests: Pi's dialogs and `ask_user`) are
+//! conversations. `/tree`: the host's `drovx/conversationTree` request lists Leo's messages on every
+//! branch of the conversation, and `drovx/treeConversation` goes back to one of them in the same
+//! conversation (with a summary of the branch left, if asked), its turns then replaced as for a
+//! fork; while it goes, `state()`'s `moving` says so. The agent's questions (AHP input requests: Pi's dialogs and `ask_user`) are
 //! `state()`'s `ask` while one is open, answered with `chat/inputCompleted` (accepted with the
 //! answers, or declined: dismissed), and each turn's `asks` once answered (`ask.rs`); the agent
 //! status is then Needs you. drovx says it answers them (`initialize`'s and `reconnect`'s
@@ -174,6 +177,16 @@ pub struct View {
     listing_error: Option<String>,
     /// A recording's conversations (AHP's session summaries).
     recorded_conversations: Option<Vec<Value>>,
+    /// Leo's messages on every branch of the conversation (`drovx/conversationTree`), once listed;
+    /// the request awaiting its answer, and why the last one failed.
+    pub tree: Option<Vec<Value>>,
+    tree_listing: Option<u64>,
+    tree_error: Option<String>,
+    /// A recording's tree rows.
+    recorded_tree: Option<Vec<Value>>,
+    /// The chat asked to go back in the tree and the host has not said yet: whether it summarizes
+    /// the branch left.
+    moving: Option<bool>,
     /// The composer's unsent text.
     pub draft: String,
     /// The question the chat answered or dismissed, until the host says (its card goes at once).
@@ -238,6 +251,16 @@ impl View {
                     self.listing_error = None;
                 }
                 None => self.listing_error = Some(msg["error"]["message"].as_str().unwrap_or("The agent host did not list the conversations").to_owned()),
+            }
+            return Next::Nothing;
+        }
+        if self.tree_listing.take_if(|id| msg["id"].as_u64() == Some(*id)).is_some() {
+            match msg["result"]["items"].as_array() {
+                Some(items) => {
+                    self.tree = Some(items.clone());
+                    self.tree_error = None;
+                }
+                None => self.tree_error = Some(msg["error"]["message"].as_str().unwrap_or("The agent host did not list the conversation's messages").to_owned()),
             }
             return Next::Nothing;
         }
@@ -330,6 +353,9 @@ impl View {
         if self.pending.as_ref().is_some_and(|(id, _)| pending_turn(&env.action).as_ref() == Some(id)) {
             self.pending = None;
         }
+        if mine && matches!(&env.action, StateAction::Unknown(raw) if raw["type"] == "drovx/treeConversation") {
+            self.moving = None;
+        }
         if let Some(why) = &env.rejection_reason {
             if mine {
                 self.notice = Some(why.clone());
@@ -360,6 +386,7 @@ impl View {
                 // A prompt in flight went to the conversation left; the list's current one changed.
                 self.pending = None;
                 self.conversations = None;
+                self.tree = None;
             }
         }
     }
@@ -405,6 +432,9 @@ impl View {
         let completions = self.completions.as_ref().map(|(text, items)| json!({ "text": text, "items": items }));
         let conversations = (self.conversations.is_some() || self.listing.is_some() || self.listing_error.is_some())
             .then(|| json!({ "loading": self.listing.is_some(), "error": self.listing_error, "items": self.conversations.clone().unwrap_or_default() }));
+        let tree = (self.tree.is_some() || self.tree_listing.is_some() || self.tree_error.is_some())
+            .then(|| json!({ "loading": self.tree_listing.is_some(), "error": self.tree_error, "items": self.tree.clone().unwrap_or_default() }));
+        let moving = self.moving.map(|summarizing| json!({ "summarizing": summarizing }));
         let compactions = self.chat.as_ref().and_then(|c| c.meta.as_ref()?.get(COMPACTIONS).cloned()).unwrap_or_else(|| json!([]));
         let usage = self.chat.as_ref().and_then(|c| c.meta.as_ref()?.get(CONTEXT));
         let context_window = usage.and_then(|u| u["contextWindow"].as_i64()).or_else(|| self.current_model()?.max_context_window);
@@ -419,6 +449,7 @@ impl View {
             "loaded": self.chat.is_some(), "agent": agent, "agentStatus": agent_status, "notice": self.notice,
             "working": working, "turns": turns, "pending": pending,
             "completions": completions, "draft": self.draft, "conversations": conversations, "compactions": compactions,
+            "tree": tree, "moving": moving,
             "contextWindow": context_window, "contextTokens": usage.and_then(|u| u["tokens"].as_u64()),
             "model": model, "thinking": self.selected(THINKING), "thinkingLevels": self.thinking_levels(), "ask": ask,
         })
@@ -615,7 +646,9 @@ impl Conversation {
                 // A `listSessions` answer (session summaries): the conversations it lists; a
                 // `completions` answer: what the recording completes `/` commands from.
                 if let Some(items) = msg["result"]["items"].as_array() {
-                    if items.iter().any(|i| i.get("resource").is_some()) {
+                    if items.iter().any(|i| i.get("entryId").is_some()) {
+                        v.recorded_tree = Some(items.clone());
+                    } else if items.iter().any(|i| i.get("resource").is_some()) {
                         v.recorded_conversations = Some(items.clone());
                     } else {
                         v.recorded_items = items.clone();
@@ -778,12 +811,54 @@ impl Conversation {
         self.news.store(true, Ordering::SeqCst);
     }
 
-    /// Sends a conversation action (new, resume, fork, compact); refused while the agent works.
+    /// Asks for Leo's messages on every branch of the conversation (`drovx/conversationTree`):
+    /// `state()`'s `tree` once the host answers. A recording lists its recorded rows.
+    pub fn list_tree(&self) {
+        let mut v = self.view.lock().unwrap();
+        if v.tree_listing.is_some() {
+            return;
+        }
+        let id = self.requests.fetch_add(1, Ordering::SeqCst) as u64;
+        let msg = json!({ "jsonrpc": "2.0", "id": id, "method": "drovx/conversationTree", "params": { "channel": v.chat_uri } });
+        if self.recorded {
+            crate::shard::CHECK_LOG.lock().unwrap().push(format!("chat sends: {msg}"));
+            v.tree = Some(v.recorded_tree.clone().unwrap_or_default());
+        } else if let Some(out) = self.out.lock().unwrap().as_ref() {
+            let _ = out.send(msg.to_string());
+            v.tree_listing = Some(id);
+        } else {
+            v.tree_error = Some("Not connected to the agent host".into());
+        }
+        drop(v);
+        self.news.store(true, Ordering::SeqCst);
+    }
+
+    /// Goes back to just before Leo's message `entry` (one of `state()`'s `tree` rows), in the same
+    /// conversation; `summarize`: the agent summarizes the branch left, keeping what
+    /// `instructions` (may be empty) say.
+    pub fn go_to(&self, entry: &str, summarize: bool, instructions: &str) -> Result<(), String> {
+        let mut action = json!({ "type": "drovx/treeConversation", "entryId": entry });
+        if summarize {
+            action["summarize"] = true.into();
+            if !instructions.trim().is_empty() {
+                action["instructions"] = instructions.trim().into();
+            }
+        }
+        self.converse(action)?;
+        self.view.lock().unwrap().moving = Some(summarize);
+        self.news.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Sends a conversation action (new, resume, fork, compact, tree); refused while the agent works.
     fn converse(&self, action: Value) -> Result<(), String> {
         let mut v = self.view.lock().unwrap();
         let queued = v.chat.as_ref().is_some_and(|c| c.queued_messages.as_ref().is_some_and(|q| !q.is_empty()) || c.steering_message.is_some());
         if v.pending.is_some() || v.chat.as_ref().is_some_and(|c| c.active_turn.is_some()) || queued {
             return Err(WORKING.into());
+        }
+        if v.moving.is_some() {
+            return Err("The agent is going back in the conversation; wait for it to finish".into());
         }
         let n = self.client_seq.fetch_add(1, Ordering::SeqCst) + 1;
         self.dispatch(&v.chat_uri, n, action)?;
@@ -929,6 +1004,9 @@ impl Conversation {
                     // if the host took it. A listing asked for is lost with it.
                     v.pending = None;
                     v.listing = None;
+                    v.tree_listing = None;
+                    // The host may have gone back meanwhile: the replay or snapshot shows it.
+                    v.moving = None;
                     // So is an answer in flight: the question shows again until the host says.
                     v.answered = None;
                     drop(v);
@@ -1568,7 +1646,9 @@ mod tests {
         conv.compact("  keep the API notes ").unwrap();
         conv.compact("").unwrap();
         let log = crate::shard::CHECK_LOG.lock().unwrap();
-        let sent: Vec<Value> = log.iter().filter_map(|l| l.split_once("chat sends: ")).map(|(_, m)| serde_json::from_str::<Value>(m).unwrap()).map(|m| m["params"]["action"].clone()).collect();
+        // Not the tree test's, which may send at the same time.
+        let sent: Vec<Value> = log.iter().filter_map(|l| l.split_once("chat sends: ")).map(|(_, m)| serde_json::from_str::<Value>(m).unwrap()).map(|m| m["params"]["action"].clone())
+            .filter(|a| a["type"] != "drovx/treeConversation").collect();
         drop(log);
         assert!(sent.ends_with(&[
             json!({ "type": "drovx/newConversation" }),
@@ -1583,6 +1663,39 @@ mod tests {
         assert_eq!(conv.new_conversation().unwrap_err(), WORKING);
         assert_eq!(conv.compact("").unwrap_err(), WORKING);
         conv.close();
+    }
+
+    #[test]
+    fn the_tree_lists_leos_messages_and_going_back_waits_for_the_host() {
+        let row = json!({ "entryId": "u1", "text": "go", "depth": 0, "onPath": true, "here": true, "label": null, "at": 1 });
+        let lines = [snapshot(), json!({ "jsonrpc": "2.0", "id": 9, "result": { "items": [row] } })].map(|l| l.to_string()).join("\n");
+        let conv = Conversation::recorded("test-tree", &lines).unwrap();
+        assert!(conv.describe()["tree"].is_null(), "not asked for yet");
+        conv.list_tree();
+        assert_eq!(conv.describe()["tree"]["items"], json!([row]));
+        conv.go_to("u1", true, " keep the plan ").unwrap();
+        assert_eq!(conv.describe()["moving"], json!({ "summarizing": true }));
+        assert!(conv.new_conversation().unwrap_err().contains("going back"), "one change at a time");
+        let log = crate::shard::CHECK_LOG.lock().unwrap();
+        let sent: Vec<Value> = log.iter().filter_map(|l| l.split_once("chat sends: ")).map(|(_, m)| serde_json::from_str::<Value>(m).unwrap()).collect();
+        drop(log);
+        assert!(sent.iter().any(|m| m["method"] == "drovx/conversationTree"), "{sent:?}");
+        let jump = sent.iter().rev().find(|m| m["params"]["action"]["type"] == "drovx/treeConversation").unwrap();
+        assert_eq!(jump["params"]["action"], json!({ "type": "drovx/treeConversation", "entryId": "u1", "summarize": true, "instructions": "keep the plan" }));
+        conv.close();
+
+        // The host's answer (published or refused) ends the wait; a changed conversation's tree goes.
+        let mut v = View::default();
+        v.take(&snapshot(), "me");
+        v.tree = Some(vec![row.clone()]);
+        v.moving = Some(false);
+        let mut refused = action(4, json!({ "type": "drovx/treeConversation", "entryId": "u1" }), Some("me"));
+        refused["params"]["rejectionReason"] = json!("No model available for summarization");
+        v.take(&refused, "me");
+        let d = v.describe("x");
+        assert_eq!((d["moving"].clone(), d["notice"].clone()), (Value::Null, json!("No model available for summarization")));
+        act(&mut v, 5, json!({ "type": "drovx/conversationChanged", "reason": "tree", "text": "go" }));
+        assert!(v.describe("x")["tree"].is_null(), "listed again when asked");
     }
 
     #[test]

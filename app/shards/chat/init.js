@@ -30,6 +30,16 @@
 // compaction shows in the conversation where it happened: running, then the tokens it saved
 // (it opens to the summary), or why it failed.
 //
+// Tree (the menu's, or `/tree [TEXT]`): Leo's messages on every branch of this conversation, as
+// Pi's /tree has them: in reading order, indented where the conversation branches, the branch it
+// is on last (its last message checked and picked at first; other branches dimmed), Pi's labels
+// as chips. Picking one goes back to just before it, in the same conversation; its text comes
+// back to the composer, and the branch left stays in the tree. First Leo says what to do with
+// that branch: no summary, a summary, or a summary keeping what he says; "Remember my choice"
+// skips the question next time (Settings, Chat, changes it; Shift+Enter on a message asks
+// anyway). While the agent goes back (and summarizes), a line over the composer says so. A
+// branch's summary shows where it was made, as a compaction does.
+//
 // Each turn reads as Leo's message, one work line for the agent's work (its steps counted by
 // kind, the step running now while it works, how long it took), then the answer as Markdown.
 // The work line opens to the steps in order, thinking included; a step opens to its input and
@@ -63,8 +73,10 @@ let dismissed = null;
 // Why the last send did not go (the host's own refusals come in `notice`).
 let refused = null;
 // The picker over the composer, while open: which (`model`, `menu`, `resume`, `fork`,
-// `compact`), what is typed in its field (a filter, or compact's instructions), and the row
-// Enter takes.
+// `compact`, `tree`, `summary`: what to do with the branch /tree leaves, `treeInstructions`: what
+// its summary keeps), what is typed in its field (a filter, or instructions), and the row Enter
+// takes (null: the tree's last message on its branch). `summary` and `treeInstructions` carry the
+// tree's row picked (`target`); `summary` whether to remember the choice.
 let picker = null;
 // The compactions opened to their summary.
 let openCompactions = {};
@@ -276,6 +288,10 @@ function openPicker(kind, filter) {
   picker = { kind, filter: filter || "", at: 0 };
   refused = null;
   if (kind === "resume") chat.listConversations();
+  if (kind === "tree") {
+    chat.listTree();
+    picker.at = null;
+  }
   if (kind === "model") picker.stars = app.settings().modelCycle;
 }
 
@@ -344,12 +360,73 @@ function compact(instructions) {
   refused = chat.compact(instructions || "");
 }
 
+// ---- The tree ----------------------------------------------------------------------------------
+
+// Goes back to tree row `t` (`{ entryId, text }`): asks what to do with the branch it leaves,
+// unless the answer is remembered; `ask`: asks anyway.
+function pickTree(t, ask) {
+  const how = app.settings().treeSummary || "ask";
+  refused = null;
+  if (ask || how === "ask") picker = { kind: "summary", filter: "", at: 0, target: t, remember: false };
+  else chooseSummary(how, t);
+}
+
+// What to do with the branch left (`none`, `summarize`, `instructions`: ask what the summary keeps).
+function chooseSummary(how, t) {
+  if (how === "instructions") {
+    picker = { kind: "treeInstructions", filter: "", at: 0, target: t };
+    return;
+  }
+  goTo(t, how === "summarize", "");
+}
+
+function goTo(t, summarize, instructions) {
+  picker = null;
+  refused = chat.goTo(t.entryId, summarize, instructions || "");
+  if (refused === null && !draft) setDraft(t.text);
+}
+
+// The question after a pick: what to do with the branch left, and whether to remember it.
+function summaryRows() {
+  const choose = (how) => () => {
+    const { target, remember } = picker;
+    if (remember) {
+      try {
+        app.set({ treeSummary: how });
+      } catch (e) {
+        refused = String(e);
+      }
+    }
+    chooseSummary(how, target);
+  };
+  return [
+    { key: "summary:none", icon: "arrow-u-up-left", label: "No summary", detail: "Go back at once; the branch you leave stays in the tree", run: choose("none") },
+    { key: "summary:summarize", icon: "git-branch", label: "Summarize the branch you leave", detail: "The agent keeps what was done there; it takes a moment", run: choose("summarize") },
+    { key: "summary:instructions", icon: "pencil-simple", label: "Summarize it, saying what to keep…", run: choose("instructions") },
+    { key: "summary:remember", icon: picker.remember ? "check-square" : "square", label: "Remember my choice", detail: "Settings, Chat, changes it; Shift+Enter on a message asks again",
+      run: () => { picker.remember = !picker.remember; } },
+  ];
+}
+
+// The tree's rows: Leo's messages, indented where the conversation branches (not while filtered).
+function treeRows(st) {
+  const f = picker.filter;
+  const items = (st.tree && st.tree.items) || [];
+  return items.map((i) => Object.assign({ i }, skillCall(i.text))).filter((m) => matches(`${m.skill || ""} ${m.text} ${m.i.label || ""}`, f)).map((m) => ({
+    key: `treerow:${m.i.entryId}`, label: oneLine(m.text) || `/skill:${m.skill}`,
+    chip: m.i.label || (m.skill && m.text.trim() ? `skill:${m.skill}` : null),
+    full: oneLine(m.text), indent: f ? 0 : m.i.depth, dim: !m.i.onPath, current: m.i.here, here: m.i.here,
+    run: () => pickTree(m.i), ask: () => pickTree(m.i, true),
+  }));
+}
+
 // The conversation menu's rows.
 const MENU = [
   { key: "menu:new", icon: "plus", label: "New conversation", detail: "Start again, empty", run: () => newConversation() },
   { key: "menu:resume", icon: "clock-counter-clockwise", label: "Resume…", detail: "One of this folder's conversations", run: () => openPicker("resume") },
   { key: "menu:fork", icon: "git-fork", label: "Fork…", detail: "A new conversation from one of your messages", run: () => openPicker("fork") },
   { key: "menu:compact", icon: "arrows-in-simple", label: "Compact…", detail: "Summarize the conversation to free the context", run: () => openPicker("compact") },
+  { key: "menu:tree", icon: "tree-view", label: "Tree…", detail: "Go back to one of your messages, on any branch", run: () => openPicker("tree") },
 ];
 
 // A message that calls a skill (`/skill:NAME text`, which Pi keeps as the skill's text in a
@@ -395,6 +472,8 @@ function pickerRows(st) {
       };
     });
   }
+  if (picker.kind === "tree") return treeRows(st);
+  if (picker.kind === "summary") return summaryRows();
   if (picker.kind === "fork") {
     return forkable(st).map((t) => Object.assign({ t }, skillCall(t.user))).filter((m) => matches(`${m.skill || ""} ${m.text}`, f)).map((m) => ({
       key: `forkrow:${m.t.id}`, label: oneLine(m.text) || `/skill:${m.skill}`, chip: m.skill && m.text.trim() ? `skill:${m.skill}` : null,
@@ -415,10 +494,25 @@ function pickerEmpty(st) {
     return c.items.length === 0 ? "No conversations in this folder yet" : `No conversation matches "${f}"`;
   }
   if (picker.kind === "fork") return forkable(st).length === 0 ? "No message to fork from yet" : `No message matches "${f}"`;
+  if (picker.kind === "tree") {
+    const t = st.tree;
+    if (t && t.error) return t.error;
+    if (!t || (t.loading && t.items.length === 0)) return "Reading the conversation…";
+    return t.items.length === 0 ? "No message to go back to yet" : `No message matches "${f}"`;
+  }
   return `Nothing matches "${f}"`;
 }
 
-const LABELS = { model: "Filter the models", menu: "Filter the conversation menu", resume: "Filter the conversations", fork: "Filter your messages", compact: "What the summary should keep" };
+// The row Enter takes: the one picked, at first the tree's last message on its branch.
+function pickedAt(rows) {
+  const at = picker.at == null ? Math.max(0, rows.findIndex((r) => r.here)) : picker.at;
+  return Math.min(at, rows.length - 1);
+}
+
+const LABELS = {
+  model: "Filter the models", menu: "Filter the conversation menu", resume: "Filter the conversations", fork: "Filter your messages",
+  compact: "What the summary should keep", tree: "Filter your messages", summary: "What to do with the branch you leave", treeInstructions: "What the summary of the branch should keep",
+};
 
 // drovx's own `/` commands (the host lists them with source `drovx`): run here, never sent.
 const BUILTINS = {
@@ -428,6 +522,8 @@ const BUILTINS = {
   fork: (arg) => openPicker("fork", arg),
   // The rest of the line says what the summary should keep.
   compact: (arg) => compact(arg),
+  // `/tree`: Leo's messages on every branch; `/tree TEXT`: those TEXT matches.
+  tree: (arg) => openPicker("tree", arg),
   // `/model`: the picker; `/model NAME`: the one model NAME is (or matches), else the picker on it.
   model(arg) {
     if (!arg) return openPicker("model");
@@ -524,7 +620,10 @@ const MENU_KEYS = ["up", "down", "tab", "enter", "escape"];
 
 // The keys the composer handles itself, now (`K`: the keymap's, from chat.keys()).
 function composerKeys(st, items, K) {
-  if (picker) return [...MENU_KEYS, ...K.model.keys, ...K.conversations.keys, ...(picker.kind === "model" ? ["shift+enter", ...K.cycleModel.keys] : [])];
+  if (picker) {
+    const own = picker.kind === "model" ? ["shift+enter", ...K.cycleModel.keys] : picker.kind === "tree" ? ["shift+enter"] : [];
+    return [...MENU_KEYS, ...K.model.keys, ...K.conversations.keys, ...own];
+  }
   const keys = [...K.send.keys, ...K.followUp.keys, ...K.model.keys, ...K.cycleModel.keys, ...K.thinking.keys, ...K.conversations.keys];
   if (items.length) keys.push(...MENU_KEYS);
   if (st.working) keys.push(...K.stop.keys);
@@ -546,11 +645,16 @@ function onPickerKey(e, st, K) {
     if (e.chord === "enter" || e.chord === "tab") compact(picker.filter);
     return;
   }
+  if (picker.kind === "treeInstructions") {
+    if (e.chord === "enter" || e.chord === "tab") goTo(picker.target, true, picker.filter);
+    return;
+  }
   const rows = pickerRows(st);
   if (rows.length === 0) return;
-  const at = Math.min(picker.at, rows.length - 1);
+  const at = pickedAt(rows);
   if (e.chord === "up" || e.chord === "down") picker.at = (at + (e.chord === "up" ? rows.length - 1 : 1)) % rows.length;
   else if (model && e.chord === "shift+enter") rows[at].toggle();
+  else if (e.chord === "shift+enter") rows[at].ask();
   else rows[at].run();
 }
 
@@ -703,7 +807,7 @@ function header(st) {
         st.agentStatus === "working" ? spinner(kit.size.sm, status[1]) : ui.box({ key: "dot", w: 6, h: 6, radius: 3, fill: status[1] }, []),
         kit.meta(status[0], { color: status[1], weight: "medium" }),
       ]),
-      kit.iconButton("chats", () => openPicker("menu"), { key: "conversations", help: withKey("New, resume, fork or compact the conversation", K.conversations) }),
+      kit.iconButton("chats", () => openPicker("menu"), { key: "conversations", help: withKey("New, resume, fork, compact or go back in the conversation", K.conversations) }),
     ]),
     kit.rule(),
   ]);
@@ -832,12 +936,14 @@ function tokens(n) {
 function compactionLine(c) {
   const open = !!openCompactions[c.id];
   const auto = c.reason === "threshold" || c.reason === "overflow" ? " (automatic)" : "";
-  const said = c.state === "running" ? [{ text: `Compacting the conversation${auto}…`, color: "muted" }]
+  const branch = c.kind === "branch";
+  const said = branch ? [{ text: "Summary of the branch you left", color: "muted" }]
+    : c.state === "running" ? [{ text: `Compacting the conversation${auto}…`, color: "muted" }]
     : c.state === "done" ? [{ text: `Compacted${auto}`, color: "muted" }, c.tokensBefore != null && { text: ` · ${tokens(c.tokensBefore)}${c.tokensAfter != null ? ` → ${tokens(c.tokensAfter)}` : ""} tokens`, color: "dim" }]
     : c.state === "failed" ? [{ text: "Compaction failed", color: "danger" }, c.error && { text: `: ${c.error}`, color: "danger" }]
     : [{ text: "Compaction stopped", color: "warning" }];
   const icon = c.state === "running" ? spinner(kit.size.sm, "accent")
-    : kit.icon(c.state === "failed" ? "warning" : "arrows-in-simple", { key: "icon", size: kit.size.sm, color: c.state === "failed" ? "danger" : "dim" });
+    : kit.icon(c.state === "failed" ? "warning" : branch ? "git-branch" : "arrows-in-simple", { key: "icon", size: kit.size.sm, color: c.state === "failed" ? "danger" : "dim" });
   const line = (key) => ui.box({ key, h: 1, grow: 1, minW: 16, fill: "border" }, []);
   const summary = c.state === "done" && c.summary;
   return ui.col({ key: `compaction-${c.id}`, w: "full", gap: 6, enter: "fade" }, [
@@ -899,28 +1005,33 @@ function pendingList(st) {
 // The picker over the composer: its rows (each with what it is, and the current one checked),
 // the one Enter takes raised; compact's says what Enter does instead.
 function pickerView(st) {
-  const box = (children) => ui.col({ key: `picker-${picker.kind}`, w: "full", fill: "popover", border: "border", borderWidth: 1, radius: 6, py: 4, maxH: 280, shrink: true, minH: 0, scrollY: true }, children);
+  // The tree opens at its end: the branch the conversation is on.
+  const box = (children) => ui.col({ key: `picker-${picker.kind}`, w: "full", fill: "popover", border: "border", borderWidth: 1, radius: 6, py: 4, maxH: 280, shrink: true, minH: 0, scrollY: true, stickBottom: picker.kind === "tree" }, children);
+  const note = (key, icon, words) => box([ui.row({ key, w: "full", px: 10, py: 6, gap: 8, align: "center" }, [
+    kit.icon(icon, { size: kit.size.sm, color: "muted" }),
+    kit.meta(words, { grow: 1, minW: 0, noWrap: false, wrap: true }),
+  ])]);
   if (picker.kind === "compact") {
-    return box([ui.row({ key: "compact", w: "full", px: 10, py: 6, gap: 8, align: "center" }, [
-      kit.icon("arrows-in-simple", { size: kit.size.sm, color: "muted" }),
-      kit.meta("Compact the conversation: the agent summarizes it to free its context. Say what the summary should keep, or just press Enter.", { grow: 1, minW: 0, noWrap: false, wrap: true }),
-    ])]);
+    return note("compact", "arrows-in-simple", "Compact the conversation: the agent summarizes it to free its context. Say what the summary should keep, or just press Enter.");
+  }
+  if (picker.kind === "treeInstructions") {
+    return note("tree-instructions", "git-branch", `Back to "${oneLine(picker.target.text)}": the agent summarizes the branch you leave. Say what the summary should keep, or just press Enter.`);
   }
   const rows = pickerRows(st);
-  const at = Math.min(picker.at, rows.length - 1);
+  const at = pickedAt(rows);
   if (rows.length === 0) return box([ui.box({ key: "none", w: "full", px: 10, py: 6 }, [kit.meta(pickerEmpty(st), { w: "full", noWrap: false, wrap: true })])]);
   return box(rows.map((r, i) => {
     // The picked row shows more of itself: the whole text, or its note, over a few lines.
     const more = i === at && (r.full || r.note);
     const label = more && r.full
       ? ui.text(r.full, { key: "label", size: kit.size.sm, color: "text", maxLines: 6, grow: 1, minW: 0 })
-      : ui.text(r.label, { key: "label", size: kit.size.sm, color: "text", truncate: true, grow: 1, minW: 0 });
+      : ui.text(r.label, { key: "label", size: kit.size.sm, color: r.dim ? "muted" : "text", truncate: true, grow: 1, minW: 0 });
     const row = ui.row(Object.assign({
       key: r.key, minH: kit.CONTROL, align: "center", cursor: "pointer", hover: "raised", onPress: r.run,
       help: r.full || r.note || undefined,
     }, r.toggle ? { grow: 1, minW: 0 } : { w: "full" }, i === at && { fill: "raised" }), [
       ui.box(Object.assign({ key: "band", w: 3, h: "full" }, i === at && { fill: "accent" }), []),
-      ui.col({ key: "words", grow: 1, minW: 0, pl: 9, pr: 12, py: more || r.detail ? 6 : 0, gap: 2 }, [
+      ui.col({ key: "words", grow: 1, minW: 0, pl: 9 + 16 * (r.indent || 0), pr: 12, py: more || r.detail ? 6 : 0, gap: 2 }, [
         ui.row({ key: "line", w: "full", gap: 10, align: more && r.full ? "start" : "center" }, [
           r.icon && kit.icon(r.icon, { key: "icon", size: kit.size.sm, color: "muted" }),
           r.chip && kit.chip(r.chip, "neutral", { key: "chip" }),
@@ -959,8 +1070,16 @@ function commandMenu(items) {
     ])));
 }
 
+// What /tree does with the branch it leaves, when remembered.
+const TREE_SUMMARY = { none: "no summary", summarize: "summarized", instructions: "summarized, saying what to keep" };
+
 function pickerHint(K) {
   if (picker && picker.kind === "compact") return "Enter compacts · Esc closes";
+  if (picker && picker.kind === "treeInstructions") return "Enter goes back · Esc closes";
+  if (picker && picker.kind === "tree") {
+    const how = TREE_SUMMARY[app.settings().treeSummary];
+    return how ? `Enter goes back (the branch you leave: ${how}) · Shift+Enter asks · Esc closes` : "Enter picks · Esc closes";
+  }
   if (picker && picker.kind === "model") {
     const cycle = picker.stars.length ? "starred models" : "all models";
     return `Enter picks · Shift+Enter toggles a star · Esc closes${K.cycleModel.label ? `\n${K.cycleModel.label} cycles ${cycle}` : ""}`;
@@ -993,6 +1112,10 @@ function composer(st) {
   return ui.col({ key: "composer", w: "full", maxW: COLUMN, minH: 0, shrink: true, px: kit.PAD, pt: 8, pb: 12, gap: 6 }, [
     setupCard(st),
     agentState(st),
+    st.moving && ui.row({ key: "moving", w: "full", gap: 6, align: "center" }, [
+      spinner(kit.size.sm, "accent"),
+      kit.meta(st.moving.summarizing ? "Summarizing the branch you leave, then going back…" : "Going back…"),
+    ]),
     notice && ui.message(notice, { key: "notice", color: "warning", size: kit.size.sm }),
     pendingList(st),
     ask ? askCard(ask) : picker ? pickerView(st) : items.length > 0 && commandMenu(items),

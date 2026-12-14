@@ -6,5 +6,5 @@
 cd "$(dirname "$0")"
 export PATH="$HOME/.cargo/bin:$PATH"
 export DROVX_HOME="${DROVX_HOME:-$HOME/.local/state/drovx-dev}"
-export DROVX_BUILD="dev-$(cat agent-host/Cargo.toml agent-host/src/*.rs | sha256sum | cut -c1-12)"
+export DROVX_BUILD="dev-$(cat agent-host/Cargo.toml agent-host/src/*.rs agent-host/src/*.js | sha256sum | cut -c1-12)"
 cargo build -p drovx-agent-host && cargo run -p drovx -- "$@"

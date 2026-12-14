@@ -54,6 +54,10 @@ _Avoid_: Queued prompt (AHP calls it a queued message, fine in code)
 A new conversation made from an earlier one up to one of Leo's messages, which comes back to the composer to edit and send again; the earlier conversation stays as it was.
 _Avoid_: Branch (Pi's tree of one conversation), clone
 
+**Tree jump**:
+Going back to one of Leo's messages on any branch of a conversation, in the same conversation (Pi's /tree): the message comes back to the composer, and the branch left stays, summarized if Leo asks.
+_Avoid_: Rewind, undo, fork (a fork makes a new conversation)
+
 **Compaction**:
 The agent summarizing a conversation's older turns to free its context, asked for or on its own when the context fills up; the chat shows where it happened and the tokens it saved.
 _Avoid_: Summary (the text it makes), truncation

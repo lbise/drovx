@@ -552,7 +552,7 @@ fn slash_completes_the_agents_commands_skills_and_prompts_with_descriptions() {
     };
     let all = complete("/");
     let names: Vec<&str> = all.iter().map(|i| i["insertText"].as_str().unwrap()).collect();
-    assert_eq!(names, ["/new ", "/resume ", "/fork ", "/compact ", "/model ", "/skill:tdd ", "/fix-tests ", "/skill:research "], "drovx's own first");
+    assert_eq!(names, ["/new ", "/resume ", "/fork ", "/compact ", "/tree ", "/model ", "/skill:tdd ", "/fix-tests ", "/skill:research "], "drovx's own first");
     let skills = complete("/skill:");
     assert_eq!(skills.len(), 2);
     let tdd = &skills[0];
@@ -1401,6 +1401,93 @@ fn a_failed_compaction_says_why() {
     assert_eq!((failed["state"].as_str(), failed["error"].as_str()), (Some("failed"), Some("No API key for anthropic")));
 }
 
+/// A row of the tree: (text, depth, on the branch the conversation is on, the last there).
+type Row = (String, u64, bool, bool);
+
+/// What `drovx/conversationTree` answers, and the entry IDs by text.
+fn tree(c: &mut Client) -> (Vec<Row>, BTreeMap<String, String>) {
+    let r = c.request("drovx/conversationTree", json!({}));
+    let items = r["items"].as_array().unwrap();
+    let rows = items.iter().map(|i| (i["text"].as_str().unwrap().to_owned(), i["depth"].as_u64().unwrap(), i["onPath"] == true, i["here"] == true)).collect();
+    let ids = items.iter().map(|i| (i["text"].as_str().unwrap().to_owned(), i["entryId"].as_str().unwrap().to_owned())).collect();
+    (rows, ids)
+}
+
+/// The next conversation change.
+fn changed(c: &mut Client) -> Value {
+    let changed = c.until("the change", |e| kind(e) == "drovx/conversationChanged");
+    serde_json::to_value(&changed.action).unwrap()
+}
+
+fn messages(c: &Client) -> Vec<String> {
+    c.chat().turns.iter().map(|t| t.message.text.clone()).collect()
+}
+
+#[test]
+fn the_tree_lists_leos_messages_on_every_branch_and_goes_back_to_one() {
+    let (h, mut c) = run(json!({ "reply": ["Sure."] }), "tree");
+    c.until("turn end", |e| kind(e) == "chat/turnComplete");
+    c.prompt("t2", "second");
+    c.until("second turn end", |e| matches!(&e.action, StateAction::ChatTurnComplete(a) if a.turn_id == "t2"));
+    let row = |t: &str, d, on, here| (t.to_owned(), d, on, here);
+    let (rows, ids) = tree(&mut c);
+    assert_eq!(rows, [row("go", 0, true, false), row("second", 0, true, true)]);
+
+    // Back to just before "second": its text comes back, the chat shows the turns before it.
+    let echo = converse(&mut c, 3, json!({ "type": "drovx/treeConversation", "entryId": ids["second"] }));
+    assert!(echo.rejection_reason.is_none(), "{echo:?}");
+    let change = changed(&mut c);
+    assert_eq!((change["reason"].as_str(), change["text"].as_str()), (Some("tree"), Some("second")));
+    c.wait("the turns before it", |c| messages(c) == ["go"]);
+    let jump = agent_prompts(&h).into_iter().find(|(m, _)| m.starts_with("/drovx-tree ")).expect("the bridge's command").0;
+    assert_eq!(serde_json::from_str::<Value>(&jump["/drovx-tree ".len()..]).unwrap(), json!({ "entryId": ids["second"], "summarize": false }));
+
+    // A new branch: both show, the one the conversation is on last.
+    c.prompt("t4", "other");
+    c.until("turn end", |e| matches!(&e.action, StateAction::ChatTurnComplete(a) if a.turn_id == "t4"));
+    let (rows, ids) = tree(&mut c);
+    assert_eq!(rows, [row("go", 0, true, false), row("second", 1, false, false), row("other", 1, true, true)]);
+
+    // Back to "second"'s branch, with a summary of the one left.
+    let echo = converse(&mut c, 5, json!({ "type": "drovx/treeConversation", "entryId": ids["second"], "summarize": true, "instructions": " keep the plan " }));
+    assert!(echo.rejection_reason.is_none(), "{echo:?}");
+    changed(&mut c);
+    c.wait("the turns before it", |c| messages(c) == ["go"] && !compactions(c.chat()).is_empty());
+    let summaries = compactions(c.chat());
+    assert_eq!((summaries[0]["kind"].as_str(), summaries[0]["summary"].as_str()), (Some("branch"), Some("Branch summary. Instructions: keep the plan")), "{summaries:?}");
+    assert_eq!(summaries[0]["turns"], 1, "after the turns before it");
+}
+
+#[test]
+fn going_back_in_the_tree_is_refused_with_why() {
+    let (h, mut c) = run(json!({ "reply": ["Sure."], "noBridge": true }), "tree-refused");
+    c.until("turn end", |e| kind(e) == "chat/turnComplete");
+    let (_, ids) = tree(&mut c);
+    let refused = converse(&mut c, 2, json!({ "type": "drovx/treeConversation", "entryId": ids["go"] }));
+    assert!(refused.rejection_reason.unwrap().contains("extension for Pi did not load"));
+    assert!(!agent_prompts(&h).iter().any(|(m, _)| m.starts_with("/drovx-tree")), "never sent to a Pi that would hand it to the model");
+
+    let (_h, mut c) = run(json!({ "reply": ["Sure."], "treeError": "No model available for summarization" }), "tree-error");
+    c.until("turn end", |e| kind(e) == "chat/turnComplete");
+    let (_, ids) = tree(&mut c);
+    let refused = converse(&mut c, 2, json!({ "type": "drovx/treeConversation", "entryId": ids["go"], "summarize": true }));
+    assert_eq!(refused.rejection_reason.as_deref(), Some("No model available for summarization"));
+    assert_eq!(messages(&c), ["go"], "the chat stays as it was");
+    c.prompt("t3", "still here");
+    c.until("turn end", |e| matches!(&e.action, StateAction::ChatTurnComplete(a) if a.turn_id == "t3"));
+
+    // No turn starts while the agent goes back.
+    let (_h, mut c) = run(json!({ "reply": ["Sure."], "treeDelay": 0.3 }), "tree-busy");
+    c.until("turn end", |e| kind(e) == "chat/turnComplete");
+    let (_, ids) = tree(&mut c);
+    c.dispatch(2, json!({ "type": "drovx/treeConversation", "entryId": ids["go"] }));
+    c.prompt("t3", "meanwhile");
+    let refused = c.until("refusal", |e| e.rejection_reason.is_some());
+    assert!(refused.rejection_reason.unwrap().contains("changing conversations"));
+    let echo = c.until("done", |e| e.origin.as_ref().is_some_and(|o| o.client_seq == 2));
+    assert!(echo.rejection_reason.is_none(), "{echo:?}");
+}
+
 #[test]
 fn conversation_actions_are_refused_while_the_agent_works() {
     let (h, mut c) = with_conversations(json!({ "reply": ["a", "b", "c", "d", "e", "f"], "delay": 0.3 }), "busy");
@@ -1411,6 +1498,7 @@ fn conversation_actions_are_refused_while_the_agent_works() {
         (3, json!({ "type": "drovx/resumeConversation", "conversation": OLDER })),
         (4, json!({ "type": "drovx/forkConversation", "turnId": "t1" })),
         (5, json!({ "type": "drovx/compactConversation" })),
+        (6, json!({ "type": "drovx/treeConversation", "entryId": "e1" })),
     ] {
         let refused = converse(&mut c, seq, action.clone());
         assert!(refused.rejection_reason.as_deref().unwrap_or("").contains("The agent is working"), "{action}: {refused:?}");
@@ -1434,8 +1522,14 @@ fn slash_lists_drovxs_conversation_commands() {
     let chat = c.chat_uri.clone();
     let items = c.request("completions", json!({ "channel": chat, "kind": "userMessage", "text": "/", "offset": 1 }))["items"].as_array().unwrap().clone();
     let drovx: Vec<&str> = items.iter().filter(|i| i["attachment"]["_meta"]["drovx/source"] == "drovx").map(|i| i["attachment"]["label"].as_str().unwrap()).collect();
-    assert_eq!(drovx, ["/new", "/resume", "/fork", "/compact", "/model"]);
+    assert_eq!(drovx, ["/new", "/resume", "/fork", "/compact", "/tree", "/model"]);
     assert!(items.iter().all(|i| !i["attachment"]["_meta"]["drovx/description"].as_str().unwrap_or("").is_empty()), "each says what it does");
+    assert!(!items.iter().any(|i| i["attachment"]["label"] == "/drovx-tree"), "drovx's bridge command is the host's own");
+    // A drovx too old to run /tree itself sends it as a message: it never reaches the agent.
+    c.prompt("t1", "/tree");
+    let refused = c.until("refusal", |e| e.rejection_reason.is_some());
+    assert!(refused.rejection_reason.unwrap().contains("update drovx"));
+    assert!(agent_prompts(&h).is_empty());
 }
 
 #[test]
@@ -1864,7 +1958,11 @@ fn a_pi_older_than_the_host_supports_says_to_update_it_and_a_recent_one_runs() {
     let h = host_with_pi(&temp("new-pi"), json!({ "reply": REPLY }), Some("1.9.1"), &[]);
     let mut c = open_when(&h, "new-pi", |a| a["state"] != "starting");
     assert_eq!(agent_report(&c)["state"], "running");
-    assert_eq!(agent_seen(&h)["argv"].as_array().unwrap()[1..], [json!("--mode"), json!("rpc")], "Pi in RPC mode");
+    let argv = agent_seen(&h)["argv"].clone();
+    assert_eq!(argv.as_array().unwrap()[1..3], [json!("--mode"), json!("rpc")], "Pi in RPC mode");
+    assert_eq!(argv[3], "-e", "with drovx's bridge extension: {argv}");
+    let bridge = std::fs::read_to_string(argv[4].as_str().unwrap()).unwrap();
+    assert!(bridge.contains("registerCommand(\"drovx-tree\""), "{bridge}");
     c.prompt("t1", "hello");
     c.until("turn end", |e| kind(e) == "chat/turnComplete");
     assert_eq!(answer(c.chat(), 0), REPLY.concat());

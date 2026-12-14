@@ -7,11 +7,13 @@
 //! - `open(url)`: opens an http(s) URL in the browser (Windows' browser under WSL).
 //!
 //! `@drovx/app`, for built-in shards only (the settings sheet): the app's own settings.
-//! - `settings()` → `{ mode, themeDark, themeLight, fontSize, uiFont, monoFont, confirmClose, modelCycle: [id], fontsFound: { ui, mono }, path }`
+//! - `settings()` → `{ mode, themeDark, themeLight, fontSize, uiFont, monoFont, confirmClose, modelCycle: [id], treeSummary, fontsFound: { ui, mono }, path }`
+//!   (`treeSummary`: what `/tree` does with the branch it leaves: `ask`, `none`, `summarize` or
+//!   `instructions` (summarize, asking what to keep))
 //! - `themes()` → `[{ name, dark, colors: { canvas, border, accent, success, warning, danger, info } }]`
 //!   (colours as `#rrggbb`, to preview a theme other than the current one)
 //! - `fonts()` → `{ interface: [family], code: [family] }`: the installed families
-//! - `set({ mode?, themeDark?, themeLight?, fontSize?, uiFont?, monoFont?, confirmClose?, modelCycle? })`: saves the
+//! - `set({ mode?, themeDark?, themeLight?, fontSize?, uiFont?, monoFont?, confirmClose?, modelCycle?, treeSummary? })`: saves the
 //!   settings and applies them
 //! - `ui.fontText(text, { family, size, color, weight })`: text in a named family (a font sample)
 //! - `keys()` → `{ actions: [{ name, label, group, keys: ["Ctrl+Shift+T", "Leader X"], defaults, custom, problem }],
@@ -111,7 +113,7 @@ fn install_app(host: &mut Host<'_>) -> JsResult<()> {
         json(ctx, serde_json::json!({
             "mode": s.mode, "themeDark": s.theme_dark, "themeLight": s.theme_light, "fontSize": s.font_size,
             "uiFont": s.ui_font, "monoFont": s.mono_font, "confirmClose": s.confirm_close, "fontsFound": { "ui": ui, "mono": mono },
-            "modelCycle": s.model_cycle, "path": Settings::path().display().to_string(),
+            "modelCycle": s.model_cycle, "treeSummary": s.tree_summary, "path": Settings::path().display().to_string(),
         }))
     });
     let themes = ctx.new_local_fn("themes", move |ctx, _| {
@@ -140,10 +142,11 @@ fn install_app(host: &mut Host<'_>) -> JsResult<()> {
                 ("uiFont", Data::String(f)) if !f.trim().is_empty() => s.ui_font = f,
                 ("monoFont", Data::String(f)) if !f.trim().is_empty() => s.mono_font = f,
                 ("confirmClose", Data::Bool(b)) => s.confirm_close = b,
+                ("treeSummary", Data::String(t)) if crate::theme::TREE_SUMMARY.contains(&t.as_str()) => s.tree_summary = t,
                 ("modelCycle", value) => {
                     s.model_cycle = serde_json::from_value(json_of(&value)).map_err(|_| ctx.error("modelCycle takes a list of model IDs"))?;
                 }
-                (_, value) => return Err(ctx.error(&format!("set: bad {key}: {value:?} (mode: dark|light|system, themeDark, themeLight, uiFont, monoFont: names, fontSize: 10..20, confirmClose: true|false)"))),
+                (_, value) => return Err(ctx.error(&format!("set: bad {key}: {value:?} (mode: dark|light|system, themeDark, themeLight, uiFont, monoFont: names, fontSize: 10..20, confirmClose: true|false, treeSummary: ask|none|summarize|instructions)"))),
             }
         }
         if let Err(e) = s.write() {
@@ -315,8 +318,17 @@ fn json_of(d: &Data) -> serde_json::Value {
 ///   (the agent works); the host refuses with why (`notice`) what the agent cannot do. A new,
 ///   resumed or forked conversation replaces `state()`'s turns; `state()`'s `compactions`
 ///   (`[{ id, turns, state: "running" | "done" | "failed" | "stopped", reason, tokensBefore,
-///   tokensAfter, summary, error }]`) lists the conversation's compactions, each after its
-///   `turns` first turns
+///   tokensAfter, summary, error, kind }]`) lists the conversation's compactions, each after its
+///   `turns` first turns; `kind: "branch"`: the summary of a branch `/tree` left
+/// - `listTree()`: asks for Leo's messages on every branch of the conversation: `state()`'s `tree`
+///   becomes `{ loading, error, items: [{ entryId, text, depth, onPath, here, label, at (ms) }] }`
+///   once the agent host answers: in reading order, the branch the conversation is on last,
+///   indented (`depth`) where the conversation branches; `onPath`: on the branch it is on,
+///   `here`: the last message there
+/// - `goTo(entryId, summarize, instructions)` → null, or why not (the agent works): goes back to
+///   just before that message, in the same conversation, `summarize`: with a summary of the
+///   branch left (`instructions` may be empty); `state()`'s `moving` (`{ summarizing }` or null)
+///   says it is on its way. The host then replaces the turns as for a fork, or refuses with why
 /// - `state()`'s `startAgain`: the agent can start again (it exited or could not start, or its
 ///   host is gone or speaks another protocol); `startAgain()` → null, or why not: the host starts
 ///   its agent again, else a new agent pane takes this one's place, on the same conversation
@@ -439,7 +451,20 @@ fn install_chat(host: &mut Host<'_>, id: &str) -> JsResult<()> {
         let r = crate::agent::get(&t).ok_or_else(|| missing(&t)).and_then(|c| c.dismiss(&request));
         answer(ctx, r)
     });
-    let u = id.to_owned();
+    let (u, v, w) = (id.to_owned(), id.to_owned(), id.to_owned());
+    let list_tree = ctx.new_local_fn("listTree", move |_, _| {
+        if let Some(c) = crate::agent::get(&v) {
+            c.list_tree();
+        }
+        Ok(Val::UNDEFINED)
+    });
+    let go_to = ctx.new_local_fn("goTo", move |ctx, args| {
+        let entry = ctx.as_str(args.get(0)).unwrap_or_default();
+        let summarize = matches!(Data::from_val(ctx, args.get(1)), Data::Bool(true));
+        let instructions = ctx.as_str(args.get(2)).unwrap_or_default();
+        let r = crate::agent::get(&w).ok_or_else(|| missing(&w)).and_then(|c| c.go_to(&entry, summarize, &instructions));
+        answer(ctx, r)
+    });
     let start_again = ctx.new_local_fn("startAgain", move |ctx, _| {
         let r = crate::agent::get(&u).ok_or_else(|| missing(&u)).and_then(|c| c.start_again());
         answer(ctx, r)
@@ -450,13 +475,14 @@ fn install_chat(host: &mut Host<'_>, id: &str) -> JsResult<()> {
         crate::agent::touch_all();
         answer(ctx, r)
     });
-    let module = ctx.new_object(22);
+    let module = ctx.new_object(24);
     for (name, f) in [
         ("startAgain", start_again), ("trustRule", trust_rule),
         ("state", state), ("step", step), ("send", send), ("cancel", cancel),
         ("steer", steer), ("followUp", follow_up), ("complete", complete), ("setDraft", set_draft), ("keys", keys),
         ("models", models), ("setModel", set_model), ("setThinking", set_thinking), ("cycleThinking", cycle_thinking),
         ("listConversations", list_conversations), ("newConversation", new_conversation), ("resume", resume), ("fork", fork), ("compact", compact),
+        ("listTree", list_tree), ("goTo", go_to),
         ("answer", answer_ask), ("dismiss", dismiss),
     ] {
         ctx.obj_set_str(module, name, f);

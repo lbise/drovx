@@ -47,6 +47,16 @@ waits `compactDelay` seconds, then `compaction_end` and its answer: `compact` (t
 tokensBefore, estimatedTokensAfter; the summary names the instructions) or, with `compactError`,
 a failure. `cancelSwitch`: an extension cancels new_session, switch_session and fork.
 
+The tree: each entry has a parent (the entry before it when it was written) and the conversation
+is on a leaf; `get_messages`, `get_fork_messages` and `fork` read the branch from the root to the
+leaf, `get_tree` every entry (Pi's nodes; each entry's timestamp says in which order it was
+written). drovx's bridge extension is loaded (`get_commands` lists `drovx-tree`; `noBridge`: it is
+not): `/drovx-tree {"entryId", "summarize", "instructions"}` as a `prompt` moves the leaf as Pi's
+navigateTree does (a user message: to its parent; with `summarize`, a `branchSummary` entry there
+whose summary names the instructions), reports as the bridge does (a `setStatus` of `drovx-tree`:
+the message's text, or `treeError`'s error, or cancelled with `cancelTree`) after `treeDelay`
+seconds, then answers `handled`.
+
 Dialogs (Pi's RPC extension UI, rpc-extension-ui.md): a tool with `"dialogs": [DIALOG, ...]` asks
 each in turn (`extension_ui_request`, DIALOG its fields: `method`, `title`, `options`, `message`,
 `placeholder`, `prefill`, `timeout`) and waits for its `extension_ui_response` (Pi's default on
@@ -80,13 +90,70 @@ steering, follow_ups = [], []
 running = threading.Event()
 # The current conversation: its ID, and its messages as [entry ID, message].
 ids = itertools.count(1)
-conversation = {"id": session or script.get("sessionId", "01a26000-0000-7000-8000-000000000000"),
-                "entries": [[f"h{n}", m] for n, m in enumerate(script.get("history", []))] if session else []}
+conversation = {"id": session or script.get("sessionId", "01a26000-0000-7000-8000-000000000000"), "entries": [], "parents": {}, "leaf": None}
+
+
+def reset(entries):
+    """The conversation becomes `entries` ([entry ID, message]), each after the one before."""
+    conversation["entries"] = list(entries)
+    conversation["parents"] = {}
+    parent = None
+    for i, _ in entries:
+        conversation["parents"][i] = parent
+        parent = i
+    conversation["leaf"] = parent
+
+
+reset([[f"h{n}", m] for n, m in enumerate(script.get("history", []))] if session else [])
 
 
 def remember(message):
     with lock:
-        conversation["entries"].append([f"e{next(ids)}", message])
+        i = f"e{next(ids)}"
+        conversation["entries"].append([i, message])
+        conversation["parents"][i] = conversation["leaf"]
+        conversation["leaf"] = i
+
+
+def path():
+    """The entries from the root to the leaf: the branch the conversation is on."""
+    by_id = dict((i, m) for i, m in conversation["entries"])
+    out, at = [], conversation["leaf"]
+    while at is not None:
+        out.append([at, by_id[at]])
+        at = conversation["parents"][at]
+    return out[::-1]
+
+
+def tree():
+    """Pi's get_tree: every entry as a node with its children, in the order they were written."""
+    order = {i: n for n, (i, _) in enumerate(conversation["entries"])}
+
+    def node(i, m):
+        n = order[i]
+        entry = {"type": "message", "id": i, "parentId": conversation["parents"][i], "timestamp": f"2026-12-12T10:{n // 60:02}:{n % 60:02}.000Z", "message": m}
+        return {"entry": entry, "children": [node(c, cm) for c, cm in conversation["entries"] if conversation["parents"][c] == i]}
+
+    return [node(i, m) for i, m in conversation["entries"] if conversation["parents"][i] is None]
+
+
+def jump(args):
+    """The bridge's /drovx-tree: what it reports."""
+    time.sleep(script.get("treeDelay", 0.0))
+    if script.get("treeError"):
+        return {"error": script["treeError"]}
+    if script.get("cancelTree"):
+        return {"cancelled": True}
+    target = next((m for i, m in conversation["entries"] if i == args.get("entryId")), None)
+    if target is None:
+        return {"error": f"No entry {args.get('entryId')} in this conversation"}
+    user = target.get("role") == "user"
+    leaf = conversation["parents"][args["entryId"]] if user else args["entryId"]
+    with lock:
+        conversation["leaf"] = leaf
+    if args.get("summarize"):
+        remember({"role": "branchSummary", "summary": f"Branch summary. Instructions: {args.get('instructions', 'none')}", "fromId": "x", "timestamp": 0})
+    return {"text": text_of(target) if user else ""}
 
 
 def text_of(message):
@@ -380,6 +447,11 @@ for line in sys.stdin:
         queue_update()
         reply["data"] = {"disposition": "queued"}
         out(reply)
+    elif kind == "prompt" and command.get("message", "").startswith("/drovx-tree ") and not script.get("noBridge"):
+        said = jump(json.loads(command["message"].split(" ", 1)[1]))
+        out({"type": "extension_ui_request", "id": f"ui-{next(dialog_ids)}", "method": "setStatus", "statusKey": "drovx-tree", "statusText": json.dumps(said)})
+        reply["data"] = {"disposition": "handled"}
+        out(reply)
     elif kind == "prompt":
         prompts += 1
         if prompts == script.get("crashOn") and not os.path.exists("crashed"):
@@ -399,13 +471,14 @@ for line in sys.stdin:
         queue_update()
         out(reply)
     elif kind == "get_commands":
-        reply["data"] = {"commands": script.get("commands", DEFAULT_COMMANDS)}
+        bridge = [] if script.get("noBridge") else [{"name": "drovx-tree", "description": "drovx: go to a point of the conversation's tree", "source": "extension"}]
+        reply["data"] = {"commands": script.get("commands", DEFAULT_COMMANDS) + bridge}
         out(reply)
     elif kind == "abort":
         abort.set()
         out(reply)
     elif kind == "get_state":
-        reply["data"] = {"sessionId": conversation["id"], "isStreaming": False, "messageCount": len(conversation["entries"]),
+        reply["data"] = {"sessionId": conversation["id"], "isStreaming": False, "messageCount": len(path()),
                          "model": find_model(current["model"]), "thinkingLevel": current["level"]}
         if session_file():
             reply["data"]["sessionFile"] = session_file()
@@ -436,34 +509,41 @@ for line in sys.stdin:
     elif kind == "set_thinking_level":
         set_level(command.get("level", "off"))
         out(reply)
+    elif kind == "get_tree":
+        reply["data"] = {"tree": tree(), "leafId": conversation["leaf"]}
+        out(reply)
     elif kind == "get_messages":
-        reply["data"] = {"messages": [m for _, m in conversation["entries"]]}
+        reply["data"] = {"messages": [m for _, m in path()]}
         out(reply)
     elif kind in ("new_session", "switch_session", "fork") and script.get("cancelSwitch"):
         reply["data"] = {"cancelled": True}
         out(reply)
     elif kind == "new_session":
-        conversation.update(id=f"01a26000-0000-7000-8000-{next(ids):012d}", entries=[])
+        conversation.update(id=f"01a26000-0000-7000-8000-{next(ids):012d}")
+        reset([])
         reply["data"] = {"cancelled": False}
         out(reply)
     elif kind == "switch_session":
         try:
             lines = [json.loads(l) for l in open(command["sessionPath"]) if l.strip()]
-            conversation.update(id=lines[0]["id"], entries=[[e["id"], e["message"]] for e in lines[1:] if e.get("type") == "message"])
+            conversation.update(id=lines[0]["id"])
+            reset([[e["id"], e["message"]] for e in lines[1:] if e.get("type") == "message"])
             reply["data"] = {"cancelled": False}
         except OSError as e:
             reply.update(success=False, error=f"Cannot open session: {e}")
         out(reply)
     elif kind == "get_fork_messages":
-        reply["data"] = {"messages": [{"entryId": i, "text": text_of(m)} for i, m in conversation["entries"] if m.get("role") == "user"]}
+        reply["data"] = {"messages": [{"entryId": i, "text": text_of(m)} for i, m in path() if m.get("role") == "user"]}
         out(reply)
     elif kind == "fork":
-        at = next((n for n, (i, _) in enumerate(conversation["entries"]) if i == command.get("entryId")), None)
+        branch = path()
+        at = next((n for n, (i, _) in enumerate(branch) if i == command.get("entryId")), None)
         if at is None:
             reply.update(success=False, error="Invalid entry ID for forking")
         else:
-            reply["data"] = {"text": text_of(conversation["entries"][at][1]), "cancelled": False}
-            conversation.update(id=f"01a26000-0000-7000-8000-{next(ids):012d}", entries=conversation["entries"][:at])
+            reply["data"] = {"text": text_of(branch[at][1]), "cancelled": False}
+            conversation.update(id=f"01a26000-0000-7000-8000-{next(ids):012d}")
+            reset(branch[:at])
         out(reply)
     elif kind == "compact":
         threading.Thread(target=compact, args=(command,), daemon=True).start()

@@ -17,12 +17,16 @@
 //! `dialogs.rs`; a client that answers them says so in `initialize`'s or `reconnect`'s
 //! `_meta["drovx/asks"]`)
 //! from clients, and drovx's own conversation actions (`drovx/newConversation`,
-//! `drovx/resumeConversation`, `drovx/forkConversation`, `drovx/compactConversation`, `pi.rs`)
+//! `drovx/resumeConversation`, `drovx/forkConversation`, `drovx/compactConversation`,
+//! `drovx/treeConversation`, `pi.rs`)
 //! and `drovx/restartAgent` (the agent exited, crashed or could not start: start it again, on
 //! the conversation it was on once saved);
 //! other actions are refused with a reason. The root channel lists the agent's models. The
 //! `completions` command completes `/` commands (`completionTriggerCharacters`); `listSessions`
-//! lists the folder's conversations (`sessions.rs`), newest first.
+//! lists the folder's conversations (`sessions.rs`), newest first; `drovx/conversationTree` lists
+//! Leo's messages on every branch of the conversation (`tree.rs`). A turn whose message is one of
+//! drovx's own `/` commands (from a drovx too old to run it) is refused.
+//! Pi's default command loads drovx's bridge extension, written next to the socket (`pi.rs`).
 //! `--session ID` resumes a conversation: the agent starts on it and its turns are loaded.
 //!
 //! The agent is started with the user's own setup, in the pane's folder: Pi loads its
@@ -34,6 +38,7 @@ mod pi;
 mod sessions;
 mod steps;
 mod term;
+mod tree;
 
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
@@ -163,7 +168,8 @@ fn main() {
     let chat = format!("ahp-chat:/{}", args.socket.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "main".into()));
     let shared: Shared = Arc::new(Mutex::new(Host { hub: Hub::new(&chat, &args.title, args.replay), agent: pi::Agent::default() }));
     let _ = HOST.set(shared.clone());
-    let launch = pi::Launch { agent: args.agent, session: args.session, cwd: args.cwd };
+    let bridge = args.socket.parent().and_then(pi::bridge);
+    let launch = pi::Launch { agent: args.agent, session: args.session, cwd: args.cwd, bridge };
     shared.lock().unwrap().hub.conversation(launch.session.as_deref(), &launch.cwd);
     log(&format!("drovx agent host {}: `{}` in {}", env!("CARGO_PKG_VERSION"), launch.argv().join(" "), launch.cwd.display()));
     log("this is an agent pane: drovx shows it as a chat");
@@ -232,6 +238,13 @@ fn handle(h: &mut Host, client: &mut Option<(u64, String)>, tx: &std::sync::mpsc
             return Some(Err((-32603, format!("The agent is not running: {}", h.agent.down.as_deref().unwrap_or("it has not started")))));
         }
         h.agent.list(tx.clone(), id?.clone());
+        return None;
+    }
+    if method == "drovx/conversationTree" {
+        if !h.agent.running {
+            return Some(Err((-32603, format!("The agent is not running: {}", h.agent.down.as_deref().unwrap_or("it has not started")))));
+        }
+        h.agent.tree(tx.clone(), id?.clone());
         return None;
     }
     Some(respond(h, client, tx, method, params))
@@ -349,6 +362,10 @@ fn dispatch(h: &mut Host, client_id: &str, params: &Value) {
         return;
     }
     match &action {
+        StateAction::ChatTurnStarted(a) if pi::builtin(&a.message.text).is_some() => {
+            let name = pi::builtin(&a.message.text).unwrap_or_default();
+            h.hub.reject(&channel, action, origin, &format!("drovx runs /{name} itself, and this drovx is too old to: update drovx"));
+        }
         StateAction::ChatTurnStarted(a) => match h.agent.refuse_turn() {
             Some(why) => {
                 h.hub.reject(&channel, action, origin, &why);

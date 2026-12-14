@@ -180,7 +180,13 @@ pub struct Settings {
     pub keys: serde_json::Value,
     /// Starred provider/model IDs. With no stars the composer cycles all available models.
     pub model_cycle: Vec<String>,
+    /// What `/tree` does with the branch it leaves ([`TREE_SUMMARY`]): ask each time, or the
+    /// answer remembered.
+    pub tree_summary: String,
 }
+
+/// `tree_summary`'s values: ask each time; no summary; a summary; a summary, asking what it keeps.
+pub const TREE_SUMMARY: &[&str] = &["ask", "none", "summarize", "instructions"];
 
 impl Default for Settings {
     fn default() -> Settings {
@@ -194,6 +200,7 @@ impl Default for Settings {
             confirm_close: true,
             keys: serde_json::Value::Null,
             model_cycle: vec![],
+            tree_summary: "ask".into(),
         }
     }
 }
@@ -224,6 +231,7 @@ impl Settings {
             confirm_close: j["confirm_close"].as_bool().unwrap_or(d.confirm_close),
             keys: j["keys"].clone(),
             model_cycle: serde_json::from_value(j["model_cycle"].clone()).unwrap_or_default(),
+            tree_summary: j["tree_summary"].as_str().filter(|t| TREE_SUMMARY.contains(t)).unwrap_or(&d.tree_summary).to_owned(),
         };
         *LAST.lock().unwrap() = Some(read.clone());
         read
@@ -241,6 +249,9 @@ impl Settings {
         });
         if !self.model_cycle.is_empty() {
             json["model_cycle"] = serde_json::json!(self.model_cycle);
+        }
+        if self.tree_summary != "ask" {
+            json["tree_summary"] = self.tree_summary.clone().into();
         }
         let empty = self.keys.is_null() || self.keys.as_object().is_some_and(|m| m.is_empty());
         if !empty {

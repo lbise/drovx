@@ -680,7 +680,7 @@ fn idle_action(seq: u64, action: Value) -> Value {
 fn ctrl_shift_m_opens_the_conversation_menu_and_new_starts_a_new_one() {
     let rec = fixture("conversation.jsonl");
     let (stdout, tree) = play("menu-open", &rec, &[ctrl_shift("m")]);
-    in_order(&tree, &["New conversation", "Resume", "Fork", "Compact"]);
+    in_order(&tree, &["New conversation", "Resume", "Fork", "Compact", "Tree"]);
     assert!(actions(&stdout).is_empty(), "{stdout}");
     let (stdout, tree) = play("menu-new", &rec, &[typed("a draft"), ctrl_shift("m"), key("Enter")]);
     assert_eq!(actions(&stdout), [json!({ "type": "drovx/newConversation" })], "never a prompt: {stdout}");
@@ -722,7 +722,7 @@ fn fork_lists_leos_messages_and_forks_from_the_one_picked() {
 #[test]
 fn compact_takes_optional_instructions() {
     let rec = fixture("conversation.jsonl");
-    let (stdout, _) = play("compact-menu", &rec, &[ctrl_shift("m"), key("ArrowUp"), key("Enter"), typed("Keep the API notes"), key("Enter")]);
+    let (stdout, _) = play("compact-menu", &rec, &[ctrl_shift("m"), key("ArrowUp"), key("ArrowUp"), key("Enter"), typed("Keep the API notes"), key("Enter")]);
     assert_eq!(drovx_actions(&stdout), [json!({ "type": "drovx/compactConversation", "instructions": "Keep the API notes" })], "{stdout}");
     let (stdout, _) = play("compact-slash", &rec, &[typed("/compact focus on the tests"), key("Enter")]);
     assert_eq!(drovx_actions(&stdout), [json!({ "type": "drovx/compactConversation", "instructions": "focus on the tests" })], "{stdout}");
@@ -748,6 +748,94 @@ fn a_compaction_shows_while_it_runs_then_what_it_saved_or_why_it_failed() {
     let rec = recording("compact-failed", "conversation.jsonl", None, &[at(json!({ "id": "c1", "turns": 1, "state": "failed", "error": "No API key for anthropic" }))]);
     let (_, tree) = play("compact-failed", &rec, &[]);
     in_order(&tree, &["Compaction failed", "No API key for anthropic"]);
+}
+
+// ---- The tree -----------------------------------------------------------------------------------
+
+/// The host's answer to `drovx/conversationTree`: the tour, then two branches after it, the
+/// conversation on the second (`try tabs`).
+fn tree_listed() -> Value {
+    let row = |id: &str, text: &str, depth: u64, on: bool| json!({ "entryId": id, "text": text, "depth": depth, "onPath": on, "here": on && depth > 0, "label": null, "at": 1 });
+    json!({ "jsonrpc": "2.0", "id": 102, "result": { "items": [
+        row("u1", "Give me a tour of this repo", 0, true), row("u2", "try spaces", 1, false), row("u3", "try tabs", 1, true),
+    ] } })
+}
+
+/// [`play`] with `dir` as the check's home, which keeps its settings between runs (not its state:
+/// the draft starts empty).
+fn play_in(dir: &Path, name: &str, recording: &Path, steps: &[(Value, f64)]) -> (String, String) {
+    let _ = std::fs::remove_dir_all(dir.join("state"));
+    let (script, end) = keys_script(name, steps);
+    let wait = format!("{}", end + 1.0);
+    let (code, stdout, tree) = check_in(dir, recording, &["--script", script.to_str().unwrap(), "--wait", &wait]);
+    let _ = std::fs::remove_file(&script);
+    assert_eq!(code, 0, "{stdout}");
+    (stdout, tree)
+}
+
+fn shift_enter() -> (Value, f64) {
+    (json!({ "type": "key", "name": "Enter", "shift": true }), 0.5)
+}
+
+#[test]
+fn tree_lists_leos_messages_on_every_branch_and_asks_what_to_do_with_the_one_left() {
+    let rec = recording("tree", "conversation.jsonl", None, &[tree_listed()]);
+    let (stdout, tree) = play("tree-list", &rec, &[typed("/tree"), key("Enter")]);
+    assert!(sends(&stdout).iter().any(|m| m["method"] == "drovx/conversationTree"), "asks the host: {stdout}");
+    in_order(&tree, &["Give me a tour of this repo", "try spaces", "try tabs"]);
+    assert!(actions(&stdout).is_empty(), "{stdout}");
+    // Up from the last message on its branch, then Enter: what to do with the branch left.
+    let (stdout, tree) = play("tree-ask", &rec, &[typed("/tree"), key("Enter"), key("ArrowUp"), key("Enter")]);
+    assert!(drovx_actions(&stdout).is_empty(), "nothing yet: {stdout}");
+    in_order(&tree, &["No summary", "Summarize the branch you leave", "Summarize it, saying what to keep", "Remember my choice"]);
+    let (stdout, tree) = play("tree-none", &rec, &[typed("/tree"), key("Enter"), key("ArrowUp"), key("Enter"), key("Enter")]);
+    assert_eq!(drovx_actions(&stdout), [json!({ "type": "drovx/treeConversation", "entryId": "u2" })], "{stdout}");
+    assert_eq!(composer_text(&tree), "try spaces", "the message gone back to, to edit and send again");
+    assert!(tree.contains("Going back"), "on its way until the host says");
+    // A summary keeping what Leo says.
+    let (stdout, tree) = play("tree-instructions", &rec, &[
+        typed("/tree"), key("Enter"), key("Enter"), key("ArrowDown"), key("ArrowDown"), key("Enter"), typed("keep the plan"), key("Enter"),
+    ]);
+    let _ = std::fs::remove_file(&rec);
+    assert_eq!(drovx_actions(&stdout), [json!({ "type": "drovx/treeConversation", "entryId": "u3", "summarize": true, "instructions": "keep the plan" })], "{stdout}");
+    assert!(tree.contains("Summarizing the branch you leave"), "{tree}");
+}
+
+#[test]
+fn tree_remembers_what_to_do_with_the_branch_left_and_shift_enter_asks_again() {
+    let dir = std::env::temp_dir().join(format!("drovx-check-chat-{}-tree-remember", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let rec = recording("tree-remember", "conversation.jsonl", None, &[tree_listed()]);
+    // Remember my choice, then Summarize.
+    let (stdout, _) = play_in(&dir, "tree-remember", &rec, &[typed("/tree"), key("Enter"), key("Enter"), key("ArrowUp"), key("Enter"), key("ArrowDown"), key("ArrowDown"), key("Enter")]);
+    assert_eq!(drovx_actions(&stdout), [json!({ "type": "drovx/treeConversation", "entryId": "u3", "summarize": true })], "{stdout}");
+    let settings: Value = serde_json::from_str(&std::fs::read_to_string(dir.join(".config/drovx/settings.json")).unwrap()).unwrap();
+    assert_eq!(settings["tree_summary"], "summarize");
+    // Next time, no question; the list says what Enter does.
+    let (stdout, _) = play_in(&dir, "tree-remembered", &rec, &[typed("/tree"), key("Enter"), key("ArrowUp"), key("Enter")]);
+    assert_eq!(drovx_actions(&stdout), [json!({ "type": "drovx/treeConversation", "entryId": "u2", "summarize": true })], "{stdout}");
+    let (_, tree) = play_in(&dir, "tree-hint", &rec, &[typed("/tree"), key("Enter")]);
+    assert!(tree.contains("the branch you leave: summarized"), "{tree}");
+    let (stdout, tree) = play_in(&dir, "tree-ask-again", &rec, &[typed("/tree"), key("Enter"), shift_enter()]);
+    let _ = std::fs::remove_file(&rec);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(drovx_actions(&stdout).is_empty(), "{stdout}");
+    assert!(tree.contains("Remember my choice"), "the question, after all");
+}
+
+#[test]
+fn a_branchs_summary_shows_where_it_was_made() {
+    let summary = json!({ "id": "b1", "turns": 1, "state": "done", "kind": "branch", "summary": "Tried spaces; the user preferred tabs." });
+    let rec = recording("branch-summary", "conversation.jsonl", None, &[idle_action(900, json!({ "type": "drovx/compactions", "compactions": [summary] }))]);
+    let (_, tree) = play("branch-summary", &rec, &[]);
+    in_order(&tree, &["Give me a tour of this repo", "Summary of the branch you left"]);
+    assert!(!tree.contains("Tried spaces"), "the summary opens on demand");
+    let script = clicks(&["compaction:b1"]);
+    let (code, stdout, tree) = check_on(&rec, "branch-summary-open", &["--script", script.to_str().unwrap()]);
+    let _ = std::fs::remove_file(&script);
+    let _ = std::fs::remove_file(&rec);
+    assert_eq!(code, 0, "{stdout}");
+    assert!(tree.contains("Tried spaces; the user preferred tabs."), "{tree}");
 }
 
 /// The host's `/` completions: drovx's own commands, then one of the agent's.

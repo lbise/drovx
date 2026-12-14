@@ -10,7 +10,7 @@
 //! chat's `_meta`, so snapshots carry it); `drovx/conversation` names the conversation the pane
 //! is on, once saved, and its folder (`_meta["drovx/conversation"]`); `drovx/compactions` lists the conversation's
 //! compactions (`_meta["drovx/compactions"]`, `pi.rs`); `drovx/conversationChanged` says the chat
-//! now shows another conversation (new, resumed or forked): its turns, pending messages and
+//! now shows another conversation (new, resumed or forked, or the same one after a jump in its tree): its turns, pending messages and
 //! compactions go, and the new conversation's turns follow. A finished tool call's `_meta` may
 //! carry `drovx/diff` (an edit's unified patch) and `drovx/durationMs` (`steps.rs`).
 

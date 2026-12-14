@@ -70,9 +70,27 @@ function settingsPage(s) {
         [{ value: "ask", label: "Asks first" }, { value: "now", label: "Closes at once" }],
         s.confirmClose ? "ask" : "now", (v) => app.set({ confirmClose: v === "ask" }))),
     ]),
+    block("Chat", [
+      ui.text("When /tree leaves a branch of the conversation", { size: S.md, color: "muted", w: "full", px: kit.PAD, pb: 4 }),
+      ...TREE_SUMMARY.map(([value, words]) => {
+        const on = (s.treeSummary || "ask") === value;
+        return kit.item({ key: `tree-${value}`, picked: on, onPress: () => app.set({ treeSummary: value }) }, [
+          ui.text(words, { size: S.md, weight: on ? "semibold" : "regular", color: on ? "text" : "muted", grow: 1, minW: 0, truncate: true }),
+          on && kit.icon("check", { color: "accent", weight: "bold" }),
+        ]);
+      }),
+    ]),
     block("Keys", [keysRow(app.keys())]),
   ];
 }
+
+/** What /tree does with the branch it leaves: ask each time, or the answer remembered. */
+const TREE_SUMMARY = [
+  ["ask", "Ask each time"],
+  ["none", "No summary"],
+  ["summarize", "Summarize it"],
+  ["instructions", "Summarize it, saying what to keep"],
+];
 
 /** The way into the shortcuts page: how many are changed, and whether settings.json has problems. */
 function keysRow(k) {

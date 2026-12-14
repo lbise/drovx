@@ -44,6 +44,15 @@
 //!   conversations. A new, resumed or forked conversation replaces the chat's
 //!   (`drovx/conversationChanged`, with the forked message's text), its saved turns loaded as at
 //!   start. `listSessions` lists the folder's conversations (`sessions.rs`).
+//! - The conversation's tree (Pi's /tree), which RPC can read but not move in: Pi's default command
+//!   loads drovx's bridge extension (`bridge.js`, `-e`). `drovx/conversationTree` (a request)
+//!   lists Leo's messages on every branch (`get_tree`, `tree.rs`); `drovx/treeConversation` with
+//!   an `entryId`, and `summarize` and `instructions` for a summary of the branch left, goes back
+//!   to just before that message in the same conversation: once `get_commands` says the bridge
+//!   is there, its command goes as a `prompt` (it never reaches the model), and the bridge says
+//!   how it went in a status (`setStatus`) before the prompt's answer. Published, the chat then
+//!   reloads as for a fork (`drovx/conversationChanged`, reason `tree`, with the message's text),
+//!   else refused with why. A branch's summary shows as a compaction does (`kind: "branch"`).
 //! - Compaction (asked for, or Pi's own when the context fills up): `compaction_start` and
 //!   `compaction_end` are the chat's compactions (`drovx/compactions`: where in the conversation,
 //!   running, done with the tokens before and after and the summary, failed with why, or
@@ -83,12 +92,44 @@ pub struct Launch {
     pub session: Option<String>,
     /// The agent's folder (labels show paths inside it relative to it).
     pub cwd: PathBuf,
+    /// drovx's bridge extension for Pi ([`bridge`]), loaded into Pi's default command.
+    pub bridge: Option<PathBuf>,
+}
+
+/// drovx's bridge extension for Pi (`bridge.js`): what Pi's RPC mode lacks, as an extension's
+/// command the host sends as a prompt.
+const BRIDGE: &str = include_str!("bridge.js");
+
+/// The bridge's command: a jump in the conversation's tree, and the status it reports with.
+const TREE_COMMAND: &str = "drovx-tree";
+
+/// Writes the bridge extension into `dir` (once per content: hosts of other builds keep theirs)
+/// and returns its path.
+pub fn bridge(dir: &std::path::Path) -> Option<PathBuf> {
+    let hash = BRIDGE.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+    let path = dir.join(format!("pi-bridge-{hash:016x}.js"));
+    if std::fs::read_to_string(&path).is_ok_and(|s| s == BRIDGE) {
+        return Some(path);
+    }
+    // Whole or not at all: another host may start Pi on it meanwhile.
+    let tmp = dir.join(format!(".pi-bridge-{}.js", std::process::id()));
+    let written = std::fs::write(&tmp, BRIDGE).and_then(|_| std::fs::rename(&tmp, &path));
+    match written {
+        Ok(()) => Some(path),
+        Err(e) => {
+            log(&format!("error: cannot write drovx's Pi extension to {}: {e} (/tree will not work)", path.display()));
+            None
+        }
+    }
 }
 
 impl Launch {
     /// The agent's command line, with `--session ID` when it resumes a conversation.
     pub fn argv(&self) -> Vec<String> {
         let mut argv = if self.agent.is_empty() { ["pi", "--mode", "rpc"].map(String::from).to_vec() } else { self.agent.clone() };
+        if let Some(bridge) = self.bridge.as_ref().filter(|_| self.agent.is_empty()) {
+            argv.extend(["-e".into(), bridge.display().to_string()]);
+        }
         if let Some(id) = &self.session {
             argv.extend(["--session".into(), id.clone()]);
         }
@@ -148,6 +189,11 @@ pub struct Agent {
     compacting: bool,
     /// The agent's questions open in the chat (`dialogs.rs`).
     dialogs: crate::dialogs::Dialogs,
+    /// `drovx/conversationTree` requests waiting for the agent's tree: (request ID, where the
+    /// answer goes, the JSON-RPC ID).
+    treeing: Vec<(String, Out<String>, Value)>,
+    /// What the bridge said of the last jump in the tree (its status), until its prompt is answered.
+    jumped: Option<Value>,
 }
 
 /// drovx's own `/` commands, which the chat runs itself: (name, description).
@@ -156,8 +202,16 @@ pub const BUILTINS: &[(&str, &str)] = &[
     ("resume", "Resume one of this folder's conversations"),
     ("fork", "Start a new conversation from one of your messages"),
     ("compact", "Compact the conversation; what follows says what the summary should keep"),
+    ("tree", "Go back to one of your messages, on any branch of this conversation"),
     ("model", "Pick the model the agent answers with"),
 ];
+
+/// Whether `text` is one of drovx's own `/` commands (a drovx too old to run it sent it as a
+/// message): it never reaches the agent.
+pub fn builtin(text: &str) -> Option<&'static str> {
+    let name = text.trim().strip_prefix('/')?.split_whitespace().next()?;
+    BUILTINS.iter().find(|(n, _)| *n == name).map(|(n, _)| *n)
+}
 
 /// A client's conversation action, sent to the agent: what it asked for, and the action to
 /// publish or refuse when the agent answers.
@@ -178,6 +232,9 @@ enum OpKind {
     ForkFrom { text: String, later: usize },
     Fork,
     Compact,
+    /// Checking the bridge is loaded (`get_commands`), then the jump: the bridge's command.
+    TreeFrom(String),
+    Tree,
 }
 
 /// The ID of the `get_state` asked for the model and thinking level only.
@@ -570,6 +627,16 @@ impl Agent {
                 }
                 (OpKind::Compact, record)
             }
+            "drovx/treeConversation" => {
+                let Some(entry) = raw["entryId"].as_str().filter(|e| !e.is_empty()) else {
+                    return refuse(hub, action, origin, "No message to go back to (entryId)");
+                };
+                let mut args = json!({ "entryId": entry, "summarize": raw["summarize"] == true });
+                if let Some(i) = raw["instructions"].as_str().map(str::trim).filter(|i| !i.is_empty()) {
+                    args["instructions"] = i.into();
+                }
+                (OpKind::TreeFrom(format!("/{TREE_COMMAND} {args}")), json!({ "type": "get_commands" }))
+            }
             _ => return refuse(hub, action, origin, "drovx's agent host does not take this action yet"),
         };
         self.op(kind, record, action, origin);
@@ -595,6 +662,8 @@ impl Agent {
             hub.reject(&chat, op.action, op.origin, why);
             return self.flush(hub);
         }
+        // The message forked from, or gone back to: it comes back to the composer.
+        let mut text = v["data"]["text"].as_str().map(str::to_owned);
         let reason = match op.kind {
             OpKind::ResumeFrom(id) => {
                 self.session_file = v["data"]["sessionFile"].as_str().map(PathBuf::from);
@@ -621,6 +690,27 @@ impl Agent {
                 hub.emit(&chat, op.action, op.origin);
                 return self.flush(hub);
             }
+            OpKind::TreeFrom(prompt) => {
+                let commands = v["data"]["commands"].as_array().into_iter().flatten();
+                if !commands.into_iter().any(|c| c["name"] == TREE_COMMAND) {
+                    let why = "The agent cannot go back in its conversation: drovx's extension for Pi did not load (see the agent pane's log)";
+                    hub.reject(&chat, op.action, op.origin, why);
+                    return self.flush(hub);
+                }
+                self.jumped = None;
+                return self.op(OpKind::Tree, json!({ "type": "prompt", "message": prompt }), op.action, op.origin);
+            }
+            OpKind::Tree => {
+                let said = self.jumped.take().unwrap_or_else(|| json!({ "error": "The agent did not say where it went" }));
+                let why = said["error"].as_str().or(said["cancelled"].as_bool().filter(|c| *c).map(|_| "An extension of the agent cancelled it"));
+                if let Some(why) = why {
+                    log(&format!("error: tree jump refused: {why}"));
+                    hub.reject(&chat, op.action, op.origin, why);
+                    return self.flush(hub);
+                }
+                text = said["text"].as_str().map(str::to_owned);
+                "tree"
+            }
             OpKind::New => "new",
             OpKind::Resume => "resume",
             OpKind::Fork => "fork",
@@ -628,7 +718,7 @@ impl Agent {
         log(&format!("conversation: {reason}"));
         hub.emit(&chat, op.action, op.origin);
         let mut changed = json!({ "type": crate::hub::CONVERSATION_CHANGED, "reason": reason });
-        if let Some(text) = v["data"]["text"].as_str() {
+        if let Some(text) = text {
             changed["text"] = text.into();
         }
         hub.emit(&chat, StateAction::Unknown(changed), None);
@@ -648,6 +738,15 @@ impl Agent {
         let request = format!("drovx-list-{}", self.requests);
         self.send(json!({ "id": request, "type": "get_state" }));
         self.listing.push((request, out, id));
+    }
+
+    /// A `drovx/conversationTree` request: answered on `out` with Leo's messages on every branch
+    /// of the conversation (`tree.rs`) once the agent sends its tree.
+    pub fn tree(&mut self, out: Out<String>, id: Value) {
+        self.requests += 1;
+        let request = format!("drovx-tree-{}", self.requests);
+        self.send(json!({ "id": request, "type": "get_tree" }));
+        self.treeing.push((request, out, id));
     }
 
     /// Session token totals count the same context many times. Ask for Pi's current estimate.
@@ -809,7 +908,7 @@ impl Agent {
         }
         let builtins = BUILTINS.iter().map(|(name, description)| json!({ "name": name, "description": description, "source": "drovx" }));
         let items: Vec<Value> = builtins
-            .chain(v["data"]["commands"].as_array().into_iter().flatten().cloned())
+            .chain(v["data"]["commands"].as_array().into_iter().flatten().filter(|c| c["name"] != TREE_COMMAND).cloned())
             .filter_map(|cmd| {
                 let name = format!("/{}", cmd["name"].as_str()?);
                 name.starts_with(&c.prefix).then(|| {
@@ -957,6 +1056,16 @@ impl Agent {
         if let Some(i) = op {
             let op = self.ops.remove(i);
             return self.answered(hub, op, v);
+        }
+        let treeing = v["id"].as_str().and_then(|id| self.treeing.iter().position(|t| t.0 == id)).filter(|_| v["type"] == "response");
+        if let Some(i) = treeing {
+            let (_, out, id) = self.treeing.remove(i);
+            let _ = out.send(if v["success"] == false {
+                crate::hub::error(&id, -32603, v["error"].as_str().unwrap_or("the agent did not send its conversation's tree"))
+            } else {
+                crate::hub::result(&id, json!({ "items": crate::tree::rows(&v["data"]) }))
+            });
+            return;
         }
         match v["type"].as_str().unwrap_or("") {
             "response" if v["command"] == "get_commands" => self.commands(v),
@@ -1194,6 +1303,10 @@ impl Agent {
                 }
                 self.flush(hub);
             }
+            // The bridge's word on a jump in the tree, before its prompt's answer.
+            "extension_ui_request" if v["method"] == "setStatus" && v["statusKey"] == TREE_COMMAND => {
+                self.jumped = v["statusText"].as_str().and_then(|s| serde_json::from_str(s).ok());
+            }
             "extension_ui_request" => {
                 let stdin = &self.stdin;
                 self.dialogs.request(hub, v, &|r| send_to(stdin, r));
@@ -1265,6 +1378,11 @@ impl Agent {
                 "compactionSummary" => {
                     let at = Self::turns_so_far(hub);
                     self.compactions.push(json!({ "id": format!("past-compaction-{n}"), "turns": at, "state": "done", "tokensBefore": m["tokensBefore"], "summary": m["summary"] }));
+                }
+                // What a jump in the tree kept of the branch it left: shown as a compaction is.
+                "branchSummary" => {
+                    let at = Self::turns_so_far(hub);
+                    self.compactions.push(json!({ "id": format!("past-branch-{n}"), "turns": at, "state": "done", "kind": "branch", "summary": m["summary"] }));
                 }
                 "toolResult" => {
                     let Some((id, _, last, _)) = turn.as_mut() else { continue };
