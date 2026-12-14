@@ -60,6 +60,8 @@ pub struct Client {
     /// Set by the wake threads: the model or a terminal has news.
     news: Arc<AtomicBool>,
     waker: Option<Waker>,
+    /// The terminals' Kitty graphics as textures; without it their pictures are not drawn.
+    images: Option<rune::ImageCache>,
     pub metrics: Metrics,
     theme: Option<TerminalTheme>,
     pub colors: TermColors,
@@ -106,6 +108,7 @@ impl Client {
             claimed: HashSet::new(),
             news: Arc::new(AtomicBool::new(true)),
             waker: None,
+            images: None,
             metrics: term::metrics_for(14., &Typography::default()),
             theme: None,
             colors: TermColors::default(),
@@ -134,6 +137,7 @@ impl Client {
             }
         });
         self.host = Some(host);
+        self.images = Some(rune::ImageCache::new(waker.clone()));
         self.waker = Some(waker);
     }
 
@@ -193,6 +197,7 @@ impl Client {
         let cell = self.metrics.cell;
         for t in self.terms.values_mut() {
             t.refresh();
+            t.cache_images(self.images.as_ref());
             t.resize_if_owner(cell);
         }
         self.model = model;
