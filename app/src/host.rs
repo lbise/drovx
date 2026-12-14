@@ -7,11 +7,11 @@
 //! - `open(url)`: opens an http(s) URL in the browser (Windows' browser under WSL).
 //!
 //! `@drovx/app`, for built-in shards only (the settings sheet): the app's own settings.
-//! - `settings()` → `{ mode, themeDark, themeLight, fontSize, uiFont, monoFont, confirmClose, fontsFound: { ui, mono }, path }`
+//! - `settings()` → `{ mode, themeDark, themeLight, fontSize, uiFont, monoFont, confirmClose, modelCycle: [id], fontsFound: { ui, mono }, path }`
 //! - `themes()` → `[{ name, dark, colors: { canvas, border, accent, success, warning, danger, info } }]`
 //!   (colours as `#rrggbb`, to preview a theme other than the current one)
 //! - `fonts()` → `{ interface: [family], code: [family] }`: the installed families
-//! - `set({ mode?, themeDark?, themeLight?, fontSize?, uiFont?, monoFont?, confirmClose? })`: saves the
+//! - `set({ mode?, themeDark?, themeLight?, fontSize?, uiFont?, monoFont?, confirmClose?, modelCycle? })`: saves the
 //!   settings and applies them
 //! - `ui.fontText(text, { family, size, color, weight })`: text in a named family (a font sample)
 //! - `keys()` → `{ actions: [{ name, label, group, keys: ["Ctrl+Shift+T", "Leader X"], defaults, custom, problem }],
@@ -111,7 +111,7 @@ fn install_app(host: &mut Host<'_>) -> JsResult<()> {
         json(ctx, serde_json::json!({
             "mode": s.mode, "themeDark": s.theme_dark, "themeLight": s.theme_light, "fontSize": s.font_size,
             "uiFont": s.ui_font, "monoFont": s.mono_font, "confirmClose": s.confirm_close, "fontsFound": { "ui": ui, "mono": mono },
-            "path": Settings::path().display().to_string(),
+            "modelCycle": s.model_cycle, "path": Settings::path().display().to_string(),
         }))
     });
     let themes = ctx.new_local_fn("themes", move |ctx, _| {
@@ -140,6 +140,9 @@ fn install_app(host: &mut Host<'_>) -> JsResult<()> {
                 ("uiFont", Data::String(f)) if !f.trim().is_empty() => s.ui_font = f,
                 ("monoFont", Data::String(f)) if !f.trim().is_empty() => s.mono_font = f,
                 ("confirmClose", Data::Bool(b)) => s.confirm_close = b,
+                ("modelCycle", value) => {
+                    s.model_cycle = serde_json::from_value(json_of(&value)).map_err(|_| ctx.error("modelCycle takes a list of model IDs"))?;
+                }
                 (_, value) => return Err(ctx.error(&format!("set: bad {key}: {value:?} (mode: dark|light|system, themeDark, themeLight, uiFont, monoFont: names, fontSize: 10..20, confirmClose: true|false)"))),
             }
         }
@@ -287,6 +290,8 @@ fn json_of(d: &Data) -> serde_json::Value {
 ///   `{ text, items: [{ insert, label, description, source, start, end }] }` (insert `insert`
 ///   over `[start, end)`) once the agent host answers
 /// - `setDraft(text)`: keeps the composer's unsent text, across drovx restarts (`state()`'s `draft`)
+/// - `state()`'s `contextTokens` (current estimate, not cumulative) and `contextWindow` (maximum);
+///   either can be null, e.g. after compaction or with an older host
 /// - `state()`'s `model` (`{ id, name, provider }` or null), `thinking` (the level, or null),
 ///   `thinkingLevels` (the current model's) and `agentStatus` (`idle`, `working`, `needs` (a
 ///   question waits for Leo), `error`)
@@ -320,7 +325,7 @@ fn json_of(d: &Data) -> serde_json::Value {
 ///   back after a restart), and why drovx could not install its agent host;
 ///   `trustRule(yes)` → null, or why it could not be added: yes adds `line` and has Rex read its
 ///   configuration again, no is remembered
-/// - `keys()` → `{ send, followUp, stop, recall, model, thinking, conversations }`, each `{ keys: [chord], label: "Alt+Enter" | null }`:
+/// - `keys()` → `{ send, followUp, stop, recall, model, cycleModel, thinking, conversations }`, each `{ keys: [chord], label: "Alt+Enter" | null }`:
 ///   the composer's keys as the keymap has them (`chat.*` in `settings.json`'s `keys`)
 fn install_chat(host: &mut Host<'_>, id: &str) -> JsResult<()> {
     let ctx = host.ctx();

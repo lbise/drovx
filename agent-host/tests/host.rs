@@ -211,6 +211,9 @@ impl Client {
                         "drovx/conversation" => {
                             chat.meta.get_or_insert_with(Default::default).insert("drovx/conversation".into(), json!({ "id": raw["id"], "cwd": raw["cwd"] }));
                         }
+                        "drovx/contextUsage" => {
+                            chat.meta.get_or_insert_with(Default::default).insert("drovx/contextUsage".into(), raw["usage"].clone());
+                        }
                         "drovx/compactions" => {
                             chat.meta.get_or_insert_with(Default::default).insert("drovx/compactions".into(), raw["compactions"].clone());
                         }
@@ -218,6 +221,7 @@ impl Client {
                             (chat.turns, chat.active_turn, chat.queued_messages) = (vec![], None, None);
                             if let Some(m) = chat.meta.as_mut() {
                                 m.remove("drovx/compactions");
+                                m.remove("drovx/contextUsage");
                             }
                         }
                         _ => {}
@@ -1133,6 +1137,18 @@ fn the_agents_models_its_model_and_thinking_level_are_in_the_state() {
     assert_eq!(levels(&c, "anthropic/claude-sonnet-4"), ["off", "minimal", "low", "medium", "high"], "the current model's levels");
     let sonnet = &c.root.as_ref().unwrap().agents[0].models[0];
     assert_eq!((sonnet.max_context_window, sonnet.supports_vision), (Some(200000), Some(true)));
+}
+
+#[test]
+fn context_is_current_usage_not_total_tokens_and_follows_the_model() {
+    let mut script = two_models();
+    script["contextTokens"] = json!(32000);
+    let (_h, mut c) = configured(script, "context");
+    let usage = |c: &Client| c.chat().meta.as_ref().and_then(|m| m.get("drovx/contextUsage")).cloned().unwrap_or_default();
+    c.wait("context estimate", |c| !usage(c).is_null());
+    assert_eq!(usage(&c), json!({ "tokens": 32000, "contextWindow": 200000 }));
+    config(&mut c, 2, json!({ "model": "openai/gpt-4o-mini" }));
+    c.wait("new context limit", |c| usage(c)["contextWindow"] == 128000);
 }
 
 #[test]

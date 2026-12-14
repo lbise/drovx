@@ -60,6 +60,26 @@ fn a_recorded_conversation_renders_its_prompt_and_markdown_answer() {
 }
 
 #[test]
+fn long_messages_wrap_in_a_split_pane_without_changing_the_text() {
+    let prompt = "Which file contains the parser? ".repeat(5) + &"a".repeat(100);
+    let path = format!("src/{}.rs", "long_name_".repeat(10));
+    let rec = recording("wrap", "conversation.jsonl", Some("snapshot"), &[
+        host_action(2, json!({ "type": "chat/turnStarted", "turnId": "t1", "startedAt": "2026-01-01T00:00:00Z", "message": { "text": prompt, "origin": { "kind": "user" } } })),
+        host_action(3, json!({ "type": "chat/responsePart", "turnId": "t1", "part": { "kind": "markdown", "id": "p", "content": format!("`{path}`") } })),
+    ]);
+    let (code, stdout, tree) = check_on(&rec, "wrap", &["--size", "320x720"]);
+    let _ = std::fs::remove_file(rec);
+    assert_eq!(code, 0, "{stdout}");
+    let tree: Value = serde_json::from_str(&tree).unwrap();
+    for text in [&prompt, &path] {
+        let element = tree["elements"].as_array().unwrap().iter().find(|e| e["text"].as_str().is_some_and(|s| s.contains(text))).expect("message text intact");
+        let rect = &element["rect"];
+        assert!(rect[0].as_f64().unwrap() + rect[2].as_f64().unwrap() <= 320., "outside the pane: {rect}");
+        assert!(rect[3].as_f64().unwrap() > 40., "expected multiple lines: {rect}");
+    }
+}
+
+#[test]
 fn enter_in_the_composer_sends_the_prompt_as_an_ahp_action() {
     let script = std::env::temp_dir().join(format!("drovx-chat-script-{}.json", std::process::id()));
     std::fs::write(
@@ -168,7 +188,7 @@ fn opening_a_step_shows_its_input_output_diff_and_picture() {
 #[test]
 fn a_stopped_turn_marks_its_running_step_stopped() {
     let (_, tree) = work("stopped", &["work:t2"]);
-    in_order(&tree, &["Now run the benchmarks", "bash make bench", "stopped", "Stopped"]);
+    in_order(&tree, &["Now run the benchmarks", "stopped", "bash make bench", "stopped"]);
 }
 
 #[test]
@@ -188,6 +208,24 @@ fn while_the_agent_works_the_work_line_shows_the_step_running_now() {
 // ---- The composer ------------------------------------------------------------------------------
 
 use serde_json::{Value, json};
+
+#[test]
+fn the_send_button_sends_the_draft_and_steers_while_working() {
+    let steps = [typed("use tabs"), (json!({ "type": "click", "key": "send" }), 0.5)];
+    let (stdout, _) = play("send-click", &fixture("conversation.jsonl"), &steps);
+    let sent = actions(&stdout);
+    assert_eq!(sent.len(), 1, "{stdout}");
+    assert_eq!(sent[0]["type"], "chat/turnStarted");
+    assert_eq!(sent[0]["message"]["text"], "use tabs");
+
+    let rec = working("steer-click", &[]);
+    let (stdout, _) = play("steer-click", &rec, &steps);
+    let _ = std::fs::remove_file(rec);
+    let sent = actions(&stdout);
+    assert_eq!(sent.len(), 1, "{stdout}");
+    assert_eq!(sent[0]["kind"], "steering");
+    assert_eq!(sent[0]["message"]["text"], "use tabs");
+}
 
 /// A Rune input script: a click on the composer, then each of `steps` (an event, and the seconds
 /// to wait after it). Returns its file and when it ends.
@@ -337,20 +375,55 @@ fn slash_lists_commands_skills_and_prompts_with_descriptions_and_inserts_the_one
     };
     let commands = json!({ "jsonrpc": "2.0", "id": 100, "result": { "items": [
         item("skill:tdd", "Test-driven development", "skill"), item("fix-tests", "Fix failing tests", "prompt"), item("skill:research", "Research a question", "skill"),
+        item("impeccable-example", "Example", "prompt"), item("skill:impeccable", "Design", "skill"),
     ] } });
     let rec = recording("slash", "conversation.jsonl", None, &[commands]);
     let (_, tree) = play("slash-menu", &rec, &[typed("/")]);
     in_order(&tree, &["/skill:tdd", "Test-driven development", "skill", "/fix-tests", "Fix failing tests", "prompt", "/skill:research", "Research a question"]);
     let (_, tree) = play("slash-narrow", &rec, &[typed("/sk")]);
     assert!(tree.contains("/skill:research") && !tree.contains("/fix-tests"), "narrowed to what is typed");
+    // An exact skill name outranks a longer command prefix. Replace the whole shorthand.
+    let (stdout, tree) = play("slash-skill", &rec, &[typed("/impeccable"), key("Enter")]);
+    assert_eq!(composer_text(&tree), "/skill:impeccable ");
+    assert!(actions(&stdout).is_empty());
+    let (_, tree) = play("slash-fuzzy", &rec, &[typed("/RSrch"), key("Tab")]);
+    assert_eq!(composer_text(&tree), "/skill:research ");
     // Down picks the second, Tab inserts it; Enter then sends the message with it.
     let (stdout, _) = play("slash-pick", &rec, &[typed("/sk"), key("ArrowDown"), key("Tab"), typed("how do I cite?"), key("Enter")]);
     let _ = std::fs::remove_file(&rec);
     let asked = sends(&stdout).into_iter().find(|m| m["method"] == "completions").expect("a completions request");
     assert_eq!(asked["params"]["kind"], "userMessage");
+    assert_eq!(asked["params"]["text"], "/", "ask prefix-only hosts for every command");
     let sent = actions(&stdout);
     assert_eq!(sent.len(), 1, "{stdout}");
     assert_eq!(sent[0]["message"]["text"], "/skill:research how do I cite?");
+}
+
+#[test]
+fn select_all_updates_the_visible_selection_without_editing_the_draft() {
+    // Rune's primary shortcut modifier is cmd (Ctrl on Linux).
+    let select = (json!({ "type": "key", "name": "a", "ctrl": true, "cmd": true }), 0.5);
+    let (_, tree) = play("select-all", &fixture("conversation.jsonl"), &[typed("select me"), select]);
+    assert_eq!(composer_text(&tree), "select me");
+    let tree: Value = serde_json::from_str(&tree).unwrap();
+    let input = tree["elements"].as_array().unwrap().iter().find(|e| e["role"] == "textbox").unwrap();
+    assert_eq!(input["selection"], json!([0, 9]));
+}
+
+#[test]
+fn dragging_the_composer_grows_it_and_clicking_the_grip_restores_auto_height() {
+    let rec = fixture("conversation.jsonl");
+    let drag = (json!({ "type": "drag", "key": "resize-editor", "dy": -90, "dur": 0.2 }), 0.5);
+    let reset = (json!({ "type": "click", "key": "resize-editor" }), 0.5);
+    let height = |name, steps: &[(Value, f64)]| {
+        let (_, tree) = play(name, &rec, steps);
+        assert_eq!(composer_text(&tree), "keep me");
+        let tree: Value = serde_json::from_str(&tree).unwrap();
+        tree["elements"].as_array().unwrap().iter().find(|e| e["key"] == "editor").unwrap()["rect"][3].as_f64().unwrap()
+    };
+    let tall = height("resize", &[typed("keep me"), drag.clone()]);
+    let auto = height("resize-reset", &[typed("keep me"), drag, reset]);
+    assert!((tall - auto - 90.).abs() <= 1., "{tall} vs {auto}");
 }
 
 #[test]
@@ -431,16 +504,16 @@ fn configs(stdout: &str) -> Vec<Value> {
 }
 
 #[test]
-fn the_header_shows_the_model_the_thinking_level_and_the_agent_status() {
+fn status_stays_in_the_header_and_model_provider_and_effort_follow_the_composer() {
     let rec = idle_with_models("header", &[]);
     let (_, tree) = play("header", &rec, &[]);
     let _ = std::fs::remove_file(&rec);
-    in_order(&tree, &["drovx", "Claude Sonnet 4", "high", "Idle"]);
+    in_order(&tree, &["drovx", "Idle", "composer:check", "Claude Sonnet 4", "anthropic", "high"]);
     // While the agent works.
     let rec = working("header-working", &models_lines(&work_chat(), "medium"));
     let (_, tree) = play("header-working", &rec, &[]);
     let _ = std::fs::remove_file(&rec);
-    in_order(&tree, &["Claude Sonnet 4", "medium", "Working"]);
+    in_order(&tree, &["Working", "composer:check", "Claude Sonnet 4", "anthropic", "medium"]);
 }
 
 /// The chat of the work recording.
@@ -449,13 +522,64 @@ fn work_chat() -> String {
 }
 
 #[test]
-fn ctrl_p_opens_the_model_picker_typing_filters_it_and_enter_picks() {
+fn context_shows_a_percentage_and_exact_counts_on_hover() {
+    let rec = idle_with_models("context", &[json!({ "jsonrpc": "2.0", "method": "action", "params": {
+        "channel": "ahp-chat:/x", "serverSeq": 802,
+        "action": { "type": "drovx/contextUsage", "usage": { "tokens": 31500, "contextWindow": 200000 } }
+    } })]);
+    let (_, tree) = play("context", &rec, &[]);
+    let _ = std::fs::remove_file(rec);
+    assert!(tree.contains("Context 16%"));
+    assert!(tree.contains("31,500 of 200,000 tokens used"));
+}
+
+#[test]
+fn ctrl_p_cycles_all_models_by_default_and_wraps() {
+    let rec = idle_with_models("cycle", &[]);
+    let (stdout, tree) = play("cycle", &rec, &[typed("keep this"), ctrl("p")]);
+    let _ = std::fs::remove_file(rec);
+    assert_eq!(configs(&stdout), [json!({ "model": "openai/gpt-4o-mini" })]);
+    assert_eq!(composer_text(&tree), "keep this");
+
+    let mut lines = models_lines("ahp-chat:/x", "high");
+    lines[1]["params"]["action"]["config"]["model"] = json!("google/gemini-3-pro");
+    let rec = recording("cycle-wrap", "conversation.jsonl", None, &lines);
+    let (stdout, _) = play("cycle-wrap", &rec, &[ctrl("p")]);
+    let _ = std::fs::remove_file(rec);
+    assert_eq!(configs(&stdout), [json!({ "model": "anthropic/claude-sonnet-4" })]);
+}
+
+#[test]
+fn stars_in_the_full_picker_limit_the_cycle_across_restarts() {
+    let dir = std::env::temp_dir().join(format!("drovx-check-chat-{}-stars", std::process::id()));
+    let rec = idle_with_models("stars", &[]);
+    let star = (json!({ "type": "key", "name": "Enter", "shift": true }), 0.5);
+    let click = (json!({ "type": "click", "key": "star:model:google/gemini-3-pro" }), 0.5);
+    let (script, end) = keys_script("stars", &[ctrl("l"), star, typed("gem"), click, key("Escape")]);
+    let (code, stdout, _) = check_in(&dir, &rec, &["--script", script.to_str().unwrap(), "--wait", &end.to_string()]);
+    let _ = std::fs::remove_file(script);
+    assert_eq!(code, 0, "{stdout}");
+    assert!(actions(&stdout).is_empty(), "starring does not switch models: {stdout}");
+    let settings: Value = serde_json::from_slice(&std::fs::read(dir.join(".config/drovx/settings.json")).unwrap()).unwrap();
+    assert_eq!(settings["model_cycle"], json!(["anthropic/claude-sonnet-4", "google/gemini-3-pro"]));
+
+    let (script, end) = keys_script("cycle-stars", &[ctrl("p")]);
+    let (code, stdout, _) = check_in(&dir, &rec, &["--script", script.to_str().unwrap(), "--wait", &end.to_string()]);
+    let _ = std::fs::remove_file(script);
+    let _ = std::fs::remove_file(rec);
+    let _ = std::fs::remove_dir_all(dir);
+    assert_eq!(code, 0, "{stdout}");
+    assert_eq!(configs(&stdout), [json!({ "model": "google/gemini-3-pro" })], "skip unstarred models: {stdout}");
+}
+
+#[test]
+fn ctrl_l_opens_the_model_picker_typing_filters_it_and_enter_picks() {
     let rec = idle_with_models("picker", &[]);
-    let (_, tree) = play("picker-open", &rec, &[ctrl("p")]);
+    let (_, tree) = play("picker-open", &rec, &[ctrl("l")]);
     in_order(&tree, &["Claude Sonnet 4", "anthropic", "GPT-4o mini", "openai", "Gemini 3 Pro", "google"]);
-    let (_, tree) = play("picker-filter", &rec, &[ctrl("p"), typed("4o")]);
+    let (_, tree) = play("picker-filter", &rec, &[ctrl("l"), typed("4o")]);
     assert!(tree.contains("model:openai/gpt-4o-mini") && !tree.contains("model:google/gemini-3-pro"), "narrowed to what is typed");
-    let (stdout, tree) = play("picker-pick", &rec, &[typed("a draft"), ctrl("p"), typed("gem"), key("Enter")]);
+    let (stdout, tree) = play("picker-pick", &rec, &[typed("a draft"), ctrl("l"), typed("gem"), key("Enter")]);
     let _ = std::fs::remove_file(&rec);
     assert_eq!(configs(&stdout), [json!({ "model": "google/gemini-3-pro" })], "{stdout}");
     assert!(!actions(&stdout).iter().any(|a| a["type"] == "chat/turnStarted"), "nothing sent to the agent");
@@ -465,9 +589,9 @@ fn ctrl_p_opens_the_model_picker_typing_filters_it_and_enter_picks() {
 #[test]
 fn escape_closes_the_picker_and_arrows_move_in_it() {
     let rec = idle_with_models("picker-keys", &[]);
-    let (stdout, tree) = play("picker-escape", &rec, &[ctrl("p"), key("Escape")]);
+    let (stdout, tree) = play("picker-escape", &rec, &[ctrl("l"), key("Escape")]);
     assert!(configs(&stdout).is_empty() && !tree.contains("model:google/gemini-3-pro"), "closed, nothing picked");
-    let (stdout, _) = play("picker-down", &rec, &[ctrl("p"), key("ArrowDown"), key("Enter")]);
+    let (stdout, _) = play("picker-down", &rec, &[ctrl("l"), key("ArrowDown"), key("Enter")]);
     let _ = std::fs::remove_file(&rec);
     assert_eq!(configs(&stdout), [json!({ "model": "openai/gpt-4o-mini" })], "{stdout}");
 }
@@ -510,16 +634,16 @@ fn the_model_and_thinking_keys_rebind_in_settings_json() {
     let dir = std::env::temp_dir().join(format!("drovx-check-chat-{}-rebind-model", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join(".config/drovx")).unwrap();
-    std::fs::write(dir.join(".config/drovx/settings.json"), r#"{ "keys": { "chat.model": "alt+m", "chat.thinking": "ctrl+t" } }"#).unwrap();
+    std::fs::write(dir.join(".config/drovx/settings.json"), r#"{ "keys": { "chat.model": "alt+m", "chat.cycle_model": "alt+p", "chat.thinking": "ctrl+t" } }"#).unwrap();
     let rec = idle_with_models("rebind-model", &[]);
-    let (script, end) = keys_script("rebind-model", &[ctrl("t"), ctrl("p"), (json!({ "type": "key", "name": "m", "alt": true }), 0.5), key("ArrowDown"), key("Enter")]);
+    let (script, end) = keys_script("rebind-model", &[ctrl("t"), ctrl("p"), alt("p"), alt("m"), typed("gem"), key("Enter")]);
     let wait = format!("{}", end + 1.0);
     let (code, stdout, _) = check_in(&dir, &rec, &["--script", script.to_str().unwrap(), "--wait", &wait]);
     let _ = std::fs::remove_file(&script);
     let _ = std::fs::remove_file(&rec);
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(code, 0, "{stdout}");
-    assert_eq!(configs(&stdout), [json!({ "thinkingLevel": "off" }), json!({ "model": "openai/gpt-4o-mini" })], "Ctrl+P no longer opens it: {stdout}");
+    assert_eq!(configs(&stdout), [json!({ "thinkingLevel": "off" }), json!({ "model": "openai/gpt-4o-mini" }), json!({ "model": "google/gemini-3-pro" })], "{stdout}");
 }
 
 // ---- Conversations: the menu, new, resume, fork, compact ---------------------------------------

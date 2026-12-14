@@ -410,6 +410,11 @@ for line in sys.stdin:
         if session_file():
             reply["data"]["sessionFile"] = session_file()
         out(reply)
+    elif kind == "get_session_stats":
+        model = find_model(current["model"])
+        reply["data"] = {"tokens": {"total": 999999}, "contextUsage": {
+            "tokens": script.get("contextTokens"), "contextWindow": model.get("contextWindow") if model else None}}
+        out(reply)
     elif kind == "get_available_models":
         reply["data"] = {"models": models}
         out(reply)

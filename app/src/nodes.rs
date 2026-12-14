@@ -7,6 +7,7 @@
 //! - `ui.input({ key, value, placeholder, label, onChange, onSubmit, keys, onKey, disabled })`: a
 //!   multi-line text field, controlled: it shows `value`, and each edit calls `onChange(e)` with
 //!   `e.value` (set your state to it); Enter calls `onSubmit(e)`, Shift+Enter breaks the line.
+//!   `onHeight(e)` reports the laid-out field height in points (`e.height`).
 //!   `keys` lists the keys the shard handles itself while the field has focus, spelled as
 //!   `settings.json`'s `keys` spells chords (`"enter"`, `"alt+enter"`, `"escape"`, `"up"`,
 //!   `"tab"`, `"ctrl+k"`): each calls `onKey(e)` with `e.chord` (as listed) and `e.value`,
@@ -58,7 +59,7 @@ fn mirror(s: &mut State, key: &str) {
 }
 
 /// `ui.input`, in the settings' interface font at the text size.
-pub fn input(size: f32) -> HostNode {
+pub fn input(size: f32, owner: String) -> HostNode {
     HostNode::new("input", move |a| {
         let key = a.string("key").filter(|k| !k.is_empty()).ok_or("ui.input needs a `key`, unique in the window")?.to_owned();
         let mut edit = EDITS.with(|m| m.borrow().get(&key).cloned()).unwrap_or_default();
@@ -74,6 +75,16 @@ pub fn input(size: f32) -> HostNode {
         let color = |name: &str| a.palette(name).unwrap_or(rune::Color::WHITE);
         let style = TextStyle { line_height: (size * 1.45).round(), ..TextStyle::new(size, 400.) };
         let (k1, k2, k3) = (key.clone(), key.clone(), key.clone());
+        // A caret move edits Rune's state but runs no JS to invalidate the memoized view.
+        let owner = owner.clone();
+        let redraw = move |s: &mut State, key: &str| {
+            mirror(s, key);
+            let (looks, dark) = (s.looks.clone(), s.dark);
+            if let Some(sh) = s.all_shards().find(|sh| sh.script.name() == owner) {
+                sh.refresh(&looks, dark);
+            }
+        };
+        let selection = redraw.clone();
         let change = a.press_later("onChange");
         let submit = a.press_later("onSubmit");
         let placeholder = a.string("placeholder").unwrap_or("").to_owned();
@@ -83,10 +94,11 @@ pub fn input(size: f32) -> HostNode {
             .label(label)
             .w_full()
             .color(color("text"))
-            .placeholder(placeholder, color("dim"))
-            .caret(color("accent"), color("selected"))
+            .wrap_anywhere()
+            .placeholder(placeholder, color("muted"))
+            .caret(color("accent"), color("accent").alpha(0.32))
             .on_edit(move |s: &mut State| self::edit(s, &k1))
-            .on_input_selection(move |s: &mut State, _| mirror(s, &k2))
+            .on_input_selection(move |s: &mut State, _| selection(s, &k2))
             .on_focus_change({
                 let k = key.clone();
                 move |s: &mut State, focused, _| {
@@ -95,7 +107,7 @@ pub fn input(size: f32) -> HostNode {
                     } else if s.input_focus.as_deref() == Some(k.as_str()) {
                         s.input_focus = None;
                     }
-                    mirror(s, &k)
+                    redraw(s, &k)
                 }
             })
             .on_input_change(move |s: &mut State, tx| {
@@ -131,6 +143,11 @@ pub fn input(size: f32) -> HostNode {
                 true
             });
         }
+        if let Some(report) = a.press_later("onHeight") {
+            field = field.on_layout_tx(move |s: &mut State, [_, _, _, h], tx| {
+                report.run(s, tx, vec![("height", Data::Number(h.into()))]);
+            });
+        }
         if a.flag("newlineOnEnter") {
             field = field.return_inserts_newline(true);
         }
@@ -139,7 +156,7 @@ pub fn input(size: f32) -> HostNode {
         }
         Ok(field)
     })
-    .props(|p| matches!(p, "key" | "value" | "placeholder" | "label" | "onChange" | "onSubmit" | "keys" | "onKey" | "newlineOnEnter" | "disabled"))
+    .props(|p| matches!(p, "key" | "value" | "placeholder" | "label" | "onChange" | "onSubmit" | "onHeight" | "keys" | "onKey" | "newlineOnEnter" | "disabled"))
 }
 
 /// Decoded pictures, by their `src`, so a redraw does not decode them again.
@@ -224,6 +241,22 @@ pub fn image(size: f32) -> HostNode {
     .props(|p| matches!(p, "src" | "label" | "maxW" | "maxH" | "radius" | "key"))
 }
 
+/// Selectable, literal chat text. PsychoScript's ui.text doesn't expose Rune's wrap_anywhere.
+pub fn message(default_size: f32) -> HostNode {
+    HostNode::new("message", move |a| {
+        let size = a.number("size").map_or(default_size, |n| n as f32);
+        let style = TextStyle { line_height: (size * 1.5).round(), ..TextStyle::new(size, 400.) };
+        let color = a.color("color").or_else(|| a.palette("text")).unwrap_or(rune::Color::WHITE);
+        Ok(rune::text(a.content().unwrap_or("").to_owned())
+            .font(if a.flag("mono") { style.mono() } else { style })
+            .color(color)
+            .w_full()
+            .wrap_anywhere()
+            .selectable(true))
+    })
+    .props(|p| matches!(p, "key" | "size" | "mono" | "color"))
+}
+
 /// `ui.markdown`, at the text size (`size`), in the settings' fonts.
 pub fn markdown(size: f32) -> HostNode {
     HostNode::new("markdown", move |a| {
@@ -231,7 +264,7 @@ pub fn markdown(size: f32) -> HostNode {
         // drovx's mode, not the system's (`a.dark()`): the theme's canvas is dark or light.
         let dark = a.palette("canvas").map_or(a.dark(), |c| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b < 0.2);
         let style = style(dark, size, &|name| a.palette(name));
-        let md = rune_kit::Markdown::new(source).streaming(a.flag("streaming")).selectable(!a.data("selectable").is_some_and(|d| matches!(d, Data::Bool(false))));
+        let md = rune_kit::Markdown::new(source).wrap_anywhere(true).streaming(a.flag("streaming")).selectable(!a.data("selectable").is_some_and(|d| matches!(d, Data::Bool(false))));
         Ok(md.render(&style).w_full())
     })
     .props(|p| matches!(p, "source" | "streaming" | "selectable" | "key"))

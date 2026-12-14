@@ -178,6 +178,8 @@ pub struct Settings {
     /// The `keys` section as written (`Null` when absent): rebound shortcuts (`keymap.rs`).
     /// Kept as it is, unreadable entries too, so saving the settings never loses one.
     pub keys: serde_json::Value,
+    /// Starred provider/model IDs. With no stars the composer cycles all available models.
+    pub model_cycle: Vec<String>,
 }
 
 impl Default for Settings {
@@ -191,6 +193,7 @@ impl Default for Settings {
             font_size: 14.,
             confirm_close: true,
             keys: serde_json::Value::Null,
+            model_cycle: vec![],
         }
     }
 }
@@ -220,6 +223,7 @@ impl Settings {
             font_size: j["font_size"].as_f64().map(|v| (v as f32).clamp(9., 24.)).unwrap_or(d.font_size),
             confirm_close: j["confirm_close"].as_bool().unwrap_or(d.confirm_close),
             keys: j["keys"].clone(),
+            model_cycle: serde_json::from_value(j["model_cycle"].clone()).unwrap_or_default(),
         };
         *LAST.lock().unwrap() = Some(read.clone());
         read
@@ -235,6 +239,9 @@ impl Settings {
             "font_size": self.font_size,
             "confirm_close": self.confirm_close,
         });
+        if !self.model_cycle.is_empty() {
+            json["model_cycle"] = serde_json::json!(self.model_cycle);
+        }
         let empty = self.keys.is_null() || self.keys.as_object().is_some_and(|m| m.is_empty());
         if !empty {
             json["keys"] = self.keys.clone();

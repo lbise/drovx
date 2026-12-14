@@ -169,7 +169,9 @@ const PAD = 16;
 /**
  * A Phosphor icon (https://phosphoricons.com), by its name there: "gear-six", "git-pull-request".
  * props: size (default: body text), color (a colour name, default muted), weight: "regular"
- * (default), "light", "bold" or "fill" (fill marks a picked or active state).
+ * (default), "light", "bold" or "fill" (fill marks a picked or active state), spin (seconds per
+ * turn: kit.icon("circle-notch", { spin: 1 }) is a spinner; a box with loop: "spin" around an
+ * icon does not turn it).
  */
 const icon = (name, props) => ui.icon(name, Object.assign({ size: S.md, color: "muted" }, props));
 
@@ -180,10 +182,10 @@ const icon = (name, props) => ui.icon(name, Object.assign({ size: S.md, color: "
 function iconButton(name, onPress, options) {
   const o = options || {};
   const side = o.size || CONTROL;
-  const glyph = icon(name, { color: o.active ? "text" : "muted", weight: o.active ? "fill" : "regular" });
+  const glyph = icon(name, Object.assign({ color: o.active ? "text" : "muted", weight: o.active ? "fill" : "regular" }, o.busy && { spin: 1 }));
   return ui.box(Object.assign({ key: o.key, w: side, h: side, center: true, radius: 6, help: o.help },
     !o.busy && { hover: "raised", press: "selected", cursor: "pointer", onPress }), [
-    o.busy ? ui.box({ center: true, loop: "spin:1" }, [glyph]) : glyph,
+    glyph,
   ]);
 }
 

@@ -157,18 +157,23 @@ fn start(name: &str, chat: Option<&str>, dir: &Path, log: &Rc<RefCell<Log>>, err
     let theme = crate::host::ThemeInfo::new(looks, settings, dark, kit.clone());
     let base = rune::TextStyle::new(settings.font_size, 400.);
     let app = BUILTIN.iter().any(|(n, _)| *n == name);
+    // Rune memoizes a script's view by its name: each agent pane's chat needs its own.
+    let script_name = chat.map_or_else(|| name.to_owned(), |id| format!("{name}:{id}"));
     let mut options = ScriptOptions::new()
         .palette(looks.palette(dark))
         .text(base, [400., 500., 600., 700.])
         .shadows(Rc::new(shadows))
         .node(crate::icons::node(settings.font_size))
         .node(crate::nodes::markdown(settings.font_size))
-        .node(crate::nodes::input(settings.font_size))
+        .node(crate::nodes::input(settings.font_size, script_name.clone()))
         .node(crate::nodes::image(settings.font_size));
     if app {
         options = options.node(crate::host::font_text_node(settings.font_size));
     }
-    let (chat, chat_id) = (chat.map(str::to_owned), chat.map(str::to_owned));
+    if chat.is_some() {
+        options = options.node(crate::nodes::message(settings.font_size));
+    }
+    let chat = chat.map(str::to_owned);
     let options = options
         .setup(move |host| crate::host::install(host, &host_dir, &theme, app, chat.as_deref()))
         .on_log(move |level, line| {
@@ -178,11 +183,6 @@ fn start(name: &str, chat: Option<&str>, dir: &Path, log: &Rc<RefCell<Log>>, err
             sink.borrow_mut().push(level, line)
         });
     let sources = Sources::from_dir(dir).unwrap_or_else(|_| Sources::new());
-    // Rune memoizes a script's view by its name: each agent pane's chat needs its own.
-    let script_name = match &chat_id {
-        Some(id) => format!("{name}:{id}"),
-        None => name.to_owned(),
-    };
     let script = Script::with_options(&script_name, sources, options);
     if let Err(e) = script.watch(dir) {
         log.borrow_mut().push(LogLevel::Error, &format!("not watching {}: {e}", dir.display()));

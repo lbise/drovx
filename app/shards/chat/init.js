@@ -10,9 +10,10 @@
 // (Up, Down, Tab or Enter to pick, Esc to close). Up in an empty composer brings back the last
 // message sent. The draft outlives drovx (@drovx/chat keeps it).
 //
-// The header shows the agent's model, its thinking level and its status (Idle, Working, Error).
-// Ctrl+P (`chat.model`, or `/model`) opens the model picker over the composer, whose field then
-// filters it (Up, Down, Enter or Tab to pick, Esc to close; the draft comes back after);
+// The header shows status. Under the composer: model, provider and thinking level.
+// Ctrl+P (`chat.cycle_model`) cycles starred models, or all models if none are starred.
+// Ctrl+L (`chat.model`, or `/model`) opens the full picker. Type to filter, Shift+Enter to
+// star, Enter or Tab to pick, Esc to close. The draft comes back after.
 // `/model NAME` picks the one model NAME matches, else opens the picker on what it matches.
 // Shift+Tab (`chat.thinking`) goes to the model's next thinking level. drovx's own `/` commands
 // (source `drovx`) run in the chat and never reach the agent.
@@ -46,9 +47,14 @@
 const ui = require("@rune/ui");
 const kit = require("@drovx/kit");
 const chat = require("@drovx/chat");
+const app = require("@drovx/app");
 
 // The composer's text; null until read from the conversation, which keeps it across restarts.
 let draft = null;
+// The composer grows with the draft until dragged. A click on the grip restores automatic height.
+let editorHeight = null;
+let textHeight = 0;
+let dragStart = 0;
 // The last message sent (Up in an empty composer brings it back).
 let lastSent = null;
 // The completion picked in the `/` menu, and the text the menu was closed on (Esc).
@@ -97,7 +103,8 @@ function cut(text) {
 function setDraft(text) {
   draft = text;
   chat.setDraft(text);
-  chat.complete(text);
+  // Ask even prefix-only hosts for the whole list once; rank it here as the name changes.
+  chat.complete(/^\/\S*$/.test(text) ? "/" : "");
   picked = 0;
 }
 
@@ -183,11 +190,10 @@ function onAskKey(e, ask) {
 
 function askPlaceholder(ask) {
   const q = ask.questions[asking.at];
+  if (q.kind === "text") return "Your answer";
   const n = Math.min(9, q.options.length);
-  const keys = n ? `${n > 1 ? `1–${n}` : "1"} picks` : "";
-  if (q.kind === "text") return "Your answer · Enter sends · Esc dismisses";
-  if (q.freeform) return `${keys}, or write your own words · Enter sends · Esc dismisses`;
-  return `${keys} · Esc dismisses`;
+  const keys = n > 1 ? `1–${n}` : "1";
+  return q.freeform ? `Pick ${keys} or type a reply` : `Pick ${keys} to answer`;
 }
 
 // One option: its number (in the question the keys go to) or a check, its label, whether the
@@ -198,16 +204,16 @@ function askOption(ask, q, i, o, j, active) {
     key: `option:${q.id}:${o.id}`, w: "full", px: 8, py: 6, gap: 10, align: "start", radius: 6, border: on ? "accent" : "border", borderWidth: 1,
     cursor: "pointer", hover: "hover", help: `Pick ${o.label}${active && j < 9 ? ` (${j + 1})` : ""}`, onPress: () => pickOption(ask, i, j),
   }, on && { fill: "accent-bg" }), [
-    ui.box(Object.assign({ key: "mark", w: 20, h: 20, radius: 4, center: true, fill: on ? "accent" : "surface" }), [
+    ui.box({ key: "mark", w: kit.size.lg + 4, h: kit.size.lg + 4, radius: 4, center: true, fill: on ? "accent" : "card" }, [
       on ? kit.icon("check", { size: kit.size.xs, color: "accent-text", weight: "bold" })
         : ui.text(active && j < 9 ? String(j + 1) : "", { size: kit.size.xs, mono: true, color: "muted" }),
     ]),
     ui.col({ key: "words", grow: 1, minW: 0, gap: 2 }, [
-      ui.row({ key: "label", w: "full", gap: 8, align: "center" }, [
-        ui.text(o.label, { size: kit.size.sm, color: "text", shrink: true, minW: 0 }),
+      ui.row({ key: "label", w: "full", gap: 6, align: "center", wrap: true }, [
+        ui.text(o.label, { size: kit.size.sm, color: "text", wrap: true, shrink: true, minW: 0 }),
         o.recommended && kit.chip("Recommended", "accent", { key: "recommended" }),
       ]),
-      o.description ? ui.text(o.description, { key: "description", size: kit.size.xs, color: "muted", w: "full" }) : null,
+      o.description ? ui.text(o.description, { key: "description", size: kit.size.xs, color: "muted", w: "full", wrap: true }) : null,
     ]),
   ]);
 }
@@ -217,33 +223,31 @@ function askQuestion(ask, q, i) {
   const active = i === asking.at;
   const many = ask.questions.length > 1;
   const words = asking.replies[i].words.trim();
-  return ui.row({ key: q.id, w: "full", gap: 0 }, [
-    ui.box(Object.assign({ key: "band", w: 3, h: "full", radius: 1 }, many && active && { fill: "accent" }), []),
-    ui.col({ key: "body", grow: 1, minW: 0, pl: 9, gap: 6 }, [
-      ui.row({ key: "title", w: "full", gap: 8, align: "start" }, [
-        many && kit.meta(`${i + 1}/${ask.questions.length}`, { key: "n", color: "dim" }),
-        ui.text(q.title, { size: kit.size.md, weight: "semibold", color: "text", grow: 1, minW: 0, selectable: true }),
-        q.kind === "multi" && kit.meta("Pick any", { key: "multi", color: "dim" }),
-      ]),
-      q.message ? ui.markdown(q.message, { key: "context" }) : null,
-      ...q.options.map((o, j) => askOption(ask, q, i, o, j, active)),
-      !active && words ? kit.meta(`Your words: ${words}`, { key: "words", color: "muted", truncate: true }) : null,
+  return ui.col({ key: q.id, w: "full", gap: 6 }, [
+    ui.row({ key: "title", w: "full", gap: 8, align: "start" }, [
+      many && kit.meta(`${i + 1}/${ask.questions.length}`, { key: "n", color: active ? "accent" : "muted", weight: "semibold" }),
+      ui.text(q.title, { size: kit.size.md, weight: "semibold", color: "text", grow: 1, minW: 0, wrap: true, selectable: true }),
+      q.kind === "multi" && kit.meta("Pick any", { key: "multi", color: "muted" }),
     ]),
+    q.message ? ui.markdown(q.message, { key: "context" }) : null,
+    ...q.options.map((o, j) => askOption(ask, q, i, o, j, active)),
+    !active && words ? kit.meta(`Your words: ${words}`, { key: "words", color: "muted", truncate: true }) : null,
   ]);
 }
 
 // The card over the composer: the questions, then Dismiss and Answer.
 function askCard(ask) {
   const ready = ask.questions.every((_, i) => !unanswered(ask, i));
-  const hint = ask.questions.length > 1 ? "↑↓ another question · Enter sends · Esc dismisses" : quick(ask) ? "A pick answers · Esc dismisses" : "Enter sends · Esc dismisses";
-  return ui.col({ key: `ask-${ask.id}`, w: "full", fill: "popover", border: "border", borderWidth: 1, radius: 6, shadow: "md", enter: "fade" }, [
+  const hint = ask.questions.length > 1 ? "Tab switches questions" : quick(ask) ? "A pick answers" : "Enter sends";
+  return ui.col({ key: `ask-${ask.id}`, w: "full", minH: 0, shrink: true, fill: "popover", border: "border", borderWidth: 1, radius: 6, enter: "fade" }, [
     ui.row({ key: "head", w: "full", px: 12, pt: 8, gap: 6, align: "center" }, [
       kit.icon("question", { size: kit.size.sm, color: "accent" }),
       kit.meta(ask.questions.length > 1 ? `The agent asks ${ask.questions.length} questions` : "The agent asks", { color: "muted", grow: 1 }),
     ]),
-    ui.col({ key: "questions", w: "full", maxH: 420, scrollY: true, pl: 9, pr: 12, pt: 6, pb: 4, gap: 14 }, ask.questions.map((q, i) => askQuestion(ask, q, i))),
-    ui.row({ key: "actions", w: "full", px: 12, pt: 4, pb: 10, gap: 8, align: "center" }, [
-      kit.meta(hint, { key: "hint", color: "dim", grow: 1, minW: 0, truncate: true }),
+    ui.col({ key: "questions", w: "full", maxH: 420, minH: 0, shrink: true, scrollY: true, px: 12, pt: 8, pb: 4, gap: 16 }, ask.questions.map((q, i) => askQuestion(ask, q, i))),
+    kit.rule(),
+    ui.row({ key: "actions", w: "full", px: 12, py: 8, gap: 8, align: "center", wrap: true, justify: "end" }, [
+      kit.meta(hint, { key: "hint", grow: 1, minW: kit.CONTROL * 3, noWrap: false, wrap: true }),
       kit.button("Dismiss", () => dismissAsk(ask), { key: "dismiss" }),
       !quick(ask) && kit.button("Answer", () => sendAnswers(ask), { key: "answer", tone: "primary", disabled: !ready }),
     ]),
@@ -258,15 +262,11 @@ function askLine(a) {
     ui.row({ key: "asked", w: "full", gap: 8, align: "start" }, [
       kit.icon("question", { size: kit.size.md, color: "muted" }),
       ui.col({ key: "questions", grow: 1, minW: 0, gap: 2 }, a.questions.map((q, i) =>
-        ui.text(`${many ? `${i + 1}. ` : ""}${q.title}`, { key: q.id, size: kit.size.md, color: "text", selectable: true }))),
+        ui.message(`${many ? `${i + 1}. ` : ""}${q.title}`, { key: q.id }))),
     ]),
     a.state === "answered"
-      ? ui.row({ key: "answer", w: "full", pl: 48, justify: "end" }, [
-        ui.box({ key: "bubble", shrink: true, minW: 0, fill: "surface", radius: 6, px: 12, py: 8 }, [
-          ui.text(a.answers.map((r, i) => `${many ? `${i + 1}. ` : ""}${said(r)}`).join("\n"), { size: kit.size.md, color: "text", selectable: true }),
-        ]),
-      ])
-      : kit.meta(a.state === "dismissed" ? "You dismissed the questions." : "The agent stopped waiting for an answer.", { key: "outcome", color: "dim" }),
+      ? userMessage(a.answers.map((r, i) => `${many ? `${i + 1}. ` : ""}${said(r)}`).join("\n"))
+      : kit.meta(a.state === "dismissed" ? "You dismissed the questions." : "The agent stopped waiting for an answer.", { key: "outcome", w: "full", noWrap: false, wrap: true }),
   ]);
 }
 
@@ -276,6 +276,7 @@ function openPicker(kind, filter) {
   picker = { kind, filter: filter || "", at: 0 };
   refused = null;
   if (kind === "resume") chat.listConversations();
+  if (kind === "model") picker.stars = app.settings().modelCycle;
 }
 
 // Whether `said` has every word of `filter`.
@@ -293,6 +294,30 @@ function modelsMatching(filter) {
 function chooseModel(m) {
   picker = null;
   if (!m.current) refused = chat.setModel(m.id);
+}
+
+function cycleModel() {
+  const stars = app.settings().modelCycle;
+  const models = chat.models().filter((m) => !stars.length || stars.includes(m.id));
+  if (!models.length) {
+    openPicker("model");
+    if (stars.length) refused = "No starred models are available. Star a model below to cycle to it.";
+    return;
+  }
+  const at = models.findIndex((m) => m.current);
+  chooseModel(models[(at + 1) % models.length]);
+}
+
+function toggleStar(id) {
+  const stars = app.settings().modelCycle;
+  try {
+    const modelCycle = stars.includes(id) ? stars.filter((s) => s !== id) : [...stars, id];
+    app.set({ modelCycle });
+    picker.stars = modelCycle;
+    refused = null;
+  } catch (e) {
+    refused = String(e);
+  }
 }
 
 // ---- Conversations -------------------------------------------------------------------------------
@@ -350,7 +375,10 @@ function forkable(st) {
 function pickerRows(st) {
   const f = picker.filter;
   if (picker.kind === "model") {
-    return modelsMatching(f).map((m) => ({ key: `model:${m.id}`, label: m.name, aside: m.provider, current: m.current, run: () => chooseModel(m) }));
+    return modelsMatching(f).map((m) => ({
+      key: `model:${m.id}`, label: m.name, aside: m.provider, current: m.current, run: () => chooseModel(m),
+      starred: picker.stars.includes(m.id), toggle: () => toggleStar(m.id),
+    }));
   }
   if (picker.kind === "menu") return MENU.filter((m) => matches(m.label, f));
   if (picker.kind === "resume") {
@@ -389,14 +417,6 @@ function pickerEmpty(st) {
   if (picker.kind === "fork") return forkable(st).length === 0 ? "No message to fork from yet" : `No message matches "${f}"`;
   return `Nothing matches "${f}"`;
 }
-
-const PLACEHOLDERS = {
-  model: "Filter the models · Enter picks · Esc closes",
-  menu: "Filter · Enter picks · Esc closes",
-  resume: "Filter the conversations · Enter resumes · Esc closes",
-  fork: "Filter your messages · Enter forks · Esc closes",
-  compact: "What the summary should keep (optional) · Enter compacts · Esc closes",
-};
 
 const LABELS = { model: "Filter the models", menu: "Filter the conversation menu", resume: "Filter the conversations", fork: "Filter your messages", compact: "What the summary should keep" };
 
@@ -445,12 +465,31 @@ function send(text, how) {
   }
 }
 
-// The `/` menu's items for the composer's text: the completions, narrowed to what is typed now
-// (an answer may be for a shorter text), unless closed on it.
+// Prefer an exact command, then an exact skill name, prefixes, substrings and finally
+// letters in order. Ties keep the host's order (including drovx's own commands first).
+function commandRank(label, query) {
+  const name = label.slice(1).toLowerCase();
+  const short = name.replace(/^skill:/, "");
+  if (name === query) return 0;
+  if (short === query) return 1;
+  if (name.startsWith(query) || short.startsWith(query)) return 2;
+  if (name.includes(query)) return 3;
+  let at = 0;
+  for (const ch of query) {
+    at = name.indexOf(ch, at);
+    if (at < 0) return -1;
+    at++;
+  }
+  return 4;
+}
+
 function menuItems(st) {
   const c = st.completions;
   if (!c || !/^\/\S*$/.test(draft) || dismissed === draft) return [];
-  return c.items.filter((it) => (it.label || "").startsWith(draft));
+  const query = draft.slice(1).toLowerCase();
+  if (!query) return c.items;
+  return c.items.map((it) => ({ it, rank: commandRank(it.label || "", query) }))
+    .filter((m) => m.rank >= 0).sort((a, b) => a.rank - b.rank).map((m) => m.it);
 }
 
 function pick(it) {
@@ -462,9 +501,8 @@ function pick(it) {
       return;
     }
   }
-  const start = it.start != null ? it.start : 0;
-  const end = it.end != null ? it.end : draft.length;
-  setDraft(draft.slice(0, start) + it.insert + draft.slice(end));
+  // The host completed "/" but the entire typed name is the replacement range.
+  setDraft(it.insert);
 }
 
 // The message sent last: this run's, else the newest pending or turn.
@@ -486,8 +524,8 @@ const MENU_KEYS = ["up", "down", "tab", "enter", "escape"];
 
 // The keys the composer handles itself, now (`K`: the keymap's, from chat.keys()).
 function composerKeys(st, items, K) {
-  if (picker) return [...MENU_KEYS, ...K.model.keys, ...K.conversations.keys];
-  const keys = [...K.send.keys, ...K.followUp.keys, ...K.model.keys, ...K.thinking.keys, ...K.conversations.keys];
+  if (picker) return [...MENU_KEYS, ...K.model.keys, ...K.conversations.keys, ...(picker.kind === "model" ? ["shift+enter", ...K.cycleModel.keys] : [])];
+  const keys = [...K.send.keys, ...K.followUp.keys, ...K.model.keys, ...K.cycleModel.keys, ...K.thinking.keys, ...K.conversations.keys];
   if (items.length) keys.push(...MENU_KEYS);
   if (st.working) keys.push(...K.stop.keys);
   if (draft === "") keys.push(...K.recall.keys);
@@ -512,10 +550,12 @@ function onPickerKey(e, st, K) {
   if (rows.length === 0) return;
   const at = Math.min(picker.at, rows.length - 1);
   if (e.chord === "up" || e.chord === "down") picker.at = (at + (e.chord === "up" ? rows.length - 1 : 1)) % rows.length;
+  else if (model && e.chord === "shift+enter") rows[at].toggle();
   else rows[at].run();
 }
 
 function onKey(e, st, items, K) {
+  if (K.cycleModel.keys.includes(e.chord)) return cycleModel();
   if (picker) return onPickerKey(e, st, K);
   if (K.model.keys.includes(e.chord)) return openPicker("model");
   if (K.conversations.keys.includes(e.chord)) return openPicker("menu");
@@ -535,13 +575,29 @@ function onKey(e, st, items, K) {
   else if (K.recall.keys.includes(e.chord) && e.value === "") recall(st);
 }
 
-// What the placeholder says, with the keys as bound (an unbound action is left out).
-function hint(st, K) {
-  const say = (k, words) => k.label && `${k.label} ${words}`;
-  const parts = st.working
-    ? [say(K.send, "steers"), say(K.followUp, "queues"), say(K.stop, "stops")]
-    : ["Ask the agent", "/ for commands"];
-  return parts.filter(Boolean).join(" · ");
+// Keep shortcuts outside the field: they stay visible while typing and can wrap in a split.
+function composerActions(st, K) {
+  const hint = (key, words) => key && ui.row({ key: words, gap: 4, align: "center" }, [
+    ui.box({ px: 5, py: 2, radius: 4, fill: "surface" }, [kit.meta(key, { weight: "medium" })]),
+    kit.meta(words),
+  ]);
+  const hints = st.working
+    ? [hint(K.send.label, "Steer"), hint(K.followUp.label, "Queue"), hint(K.stop.label, "Stop")]
+    : [hint("/", "Commands"), hint(K.send.keys.includes("enter") ? "Shift+Enter" : "Enter", "New line")];
+  const ready = !!draft.trim();
+  const action = st.working ? "Steer the agent" : "Send message";
+  return ui.row({ key: "actions", w: "full", align: "center", gap: 8, pl: 12, pr: 8, pb: 8 }, [
+    ui.row({ grow: 1, minW: 0, wrap: true, gap: 8, align: "center" }, hints.filter(Boolean)),
+    st.working && ui.box({
+      key: "stop", w: kit.CONTROL, h: kit.CONTROL, center: true, radius: 6, fill: "surface", hover: "raised", press: "selected",
+      cursor: "pointer", help: withKey("Stop the agent", K.stop), onPress: () => stop(st),
+    }, [kit.icon("stop", { color: "text", weight: "fill" })]),
+    ui.box({
+      key: "send", w: kit.CONTROL, h: kit.CONTROL, center: true, radius: 6,
+      fill: ready ? "accent" : "surface", disabled: !ready, cursor: ready ? "pointer" : "default",
+      help: K.send.label ? `${action} (${K.send.label})` : action, onPress: () => send(draft, st.working ? "steer" : "send"),
+    }, [kit.icon("arrow-up", { color: ready ? "accent-text" : "muted", weight: "bold" })]),
+  ]);
 }
 
 // The agent's state, when it is not simply there: starting, gone or failed. A pane whose host
@@ -580,7 +636,7 @@ function setupCard(st) {
     trust && kit.card({ key: "trust", fill: "popover", gap: 8 }, [
       ui.row({ key: "head", w: "full", gap: 6, align: "center" }, [
         kit.icon("arrow-clockwise", { size: kit.size.sm, color: "accent" }),
-        ui.text("Bring agent panes back after a Rex restart?", { size: kit.size.md, weight: "semibold", color: "text", grow: 1, minW: 0 }),
+        ui.text("Bring agent panes back after a Rex restart?", { size: kit.size.md, weight: "semibold", color: "text", grow: 1, minW: 0, wrap: true }),
       ]),
       ui.text(`When Rex restarts, it starts a pane's program again only if its configuration trusts it. This line, added to ${trust.file}, lets Rex start drovx's agent host again in each agent pane, on its conversation. drovx asks once.`,
         { key: "what", size: kit.size.sm, color: "muted", w: "full", maxLines: 6 }),
@@ -594,51 +650,78 @@ function setupCard(st) {
 }
 
 // The agent status as the pane header shows it, in the theme's working, blocked, done and danger colours.
-const STATUS = { idle: ["Idle", "neutral"], working: ["Working", "warning"], needs: ["Needs you", "danger"], done: ["Done", "success"], error: ["Error", "danger"] };
+const STATUS = { idle: ["Idle", "muted"], working: ["Working", "warning"], needs: ["Needs you", "danger"], done: ["Done", "success"], error: ["Error", "danger"] };
 
-// A quiet control in the header: words (and an icon), pressable, with its key in the help.
-function headerControl(key, iconName, words, onPress, help, props) {
-  return ui.row(Object.assign({ key, h: kit.CONTROL, px: 6, gap: 4, align: "center", radius: 4, help },
-    onPress && { hover: "raised", press: "selected", cursor: "pointer", onPress }, props), [
-    kit.icon(iconName, { size: kit.size.sm, color: "dim" }),
-    ui.text(words, { size: kit.size.xs, color: "muted", truncate: true, minW: 0 }),
+const withKey = (words, k) => (k.label ? `${words} (${k.label})` : words);
+
+// A turning circle-notch: the loop is on the icon, which is what Rune turns.
+const spinner = (size, color) => kit.icon("circle-notch", { key: "spin", size, color: color || "muted", spin: 1 });
+
+function modelControl(key, iconName, words, onPress, help, provider) {
+  return ui.row(Object.assign({ key, h: kit.CONTROL, px: 6, gap: 4, align: "center", radius: 4, help, shrink: true, minW: 0 },
+    onPress && { hover: "raised", press: "selected", cursor: "pointer", onPress }), [
+    kit.icon(iconName, { size: kit.size.sm, color: "muted" }),
+    kit.meta(words, { truncate: true, shrink: true, minW: 0 }),
+    provider && ui.box({ maxW: kit.size.xs * 12 }, [kit.meta(`· ${provider}`, { truncate: true })]),
+  ]);
+}
+
+function contextUsage(st) {
+  const max = st.contextWindow;
+  const used = st.contextTokens;
+  if (!(max > 0)) return null;
+  const percent = used == null ? null : Math.round(100 * used / max);
+  const count = (n) => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  const help = used == null ? `Context window: ${count(max)} tokens. Usage unavailable.`
+    : `Context window: ${count(used)} of ${count(max)} tokens used`;
+  return ui.row({ key: "context", h: kit.CONTROL, px: 6, grow: 1, justify: "end", align: "center" }, [
+    kit.meta(percent == null ? `${tokens(max)} max` : `Context ${percent}%`, { help, color: percent >= 90 ? "warning" : "muted" }),
+  ]);
+}
+
+function modelControls(st, K) {
+  const m = st.model;
+  const name = m && [m.name, m.provider].filter(Boolean).join(" · ");
+  const canThink = st.thinkingLevels && st.thinkingLevels.length > 1;
+  return ui.row({ key: "models", w: "full", wrap: true, align: "center" }, [
+    m && modelControl("model", "cpu", m.name, () => openPicker("model"),
+      withKey(`${name}: pick a model`, K.model) + (K.cycleModel.label ? ` · Next model (${K.cycleModel.label})` : ""), m.provider),
+    st.thinking && modelControl("thinking", "brain", st.thinking, canThink ? () => { refused = chat.cycleThinking(); } : null,
+      canThink ? withKey(`Thinking: ${st.thinking}; next level`, K.thinking) : "This model does not think"),
+    contextUsage(st),
   ]);
 }
 
 function header(st) {
   const K = chat.keys();
-  const withKey = (words, k) => (k && k.label ? `${words} (${k.label})` : words);
   const status = STATUS[st.agentStatus] || STATUS.idle;
-  const levels = st.thinkingLevels || [];
   return ui.col({ key: "header", w: "full", fill: "chrome" }, [
-    ui.row({ w: "full", h: kit.ROW, pl: kit.PAD, pr: kit.PAD - 6, gap: 6, align: "center" }, [
-      kit.icon("robot", { color: "muted" }),
-      kit.body(st.title || "Agent", { weight: "semibold", truncate: true, grow: 1, minW: 0 }),
-      st.model && headerControl("model", "cpu", st.model.name, () => openPicker("model"), withKey(`${st.model.name} (${st.model.provider}): pick the model`, K.model), { shrink: true, minW: 0, maxW: 200 }),
-      st.thinking && headerControl("thinking", "brain", st.thinking, levels.length > 1 ? () => { refused = chat.cycleThinking(); } : null,
-        levels.length > 1 ? withKey(`Thinking: ${st.thinking}; next level`, K.thinking) : "This model does not think"),
-      st.loaded && kit.chip(status[0], status[1], { key: "status" }),
-      st.working && kit.iconButton("stop", () => stop(st), { key: "stop", help: "Stop the agent (Esc)" }),
+    ui.row({ w: "full", minH: kit.ROW + 8, py: 6, pl: kit.PAD, pr: kit.PAD - 6, gap: 6, align: "center" }, [
+      kit.icon("robot", { size: kit.size.lg, color: "accent", weight: "fill" }),
+      kit.body(st.title || "Agent", { weight: "semibold", truncate: true, grow: 1, minW: 0, help: st.title || "Agent" }),
+      st.loaded && ui.row({ key: "status", align: "center", gap: 6, px: 4 }, [
+        st.agentStatus === "working" ? spinner(kit.size.sm, status[1]) : ui.box({ key: "dot", w: 6, h: 6, radius: 3, fill: status[1] }, []),
+        kit.meta(status[0], { color: status[1], weight: "medium" }),
+      ]),
       kit.iconButton("chats", () => openPicker("menu"), { key: "conversations", help: withKey("New, resume, fork or compact the conversation", K.conversations) }),
     ]),
     kit.rule(),
   ]);
 }
 
-function userMessage(t) {
-  const done = t.state !== "sending" && t.state !== "running";
-  return ui.row({ w: "full", pl: 48, justify: "end", align: "center", gap: 4 }, [
-    done && kit.iconButton("git-fork", () => forkFrom(t), { key: `fork:${t.id}`, help: "Fork: a new conversation from this message" }),
-    ui.box({ key: "bubble", shrink: true, minW: 0, fill: "surface", radius: 6, px: 12, py: 8 }, [
-      ui.text(t.user, { size: kit.size.md, color: "text", selectable: true }),
-    ]),
+function userMessage(text, turn) {
+  const fork = turn && turn.state !== "sending" && turn.state !== "running";
+  return ui.row({ key: "prompt", w: "full", fill: "accent-bg", radius: 6, pl: 10, pr: 8, py: 8, gap: 8, align: "start" }, [
+    ui.box({ h: kit.CONTROL, center: true }, [kit.icon("caret-right", { color: "accent", weight: "bold" })]),
+    ui.col({ grow: 1, minW: 0, py: 3 }, [ui.message(text)]),
+    fork && kit.iconButton("git-fork", () => forkFrom(turn), { key: `fork:${turn.id}`, help: "Fork: a new conversation from this message" }),
   ]);
 }
 
 // A block of monospaced text (a step's input or output), selectable, scrolling when long.
 function codeBlock(key, text, color) {
   return ui.box({ key, w: "full", fill: "surface", radius: 4, px: 10, py: 6, maxH: 320, scrollY: true }, [
-    ui.text(cut(text), { size: kit.size.xs, mono: true, color: color || "text", selectable: true }),
+    ui.message(cut(text), { size: kit.size.xs, mono: true, color: color || "text" }),
   ]);
 }
 
@@ -650,7 +733,7 @@ function stepBody(t, s) {
   const parts = [];
   if (d.kind === "thinking") {
     // Thinking reads quieter than the answer.
-    parts.push(ui.text(d.text || "", { key: "text", size: kit.size.xs, color: "muted", selectable: true, w: "full" }));
+    parts.push(ui.message(d.text || "", { key: "text", size: kit.size.sm, color: "muted" }));
   } else if (d.kind === "text") {
     parts.push(ui.markdown(d.text || "", { key: "text" }));
   } else {
@@ -672,7 +755,7 @@ function step(t, s) {
   const key = `${t.id}/${s.id}`;
   const open = !!openSteps[key];
   const failed = s.state === "failed";
-  const marker = s.state === "running" ? ui.box({ key: "spin", center: true, loop: "spin:1" }, [kit.icon("circle-notch", { size: kit.size.xs })])
+  const marker = s.state === "running" ? spinner(kit.size.xs)
     : failed ? kit.chip("failed", "danger", { key: "mark" })
     : s.state === "cancelled" ? kit.chip("stopped", "warning", { key: "mark" })
     : s.state === "waiting" ? kit.chip("waiting", "info", { key: "mark" })
@@ -701,17 +784,19 @@ function workLine(t) {
   const ms = w.duration != null ? w.duration : w.startedAt != null ? Date.now() - w.startedAt : null;
   const words = [];
   if (w.summary) words.push({ text: w.summary, color: "muted" });
-  if (running && w.current) words.push({ text: (words.length ? " · " : "") + w.current, color: "text", mono: true });
   if (w.failed) words.push({ text: ` · ${w.failed} failed`, color: "danger" });
   if (t.state === "cancelled") words.push({ text: " · stopped", color: "warning" });
-  if (ms != null) words.push({ text: ` · ${seconds(ms)}`, color: "dim" });
   const head = ui.row({
     key: `work:${t.id}`, w: "full", minH: kit.CONTROL, px: 4, gap: 8, align: "center", radius: 4, hover: "hover", cursor: "pointer",
     help: open ? "Hide the steps" : "Show every step", onPress: () => { openWork[t.id] = !open; },
   }, [
-    running ? ui.box({ key: "spin", center: true, loop: "spin:1" }, [kit.icon("circle-notch", { size: kit.size.md, color: "accent" })])
+    running ? spinner(kit.size.md, "accent")
       : kit.icon(open ? "caret-down" : "caret-right", { key: "caret", size: kit.size.md, color: "dim" }),
-    ui.rich(words.map((r) => Object.assign({ size: kit.size.xs }, r)), { truncate: true, grow: 1, minW: 0 }),
+    ui.col({ grow: 1, minW: 0, gap: 2 }, [
+      words.length > 0 && ui.rich(words.map((r) => Object.assign({ size: kit.size.xs }, r)), { w: "full", wrap: true }),
+      running && w.current && kit.meta(w.current, { w: "full", mono: true, color: "text", truncate: true, help: w.current }),
+    ]),
+    ms != null && kit.meta(seconds(ms)),
   ]);
   return ui.col({ key: "work", w: "full", gap: 2 }, [
     head,
@@ -724,7 +809,7 @@ function answer(t) {
   const parts = t.parts.map((p, i) => {
     if (p.kind === "error") {
       return ui.box({ key: `e${i}`, w: "full", fill: "danger-bg", radius: 6, px: 12, py: 8 }, [
-        ui.text(p.text, { size: kit.size.md, color: "danger", selectable: true }),
+        ui.message(p.text, { color: "danger" }),
       ]);
     }
     return ui.markdown(p.text, { key: p.id, streaming: running && i === t.parts.length - 1 });
@@ -732,7 +817,8 @@ function answer(t) {
   if (t.state === "sending" || (running && t.parts.length === 0 && !t.work)) {
     parts.push(kit.meta(t.state === "sending" ? "Sending…" : "Thinking…", { key: "wait", color: "dim" }));
   }
-  if (t.state === "cancelled") parts.push(kit.meta("Stopped", { key: "stopped", color: "dim" }));
+  if (t.state === "cancelled" && !t.work) parts.push(kit.meta("Stopped", { key: "stopped", color: "warning" }));
+  if (!parts.length) return null;
   return ui.col({ key: "answer", w: "full", gap: 8 }, parts);
 }
 
@@ -750,7 +836,7 @@ function compactionLine(c) {
     : c.state === "done" ? [{ text: `Compacted${auto}`, color: "muted" }, c.tokensBefore != null && { text: ` · ${tokens(c.tokensBefore)}${c.tokensAfter != null ? ` → ${tokens(c.tokensAfter)}` : ""} tokens`, color: "dim" }]
     : c.state === "failed" ? [{ text: "Compaction failed", color: "danger" }, c.error && { text: `: ${c.error}`, color: "danger" }]
     : [{ text: "Compaction stopped", color: "warning" }];
-  const icon = c.state === "running" ? ui.box({ key: "spin", center: true, loop: "spin:1" }, [kit.icon("circle-notch", { size: kit.size.sm, color: "accent" })])
+  const icon = c.state === "running" ? spinner(kit.size.sm, "accent")
     : kit.icon(c.state === "failed" ? "warning" : "arrows-in-simple", { key: "icon", size: kit.size.sm, color: c.state === "failed" ? "danger" : "dim" });
   const line = (key) => ui.box({ key, h: 1, grow: 1, minW: 16, fill: "border" }, []);
   const summary = c.state === "done" && c.summary;
@@ -768,19 +854,27 @@ function compactionLine(c) {
   ]);
 }
 
+// Cap the reading measure when a chat is zoomed to fill the workspace.
+const COLUMN = kit.size.md * 60;
+
 function transcript(st) {
   if (!st.loaded) return ui.col({ key: "loading", grow: 1, minH: 0, w: "full", center: true }, []);
   const compactions = st.compactions || [];
   if (st.turns.length === 0 && compactions.length === 0) {
-    return ui.col({ key: "empty", grow: 1, minH: 0, w: "full", center: true }, [
-      kit.empty(`Ask ${st.title ? "about " + st.title : "the agent"}`, "Enter sends · Shift+Enter starts a new line · / for commands"),
+    return ui.col({ key: "empty", grow: 1, minH: 0, w: "full", px: kit.PAD, gap: 8, center: true }, [
+      kit.icon("terminal-window", { size: kit.ROW, color: "accent" }),
+      kit.body(st.title ? `Ask about ${st.title}` : "Ask the agent", { weight: "semibold", textAlign: "center", maxLines: 2, w: "full" }),
+      ui.row({ key: "resume", align: "center", h: kit.CONTROL, px: 8, gap: 6, radius: 4, hover: "hover", cursor: "pointer", onPress: () => openPicker("resume") }, [
+        kit.icon("clock-counter-clockwise", { size: kit.size.sm }),
+        kit.meta("Resume a conversation"),
+      ]),
     ]);
   }
-  return ui.col({ key: "transcript", grow: 1, minH: 0, w: "full", scrollY: true, stickBottom: true }, [
-    ui.col({ w: "full", px: kit.PAD, py: 12, gap: 16 }, [
+  return ui.col({ key: "transcript", grow: 1, minH: 0, w: "full", align: "center", scrollY: true, stickBottom: true }, [
+    ui.col({ w: "full", maxW: COLUMN, px: kit.PAD, py: 16, gap: 24 }, [
       ...compactions.filter((c) => !c.turns).map(compactionLine),
       ...st.turns.flatMap((t, i) => [
-        ui.col({ key: t.id, w: "full", gap: 10, enter: "fade" }, [userMessage(t), t.work && workLine(t), ...(t.asks || []).map(askLine), answer(t)]),
+        ui.col({ key: t.id, w: "full", gap: 10, enter: "fade" }, [userMessage(t.user, t), t.work && workLine(t), ...(t.asks || []).map(askLine), answer(t)]),
         ...compactions.filter((c) => c.turns === i + 1).map(compactionLine),
       ]),
       // Any after the turns shown (a turn still on its way).
@@ -792,11 +886,11 @@ function transcript(st) {
 // The messages sent while the agent works, until it takes them: steering first.
 function pendingList(st) {
   if (!st.pending || st.pending.length === 0) return null;
-  return ui.col({ key: "pending", w: "full", gap: 4 }, st.pending.map((p) => {
+  return ui.col({ key: "pending", w: "full", gap: 4, maxH: 120, scrollY: true }, st.pending.map((p) => {
     const steering = p.kind === "steering";
     return ui.row({ key: p.id, w: "full", gap: 8, align: "center", px: 10, py: 4, radius: 6, fill: "surface", enter: "fade" }, [
       kit.icon(steering ? "arrow-bend-down-right" : "clock", { size: kit.size.sm, color: "dim" }),
-      ui.text(p.text, { size: kit.size.sm, color: "muted", truncate: true, grow: 1, minW: 0 }),
+      ui.col({ grow: 1, minW: 0 }, [ui.message(p.text, { size: kit.size.sm, color: "muted" })]),
       kit.chip(steering ? "after this step" : "when done", steering ? "accent" : "neutral"),
     ]);
   }));
@@ -805,38 +899,44 @@ function pendingList(st) {
 // The picker over the composer: its rows (each with what it is, and the current one checked),
 // the one Enter takes raised; compact's says what Enter does instead.
 function pickerView(st) {
-  const box = (children) => ui.col({ key: `picker-${picker.kind}`, w: "full", fill: "popover", border: "border", borderWidth: 1, radius: 6, py: 4, maxH: 280, scrollY: true, shadow: "md" }, children);
+  const box = (children) => ui.col({ key: `picker-${picker.kind}`, w: "full", fill: "popover", border: "border", borderWidth: 1, radius: 6, py: 4, maxH: 280, shrink: true, minH: 0, scrollY: true }, children);
   if (picker.kind === "compact") {
     return box([ui.row({ key: "compact", w: "full", px: 10, py: 6, gap: 8, align: "center" }, [
       kit.icon("arrows-in-simple", { size: kit.size.sm, color: "muted" }),
-      kit.meta("Compact the conversation: the agent summarizes it to free its context. Say what the summary should keep, or just press Enter.", { color: "muted", noWrap: false }),
+      kit.meta("Compact the conversation: the agent summarizes it to free its context. Say what the summary should keep, or just press Enter.", { grow: 1, minW: 0, noWrap: false, wrap: true }),
     ])]);
   }
   const rows = pickerRows(st);
   const at = Math.min(picker.at, rows.length - 1);
-  if (rows.length === 0) return box([ui.box({ key: "none", w: "full", px: 10, py: 6 }, [kit.meta(pickerEmpty(st), { color: "dim" })])]);
+  if (rows.length === 0) return box([ui.box({ key: "none", w: "full", px: 10, py: 6 }, [kit.meta(pickerEmpty(st), { w: "full", noWrap: false, wrap: true })])]);
   return box(rows.map((r, i) => {
     // The picked row shows more of itself: the whole text, or its note, over a few lines.
     const more = i === at && (r.full || r.note);
     const label = more && r.full
       ? ui.text(r.full, { key: "label", size: kit.size.sm, color: "text", maxLines: 6, grow: 1, minW: 0 })
       : ui.text(r.label, { key: "label", size: kit.size.sm, color: "text", truncate: true, grow: 1, minW: 0 });
-    return ui.row(Object.assign({
-      key: r.key, w: "full", minH: kit.CONTROL, align: "center", cursor: "pointer", hover: "raised", onPress: r.run,
+    const row = ui.row(Object.assign({
+      key: r.key, minH: kit.CONTROL, align: "center", cursor: "pointer", hover: "raised", onPress: r.run,
       help: r.full || r.note || undefined,
-    }, i === at && { fill: "raised" }), [
+    }, r.toggle ? { grow: 1, minW: 0 } : { w: "full" }, i === at && { fill: "raised" }), [
       ui.box(Object.assign({ key: "band", w: 3, h: "full" }, i === at && { fill: "accent" }), []),
-      ui.col({ key: "words", grow: 1, minW: 0, pl: 7, pr: 10, py: more ? 6 : 0, gap: 2 }, [
+      ui.col({ key: "words", grow: 1, minW: 0, pl: 9, pr: 12, py: more || r.detail ? 6 : 0, gap: 2 }, [
         ui.row({ key: "line", w: "full", gap: 10, align: more && r.full ? "start" : "center" }, [
           r.icon && kit.icon(r.icon, { key: "icon", size: kit.size.sm, color: "muted" }),
           r.chip && kit.chip(r.chip, "neutral", { key: "chip" }),
           label,
-          r.detail && ui.text(r.detail, { key: "detail", size: kit.size.xs, color: "muted", noWrap: true }),
           r.aside && ui.text(r.aside, { key: "aside", size: kit.size.xs, color: "muted", noWrap: true }),
           r.current ? kit.icon("check", { key: "current", size: kit.size.sm, color: "accent" }) : ui.box({ key: "current", w: kit.size.sm }, []),
         ]),
+        r.detail && kit.meta(r.detail, { key: "detail", pl: r.icon ? kit.size.sm + 10 : 0, w: "full", noWrap: false, wrap: true }),
         more && r.note && ui.text(r.note, { key: "note", size: kit.size.xs, color: "muted", maxLines: 4, w: "full" }),
       ]),
+    ]);
+    if (!r.toggle) return row;
+    return ui.row({ key: `row:${r.key}`, w: "full", align: "center", pr: 4 }, [
+      row,
+      kit.iconButton("star", r.toggle, { key: `star:${r.key}`, active: r.starred,
+        help: `${r.starred ? "Remove from" : "Add to"} model cycle (Shift+Enter)` }),
     ]);
   }));
 }
@@ -844,7 +944,7 @@ function pickerView(st) {
 // The `/` menu: each command, skill or prompt template with what it does.
 function commandMenu(items) {
   const at = Math.min(picked, items.length - 1);
-  return ui.col({ key: "commands", w: "full", fill: "popover", border: "border", borderWidth: 1, radius: 6, py: 4, maxH: 240, scrollY: true, shadow: "md" },
+  return ui.col({ key: "commands", w: "full", fill: "popover", border: "border", borderWidth: 1, radius: 6, py: 4, maxH: 240, scrollY: true },
     // The one Tab or Enter takes is raised, with the accent band of a picked row.
     items.map((it, i) => ui.row(Object.assign({
       key: `cmd:${it.label}`, w: "full", minH: kit.CONTROL, align: "center", cursor: "pointer", hover: "raised",
@@ -852,11 +952,31 @@ function commandMenu(items) {
     }, i === at && { fill: "raised" }), [
       ui.box(Object.assign({ key: "band", w: 3, h: "full" }, i === at && { fill: "accent" }), []),
       ui.row({ key: "words", grow: 1, minW: 0, pl: 7, pr: 10, gap: 10, align: "center" }, [
-        ui.text(it.label, { size: kit.size.sm, mono: true, color: "text", noWrap: true }),
+        ui.text(it.label, { size: kit.size.sm, mono: true, color: "text", truncate: true, maxW: kit.size.md * 15, help: it.label }),
         ui.text(it.description || "", { size: kit.size.sm, color: "muted", truncate: true, grow: 1, minW: 0 }),
         it.source && kit.chip(it.source, "neutral", { key: "source" }),
       ]),
     ])));
+}
+
+function pickerHint(K) {
+  if (picker && picker.kind === "compact") return "Enter compacts · Esc closes";
+  if (picker && picker.kind === "model") {
+    const cycle = picker.stars.length ? "starred models" : "all models";
+    return `Enter picks · Shift+Enter toggles a star · Esc closes${K.cycleModel.label ? `\n${K.cycleModel.label} cycles ${cycle}` : ""}`;
+  }
+  return "Enter picks · Esc closes";
+}
+
+function resizeEditor(e) {
+  if (e.cancelled) return;
+  if (e.phase === "down") {
+    dragStart = editorHeight ? Math.min(editorHeight, textHeight) : Math.min(230, textHeight);
+  } else if (Math.abs(e.dy) >= 3) {
+    editorHeight = Math.max(Math.round(kit.size.md * 1.45), Math.round(dragStart - e.dy));
+  } else if (e.phase === "up") {
+    editorHeight = null;
+  }
 }
 
 function composer(st) {
@@ -867,32 +987,45 @@ function composer(st) {
   const ask = askState(st.ask) ? st.ask : null;
   // Plain Enter sends when it is the send key; else it breaks the line.
   const enterSends = K.send.keys.includes("enter");
+  const resizable = !ask && !picker;
+  const height = resizable && editorHeight ? { h: editorHeight + 10 } : { maxH: 240 };
   // Keyed, so the field keeps its place (and the focus) as the lines above it come and go.
-  return ui.col({ key: "composer", w: "full", px: kit.PAD, pt: 8, pb: 12, gap: 6 }, [
+  return ui.col({ key: "composer", w: "full", maxW: COLUMN, minH: 0, shrink: true, px: kit.PAD, pt: 8, pb: 12, gap: 6 }, [
     setupCard(st),
     agentState(st),
-    notice && ui.box({ key: "notice", w: "full" }, [kit.meta(notice, { color: "warning", noWrap: false })]),
+    notice && ui.message(notice, { key: "notice", color: "warning", size: kit.size.sm }),
     pendingList(st),
     ask ? askCard(ask) : picker ? pickerView(st) : items.length > 0 && commandMenu(items),
     // While the picker is open, the field filters it (the draft waits).
-    ui.box({ key: "field", w: "full", fill: "surface", border: "border", borderWidth: 1, radius: 6, px: 10, py: 8, maxH: 240, scrollY: true }, [
-      ui.input({
-        key: `composer:${st.id}`,
-        value: ask ? asking.replies[asking.at].words : picker ? picker.filter : draft,
-        label: ask ? "Your answer to the agent's question" : picker ? LABELS[picker.kind] : "Message to the agent",
-        placeholder: ask ? askPlaceholder(ask) : picker ? PLACEHOLDERS[picker.kind] : hint(st, K),
-        keys: ask ? askKeys(ask) : composerKeys(st, items, K),
-        onKey: (e) => (ask ? onAskKey(e, ask) : onKey(e, st, items, K)),
-        onChange: (e) => {
-          // A question without words of Leo's own keeps the field empty.
-          if (ask) {
-            if (ask.questions[asking.at].freeform) asking.replies[asking.at].words = e.value;
-          } else if (picker) picker = { kind: picker.kind, filter: e.value, at: 0 };
-          else setDraft(e.value);
-        },
-        newlineOnEnter: !ask && !picker && !enterSends,
-      }),
+    ui.col({ key: "field", w: "full", minH: 0, shrink: true, fill: "card", border: "input", borderWidth: 1, radius: 6 }, [
+      resizable && ui.box({
+        key: "resize-editor", w: "full", h: 14, center: true, cursor: "row-resize", onDrag: resizeEditor,
+        help: "Drag to resize · Click to fit the draft",
+      }, [ui.box({ w: 36, h: 3, radius: 2, fill: "input" }, [])]),
+      ui.box({ key: "editor", w: "full", px: 12, pt: resizable ? 0 : 10, pb: 10, minH: kit.CONTROL, shrink: true, scrollY: true, ...height }, [
+        ui.input({
+          key: `composer:${st.id}`,
+          onHeight: (e) => { textHeight = e.height; },
+          value: ask ? asking.replies[asking.at].words : picker ? picker.filter : draft,
+          label: ask ? "Your answer to the agent's question" : picker ? LABELS[picker.kind] : "Message to the agent",
+          placeholder: ask ? askPlaceholder(ask) : picker ? LABELS[picker.kind] : st.working ? "Steer or queue a follow-up" : "Ask the agent",
+          keys: ask ? askKeys(ask) : composerKeys(st, items, K),
+          onKey: (e) => (ask ? onAskKey(e, ask) : onKey(e, st, items, K)),
+          onChange: (e) => {
+            // A question without words of Leo's own keeps the field empty.
+            if (ask) {
+              if (ask.questions[asking.at].freeform) asking.replies[asking.at].words = e.value;
+            } else if (picker) picker = { ...picker, filter: e.value, at: 0 };
+            else setDraft(e.value);
+          },
+          newlineOnEnter: !ask && !picker && !enterSends,
+        }),
+      ]),
+      !ask && (picker || items.length
+        ? kit.meta(pickerHint(K), { px: 12, pb: 8, w: "full", noWrap: false, wrap: true })
+        : composerActions(st, K)),
     ]),
+    (st.model || st.thinking || st.contextWindow) && modelControls(st, K),
   ]);
 }
 
@@ -904,15 +1037,16 @@ module.exports = {
       ticking = true;
       setTimeout(tick, 1000);
     }
-    return ui.col({ w: "full", h: "full", fill: "canvas" }, [header(st), transcript(st), kit.rule(), composer(st)]);
+    return ui.col({ w: "full", h: "full", align: "center", fill: "canvas" }, [header(st), transcript(st), composer(st)]);
   },
   saveHotState() {
-    return { draft, lastSent, openWork, openSteps, openCompactions };
+    return { draft, lastSent, editorHeight, openWork, openSteps, openCompactions };
   },
   loadHotState(s) {
     if (!s) return;
     if (typeof s.draft === "string") draft = s.draft;
     if (typeof s.lastSent === "string") lastSent = s.lastSent;
+    if (typeof s.editorHeight === "number") editorHeight = s.editorHeight;
     if (s.openWork) openWork = s.openWork;
     if (s.openSteps) openSteps = s.openSteps;
     if (s.openCompactions) openCompactions = s.openCompactions;

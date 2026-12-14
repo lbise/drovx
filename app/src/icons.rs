@@ -47,8 +47,10 @@ pub fn near(name: &str, n: usize) -> Vec<&'static str> {
     found
 }
 
-/// `ui.icon(name, { size?, color?, weight? })`: a Phosphor icon, `size` points square (default:
-/// the body text size), in a colour name (default `muted`).
+/// `ui.icon(name, { size?, color?, weight?, spin? })`: a Phosphor icon, `size` points square
+/// (default: the body text size), in a colour name (default `muted`), turning once every `spin`
+/// seconds. The turn is on the icon itself: Rune does not turn an icon whose parent box loops.
+/// (`loop: "spin:1"` on a box around it leaves it still.)
 pub fn node(default_size: f32) -> rune_psychoscript::HostNode {
     rune_psychoscript::HostNode::new("icon", move |a| {
         let name = a.content().map(str::to_owned).or_else(|| a.string("name").map(str::to_owned)).unwrap_or_default();
@@ -63,7 +65,12 @@ pub fn node(default_size: f32) -> rune_psychoscript::HostNode {
         };
         let size = a.number("size").map(|s| s as f32).unwrap_or(default_size);
         let color = a.color("color").or_else(|| a.palette("muted")).unwrap_or(rune::Color::WHITE);
-        Ok(rune::icon(icon, size).color(color))
+        let el = rune::icon(icon, size).color(color);
+        Ok(match a.number("spin") {
+            Some(s) if s.is_finite() && s > 0. => el.looping(rune::LoopSpec::rotation(s)),
+            Some(s) => return Err(format!("ui.icon: spin must be positive seconds, got {s}")),
+            None => el,
+        })
     })
-    .props(|p| matches!(p, "size" | "color" | "weight" | "name" | "key"))
+    .props(|p| matches!(p, "size" | "color" | "weight" | "name" | "key" | "spin"))
 }

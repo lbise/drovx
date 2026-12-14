@@ -106,7 +106,7 @@ Layout and states:
 | `kit.chip(text, tone)` | A status pill. Tones: `neutral`, `accent`, `success`, `warning`, `danger`, `info`. |
 | `kit.button(label, onPress, { tone, busy, disabled, key })` | A button. Tones: `default`, `primary`, `danger`. `busy`: true or the label while busy. |
 | `kit.skeleton(n, height)`, `kit.empty(title, hint)`, `kit.failure(title, message, onRetry)` | The states on their own. |
-| `kit.icon(name, { size, color, weight })` | A Phosphor icon by its name at https://phosphoricons.com (`"gear-six"`, `"git-pull-request"`, `"warning-circle"`). Weights: `regular` (default), `light`, `bold`, `fill` (for a picked or active state). Colour default `muted`. |
+| `kit.icon(name, { size, color, weight, spin })` | A Phosphor icon by its name at https://phosphoricons.com (`"gear-six"`, `"git-pull-request"`, `"warning-circle"`). Weights: `regular` (default), `light`, `bold`, `fill` (for a picked or active state). Colour default `muted`. `spin`: seconds per turn; `kit.icon("circle-notch", { spin: 1 })` is a spinner. |
 | `kit.iconButton(name, onPress, { help, active, busy, size, key })` | A square button holding an icon. Always give `help` (what it does, and its key). `busy`: the icon spins and presses do nothing. |
 | `kit.item({ key, picked, onPress, help }, children)` | A full-width list row (`kit.ROW` high) that is picked or opened: hover, and a picked one is raised with an accent band on its left edge. Children sit in a row. |
 | `kit.field(name, control)` | A setting: its name on the left, its control on the right. |
@@ -156,7 +156,7 @@ Nodes: `ui.col(props, children)`, `ui.row(props, children)`, `ui.box(props, chil
 
 **Interaction**: `onPress(event)` (may be `async`), `onHover`, `hover: colour` (fill on hover), `press: colour`, `pressScale: 0.98`, `cursor: "pointer"`, `help: "tooltip text"`, `disabled`, `selected`, `revealOnHover`, `hoverGroup`.
 
-**Motion**: `key` (stable identity: required on list items for any animation to make sense), `enter` / `exit` (`"fade"`, `"scale"`, `"blur"`, `"slide-up"` `"slide-down"` `"slide-left"` `"slide-right"`, combined with spaces: `"fade slide-up"`, optional `"spring:0.4:0.2"`), `layout: true` (animates position and size changes when the list reorders or grows), `matched: "id"` (shared-element flight between two places), `loop` (`"spin:<s>"`, `"blink:<s>:<low>"`).
+**Motion**: `key` (stable identity: required on list items for any animation to make sense), `enter` / `exit` (`"fade"`, `"scale"`, `"blur"`, `"slide-up"` `"slide-down"` `"slide-left"` `"slide-right"`, combined with spaces: `"fade slide-up"`, optional `"spring:0.4:0.2"`), `layout: true` (animates position and size changes when the list reorders or grows), `matched: "id"` (shared-element flight between two places), `loop` (`"spin:<s>"`, `"blink:<s>:<low>"`; a box's `spin` does not turn an icon inside it: give the icon `spin`).
 
 **Markdown**: `ui.markdown(source, { streaming, selectable })` draws Markdown in the theme and Leo's fonts and text size: headings, lists, tables, links, code fences with highlighting, ```` ```diff ```` fences, and ```` ```mermaid ```` diagrams. Text is selectable unless `selectable: false`. Pass `streaming: true` while the source is still arriving (an unfinished table row or fence draws as what it is about to become). Give it `key` in a list.
 

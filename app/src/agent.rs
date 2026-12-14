@@ -56,6 +56,9 @@ const AGENT_META: &str = "drovx/agent";
 /// The `_meta` key and action type of the conversation's compactions (agent-host's `hub.rs`).
 const COMPACTIONS: &str = "drovx/compactions";
 
+/// Latest context estimate (tokens and window), also carried in snapshots.
+const CONTEXT: &str = "drovx/contextUsage";
+
 /// The `_meta` key and action type of the conversation the pane is on and its folder (agent-host's
 /// `hub.rs`).
 const CONVERSATION: &str = "drovx/conversation";
@@ -70,6 +73,9 @@ fn apply_drovx(chat: &mut ChatState, raw: &Value) {
         AGENT_META => {
             chat.meta.get_or_insert_with(Default::default).insert(AGENT_META.into(), json!({ "state": raw["state"], "message": raw["message"] }));
         }
+        CONTEXT => {
+            chat.meta.get_or_insert_with(Default::default).insert(CONTEXT.into(), raw["usage"].clone());
+        }
         COMPACTIONS => {
             chat.meta.get_or_insert_with(Default::default).insert(COMPACTIONS.into(), raw["compactions"].clone());
         }
@@ -83,6 +89,7 @@ fn apply_drovx(chat: &mut ChatState, raw: &Value) {
             chat.steering_message = None;
             if let Some(meta) = chat.meta.as_mut() {
                 meta.remove(COMPACTIONS);
+                meta.remove(CONTEXT);
             }
         }
         _ => {}
@@ -399,6 +406,8 @@ impl View {
         let conversations = (self.conversations.is_some() || self.listing.is_some() || self.listing_error.is_some())
             .then(|| json!({ "loading": self.listing.is_some(), "error": self.listing_error, "items": self.conversations.clone().unwrap_or_default() }));
         let compactions = self.chat.as_ref().and_then(|c| c.meta.as_ref()?.get(COMPACTIONS).cloned()).unwrap_or_else(|| json!([]));
+        let usage = self.chat.as_ref().and_then(|c| c.meta.as_ref()?.get(CONTEXT));
+        let context_window = usage.and_then(|u| u["contextWindow"].as_i64()).or_else(|| self.current_model()?.max_context_window);
         let model = self.current_model().map(|m| json!({ "id": m.id, "name": m.name, "provider": m.vendor }));
         let working = working || self.pending.is_some();
         let failed = matches!(agent["state"].as_str(), Some("exited" | "failed"))
@@ -410,6 +419,7 @@ impl View {
             "loaded": self.chat.is_some(), "agent": agent, "agentStatus": agent_status, "notice": self.notice,
             "working": working, "turns": turns, "pending": pending,
             "completions": completions, "draft": self.draft, "conversations": conversations, "compactions": compactions,
+            "contextWindow": context_window, "contextTokens": usage.and_then(|u| u["tokens"].as_u64()),
             "model": model, "thinking": self.selected(THINKING), "thinkingLevels": self.thinking_levels(), "ask": ask,
         })
     }
@@ -1455,6 +1465,19 @@ mod tests {
             { "id": "anthropic/sonnet", "name": "Claude Sonnet", "provider": "anthropic", "current": true },
             { "id": "openai/mini", "name": "GPT mini", "provider": "openai", "current": false },
         ]));
+    }
+
+    #[test]
+    fn context_estimates_can_be_unknown_and_do_not_follow_a_conversation_switch() {
+        let mut v = View::default();
+        v.take(&snapshot(), "me");
+        act(&mut v, 4, json!({ "type": CONTEXT, "usage": { "tokens": 8000, "contextWindow": 128000 } }));
+        assert_eq!(v.describe("x")["contextTokens"], 8000);
+        act(&mut v, 5, json!({ "type": CONTEXT, "usage": { "tokens": null, "contextWindow": 128000 } }));
+        assert!(v.describe("x")["contextTokens"].is_null());
+        assert_eq!(v.describe("x")["contextWindow"], 128000);
+        act(&mut v, 6, json!({ "type": "drovx/conversationChanged", "reason": "new" }));
+        assert!(v.describe("x")["contextWindow"].is_null());
     }
 
     #[test]

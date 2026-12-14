@@ -650,6 +650,11 @@ impl Agent {
         self.listing.push((request, out, id));
     }
 
+    /// Session token totals count the same context many times. Ask for Pi's current estimate.
+    fn request_context(&self) {
+        self.send(json!({ "id": "drovx-context", "type": "get_session_stats" }));
+    }
+
     /// Publishes the chat's compactions.
     fn publish_compactions(&self, hub: &mut crate::hub::Hub) {
         let action = json!({ "type": crate::hub::COMPACTIONS, "compactions": self.compactions });
@@ -955,6 +960,14 @@ impl Agent {
         }
         match v["type"].as_str().unwrap_or("") {
             "response" if v["command"] == "get_commands" => self.commands(v),
+            "response" if v["command"] == "get_session_stats" => {
+                let usage = &v["data"]["contextUsage"];
+                // Tokens can be null after compaction. Never retain the pre-compaction count.
+                let usage = json!({ "tokens": usage["tokens"].as_u64(), "contextWindow": usage["contextWindow"].as_u64() });
+                if hub.chat.meta.as_ref().and_then(|m| m.get(crate::hub::CONTEXT)) != Some(&usage) {
+                    hub.emit(&chat, StateAction::Unknown(json!({ "type": crate::hub::CONTEXT, "usage": usage })), None);
+                }
+            }
             "response" if v["success"] == false => {
                 let why = v["error"].as_str().unwrap_or("the agent refused the command").to_owned();
                 let ours = self.run.as_ref().is_some_and(|r| v["id"].as_str() == Some(r.turn.as_str()));
@@ -991,6 +1004,10 @@ impl Agent {
                 self.configure(hub, MODEL, model.as_deref());
                 self.configure(hub, THINKING, v["data"]["thinkingLevel"].as_str());
                 self.publish_models(hub);
+                // Startup, conversation/model changes and settled runs, not list requests.
+                if v["id"] == CONFIG_STATE || v["id"] == "drovx-state" {
+                    self.request_context();
+                }
             }
             "response" if v["command"] == "get_available_models" => {
                 self.models = v["data"]["models"].as_array().cloned().unwrap_or_default();
@@ -1018,6 +1035,7 @@ impl Agent {
             }
             "compaction_end" => {
                 self.compacting = false;
+                self.request_context();
                 let r = &v["result"];
                 let Some(c) = self.compactions.iter_mut().rev().find(|c| c["state"] == "running") else { return };
                 if r.is_object() {
@@ -1147,6 +1165,9 @@ impl Agent {
                 hub.emit(&chat, act(action), None);
             }
             "message_end" if v["message"]["role"] == "assistant" => {
+                if v["message"]["stopReason"] == "toolUse" {
+                    self.request_context();
+                }
                 if let Some(run) = &mut self.run {
                     let m = &v["message"];
                     if m["stopReason"] == "error" {

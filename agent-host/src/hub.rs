@@ -31,6 +31,9 @@ pub const AGENT_META: &str = "drovx/agent";
 /// The `_meta` key (on the chat) and the action type of the conversation's compactions.
 pub const COMPACTIONS: &str = "drovx/compactions";
 
+/// Latest context estimate (tokens and window), also carried in snapshots.
+pub const CONTEXT: &str = "drovx/contextUsage";
+
 /// The `_meta` key (on the chat) and the action type of the conversation the pane is on: its ID
 /// once the agent saved it (null before), and the pane's folder. drovx keeps them to start the
 /// agent pane again if its host is gone.
@@ -47,6 +50,9 @@ pub fn apply_drovx(chat: &mut ChatState, raw: &Value) {
             let meta = chat.meta.get_or_insert_with(Default::default);
             meta.insert(AGENT_META.into(), json!({ "state": raw["state"], "message": raw["message"] }));
         }
+        CONTEXT => {
+            chat.meta.get_or_insert_with(Default::default).insert(CONTEXT.into(), raw["usage"].clone());
+        }
         COMPACTIONS => {
             chat.meta.get_or_insert_with(Default::default).insert(COMPACTIONS.into(), raw["compactions"].clone());
         }
@@ -60,6 +66,7 @@ pub fn apply_drovx(chat: &mut ChatState, raw: &Value) {
             chat.steering_message = None;
             if let Some(meta) = chat.meta.as_mut() {
                 meta.remove(COMPACTIONS);
+                meta.remove(CONTEXT);
             }
         }
         _ => {}
