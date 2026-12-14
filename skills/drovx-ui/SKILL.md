@@ -1,6 +1,6 @@
 ---
 name: drovx-ui
-description: Build or change panels ("shards") in the drovx desktop app, Leo's window of agent-written UI. Use when Leo asks for a UI, panel, dashboard, board or view "in drovx" or "in the app", or asks to change one that exists, or drovx's shared kit.
+description: Build or change panels ("shards") in the drovx desktop app, Leo's window of agent-written UI. Use when Leo asks for a UI, panel, dashboard, board or view "in drovx" or "in the app", or asks to change one that exists, or drovx's shared kit. Also when Leo wants a web page (an HTML report, a prototype, a local server) shown in drovx.
 ---
 
 # Building drovx shards
@@ -196,6 +196,12 @@ The kit carries most of the design; these are the rules it follows, for anything
 - **Motion is quiet:** list items keyed, fading in, lists animate their layout; nothing bounces or scales when pressed; nothing loops except a loading indicator.
 - **Long text never breaks the layout:** `truncate` or `maxLines`; the flexible part of a row `grow: 1` with `minW: 0`.
 - **Clicks go somewhere:** an item that has a web page opens it with `host.open(url)`.
+
+## A web page, not a panel
+
+When what Leo wants to see is a web page (an HTML report or plan you wrote, a prototype, a local dev server), do not port it to a shard: open it in a pane beside the conversation with terminal-browser (its own skill has the commands), `terminal-browser open ./report.html --split right`, and drive it with `terminal-browser action`. It is a real browser drawn in a drovx terminal pane: no kit, no theme, gone when the pane closes. A shard is for what Leo keeps and comes back to.
+
+In drovx it draws only when it sends its frames inline (`terminal-browser config get render.transport` says `inline`; set it if not): by shared memory, the default, the pane stays blank. Animated pages cost CPU while they move.
 
 ## Limits
 
