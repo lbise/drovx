@@ -264,7 +264,9 @@ pub fn markdown(size: f32) -> HostNode {
         // drovx's mode, not the system's (`a.dark()`): the theme's canvas is dark or light.
         let dark = a.palette("canvas").map_or(a.dark(), |c| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b < 0.2);
         let style = style(dark, size, &|name| a.palette(name));
-        let md = rune_kit::Markdown::new(source).wrap_anywhere(true).streaming(a.flag("streaming")).selectable(!a.data("selectable").is_some_and(|d| matches!(d, Data::Bool(false))));
+        // Copying a selection copies the Markdown it was drawn from (its code fences, links and
+        // tables as written), not the drawn text.
+        let md = rune_kit::Markdown::new(source).wrap_anywhere(true).streaming(a.flag("streaming")).selectable(!a.data("selectable").is_some_and(|d| matches!(d, Data::Bool(false)))).copy_source(true);
         Ok(md.render(&style).w_full())
     })
     .props(|p| matches!(p, "source" | "streaming" | "selectable" | "key"))

@@ -10,7 +10,6 @@
 // (Up, Down, Tab or Enter to pick, Esc to close). Up in an empty composer brings back the last
 // message sent. The draft outlives drovx (@drovx/chat keeps it).
 //
-// The header shows status. Under the composer: model, provider and thinking level.
 // Ctrl+P (`chat.cycle_model`) cycles starred models, or all models if none are starred.
 // Ctrl+L (`chat.model`, or `/model`) opens the full picker. Type to filter, Shift+Enter to
 // star, Enter or Tab to pick, Esc to close. The draft comes back after.
@@ -40,10 +39,23 @@
 // anyway). While the agent goes back (and summarizes), a line over the composer says so. A
 // branch's summary shows where it was made, as a compaction does.
 //
-// Each turn reads as Leo's message, one work line for the agent's work (its steps counted by
-// kind, the step running now while it works, how long it took), then the answer as Markdown.
-// The work line opens to the steps in order, thinking included; a step opens to its input and
-// output, an edit's diff, the picture a tool read. Failed and stopped steps are marked.
+// Each turn reads as two boxes. Leo's message (when he sent it; copy and fork on hover), then the
+// reply: a strip saying what the agent does or did and how long it took (copy the answer on
+// hover); while it works, a live timeline of its steps (a node per step, what it did to what: a
+// file and its lines, a command line and its exit code, a search pattern, an edit's +/− lines;
+// the step running now spins and shows its last lines of output or thinking; only the last 8
+// steps until opened); once done, the timeline folds into one work line (the steps counted by
+// kind, the lines edited, failures, how long) that opens to every step again. Then the agent's
+// questions and Leo's answers, the answer as Markdown, and the files the turn changed, each
+// opening to its diff. A step opens to its input, output, diff or picture, each with a copy
+// button. Selecting Markdown copies its source. Failed and stopped steps are marked.
+//
+// The header: the agent status, the conversation's turns and how long the agent worked. The
+// composer's toolbar: model and provider, thinking level, what the keys do now, the context meter
+// (used of the most; warning from 80 %; a click opens Compact), Stop while the agent works, Send.
+// Alt+Up and Alt+Down (`chat.previous_message`, `chat.next_message`) go from one of Leo's
+// messages to the next; Ctrl+End (`chat.latest`) or the "Latest" button, shown while he reads
+// further up, goes back to the end, which the chat then follows again.
 //
 // The agent's questions (`ask_user`, and Pi's select, confirm, input and editor dialogs) come as a
 // card over the composer while the agent waits (its status: Needs you): each question with its
@@ -80,9 +92,11 @@ let refused = null;
 let picker = null;
 // The compactions opened to their summary.
 let openCompactions = {};
-// The turns whose work line is open, and the steps open (`turn/step`).
+// The turns whose work line is open ("all": every step of the running turn, not only its last),
+// the steps open (`turn/step`), and the changed files open to their diff (`turn:path`).
 let openWork = {};
 let openSteps = {};
+let openFiles = {};
 // The agent's question open now, as the card has it: its ID, the question the keys go to, and
 // for each question the options chosen and Leo's words. Null when none is open.
 let asking = null;
@@ -94,22 +108,11 @@ function tick() {
   ticking = false;
 }
 
-// A step's icon, by what it does.
-const ICONS = { read: "file-text", edit: "pencil-simple", command: "terminal", search: "magnifying-glass", other: "wrench", thinking: "brain", text: "chat-text" };
-
 function seconds(ms) {
   const s = Math.max(0, Math.round(ms / 1000));
   if (s < 60) return `${s} s`;
   if (s < 3600) return `${Math.floor(s / 60)} min ${s % 60} s`;
   return `${Math.floor(s / 3600)} h ${Math.floor(s / 60) % 60} min`;
-}
-
-// Long output is cut, so a huge log does not slow the chat: the first lines, and how many more.
-const MAX_LINES = 400;
-function cut(text) {
-  const lines = text.split("\n");
-  if (lines.length <= MAX_LINES) return text;
-  return lines.slice(0, MAX_LINES).join("\n") + `\n… ${lines.length - MAX_LINES} more lines`;
 }
 
 function setDraft(text) {
@@ -266,22 +269,26 @@ function askCard(ask) {
   ]);
 }
 
-// An ask in the conversation: the agent's questions, then Leo's answer (or that he dismissed them).
+// An ask in the conversation, inside the reply: the agent's questions, then Leo's answer (or
+// that he dismissed them).
 function askLine(a) {
   const many = a.questions.length > 1;
   const said = (r) => [r.selected.join(", "), r.text].filter(Boolean).join(" — ") || "None of the options";
-  return ui.col({ key: `ask:${a.id}`, w: "full", gap: 8, enter: "fade" }, [
+  const answered = a.state === "answered";
+  return ui.col({ key: `ask:${a.id}`, w: "full", px: 14, py: 10, gap: 6, enter: "fade" }, [
     ui.row({ key: "asked", w: "full", gap: 8, align: "start" }, [
-      kit.icon("question", { size: kit.size.md, color: "muted" }),
+      kit.icon("question", { size: kit.size.md, color: "accent" }),
       ui.col({ key: "questions", grow: 1, minW: 0, gap: 2 }, a.questions.map((q, i) =>
         ui.message(`${many ? `${i + 1}. ` : ""}${q.title}`, { key: q.id }))),
     ]),
-    a.state === "answered"
-      ? userMessage(a.answers.map((r, i) => `${many ? `${i + 1}. ` : ""}${said(r)}`).join("\n"))
-      : kit.meta(a.state === "dismissed" ? "You dismissed the questions." : "The agent stopped waiting for an answer.", { key: "outcome", w: "full", noWrap: false, wrap: true }),
+    ui.row({ key: "outcome", w: "full", gap: 8, align: "start", pl: kit.size.md + 8 }, [
+      answered && kit.meta("You", { key: "you", color: "accent", weight: "semibold" }),
+      answered
+        ? ui.col({ key: "answer", grow: 1, minW: 0 }, [ui.message(a.answers.map((r, i) => `${many ? `${i + 1}. ` : ""}${said(r)}`).join("\n"), { size: kit.size.sm })])
+        : kit.meta(a.state === "dismissed" ? "You dismissed the questions." : "The agent stopped waiting for an answer.", { key: "outcome", w: "full", noWrap: false, wrap: true }),
+    ]),
   ]);
 }
-
 // ---- The model picker and drovx's own commands -------------------------------------------------
 
 function openPicker(kind, filter) {
@@ -624,7 +631,8 @@ function composerKeys(st, items, K) {
     const own = picker.kind === "model" ? ["shift+enter", ...K.cycleModel.keys] : picker.kind === "tree" ? ["shift+enter"] : [];
     return [...MENU_KEYS, ...K.model.keys, ...K.conversations.keys, ...own];
   }
-  const keys = [...K.send.keys, ...K.followUp.keys, ...K.model.keys, ...K.cycleModel.keys, ...K.thinking.keys, ...K.conversations.keys];
+  const keys = [...K.send.keys, ...K.followUp.keys, ...K.model.keys, ...K.cycleModel.keys, ...K.thinking.keys, ...K.conversations.keys,
+    ...K.previous.keys, ...K.next.keys, ...K.latest.keys];
   if (items.length) keys.push(...MENU_KEYS);
   if (st.working) keys.push(...K.stop.keys);
   if (draft === "") keys.push(...K.recall.keys);
@@ -667,6 +675,9 @@ function onKey(e, st, items, K) {
     refused = chat.cycleThinking();
     return;
   }
+  if (K.previous.keys.includes(e.chord)) return goToMessage(st, -1);
+  if (K.next.keys.includes(e.chord)) return goToMessage(st, 1);
+  if (K.latest.keys.includes(e.chord)) return jumpToLatest(st);
   if (items.length && MENU_KEYS.includes(e.chord)) {
     if (e.chord === "up" || e.chord === "down") picked = (picked + (e.chord === "up" ? items.length - 1 : 1)) % items.length;
     else if (e.chord === "escape") dismissed = draft;
@@ -679,31 +690,30 @@ function onKey(e, st, items, K) {
   else if (K.recall.keys.includes(e.chord) && e.value === "") recall(st);
 }
 
-// Keep shortcuts outside the field: they stay visible while typing and can wrap in a split.
-function composerActions(st, K) {
-  const hint = (key, words) => key && ui.row({ key: words, gap: 4, align: "center" }, [
-    ui.box({ px: 5, py: 2, radius: 4, fill: "surface" }, [kit.meta(key, { weight: "medium" })]),
-    kit.meta(words),
-  ]);
-  const hints = st.working
-    ? [hint(K.send.label, "Steer"), hint(K.followUp.label, "Queue"), hint(K.stop.label, "Stop")]
-    : [hint("/", "Commands"), hint(K.send.keys.includes("enter") ? "Shift+Enter" : "Enter", "New line")];
+// The composer's toolbar: model and thinking level, what the keys do now, the context meter,
+// Stop while the agent works, and Send (Steer while it works).
+function composerTools(st, K) {
   const ready = !!draft.trim();
   const action = st.working ? "Steer the agent" : "Send message";
-  return ui.row({ key: "actions", w: "full", align: "center", gap: 8, pl: 12, pr: 8, pb: 8 }, [
-    ui.row({ grow: 1, minW: 0, wrap: true, gap: 8, align: "center" }, hints.filter(Boolean)),
+  const hint = st.working
+    ? [K.send.label && `${K.send.label} steers`, K.followUp.label && `${K.followUp.label} queues`, K.stop.label && `${K.stop.label} stops`]
+    : ["/ for commands", `${K.send.keys.includes("enter") ? "Shift+Enter" : "Enter"}: new line`];
+  // In a narrow pane the hint goes first; then the meter and buttons wrap under the chips.
+  return ui.row({ key: "tools", w: "full", minH: kit.CONTROL + 8, pl: 6, pr: 6, pb: 6, gap: 2, align: "center", wrap: true }, [
+    modelChips(st, K),
+    kit.meta(hint.filter(Boolean).join(" · "), { key: "hint", color: "dim", truncate: true, grow: 1, minW: 0, w: 0, pl: 6 }),
+    contextMeter(st),
     st.working && ui.box({
-      key: "stop", w: kit.CONTROL, h: kit.CONTROL, center: true, radius: 6, fill: "surface", hover: "raised", press: "selected",
-      cursor: "pointer", help: withKey("Stop the agent", K.stop), onPress: () => stop(st),
-    }, [kit.icon("stop", { color: "text", weight: "fill" })]),
+      key: "stop", w: kit.CONTROL, h: kit.CONTROL, center: true, radius: 6, fill: "surface", border: "border", borderWidth: 1, hover: "raised", press: "selected",
+      cursor: "pointer", help: withKey("Stop the agent", K.stop), onPress: () => stop(st), enter: "fade scale",
+    }, [kit.icon("stop", { color: "text", weight: "fill", size: kit.size.sm })]),
     ui.box({
-      key: "send", w: kit.CONTROL, h: kit.CONTROL, center: true, radius: 6,
+      key: "send", w: kit.CONTROL, h: kit.CONTROL, center: true, radius: 6, ml: 4,
       fill: ready ? "accent" : "surface", disabled: !ready, cursor: ready ? "pointer" : "default",
       help: K.send.label ? `${action} (${K.send.label})` : action, onPress: () => send(draft, st.working ? "steer" : "send"),
-    }, [kit.icon("arrow-up", { color: ready ? "accent-text" : "muted", weight: "bold" })]),
+    }, [kit.icon("arrow-up", { color: ready ? "accent-text" : "dim", weight: "bold", size: kit.size.sm })]),
   ]);
 }
-
 // The agent's state, when it is not simply there: starting, gone or failed. A pane whose host
 // is gone (`ended`) says so; one reconnecting says it is on its way back.
 function agentLine(st) {
@@ -761,51 +771,73 @@ const withKey = (words, k) => (k.label ? `${words} (${k.label})` : words);
 // A turning circle-notch: the loop is on the icon, which is what Rune turns.
 const spinner = (size, color) => kit.icon("circle-notch", { key: "spin", size, color: color || "muted", spin: 1 });
 
-function modelControl(key, iconName, words, onPress, help, provider) {
-  return ui.row(Object.assign({ key, h: kit.CONTROL, px: 6, gap: 4, align: "center", radius: 4, help, shrink: true, minW: 0 },
-    onPress && { hover: "raised", press: "selected", cursor: "pointer", onPress }), [
-    kit.icon(iconName, { size: kit.size.sm, color: "muted" }),
-    kit.meta(words, { truncate: true, shrink: true, minW: 0 }),
-    provider && ui.box({ maxW: kit.size.xs * 12 }, [kit.meta(`· ${provider}`, { truncate: true })]),
-  ]);
+// Numbers as the chat says them: 1,234 in full, 12.4k short.
+const count = (n) => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+function tokens(n) {
+  if (n >= 100000) return `${Math.round(n / 1000)}k`;
+  if (n >= 1000) return `${(n / 1000).toFixed(1).replace(/\.0$/, "")}k`;
+  return `${n}`;
 }
 
-function contextUsage(st) {
-  const max = st.contextWindow;
-  const used = st.contextTokens;
-  if (!(max > 0)) return null;
-  const percent = used == null ? null : Math.round(100 * used / max);
-  const count = (n) => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
-  const help = used == null ? `Context window: ${count(max)} tokens. Usage unavailable.`
-    : `Context window: ${count(used)} of ${count(max)} tokens used`;
-  return ui.row({ key: "context", h: kit.CONTROL, px: 6, grow: 1, justify: "end", align: "center" }, [
-    kit.meta(percent == null ? `${tokens(max)} max` : `Context ${percent}%`, { help, color: percent >= 90 ? "warning" : "muted" }),
-  ]);
+// The time of day of `ms` (14:02); the date too when it is not today.
+function clock(ms) {
+  if (ms == null) return null;
+  const d = new Date(ms);
+  const hm = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  return new Date().toDateString() === d.toDateString() ? hm : `${d.toDateString().slice(4, 10)}, ${hm}`;
 }
 
-function modelControls(st, K) {
-  const m = st.model;
-  const name = m && [m.name, m.provider].filter(Boolean).join(" · ");
-  const canThink = st.thinkingLevels && st.thinkingLevels.length > 1;
-  return ui.row({ key: "models", w: "full", wrap: true, align: "center" }, [
-    m && modelControl("model", "cpu", m.name, () => openPicker("model"),
-      withKey(`${name}: pick a model`, K.model) + (K.cycleModel.label ? ` · Next model (${K.cycleModel.label})` : ""), m.provider),
-    st.thinking && modelControl("thinking", "brain", st.thinking, canThink ? () => { refused = chat.cycleThinking(); } : null,
-      canThink ? withKey(`Thinking: ${st.thinking}; next level`, K.thinking) : "This model does not think"),
-    contextUsage(st),
-  ]);
+// ---- Copy -------------------------------------------------------------------------------------------
+
+// The copy button pressed last shows a check for a moment.
+let copied = null;
+
+function copy(key, text) {
+  app.copy(text);
+  copied = key;
+  setTimeout(() => { if (copied === key) copied = null; }, 1500);
+}
+
+// A small copy button: `text` is a string or a function giving it (read when pressed).
+function copyButton(key, help, text) {
+  const done = copied === key;
+  return ui.box({
+    key: `copy:${key}`, w: kit.size.md + 10, h: kit.size.md + 10, center: true, radius: 4, hover: "raised", press: "selected", cursor: "pointer",
+    help: done ? "Copied" : help, onPress: () => copy(key, typeof text === "function" ? text() : text),
+  }, [kit.icon(done ? "check" : "copy", { key: done ? "done" : "copy", size: kit.size.sm, color: done ? "accent" : "muted", weight: done ? "bold" : "regular" })]);
+}
+
+// Buttons that show while the pointer is over their box (its `hoverGroup`).
+const onHover = (key, children) => ui.row({ key, gap: 2, align: "center", revealOnHover: true }, children);
+
+// ---- The header -------------------------------------------------------------------------------------
+
+// How long the agent worked in the conversation, in ms (the turn running counted so far).
+function worked(st) {
+  return st.turns.reduce((sum, t) => {
+    const w = t.work;
+    const ms = t.duration != null ? t.duration : w && w.duration != null ? w.duration : t.state === "running" && t.at != null ? Date.now() - t.at : 0;
+    return sum + (ms || 0);
+  }, 0);
 }
 
 function header(st) {
   const K = chat.keys();
   const status = STATUS[st.agentStatus] || STATUS.idle;
+  const turns = st.turns.filter((t) => t.state !== "sending").length;
+  const ms = worked(st);
   return ui.col({ key: "header", w: "full", fill: "chrome" }, [
-    ui.row({ w: "full", minH: kit.ROW + 8, py: 6, pl: kit.PAD, pr: kit.PAD - 6, gap: 6, align: "center" }, [
+    ui.row({ w: "full", minH: kit.ROW + 4, py: 4, pl: kit.PAD, pr: kit.PAD - 6, gap: 10, align: "center" }, [
       kit.icon("robot", { size: kit.size.lg, color: "accent", weight: "fill" }),
       kit.body(st.title || "Agent", { weight: "semibold", truncate: true, grow: 1, minW: 0, help: st.title || "Agent" }),
-      st.loaded && ui.row({ key: "status", align: "center", gap: 6, px: 4 }, [
+      st.loaded && ui.row({ key: "status", align: "center", gap: 6 }, [
         st.agentStatus === "working" ? spinner(kit.size.sm, status[1]) : ui.box({ key: "dot", w: 6, h: 6, radius: 3, fill: status[1] }, []),
         kit.meta(status[0], { color: status[1], weight: "medium" }),
+      ]),
+      turns > 0 && ui.box({ key: "bar", w: 1, h: kit.size.md, fill: "border" }, []),
+      turns > 0 && ui.row({ key: "totals", gap: 8, align: "center", help: "This conversation: its turns, and how long the agent worked" }, [
+        kit.meta(`${turns} turn${turns === 1 ? "" : "s"}`),
+        ms > 0 && kit.meta(seconds(ms), { key: "worked", color: "dim" }),
       ]),
       kit.iconButton("chats", () => openPicker("menu"), { key: "conversations", help: withKey("New, resume, fork, compact or go back in the conversation", K.conversations) }),
     ]),
@@ -813,27 +845,151 @@ function header(st) {
   ]);
 }
 
-function userMessage(text, turn) {
-  const fork = turn && turn.state !== "sending" && turn.state !== "running";
-  return ui.row({ key: "prompt", w: "full", fill: "accent-bg", radius: 6, pl: 10, pr: 8, py: 8, gap: 8, align: "start" }, [
-    ui.box({ h: kit.CONTROL, center: true }, [kit.icon("caret-right", { color: "accent", weight: "bold" })]),
-    ui.col({ grow: 1, minW: 0, py: 3 }, [ui.message(text)]),
-    fork && kit.iconButton("git-fork", () => forkFrom(turn), { key: `fork:${turn.id}`, help: "Fork: a new conversation from this message" }),
+// ---- The composer's chips and context meter ---------------------------------------------------------
+
+function chipControl(key, iconName, words, aside, onPress, help) {
+  return ui.row(Object.assign({ key, h: kit.CONTROL, px: 6, gap: 6, align: "center", radius: 6, help, shrink: true, minW: 0 },
+    onPress && { hover: "raised", press: "selected", cursor: "pointer", onPress }), [
+    kit.icon(iconName, { size: kit.size.sm, color: "muted" }),
+    kit.meta(words, { color: "text", truncate: true, shrink: true, minW: 0 }),
+    aside && ui.box({ key: "aside", maxW: kit.size.xs * 10, shrink: true, minW: 0 }, [kit.meta(aside, { color: "dim", truncate: true })]),
   ]);
 }
 
-// A block of monospaced text (a step's input or output), selectable, scrolling when long.
-function codeBlock(key, text, color) {
-  return ui.box({ key, w: "full", fill: "surface", radius: 4, px: 10, py: 6, maxH: 320, scrollY: true }, [
-    ui.message(cut(text), { size: kit.size.xs, mono: true, color: color || "text" }),
+function modelChips(st, K) {
+  const m = st.model;
+  const canThink = st.thinkingLevels && st.thinkingLevels.length > 1;
+  return ui.row({ key: "models", shrink: false, gap: 2, align: "center" }, [
+    m && chipControl("model", "cpu", m.name, m.provider, () => openPicker("model"),
+      withKey(`${[m.name, m.provider].filter(Boolean).join(" · ")}: pick a model`, K.model) + (K.cycleModel.label ? ` · Next model (${K.cycleModel.label})` : "")),
+    st.thinking && chipControl("thinking", "brain", st.thinking, null, canThink ? () => { refused = chat.cycleThinking(); } : null,
+      canThink ? withKey(`Thinking: ${st.thinking}; next level`, K.thinking) : "This model does not think"),
+  ]);
+}
+
+// The context the conversation fills: a bar, the share used, used of the most. Warning colour
+// from 80 %. A click opens Compact.
+function contextMeter(st) {
+  const max = st.contextWindow;
+  const used = st.contextTokens;
+  if (!(max > 0)) return null;
+  const share = used == null ? null : Math.min(1, used / max);
+  const tone = share != null && share >= 0.8 ? "warning" : "accent";
+  const W = kit.size.md * 4.5;
+  const help = used == null
+    ? `Context window: ${count(max)} tokens. The agent has not said how much it uses yet.`
+    : `Context: ${count(used)} of ${count(max)} tokens used (${Math.round(100 * share)} %).\nClick to compact the conversation and free some.`;
+  return ui.row({ key: "context", h: kit.CONTROL, px: 8, gap: 8, align: "center", radius: 6, hover: "raised", cursor: "pointer", help, onPress: () => openPicker("compact") }, [
+    ui.box({ key: "track", w: W, h: 4, radius: 2, fill: "raised" }, [
+      share != null && ui.box({ key: "used", w: Math.max(2, Math.round(W * share)), h: 4, radius: 2, fill: tone, layout: true }, []),
+    ]),
+    share != null && kit.meta(`${Math.round(100 * share)} %`, { key: "share", color: share >= 0.8 ? "warning" : "text" }),
+    kit.meta(used == null ? `${tokens(max)} max` : `${tokens(used)} / ${tokens(max)}`, { key: "tokens", color: "dim" }),
+  ]);
+}
+
+// ---- Leo's message ----------------------------------------------------------------------------------
+
+// The message Alt+Up and Alt+Down went to, briefly outlined.
+let focusTurn = null;
+
+function userBox(st, t) {
+  const fork = t.state !== "sending" && t.state !== "running";
+  const call = skillCall(t.user);
+  const focused = focusTurn === t.id;
+  return ui.col({
+    key: `u:${st.id}:${t.id}`, w: "full", fill: "accent-bg", radius: 8, px: 14, pt: 6, pb: 12, gap: 6, hoverGroup: true,
+    border: focused ? "accent" : "accent-bg", borderWidth: 1, enter: "fade slide-up",
+  }, [
+    ui.row({ key: "head", w: "full", h: kit.size.md + 12, gap: 8, align: "center" }, [
+      kit.meta("You", { color: "accent", weight: "semibold" }),
+      t.at != null && kit.meta(clock(t.at), { key: "at", color: "dim", help: new Date(t.at).toString() }),
+      call.skill && kit.chip(`skill:${call.skill}`, "neutral", { key: "skill" }),
+      t.state === "sending" && kit.meta("sending…", { key: "sending", color: "dim" }),
+      ui.spacer(),
+      onHover("actions", [
+        copyButton(`u:${t.id}`, "Copy your message", t.user),
+        fork && kit.iconButton("git-fork", () => forkFrom(t), { key: `fork:${t.id}`, size: kit.size.md + 10, help: "Fork: a new conversation from this message, its text back in the composer" }),
+      ]),
+    ]),
+    ui.col({ key: "text", w: "full" }, [ui.message(call.skill && call.text.trim() ? call.text : t.user)]),
+  ]);
+}
+
+// ---- The agent's work: the timeline -----------------------------------------------------------------
+
+// A step's icon, by what it does.
+const ICONS = { read: "file-text", edit: "pencil-simple", command: "terminal", search: "magnifying-glass", other: "wrench", thinking: "brain", text: "chat-text" };
+
+// What a step did (or does, while it runs), as the word before its target.
+const VERBS = {
+  read: ["Reading", "Read"], edit: ["Editing", "Edited"], command: ["Running", "Ran"], search: ["Searching", "Searched"],
+  thinking: ["Thinking", "Thought"], text: ["Writing", "Wrote"],
+};
+
+function verb(s) {
+  const now = s.state === "running" || s.state === "preparing";
+  const v = VERBS[s.group];
+  if (v) return v[now ? 0 : 1];
+  return s.tool || "Tool";
+}
+
+// The per-tool display of what a step works on: a command line, a file, a pattern; an edit's
+// lines. Without a target the chat knows, the host's label.
+function stepTarget(s) {
+  if (s.kind !== "tool") return ui.text(s.label, { key: "target", size: kit.size.xs, color: "dim", truncate: true, grow: 1, minW: 0 });
+  // The host's label starts with the tool's name, which the verb already says.
+  if (!s.target) {
+    const said = s.tool && s.label.startsWith(`${s.tool} `) ? s.label.slice(s.tool.length + 1) : s.label;
+    return ui.text(said, { key: "target", size: kit.size.xs, mono: true, color: "text", truncate: true, grow: 1, minW: 0, help: s.label });
+  }
+  const runs = [];
+  if (s.group === "command") runs.push({ text: "$ ", color: "dim" }, { text: s.target, color: "text" });
+  else if (s.group === "search") runs.push({ text: s.target, color: "text" });
+  else runs.push({ text: s.target, color: "text" });
+  if (s.added != null) runs.push({ text: `  +${s.added}`, color: "success" }, { text: ` −${s.removed || 0}`, color: "danger" });
+  return ui.rich(runs.map((r) => Object.assign({ size: kit.size.xs, mono: true }, r)), { key: "target", truncate: true, grow: 1, minW: 0, help: s.target });
+}
+
+// What a step says after its target: its lines or folder, an exit code, its state when news.
+function stepFacts(s) {
+  const failed = s.state === "failed";
+  const exit = s.exitCode != null ? `exit ${s.exitCode}` : null;
+  return [
+    s.detail && kit.meta(s.detail, { key: "detail", color: "dim" }),
+    exit && kit.meta(exit, { key: "exit", color: s.exitCode === 0 ? "dim" : "danger" }),
+    failed && !exit && kit.chip("failed", "danger", { key: "mark" }),
+    s.state === "cancelled" && kit.chip("stopped", "warning", { key: "mark" }),
+    s.state === "waiting" && kit.chip("waiting", "info", { key: "mark" }),
+    s.durationMs >= 1000 && kit.meta(seconds(s.durationMs), { key: "ms", color: "dim" }),
+  ];
+}
+
+// Long output is cut, so a huge log does not slow the chat: the first lines, and how many more.
+const MAX_LINES = 400;
+function cut(text) {
+  const lines = text.split("\n");
+  if (lines.length <= MAX_LINES) return text;
+  return lines.slice(0, MAX_LINES).join("\n") + `\n… ${lines.length - MAX_LINES} more lines`;
+}
+
+// A block of monospaced text (a step's input or output), selectable, scrolling when long, with
+// its copy button.
+function codeBlock(key, text, color, copyKey, copyHelp) {
+  return ui.box({ key, w: "full", fill: "surface", radius: 6, hoverGroup: true }, [
+    ui.box({ key: "scroll", w: "full", px: 10, py: 6, maxH: 320, scrollY: true }, [
+      ui.message(cut(text), { size: kit.size.xs, mono: true, color: color || "text" }),
+    ]),
+    ui.box({ key: "copy", pin: { top: 4, right: 4 }, fill: "surface", radius: 4, revealOnHover: true }, [copyButton(copyKey, copyHelp || "Copy", text)]),
   ]);
 }
 
 // What an open step shows: thinking or text as Markdown; a tool call's input, its pictures, its
 // diff (an edit) and its output.
-function stepBody(t, s) {
+function stepBody(t, s, indent) {
   const d = chat.step(t.id, s.id);
   if (!d) return null;
+  const k = `${t.id}/${s.id}`;
   const parts = [];
   if (d.kind === "thinking") {
     // Thinking reads quieter than the answer.
@@ -841,96 +997,195 @@ function stepBody(t, s) {
   } else if (d.kind === "text") {
     parts.push(ui.markdown(d.text || "", { key: "text" }));
   } else {
-    const facts = [d.exitCode != null && `exit ${d.exitCode}`, d.durationMs != null && seconds(d.durationMs)].filter(Boolean);
-    if (d.input) parts.push(kit.label("Input", { key: "input-label" }), codeBlock("input", d.input));
+    // A command shows as its command line, an edit as its diff; other tools as their input.
+    if (d.input && s.group !== "command" && !(s.group === "edit" && d.diff)) parts.push(kit.label("Input", { key: "input-label" }), codeBlock("input", d.input, null, `${k}:in`, "Copy the input"));
+    if (s.group === "command" && d.input) parts.push(codeBlock("command", `$ ${d.input}`, null, `${k}:cmd`, "Copy the command"));
     (d.images || []).forEach((src, i) => parts.push(ui.col({ key: `image-${i}`, w: "full" }, [
-      ui.image({ src, label: `Picture the agent read (${s.label})`, maxW: 480, maxH: 360, radius: 4 }),
+      ui.image({ src, label: `Picture the agent read (${s.label})`, maxW: 480, maxH: 360, radius: 6 }),
     ])));
     if (d.diff) parts.push(kit.label("Diff", { key: "diff-label" }), ui.markdown("```diff\n" + d.diff.replace(/\n$/, "") + "\n```", { key: "diff" }));
-    if (d.output) parts.push(kit.label("Output", { key: "output-label" }), codeBlock("output", d.output, d.state === "failed" ? "danger" : "text"));
-    if (d.error) parts.push(codeBlock("error", d.error, "danger"));
-    if (facts.length) parts.push(kit.meta(facts.join(" · "), { key: "facts", color: "dim" }));
+    if (d.output) parts.push(kit.label("Output", { key: "output-label" }), codeBlock("output", d.output, d.state === "failed" ? "danger" : "text", `${k}:out`, "Copy the output"));
+    if (d.error) parts.push(codeBlock("error", d.error, "danger", `${k}:err`, "Copy the error"));
   }
-  return ui.col({ key: "body", w: "full", pl: 28, pr: 4, pt: 2, pb: 8, gap: 6 }, parts);
+  return ui.col({ key: "body", w: "full", pl: indent, pr: 4, pt: 2, pb: 8, gap: 6, enter: "fade" }, parts);
 }
 
-// One step of the work: its icon, its label, and its state when that is news.
-function step(t, s) {
+// The running step's last lines: a command's output, the thinking as it comes.
+function liveTail(t, s, indent) {
+  const d = chat.step(t.id, s.id);
+  const text = d && (d.kind === "thinking" ? d.text : d.output);
+  if (!text || !text.trim()) return null;
+  const lines = text.replace(/\s+$/, "").split("\n").slice(d.kind === "thinking" ? -2 : -3);
+  const thinking = d.kind === "thinking";
+  return ui.col({ key: "tail", w: "full", pl: indent, pr: 4, pb: 4, enter: "fade" }, [
+    ui.col({ w: "full", fill: thinking ? null : "surface", radius: 6, px: thinking ? 0 : 10, py: thinking ? 0 : 6, gap: 1 }, lines.map((line, i) =>
+      ui.text(line || " ", { key: `l${i}`, size: kit.size.xs, mono: !thinking, color: i === lines.length - 1 && !thinking ? "text" : "dim", truncate: true, w: "full" }))),
+  ]);
+}
+
+// One step on the timeline: a node on the line (its icon, a spinner while it runs), what it did
+// and to what, its facts. It opens to its body.
+function step(t, s, first, last) {
   const key = `${t.id}/${s.id}`;
   const open = !!openSteps[key];
-  const failed = s.state === "failed";
-  const marker = s.state === "running" ? spinner(kit.size.xs)
-    : failed ? kit.chip("failed", "danger", { key: "mark" })
-    : s.state === "cancelled" ? kit.chip("stopped", "warning", { key: "mark" })
-    : s.state === "waiting" ? kit.chip("waiting", "info", { key: "mark" })
-    : null;
-  const mono = s.kind === "tool";
-  return ui.col({ key: s.id, w: "full" }, [
+  const failed = s.state === "failed" || (s.exitCode != null && s.exitCode !== 0);
+  const live = s.state === "running" || s.state === "preparing";
+  const indent = 30;
+  const node = live ? spinner(kit.size.sm, "accent")
+    : kit.icon(failed ? "x-circle" : ICONS[s.group] || "wrench", { key: "icon", size: kit.size.sm, color: failed ? "danger" : s.group === "thinking" ? "violet" : "muted", weight: failed ? "fill" : "regular" });
+  return ui.col({ key: s.id, w: "full", enter: "fade slide-up", exit: "fade" }, [
     ui.row({
-      key: `step:${key}`, w: "full", minH: kit.CONTROL, px: 4, gap: 8, align: "center", radius: 4, hover: "hover", cursor: "pointer",
+      key: `step:${key}`, w: "full", minH: kit.CONTROL, pr: 6, gap: 8, align: "center", radius: 6, hover: "hover", cursor: "pointer",
       help: open ? "Close the step" : "Open the step", onPress: () => { openSteps[key] = !open; },
     }, [
-      kit.icon(open ? "caret-down" : "caret-right", { size: kit.size.xs, color: "dim" }),
-      kit.icon(ICONS[s.group] || "wrench", { size: kit.size.md, color: failed ? "danger" : "muted" }),
-      ui.text(s.label, { size: kit.size.xs, mono, color: failed ? "danger" : s.kind === "tool" ? "text" : "muted", truncate: true, grow: 1, minW: 0 }),
-      marker,
+      ui.col({ key: "node", w: 22, h: kit.CONTROL, align: "center" }, [
+        ui.box({ key: "up", w: 1, grow: 1, fill: first ? null : "border" }, []),
+        ui.box({ key: "dot", w: 22, h: 22, radius: 11, center: true, fill: live ? "accent-bg" : "surface" }, [node]),
+        ui.box({ key: "down", w: 1, grow: 1, fill: last && !open ? null : "border" }, []),
+      ]),
+      ui.text(verb(s), { key: "verb", size: kit.size.xs, color: failed ? "danger" : live ? "accent" : "muted", noWrap: true }),
+      stepTarget(s),
+      ...stepFacts(s),
     ]),
-    open && stepBody(t, s),
+    live ? liveTail(t, s, indent) : null,
+    open && stepBody(t, s, indent),
   ]);
 }
 
-// The work line: what the agent did this turn, counted by kind, how long it took; while it works,
-// the step running now. It opens to the steps.
+// While the agent works, the timeline shows its last steps; the earlier ones behind one row.
+const LIVE_STEPS = 8;
+
+function timeline(t) {
+  const steps = t.work.steps;
+  const all = t.state !== "running" || openWork[t.id] === "all";
+  const hidden = all ? 0 : Math.max(0, steps.length - LIVE_STEPS);
+  const shown = steps.slice(hidden);
+  return ui.col({ key: "steps", w: "full", px: 8, pt: 6, pb: 6, layout: true, enter: "fade", exit: "fade" }, [
+    hidden > 0 && ui.row({
+      key: "earlier", w: "full", h: kit.CONTROL, pl: 30, gap: 6, align: "center", radius: 6, hover: "hover", cursor: "pointer",
+      help: "Show every step", onPress: () => { openWork[t.id] = "all"; },
+    }, [kit.icon("dots-three", { size: kit.size.sm, color: "dim" }), kit.meta(`${hidden} earlier step${hidden === 1 ? "" : "s"}`)]),
+    ...shown.map((s, i) => step(t, s, i === 0 && hidden === 0, i === shown.length - 1)),
+  ]);
+}
+
+// The steps counted by what they did, as icon and number; an edit's lines; failures.
+function countPills(t) {
+  const c = { read: 0, search: 0, edit: 0, command: 0, other: 0, failed: 0, added: 0, removed: 0 };
+  for (const s of t.work.steps) {
+    if (s.kind === "tool") c[s.group] = (c[s.group] || 0) + 1;
+    if (s.state === "failed" || (s.exitCode != null && s.exitCode !== 0)) c.failed += 1;
+    c.added += s.added || 0;
+    c.removed += s.removed || 0;
+  }
+  const pill = (group, n, words) => n > 0 && ui.row({ key: group, gap: 3, align: "center", help: words }, [
+    kit.icon(ICONS[group], { size: kit.size.sm, color: "dim" }),
+    kit.meta(String(n), { color: "muted" }),
+  ]);
+  const files = (t.work.files || []).length;
+  return [
+    pill("read", c.read, `Read ${c.read} time${c.read === 1 ? "" : "s"}`),
+    pill("search", c.search, `Searched ${c.search} time${c.search === 1 ? "" : "s"}`),
+    pill("edit", c.edit, `Edited ${files || c.edit} file${(files || c.edit) === 1 ? "" : "s"}`),
+    c.added + c.removed > 0 && ui.rich([{ text: `+${c.added}`, color: "success" }, { text: ` −${c.removed}`, color: "danger" }].map((r) => Object.assign({ size: kit.size.xs }, r)), { key: "lines", help: `${c.added} lines added, ${c.removed} removed` }),
+    pill("command", c.command, `Ran ${c.command} command${c.command === 1 ? "" : "s"}`),
+    pill("other", c.other, `Used ${c.other} other tool${c.other === 1 ? "" : "s"}`),
+    c.failed > 0 && kit.chip(`${c.failed} failed`, "danger", { key: "failed" }),
+  ];
+}
+
+// A finished turn's work, folded: one line of counts and how long it took; it opens to the steps.
 function workLine(t) {
-  const w = t.work;
   const open = !!openWork[t.id];
-  const running = t.state === "running";
-  const ms = w.duration != null ? w.duration : w.startedAt != null ? Date.now() - w.startedAt : null;
-  const words = [];
-  if (w.summary) words.push({ text: w.summary, color: "muted" });
-  if (w.failed) words.push({ text: ` · ${w.failed} failed`, color: "danger" });
-  if (t.state === "cancelled") words.push({ text: " · stopped", color: "warning" });
-  const head = ui.row({
-    key: `work:${t.id}`, w: "full", minH: kit.CONTROL, px: 4, gap: 8, align: "center", radius: 4, hover: "hover", cursor: "pointer",
+  const n = t.work.steps.length;
+  return ui.row({
+    key: `work:${t.id}`, w: "full", minH: kit.CONTROL + 6, px: 14, gap: 12, align: "center", hover: "hover", cursor: "pointer", enter: "fade",
     help: open ? "Hide the steps" : "Show every step", onPress: () => { openWork[t.id] = !open; },
   }, [
-    running ? spinner(kit.size.md, "accent")
-      : kit.icon(open ? "caret-down" : "caret-right", { key: "caret", size: kit.size.md, color: "dim" }),
-    ui.col({ grow: 1, minW: 0, gap: 2 }, [
-      words.length > 0 && ui.rich(words.map((r) => Object.assign({ size: kit.size.xs }, r)), { w: "full", wrap: true }),
-      running && w.current && kit.meta(w.current, { w: "full", mono: true, color: "text", truncate: true, help: w.current }),
-    ]),
-    ms != null && kit.meta(seconds(ms)),
-  ]);
-  return ui.col({ key: "work", w: "full", gap: 2 }, [
-    head,
-    open && ui.col({ key: "steps", w: "full", pl: 8, gap: 0, enter: "fade" }, w.steps.map((s) => step(t, s))),
+    kit.icon(open ? "caret-down" : "caret-right", { key: "caret", size: kit.size.sm, color: "dim" }),
+    kit.meta(`${n} step${n === 1 ? "" : "s"}`, { key: "n", color: "text", weight: "medium" }),
+    ui.row({ key: "pills", gap: 10, align: "center", grow: 1, minW: 0, wrap: true }, countPills(t)),
+    t.work.duration != null && kit.meta(seconds(t.work.duration), { key: "took", color: "dim" }),
   ]);
 }
 
-function answer(t) {
-  const running = t.state === "running";
-  const parts = t.parts.map((p, i) => {
-    if (p.kind === "error") {
-      return ui.box({ key: `e${i}`, w: "full", fill: "danger-bg", radius: 6, px: 12, py: 8 }, [
-        ui.message(p.text, { color: "danger" }),
+// The files the turn changed; each opens to its diffs.
+function filesChanged(t) {
+  const files = (t.work && t.work.files) || [];
+  if (!files.length) return null;
+  const diffs = (path) => t.work.steps.filter((s) => s.group === "edit" && s.target === path && s.state === "done")
+    .map((s) => chat.step(t.id, s.id)).filter((d) => d && d.diff).map((d) => d.diff.replace(/\n$/, ""));
+  return ui.col({ key: "files", w: "full", px: 8, pt: 8, pb: 8, gap: 0 }, [
+    ui.row({ key: "head", w: "full", px: 6, pb: 4, gap: 8, align: "center" }, [
+      kit.label(`${files.length} file${files.length === 1 ? "" : "s"} changed`, { grow: 1 }),
+    ]),
+    ...files.map((f) => {
+      const k = `${t.id}:${f.path}`;
+      const open = !!openFiles[k];
+      return ui.col({ key: `file:${f.path}`, w: "full" }, [
+        ui.row({
+          key: "row", w: "full", h: kit.CONTROL, px: 6, gap: 8, align: "center", radius: 6, hover: "hover", cursor: "pointer", hoverGroup: true,
+          help: open ? "Hide the diff" : `Show the diff of ${f.path}`, onPress: () => { openFiles[k] = !open; },
+        }, [
+          kit.icon(open ? "caret-down" : "file-code", { key: "icon", size: kit.size.sm, color: "dim" }),
+          ui.text(f.path, { key: "path", size: kit.size.xs, mono: true, color: "text", truncate: true, grow: 1, minW: 0 }),
+          onHover("copy", [copyButton(`path:${k}`, "Copy the path", f.path)]),
+          ui.rich([{ text: `+${f.added}`, color: "success" }, f.removed > 0 && { text: `  −${f.removed}`, color: "danger" }].filter(Boolean)
+            .map((r) => Object.assign({ size: kit.size.xs, mono: true }, r)), { key: "lines" }),
+        ]),
+        open && ui.col({ key: "diff", w: "full", pl: 6, pb: 6, enter: "fade" }, [ui.markdown("```diff\n" + diffs(f.path).join("\n") + "\n```", { key: "md" })]),
       ]);
+    }),
+  ]);
+}
+
+// The answer: Markdown as it streams, errors in their colour.
+function answerParts(t) {
+  const running = t.state === "running";
+  return t.parts.map((p, i) => {
+    if (p.kind === "error") {
+      return ui.box({ key: `e${i}`, w: "full", fill: "danger-bg", radius: 6, px: 12, py: 8 }, [ui.message(p.text, { color: "danger" })]);
     }
     return ui.markdown(p.text, { key: p.id, streaming: running && i === t.parts.length - 1 });
   });
-  if (t.state === "sending" || (running && t.parts.length === 0 && !t.work)) {
-    parts.push(kit.meta(t.state === "sending" ? "Sending…" : "Thinking…", { key: "wait", color: "dim" }));
-  }
-  if (t.state === "cancelled" && !t.work) parts.push(kit.meta("Stopped", { key: "stopped", color: "warning" }));
-  if (!parts.length) return null;
-  return ui.col({ key: "answer", w: "full", gap: 8 }, parts);
 }
 
-// Tokens as the line says them: 150k.
-function tokens(n) {
-  return n >= 1000 ? `${Math.round(n / 1000)}k` : `${n}`;
-}
+// The answer as Markdown, for its copy button.
+const answerText = (t) => t.parts.filter((p) => p.kind !== "error").map((p) => p.text).join("\n\n");
 
+// The reply box: a strip (what the agent is doing or did, how long, copy), the work (a live
+// timeline while it runs, folded after), the questions it asked, the answer, the files changed.
+function replyBox(st, t) {
+  const running = t.state === "running";
+  const sending = t.state === "sending";
+  const w = t.work;
+  const parts = answerParts(t);
+  const live = running || sending;
+  const ms = w && w.duration != null ? w.duration : t.duration != null ? t.duration : live && t.at != null ? Date.now() - t.at : null;
+  const failed = t.state === "error" || t.parts.some((p) => p.kind === "error");
+  const state = sending ? ["Sending", "dim"] : running ? [w && w.current ? "Working" : t.parts.length ? "Writing" : "Thinking", "accent"]
+    : t.state === "cancelled" ? ["Stopped", "warning"] : failed ? ["Failed", "danger"] : null;
+  const answer = answerText(t);
+  const sections = [];
+  if (w) sections.push(running ? timeline(t) : workLine(t));
+  if (w && !running && openWork[t.id]) sections.push(timeline(t));
+  for (const a of t.asks || []) sections.push(askLine(a));
+  if (parts.length) sections.push(ui.col({ key: "answer", w: "full", px: 14, pt: 10, pb: 12, gap: 8, enter: "fade" }, parts));
+  if (!running) sections.push(filesChanged(t));
+  const body = sections.filter(Boolean);
+  return ui.col({ key: `r:${st.id}:${t.id}`, w: "full", fill: "card", border: "border", borderWidth: 1, radius: 8, clip: 8, hoverGroup: true, layout: true, enter: "fade slide-up" }, [
+    ui.row({ key: "strip", w: "full", h: kit.CONTROL + 6, pl: 14, pr: 8, gap: 8, align: "center", fill: "surface" }, [
+      live ? spinner(kit.size.sm, "accent") : kit.icon("robot", { key: "mark", size: kit.size.sm, color: "accent", weight: "fill" }),
+      kit.meta(state ? state[0] : "Agent", { key: "state", color: state ? state[1] : "text", weight: "semibold" }),
+      ui.spacer(),
+      // Once done, the work line says how long it took.
+      ms != null && ms >= 1000 && (live || !w) && kit.meta(seconds(ms), { key: "took", color: "dim" }),
+      !live && answer && onHover("actions", [copyButton(`a:${t.id}`, "Copy the answer (Markdown)", answer)]),
+    ]),
+    // A hairline between each part of the box.
+    ...body.flatMap((b, i) => [ui.box({ key: `rule-${i}`, w: "full", h: 1, fill: "border" }, []), b]),
+  ]);
+}
 // A compaction where it happened in the conversation: a quiet divider saying it runs, what it
 // saved (it opens to the summary), or why it failed.
 function compactionLine(c) {
@@ -963,6 +1218,27 @@ function compactionLine(c) {
 // Cap the reading measure when a chat is zoomed to fill the workspace.
 const COLUMN = kit.size.md * 60;
 
+// Whether the transcript shows its end (it follows the answer then); else "Jump to latest" shows.
+let atBottom = true;
+
+const scrollerKey = (st) => `transcript:${st.id}`;
+
+function jumpToLatest(st) {
+  focusTurn = null;
+  app.scrollToBottom(scrollerKey(st));
+}
+
+// Alt+Up and Alt+Down: Leo's messages, one after the other; past the last one, the end.
+function goToMessage(st, by) {
+  const ids = st.turns.map((t) => t.id);
+  if (!ids.length) return;
+  const at = focusTurn == null ? ids.length : ids.indexOf(focusTurn);
+  const next = Math.max(0, Math.min(ids.length, (at < 0 ? ids.length : at) + by));
+  if (next === ids.length) return jumpToLatest(st);
+  focusTurn = ids[next];
+  app.scrollCenter(`u:${st.id}:${focusTurn}`);
+}
+
 function transcript(st) {
   if (!st.loaded) return ui.col({ key: "loading", grow: 1, minH: 0, w: "full", center: true }, []);
   const compactions = st.compactions || [];
@@ -976,19 +1252,38 @@ function transcript(st) {
       ]),
     ]);
   }
-  return ui.col({ key: "transcript", grow: 1, minH: 0, w: "full", align: "center", scrollY: true, stickBottom: true }, [
-    ui.col({ w: "full", maxW: COLUMN, px: kit.PAD, py: 16, gap: 24 }, [
-      ...compactions.filter((c) => !c.turns).map(compactionLine),
-      ...st.turns.flatMap((t, i) => [
-        ui.col({ key: t.id, w: "full", gap: 10, enter: "fade" }, [userMessage(t.user, t), t.work && workLine(t), ...(t.asks || []).map(askLine), answer(t)]),
-        ...compactions.filter((c) => c.turns === i + 1).map(compactionLine),
+  const K = chat.keys();
+  return ui.box({ key: "transcript-frame", w: "full", grow: 1, minH: 0 }, [
+    ui.col({
+      key: scrollerKey(st), w: "full", h: "full", align: "center", scrollY: true, stickBottom: true,
+      onScroll: (e) => {
+        const bottom = e.maxY - e.y < 48;
+        if (bottom !== atBottom) atBottom = bottom;
+        if (bottom) focusTurn = null;
+      },
+    }, [
+      ui.col({ w: "full", maxW: COLUMN, px: kit.PAD, py: 16, gap: 20 }, [
+        ...compactions.filter((c) => !c.turns).map(compactionLine),
+        ...st.turns.flatMap((t, i) => [
+          ui.col({ key: t.id, w: "full", gap: 8, layout: true }, [userBox(st, t), replyBox(st, t)]),
+          ...compactions.filter((c) => c.turns === i + 1).map(compactionLine),
+        ]),
+        // Any after the turns shown (a turn still on its way).
+        ...compactions.filter((c) => c.turns > st.turns.length).map(compactionLine),
       ]),
-      // Any after the turns shown (a turn still on its way).
-      ...compactions.filter((c) => c.turns > st.turns.length).map(compactionLine),
+    ]),
+    !atBottom && ui.row({ key: "jump", pin: { bottom: 12, left: 0, right: 0 }, w: "full", justify: "center" }, [
+      ui.row({
+        key: "pill", h: kit.CONTROL, px: 12, gap: 6, radius: kit.CONTROL / 2, align: "center", fill: "raised", border: "input", borderWidth: 1,
+        hover: "input", cursor: "pointer", enter: "fade slide-up", exit: "fade", help: withKey("Jump to the latest", K.latest), onPress: () => jumpToLatest(st),
+      }, [
+        kit.icon("arrow-down", { size: kit.size.sm, color: "text" }),
+        kit.meta(st.working ? "Latest · the agent works" : "Latest", { color: "text", weight: "medium" }),
+        st.working && ui.box({ key: "dot", w: 6, h: 6, radius: 3, fill: "accent", loop: "blink:1.2:0.3" }, []),
+      ]),
     ]),
   ]);
 }
-
 // The messages sent while the agent works, until it takes them: steering first.
 function pendingList(st) {
   if (!st.pending || st.pending.length === 0) return null;
@@ -1107,7 +1402,7 @@ function composer(st) {
   // Plain Enter sends when it is the send key; else it breaks the line.
   const enterSends = K.send.keys.includes("enter");
   const resizable = !ask && !picker;
-  const height = resizable && editorHeight ? { h: editorHeight + 10 } : { maxH: 240 };
+  const height = resizable && editorHeight ? { h: editorHeight + 8 } : { maxH: 240 };
   // Keyed, so the field keeps its place (and the focus) as the lines above it come and go.
   return ui.col({ key: "composer", w: "full", maxW: COLUMN, minH: 0, shrink: true, px: kit.PAD, pt: 8, pb: 12, gap: 6 }, [
     setupCard(st),
@@ -1120,12 +1415,12 @@ function composer(st) {
     pendingList(st),
     ask ? askCard(ask) : picker ? pickerView(st) : items.length > 0 && commandMenu(items),
     // While the picker is open, the field filters it (the draft waits).
-    ui.col({ key: "field", w: "full", minH: 0, shrink: true, fill: "card", border: "input", borderWidth: 1, radius: 6 }, [
+    ui.col({ key: "field", w: "full", minH: 0, shrink: true, fill: "card", border: "input", borderWidth: 1, radius: 8 }, [
       resizable && ui.box({
-        key: "resize-editor", w: "full", h: 14, center: true, cursor: "row-resize", onDrag: resizeEditor,
+        key: "resize-editor", w: "full", h: 12, center: true, cursor: "row-resize", onDrag: resizeEditor,
         help: "Drag to resize · Click to fit the draft",
       }, [ui.box({ w: 36, h: 3, radius: 2, fill: "input" }, [])]),
-      ui.box({ key: "editor", w: "full", px: 12, pt: resizable ? 0 : 10, pb: 10, minH: kit.CONTROL, shrink: true, scrollY: true, ...height }, [
+      ui.box({ key: "editor", w: "full", px: 12, pt: resizable ? 0 : 10, pb: 8, minH: kit.CONTROL, shrink: true, scrollY: true, ...height }, [
         ui.input({
           key: `composer:${st.id}`,
           onHeight: (e) => { textHeight = e.height; },
@@ -1146,9 +1441,8 @@ function composer(st) {
       ]),
       !ask && (picker || items.length
         ? kit.meta(pickerHint(K), { px: 12, pb: 8, w: "full", noWrap: false, wrap: true })
-        : composerActions(st, K)),
+        : composerTools(st, K)),
     ]),
-    (st.model || st.thinking || st.contextWindow) && modelControls(st, K),
   ]);
 }
 
@@ -1163,7 +1457,7 @@ module.exports = {
     return ui.col({ w: "full", h: "full", align: "center", fill: "canvas" }, [header(st), transcript(st), composer(st)]);
   },
   saveHotState() {
-    return { draft, lastSent, editorHeight, openWork, openSteps, openCompactions };
+    return { draft, lastSent, editorHeight, openWork, openSteps, openCompactions, openFiles, atBottom };
   },
   loadHotState(s) {
     if (!s) return;
@@ -1173,5 +1467,7 @@ module.exports = {
     if (s.openWork) openWork = s.openWork;
     if (s.openSteps) openSteps = s.openSteps;
     if (s.openCompactions) openCompactions = s.openCompactions;
+    if (s.openFiles) openFiles = s.openFiles;
+    if (typeof s.atBottom === "boolean") atBottom = s.atBottom;
   },
 };

@@ -269,6 +269,12 @@ pub enum Request {
     Close,
     /// Something of the Rex client's: show or make a workspace or tab.
     Rex(rex::client::Action),
+    /// Put this text on the clipboard.
+    Copy(String),
+    /// Glide the scroll viewport keyed so (or holding the element keyed so) to its end.
+    ScrollToBottom(String),
+    /// Scroll the element keyed so into the middle of its viewport.
+    ScrollCenter(String),
 }
 
 static REQUESTS: Mutex<Vec<Request>> = Mutex::new(Vec::new());
@@ -574,6 +580,9 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             Request::Apply => apply(s, Settings::read(), theme::all(), tx),
             Request::Close => close_settings(s),
             Request::Rex(action) => s.rex.act(action),
+            Request::Copy(text) => tx.copy(&text),
+            Request::ScrollToBottom(key) => tx.scroll_to_bottom(key),
+            Request::ScrollCenter(key) => tx.scroll_center(key),
         }
         changed = true;
     }

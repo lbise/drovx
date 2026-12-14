@@ -38,8 +38,12 @@ _Avoid_: Session (Rex's word for a workspace), thread, chat
 One piece of an agent's work in a turn: a thinking block, a tool call, or text it wrote before a later step.
 _Avoid_: Action (AHP's word for a state change), tool use
 
+**Timeline**:
+The agent's steps in a turn as the chat shows them in the reply while the agent works: one node per step, what it did to what, the step running now with its last lines of output.
+_Avoid_: Activity, trace, log
+
 **Work line**:
-The one line the chat shows for a turn's steps, between Leo's message and the answer: the steps counted by kind and the time taken, live while the agent works; it opens to the steps.
+The one line a finished turn's timeline folds into, at the top of the reply: the steps counted by kind, the lines edited, failures and the time taken; it opens to the steps.
 _Avoid_: Activity, trace
 
 **Steering message**:

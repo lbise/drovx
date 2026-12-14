@@ -127,20 +127,26 @@ fn in_order(tree: &str, words: &[&str]) {
 }
 
 #[test]
-fn each_turn_shows_one_work_line_between_the_message_and_the_answer() {
+fn each_turn_shows_its_message_then_a_reply_with_the_work_folded_and_the_files_changed() {
     let (_, tree) = work("work-line", &[]);
     in_order(&tree, &[
+        "You",
         "Fix the failing parser test",
-        "Read 3 files, edited 1 file, ran 2 commands, searched 1 time",
+        // The reply box: its work folded to the steps counted by kind, the lines edited, the failures.
+        "10 steps",
+        "+1 \u{2212}1",
         "2 failed",
         "48 s",
         "Fixed: ",
+        // Then the files the turn changed.
+        "1 FILE CHANGED",
+        "src/parse.c",
         "Now run the benchmarks",
-        "Ran 1 command",
-        "stopped",
+        "Stopped",
+        "2 steps",
         "9 s",
     ]);
-    for hidden in ["bash make test \u{2192} exit 2", "grep parse_line in src", "I should run the tests"] {
+    for hidden in ["$ make test", "parse_line does not check", "I should run the tests"] {
         assert!(!tree.contains(hidden), "the steps stay folded until opened: {hidden}");
     }
 }
@@ -148,19 +154,18 @@ fn each_turn_shows_one_work_line_between_the_message_and_the_answer() {
 #[test]
 fn opening_the_work_line_lists_every_step_in_order_with_its_label() {
     let (_, tree) = work("steps", &["work:t1"]);
+    // Each step: what it did, to what (a file, a command line, a pattern), and its facts.
     in_order(&tree, &[
-        "The user says the build fails.",
-        "Let me run the tests.",
-        "read src/parse.c lines 40\u{2013}90",
-        "bash make test \u{2192} exit 2",
-        "failed",
-        "grep parse_line in src",
-        "parse_line does not check for NULL.",
-        "edit src/parse.c +1 \u{2212}1",
-        "read docs/screenshot.png",
-        "read docs/old-notes.md \u{2192} failed",
-        "failed",
-        "bash make test",
+        "Thought", "The user says the build fails.",
+        "Wrote", "Let me run the tests.",
+        "Read", "src/parse.c", "lines 40\u{2013}90",
+        "Ran", "$ make test", "exit 2", "4 s",
+        "Searched", "parse_line", "in src",
+        "Thought", "parse_line does not check for NULL.",
+        "Edited", "src/parse.c  +1 \u{2212}1",
+        "Read", "docs/screenshot.png",
+        "Read", "docs/old-notes.md", "failed",
+        "Ran", "$ make test", "exit 0",
         "Fixed: ",
     ]);
     assert!(!tree.contains("segfault"), "steps stay closed until opened");
@@ -172,8 +177,8 @@ fn opening_a_step_shows_its_input_output_diff_and_picture() {
     in_order(&tree, &[
         // Thinking opens to its text.
         "I should run the tests first,",
-        // A command: its command line, its output, its exit and time.
-        "make test", "segfault in parse_line(NULL)", "exit 2 \u{b7} 4 s",
+        // A command: its command line, its output.
+        "$ make test", "segfault in parse_line(NULL)",
         // An edit: its diff.
         "s == NULL",
         // A picture the agent read.
@@ -188,11 +193,11 @@ fn opening_a_step_shows_its_input_output_diff_and_picture() {
 #[test]
 fn a_stopped_turn_marks_its_running_step_stopped() {
     let (_, tree) = work("stopped", &["work:t2"]);
-    in_order(&tree, &["Now run the benchmarks", "stopped", "bash make bench", "stopped"]);
+    in_order(&tree, &["Now run the benchmarks", "Stopped", "$ make bench", "stopped"]);
 }
 
 #[test]
-fn while_the_agent_works_the_work_line_shows_the_step_running_now() {
+fn while_the_agent_works_the_timeline_shows_each_step_live() {
     // The recording cut while `make test` runs (its first output in).
     let lines: Vec<&str> = include_str!("fixtures/work.jsonl").lines().collect();
     let running = lines.iter().position(|l| l.contains("chat/toolCallContentChanged")).expect("a running step");
@@ -201,7 +206,8 @@ fn while_the_agent_works_the_work_line_shows_the_step_running_now() {
     let (code, stdout, tree) = check_on(&cut, "running", &["--size", "640x900"]);
     let _ = std::fs::remove_file(&cut);
     assert_eq!(code, 0, "{stdout}");
-    in_order(&tree, &["Fix the failing parser test", "Read 1 file, ran 1 command, searched 1 time", "bash make test"]);
+    // The timeline, live: the steps done, the command running with its output so far.
+    in_order(&tree, &["Fix the failing parser test", "Working", "Thought", "Read", "Running", "$ make test", "cc -c src/parse.c"]);
     assert!(!tree.contains("Fixed: "), "no answer yet");
 }
 
@@ -522,14 +528,14 @@ fn work_chat() -> String {
 }
 
 #[test]
-fn context_shows_a_percentage_and_exact_counts_on_hover() {
+fn context_shows_a_meter_a_percentage_and_exact_counts_on_hover() {
     let rec = idle_with_models("context", &[json!({ "jsonrpc": "2.0", "method": "action", "params": {
         "channel": "ahp-chat:/x", "serverSeq": 802,
         "action": { "type": "drovx/contextUsage", "usage": { "tokens": 31500, "contextWindow": 200000 } }
     } })]);
     let (_, tree) = play("context", &rec, &[]);
     let _ = std::fs::remove_file(rec);
-    assert!(tree.contains("Context 16%"));
+    in_order(&tree, &["16 %", "31.5k / 200k"]);
     assert!(tree.contains("31,500 of 200,000 tokens used"));
 }
 

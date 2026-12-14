@@ -114,19 +114,76 @@ fn input_json(t: &Tool) -> Option<Value> {
     }
 }
 
+/// `path` relative to `cwd` when inside it.
+fn relative(path: &str, cwd: Option<&str>) -> String {
+    let inside = cwd.map(|c| c.trim_end_matches('/')).filter(|c| !c.is_empty()).and_then(|c| path.strip_prefix(c)?.strip_prefix('/'));
+    inside.filter(|r| !r.is_empty()).unwrap_or(path).to_owned()
+}
+
+/// A tool call's input file, from either agent's argument name.
+fn path_of(input: &Value) -> Option<&str> {
+    input["path"].as_str().or(input["file_path"].as_str()).filter(|p| !p.is_empty())
+}
+
+/// What a tool call works on, for the timeline: `target` (a file relative to the agent's folder,
+/// a command line, a search pattern; null when the tool says nothing the chat knows how to read),
+/// `detail` (a read's lines, the folder searched), `added` and `removed` (an edit's lines),
+/// `exitCode` and `durationMs`.
+fn facts(t: &Tool, cwd: Option<&str>) -> Value {
+    let input = input_json(t).unwrap_or(Value::Null);
+    let k = kind(t.name);
+    let (target, detail) = match k {
+        Kind::Read => {
+            let lines = match (input["offset"].as_i64(), input["limit"].as_i64()) {
+                (Some(o), Some(l)) if l > 0 => Some(format!("lines {o}–{}", o + l - 1)),
+                (Some(o), None) => Some(format!("from line {o}")),
+                (None, Some(l)) if l > 0 => Some(format!("lines 1–{l}")),
+                _ => None,
+            };
+            (path_of(&input).map(|p| relative(p, cwd)), lines)
+        }
+        Kind::Edit => (path_of(&input).map(|p| relative(p, cwd)), None),
+        Kind::Command => (input["command"].as_str().map(|c| first_line(c, 200) + if c.trim().lines().count() > 1 { " …" } else { "" }), None),
+        Kind::Search => (
+            input["pattern"].as_str().or(input["query"].as_str()).map(|p| first_line(p, 120)),
+            path_of(&input).map(|p| format!("in {}", relative(p, cwd))),
+        ),
+        Kind::Other => (None, None),
+    };
+    let (mut added, mut removed) = (None, None);
+    for c in t.content.map(Vec::as_slice).unwrap_or_default() {
+        if let ToolResultContent::FileEdit(e) = c
+            && let Some(d) = &e.diff
+        {
+            added = Some(added.unwrap_or(0) + d.added.unwrap_or(0));
+            removed = Some(removed.unwrap_or(0) + d.removed.unwrap_or(0));
+        }
+    }
+    let meta = |k: &str| t.meta.and_then(|m| m.get(k)).cloned().unwrap_or(Value::Null);
+    json!({
+        "target": target, "detail": detail, "added": added, "removed": removed,
+        "exitCode": t.structured.and_then(|x| x.get("exit_code")).cloned().unwrap_or(Value::Null),
+        "durationMs": meta("drovx/durationMs"),
+    })
+}
+
 /// One step, as the work line lists it.
-fn step(p: &ResponsePart, last_running: bool) -> Option<Value> {
+fn step(p: &ResponsePart, last_running: bool, cwd: Option<&str>) -> Option<Value> {
     match p {
         ResponsePart::ToolCall(tc) => {
             let t = tool(&tc.tool_call)?;
             let label = t.message.map(text_of).filter(|m| !m.is_empty()).unwrap_or(t.name);
-            Some(json!({ "id": t.id, "kind": "tool", "tool": t.name, "group": kind_name(kind(t.name)), "label": label, "state": t.state }))
+            let mut s = json!({ "id": t.id, "kind": "tool", "tool": t.name, "group": kind_name(kind(t.name)), "label": label, "state": t.state });
+            if let (Some(s), Value::Object(f)) = (s.as_object_mut(), facts(&t, cwd)) {
+                s.extend(f);
+            }
+            Some(s)
         }
         ResponsePart::Reasoning(r) => {
             let running = last_running && r.duration.is_none();
             let label = first_line(&r.content, 120);
             let label = if label.is_empty() { "Thinking".to_owned() } else { label };
-            Some(json!({ "id": r.id, "kind": "thinking", "tool": null, "group": "thinking", "label": label, "state": if running { "running" } else { "done" } }))
+            Some(json!({ "id": r.id, "kind": "thinking", "tool": null, "group": "thinking", "label": label, "state": if running { "running" } else { "done" }, "durationMs": r.duration }))
         }
         ResponsePart::Markdown(m) if !m.content.trim().is_empty() => {
             Some(json!({ "id": m.id, "kind": "text", "tool": null, "group": "text", "label": first_line(&m.content, 120), "state": "done" }))
@@ -196,10 +253,28 @@ fn summary(parts: &[ResponsePart]) -> String {
     text
 }
 
+/// The files a turn's finished edits changed, in the order first edited: `{ path, added,
+/// removed }`, each file once with its lines summed.
+fn files(steps: &[Value]) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::new();
+    for s in steps.iter().filter(|s| s["group"] == "edit" && s["state"] == "done") {
+        let Some(path) = s["target"].as_str() else { continue };
+        let (a, r) = (s["added"].as_i64().unwrap_or(0), s["removed"].as_i64().unwrap_or(0));
+        match out.iter_mut().find(|f| f["path"] == path) {
+            Some(f) => {
+                f["added"] = json!(f["added"].as_i64().unwrap_or(0) + a);
+                f["removed"] = json!(f["removed"].as_i64().unwrap_or(0) + r);
+            }
+            None => out.push(json!({ "path": path, "added": a, "removed": r })),
+        }
+    }
+    out
+}
+
 /// A turn as the chat reads it: its steps and work line (`null` without steps), and its answer.
 /// `running`: the agent is still working on it; `duration` and `started_at` (ms since the epoch)
-/// time the work line.
-pub fn turn(parts: &[ResponsePart], running: bool, duration: Option<i64>, started_at: Option<i64>) -> (Value, Vec<Value>) {
+/// time the work line; `cwd`, the agent's folder, shortens the paths of the files it worked on.
+pub fn turn(parts: &[ResponsePart], running: bool, duration: Option<i64>, started_at: Option<i64>, cwd: Option<&str>) -> (Value, Vec<Value>) {
     let n = split(parts);
     let answer: Vec<Value> = parts[n..]
         .iter()
@@ -212,7 +287,7 @@ pub fn turn(parts: &[ResponsePart], running: bool, duration: Option<i64>, starte
     if n == 0 {
         return (Value::Null, answer);
     }
-    let steps: Vec<Value> = parts[..n].iter().enumerate().filter_map(|(i, p)| step(p, running && i + 1 == parts.len())).collect();
+    let steps: Vec<Value> = parts[..n].iter().enumerate().filter_map(|(i, p)| step(p, running && i + 1 == parts.len(), cwd)).collect();
     // The step running now: one that runs, else one the agent is still preparing.
     let now = |state: &str| steps.iter().rev().find(|s| running && s["state"] == state).map(|s| s["label"].clone());
     let current = now("running").or_else(|| now("preparing")).unwrap_or(Value::Null);
@@ -220,17 +295,17 @@ pub fn turn(parts: &[ResponsePart], running: bool, duration: Option<i64>, starte
     let cancelled = steps.iter().filter(|s| s["state"] == "cancelled").count();
     let work = json!({
         "summary": summary(&parts[..n]), "current": current, "failed": failed, "cancelled": cancelled,
-        "duration": duration, "startedAt": started_at, "steps": steps,
+        "duration": duration, "startedAt": started_at, "files": files(&steps), "steps": steps,
     });
     (work, answer)
 }
 
 /// Step `id` opened: its input and output, the diff of an edit, the pictures a tool read, the
 /// text of thinking. `null` when the turn has no such step.
-pub fn detail(parts: &[ResponsePart], id: &str, running: bool) -> Value {
+pub fn detail(parts: &[ResponsePart], id: &str, running: bool, cwd: Option<&str>) -> Value {
     let n = split(parts);
     for (i, p) in parts[..n].iter().enumerate() {
-        let Some(mut s) = step(p, running && i + 1 == parts.len()) else { continue };
+        let Some(mut s) = step(p, running && i + 1 == parts.len(), cwd) else { continue };
         if s["id"] != id {
             continue;
         }
@@ -260,14 +335,9 @@ pub fn detail(parts: &[ResponsePart], id: &str, running: bool) -> Value {
                 s["output"] = if texts.is_empty() { Value::Null } else { texts.join("\n").into() };
                 s["images"] = json!(images);
                 s["diff"] = meta("drovx/diff");
-                s["durationMs"] = meta("drovx/durationMs");
-                s["exitCode"] = t.structured.and_then(|x| x.get("exit_code")).cloned().unwrap_or(Value::Null);
                 s["error"] = json!(error);
             }
-            ResponsePart::Reasoning(r) => {
-                s["text"] = r.content.clone().into();
-                s["durationMs"] = json!(r.duration);
-            }
+            ResponsePart::Reasoning(r) => s["text"] = r.content.clone().into(),
             ResponsePart::Markdown(m) => s["text"] = m.content.clone().into(),
             _ => {}
         }

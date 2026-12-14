@@ -399,6 +399,8 @@ impl View {
         let mut working = false;
         let mut ask = Value::Null;
         let (mut title, mut agent) = (String::new(), json!({ "state": "starting", "message": "" }));
+        let cwd = self.whereabouts().map(|(_, cwd)| cwd);
+        let cwd = cwd.as_deref();
         if let Some(chat) = &self.chat {
             title = chat.title.clone();
             if let Some(a) = chat.meta.as_ref().and_then(|m| m.get(AGENT_META)) {
@@ -406,15 +408,17 @@ impl View {
             }
             for t in &chat.turns {
                 let state = serde_json::to_value(t.state).unwrap_or(Value::Null);
-                let (work, parts) = crate::work::turn(&t.response_parts, false, t.duration, ms(t.started_at.as_deref()));
-                turns.push(json!({ "id": t.id, "user": t.message.text, "work": work, "parts": parts, "state": state, "asks": asks(&t.response_parts) }));
+                let at = ms(t.started_at.as_deref());
+                let (work, parts) = crate::work::turn(&t.response_parts, false, t.duration, at, cwd);
+                turns.push(json!({ "id": t.id, "user": t.message.text, "at": at, "duration": t.duration, "work": work, "parts": parts, "state": state, "asks": asks(&t.response_parts) }));
             }
             if let Some(t) = &chat.active_turn {
                 working = true;
-                let (work, parts) = crate::work::turn(&t.response_parts, true, None, ms(Some(&t.started_at)));
+                let at = ms(Some(&t.started_at));
+                let (work, parts) = crate::work::turn(&t.response_parts, true, None, at, cwd);
                 // The question open now is the card over the composer, not part of the turn yet.
                 let past: Vec<Value> = asks(&t.response_parts).into_iter().filter(|a| a["state"] != "open").collect();
-                turns.push(json!({ "id": t.id, "user": t.message.text, "work": work, "parts": parts, "state": "running", "asks": past }));
+                turns.push(json!({ "id": t.id, "user": t.message.text, "at": at, "work": work, "parts": parts, "state": "running", "asks": past }));
                 ask = t.response_parts.iter().find_map(|p| match p {
                     ResponsePart::InputRequest(r) if r.response.is_none() && self.answered.as_deref() != Some(r.request.id.as_str()) => Some(crate::ask::describe(r)),
                     _ => None,
@@ -445,7 +449,7 @@ impl View {
         // Messages waiting for the agent keep it working; a finished turn on screen is seen.
         let agent_status = if !ask.is_null() { "needs" } else if working || !pending.is_empty() { "working" } else if failed { "error" } else { "idle" };
         json!({
-            "id": id, "title": title, "connected": self.connected, "ended": self.ended, "status": self.status, "startAgain": self.can_start_again(),
+            "id": id, "title": title, "cwd": cwd, "connected": self.connected, "ended": self.ended, "status": self.status, "startAgain": self.can_start_again(),
             "loaded": self.chat.is_some(), "agent": agent, "agentStatus": agent_status, "notice": self.notice,
             "working": working, "turns": turns, "pending": pending,
             "completions": completions, "draft": self.draft, "conversations": conversations, "compactions": compactions,
@@ -501,11 +505,12 @@ impl View {
     /// Step `step` of turn `turn`, opened (`@drovx/chat`'s `step()`): `null` when there is none.
     pub fn step(&self, turn: &str, step: &str) -> Value {
         let Some(chat) = &self.chat else { return Value::Null };
+        let cwd = self.whereabouts().map(|(_, cwd)| cwd);
         if let Some(t) = chat.turns.iter().find(|t| t.id == turn) {
-            return crate::work::detail(&t.response_parts, step, false);
+            return crate::work::detail(&t.response_parts, step, false, cwd.as_deref());
         }
         match &chat.active_turn {
-            Some(t) if t.id == turn => crate::work::detail(&t.response_parts, step, true),
+            Some(t) if t.id == turn => crate::work::detail(&t.response_parts, step, true, cwd.as_deref()),
             _ => Value::Null,
         }
     }

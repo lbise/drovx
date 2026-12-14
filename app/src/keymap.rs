@@ -65,6 +65,9 @@ pub enum Action {
     ChatCycleModel,
     ChatThinking,
     ChatConversations,
+    ChatPrevious,
+    ChatNext,
+    ChatLatest,
 }
 
 /// An action as the keymap knows it: its name in `settings.json`, what it does, where the
@@ -124,10 +127,13 @@ pub const ACTIONS: &[Spec] = &[
     Spec { action: Action::ChatCycleModel, name: "chat.cycle_model", label: "Next model in the cycle", group: CHAT, defaults: &["ctrl+p"] },
     Spec { action: Action::ChatThinking, name: "chat.thinking", label: "Next thinking level", group: CHAT, defaults: &["shift+tab"] },
     Spec { action: Action::ChatConversations, name: "chat.conversations", label: "Conversation menu: new, resume, fork, compact", group: CHAT, defaults: &["ctrl+shift+m"] },
+    Spec { action: Action::ChatPrevious, name: "chat.previous_message", label: "Go to your previous message", group: CHAT, defaults: &["alt+up"] },
+    Spec { action: Action::ChatNext, name: "chat.next_message", label: "Go to your next message", group: CHAT, defaults: &["alt+down"] },
+    Spec { action: Action::ChatLatest, name: "chat.latest", label: "Jump to the latest", group: CHAT, defaults: &["ctrl+end"] },
 ];
 
 /// The chat's actions, by the names `@drovx/chat`'s `keys()` gives them.
-const CHAT_ACTIONS: [(Action, &str); 8] = [
+const CHAT_ACTIONS: [(Action, &str); 11] = [
     (Action::ChatSend, "send"),
     (Action::ChatFollowUp, "followUp"),
     (Action::ChatStop, "stop"),
@@ -136,6 +142,9 @@ const CHAT_ACTIONS: [(Action, &str); 8] = [
     (Action::ChatCycleModel, "cycleModel"),
     (Action::ChatThinking, "thinking"),
     (Action::ChatConversations, "conversations"),
+    (Action::ChatPrevious, "previous"),
+    (Action::ChatNext, "next"),
+    (Action::ChatLatest, "latest"),
 ];
 
 /// The chat's keys as the keymap in use has them ([`Keymap::chat_keys`]), for `@drovx/chat`.

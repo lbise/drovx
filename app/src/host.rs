@@ -197,6 +197,25 @@ fn install_app(host: &mut Host<'_>) -> JsResult<()> {
         crate::request(crate::Request::Close);
         Ok(Val::UNDEFINED)
     });
+    // `copy(text)`: puts the text on the clipboard.
+    let copy = ctx.new_local_fn("copy", move |ctx, args| {
+        let text = ctx.as_str(args.get(0)).ok_or_else(|| ctx.error("copy(text) takes a string"))?;
+        crate::request(crate::Request::Copy(text));
+        Ok(Val::UNDEFINED)
+    });
+    // `scrollToBottom(key)`: glides the scroller keyed `key` to its end (a stickBottom one follows
+    // the end again); `scrollCenter(key)`: brings the element keyed `key` to the middle of its
+    // scroller.
+    let scroll_to_bottom = ctx.new_local_fn("scrollToBottom", move |ctx, args| {
+        let key = ctx.as_str(args.get(0)).ok_or_else(|| ctx.error("scrollToBottom(key) takes a key"))?;
+        crate::request(crate::Request::ScrollToBottom(key));
+        Ok(Val::UNDEFINED)
+    });
+    let scroll_center = ctx.new_local_fn("scrollCenter", move |ctx, args| {
+        let key = ctx.as_str(args.get(0)).ok_or_else(|| ctx.error("scrollCenter(key) takes a key"))?;
+        crate::request(crate::Request::ScrollCenter(key));
+        Ok(Val::UNDEFINED)
+    });
     use crate::rex::client::Action;
     let rex = ctx.new_local_fn("rex", move |ctx, _| {
         let snapshot = crate::rex::client::SNAPSHOT.lock().unwrap().clone();
@@ -216,7 +235,7 @@ fn install_app(host: &mut Host<'_>) -> JsResult<()> {
     let close_tab = ctx.new_local_fn("closeTab", move |ctx, args| ask(Action::CloseTab(id(ctx, args.get(0), "closeTab")?)));
     let module = ctx.new_object(16);
     for (name, f) in [
-        ("settings", settings), ("themes", themes), ("fonts", fonts), ("set", set), ("close", close), ("rex", rex),
+        ("settings", settings), ("themes", themes), ("fonts", fonts), ("set", set), ("close", close), ("copy", copy), ("scrollToBottom", scroll_to_bottom), ("scrollCenter", scroll_center), ("rex", rex),
         ("keys", keys), ("recordKey", record_key), ("unbindKey", unbind_key), ("resetKey", reset_key),
         ("showWorkspace", show_workspace), ("showTab", show_tab), ("newWorkspace", new_workspace), ("newTab", new_tab), ("closeWorkspace", close_workspace),
         ("closeTab", close_tab),
