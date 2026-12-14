@@ -70,7 +70,20 @@ fn bar(s: &State, own_frame: bool, maximized: bool, cx: &mut Cx<State>) -> El {
         .items_center()
         .fill(t.c("chrome"))
         .border_sides([0., 0., 1., 0.], t.c("border"))
-        .child(el().pl(14.).pr(10.).child(text("drovx").font(rune::TextStyle::new((s.settings.font_size * 0.8).round(), 600.)).color(icon)))
+        .child(
+            row()
+                .pl(14.)
+                .pr(10.)
+                .gap(6.)
+                .items_center()
+                .child(text("drovx").font(rune::TextStyle::new((s.settings.font_size * 0.8).round(), 600.)).color(icon))
+                // The build's `git describe` (set by `scripts/install.sh`), else the crate version.
+                .child(
+                    text(option_env!("DROVX_BUILD").map(str::to_owned).unwrap_or_else(|| format!("v{} dev", env!("CARGO_PKG_VERSION"))))
+                        .font(rune::TextStyle::new((s.settings.font_size * 0.7).round(), 400.))
+                        .color(t.c("dim")),
+                ),
+        )
         .child(crate::rex::client::tabs(s, cx))
         .child(gear);
     if own_frame {
