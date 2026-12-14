@@ -213,7 +213,7 @@ You can see what drovx shows right now, terminal panes and the browser included:
 drovx snap [--wait 5] [--size 1600x1000] [--out x.png]
 ```
 
-then read the PNG whose path it prints. It starts a second drovx, offscreen, on the same Rex server, so it draws Leo's live sessions and panes (not his window's size or focus); `--wait` is how long it gets to connect and draw. A drovx without `snap` does the same with `drovx dev --snap x.png --at 5 --size 1600x1000 --scale 1`. Use it to check something you opened or changed outside a shard; for a shard, `drovx check` is the tool.
+then read the PNG whose path it prints. It starts a second drovx, offscreen, on the same Rex server, so it draws Leo's live sessions and panes (not his window's size or focus); `--wait` is how long it gets to connect and draw. Use it to check something you opened or changed outside a shard; for a shard, `drovx check` is the tool.
 
 ## Limits
 
