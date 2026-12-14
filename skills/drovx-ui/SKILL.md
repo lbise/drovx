@@ -1,6 +1,6 @@
 ---
 name: drovx-ui
-description: Build or change panels ("shards") in the drovx desktop app, Leo's window of agent-written UI. Use when Leo asks for a UI, panel, dashboard, board or view "in drovx" or "in the app", or asks to change one that exists, or drovx's shared kit. Also when Leo wants a web page (an HTML report, a prototype, a local server) shown in drovx.
+description: Build or change panels ("shards") in the drovx desktop app, Leo's window of agent-written UI. Use when Leo asks for a UI, panel, dashboard, board or view "in drovx" or "in the app", or asks to change one that exists, or drovx's shared kit. Also when Leo wants a web page (an HTML report, a prototype, a local server) shown in drovx, or when you need to see what his drovx window shows right now.
 ---
 
 # Building drovx shards
@@ -201,7 +201,19 @@ The kit carries most of the design; these are the rules it follows, for anything
 
 When what Leo wants to see is a web page (an HTML report or plan you wrote, a prototype, a local dev server), do not port it to a shard: open it in a pane beside the conversation with terminal-browser (its own skill has the commands), `terminal-browser open ./report.html --split right`, and drive it with `terminal-browser action`. It is a real browser drawn in a drovx terminal pane: no kit, no theme, gone when the pane closes. A shard is for what Leo keeps and comes back to.
 
+After opening one, look at it in the window (below) before telling Leo it works.
+
 In drovx it draws only when it sends its frames inline (`terminal-browser config get render.transport` says `inline`; set it if not): by shared memory, the default, the pane stays blank. Animated pages cost CPU while they move.
+
+## Seeing Leo's window
+
+You can see what drovx shows right now, terminal panes and the browser included:
+
+```
+drovx dev --snap /tmp/drovx-snap.png --at 5 --size 1600x1000 --scale 1
+```
+
+then read the PNG. It starts a second drovx, offscreen, on the same Rex server, so it draws Leo's live sessions and panes (not his window's size or focus); `--at 5` gives it five seconds to connect and draw. Use it to check something you opened or changed outside a shard; for a shard, `drovx check` is the tool.
 
 ## Limits
 
