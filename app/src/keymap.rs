@@ -15,7 +15,7 @@
 //! sends the leader itself to the pane, Escape cancels, and a key with no action does nothing.
 //! The leader's own key, and the chat's (the composer's), cannot use the leader.
 //! What cannot be used (an unknown action, a chord that does not parse, two
-//! actions on one chord) is a [`Problem`]: logged, shown in the settings sheet, never fatal, and
+//! actions on one chord) is a [`Problem`]: logged, shown in the Settings tab, never fatal, and
 //! never a key silently lost. An override that does not read leaves the action its defaults; of
 //! two actions on one chord, a rebound one beats a default one, else the one listed first in
 //! [`ACTIONS`] wins, and the other keeps its other keys.
@@ -71,7 +71,7 @@ pub enum Action {
 }
 
 /// An action as the keymap knows it: its name in `settings.json`, what it does, where the
-/// settings sheet lists it, and its default keys.
+/// Settings tab lists it, and its default keys.
 pub struct Spec {
     pub action: Action,
     pub name: &'static str,
@@ -85,7 +85,7 @@ const TABS: &str = "Workspaces and tabs";
 const PANES: &str = "Panes";
 const CHAT: &str = "Chat";
 
-/// Every action, in the order the settings sheet lists them (which also breaks ties between two
+/// Every action, in the order the Settings tab lists them (which also breaks ties between two
 /// default bindings on one chord). Window management is on the leader (tmux's and Herdr's keys);
 /// the clipboard, scrolling, the settings and the chat keep direct chords.
 pub const ACTIONS: &[Spec] = &[
@@ -341,7 +341,7 @@ impl Keymap {
         self.custom.contains(&action)
     }
 
-    /// What the settings sheet shows (`@drovx/app`'s `keys()`).
+    /// What the Settings tab shows (`@drovx/app`'s `keys()`).
     pub fn describe(&self) -> Value {
         let actions: Vec<Value> = ACTIONS
             .iter()
@@ -408,9 +408,9 @@ pub fn set_override(keys: &mut Value, action: Action, chords: Option<Vec<String>
     };
 }
 
-// ---- Recording a key from the settings sheet --------------------------------------------------
+// ---- Recording a key from the Settings tab --------------------------------------------------
 
-/// The action the settings sheet waits for a key for, whether the leader was pressed (the next
+/// The action the Settings tab waits for a key for, whether the leader was pressed (the next
 /// key completes a leader sequence), and why the last press was refused.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Recording {
@@ -419,7 +419,7 @@ pub struct Recording {
     pub note: Option<String>,
 }
 
-/// Set by the sheet (`@drovx/app`'s `recordKey`); the window's key handler takes the next press.
+/// Set by the tab (`@drovx/app`'s `recordKey`); the window's key handler takes the next press.
 pub static RECORDING: Mutex<Option<Recording>> = Mutex::new(None);
 
 pub fn record(action: Option<Action>) {
@@ -430,7 +430,7 @@ pub fn recording() -> Option<Recording> {
     RECORDING.lock().unwrap().clone()
 }
 
-/// What a press does while the sheet records a key for `rec.action`: `None` for a lone modifier;
+/// What a press does while the tab records a key for `rec.action`: `None` for a lone modifier;
 /// the leader (when the action may use it) starts a leader sequence, whose next key is taken as
 /// it is; else `Err(why)` for a chord that would take a key programs need (a letter, Enter, an
 /// arrow alone; for the chat's actions, which only the composer sees, a key that types), else

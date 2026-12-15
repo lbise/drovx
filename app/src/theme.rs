@@ -173,6 +173,8 @@ pub struct Settings {
     pub mono_font: String,
     /// The base text size in points; shards' sizes scale from it (`@drovx/theme`).
     pub font_size: f32,
+    /// Whole-window zoom as a percentage of the display's normal scale.
+    pub zoom: u16,
     /// Closing a pane asks first (its program ends).
     pub confirm_close: bool,
     /// The `keys` section as written (`Null` when absent): rebound shortcuts (`keymap.rs`).
@@ -197,6 +199,7 @@ impl Default for Settings {
             ui_font: "Mona Sans".into(),
             mono_font: "JetBrains Mono".into(),
             font_size: 14.,
+            zoom: 100,
             confirm_close: true,
             keys: serde_json::Value::Null,
             model_cycle: vec![],
@@ -228,6 +231,7 @@ impl Settings {
             ui_font: s("ui_font", &d.ui_font),
             mono_font: s("mono_font", &d.mono_font),
             font_size: j["font_size"].as_f64().map(|v| (v as f32).clamp(9., 24.)).unwrap_or(d.font_size),
+            zoom: j["zoom"].as_i64().map(|n| n.clamp(75, 200) as u16).unwrap_or(d.zoom),
             confirm_close: j["confirm_close"].as_bool().unwrap_or(d.confirm_close),
             keys: j["keys"].clone(),
             model_cycle: serde_json::from_value(j["model_cycle"].clone()).unwrap_or_default(),
@@ -245,6 +249,7 @@ impl Settings {
             "ui_font": self.ui_font,
             "mono_font": self.mono_font,
             "font_size": self.font_size,
+            "zoom": self.zoom,
             "confirm_close": self.confirm_close,
         });
         if !self.model_cycle.is_empty() {

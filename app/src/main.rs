@@ -49,8 +49,7 @@ pub struct State {
     /// moment when `system` mode follows the OS).
     dark: bool,
     want_dark: Cell<bool>,
-    pub settings_open: bool,
-    /// drovx's own UI, built-in shards (`shard::BUILTIN`): the settings sheet, the workspace list
+    /// drovx's own UI, built-in shards (`shard::BUILTIN`): the settings tab, the workspace list
     /// and the tab bar (none in `drovx check`).
     pub builtins: Vec<Shard>,
     /// The Rex client's state as the `workspaces` and `tabs` shards last read it.
@@ -265,7 +264,7 @@ const SYMBOLS_FAMILY: &str = "Symbols Nerd Font";
 pub enum Request {
     /// Apply the settings just saved.
     Apply,
-    /// Close the settings sheet.
+    /// Close the settings tab.
     Close,
     /// Something of the Rex client's: show or make a workspace or tab.
     Rex(rex::client::Action),
@@ -334,7 +333,6 @@ fn init() -> State {
         looks,
         dark,
         want_dark: Cell::new(dark),
-        settings_open: std::env::var_os("DROVX_OPEN_SETTINGS").is_some(),
         builtins: Vec::new(),
         rex_seen: String::new(),
         kit: read_kit().into(),
@@ -350,6 +348,9 @@ fn init() -> State {
     s.rex.restyle(s.settings.font_size, s.looks.for_dark(s.dark));
     s.rex.confirm_close = s.settings.confirm_close;
     if s.only.is_none() {
+        if std::env::var_os("DROVX_OPEN_SETTINGS").is_some() {
+            s.rex.toggle_settings();
+        }
         for (name, _) in shard::BUILTIN.iter().filter(|(n, _)| *n != shard::CHAT) {
             let dir = shard::dir(&s.root, name);
             let sh = Shard::open(name, &dir, &s.log_dir, &s.looks, &s.settings, s.dark, &s.kit);
@@ -428,7 +429,7 @@ pub fn apply(s: &mut State, settings: Settings, themes: BTreeMap<String, Theme>,
 }
 
 /// Says what in the settings' `keys` section cannot be used: on stderr and in the settings
-/// sheet's log (the sheet shows it too).
+/// tab's log (the tab shows it too).
 fn log_key_problems(s: &State) {
     for p in &s.keymap.problems {
         eprintln!("drovx: {}: keys: {}", Settings::path().display(), p.message);
@@ -455,7 +456,7 @@ fn reload_kit(s: &mut State) {
     restyle_all(s);
 }
 
-/// Redraws the settings sheet, which reads the settings, themes and fonts as it draws.
+/// Redraws the settings tab, which reads the settings, themes and fonts as it draws.
 fn refresh_settings(s: &mut State) {
     refresh(s, &["settings"]);
 }
@@ -564,23 +565,12 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         s.symbols_loaded = true;
         tx.add_font(SYMBOLS.to_vec());
     }
-    let mut changed = s.rex.poll();
-    changed |= sync_agents(s, tx);
-    // The workspace list and tab bar redraw when what they show changed, not for terminal output.
-    if changed {
-        let agents = &s.agents;
-        let now = s.rex.snapshot(|block| agents.get(block).map(|p| p.conversation.title()));
-        if now != s.rex_seen {
-            *rex::client::SNAPSHOT.lock().unwrap() = now.clone();
-            s.rex_seen = now;
-            refresh(s, &["workspaces", "tabs"]);
-        }
-    }
+    let mut changed = false;
     let requests = std::mem::take(&mut *REQUESTS.lock().unwrap());
     for r in requests {
         match r {
             Request::Apply => apply(s, Settings::read(), theme::all(), tx),
-            Request::Close => close_settings(s),
+            Request::Close => s.rex.close_settings(),
             Request::Rex(action) => s.rex.act(action),
             Request::Copy(text) => tx.copy(&text),
             Request::PickImages(id) => {
@@ -604,6 +594,22 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             Request::ScrollCenter(key) => tx.scroll_center(key),
         }
         changed = true;
+    }
+    if s.only.is_none() && !s.rex.settings_active() && keymap::recording().is_some() {
+        keymap::record(None);
+        refresh_settings(s);
+    }
+    let rex_changed = s.rex.poll() | sync_agents(s, tx);
+    changed |= rex_changed;
+    // The workspace list and tab bar redraw when what they show changed, not for terminal output.
+    if rex_changed {
+        let agents = &s.agents;
+        let now = s.rex.snapshot(|block| agents.get(block).map(|p| p.conversation.title()));
+        if now != s.rex_seen {
+            *rex::client::SNAPSHOT.lock().unwrap() = now.clone();
+            s.rex_seen = now;
+            refresh(s, &["workspaces", "tabs"]);
+        }
     }
     let new_fonts = NEW_FONTS.lock().unwrap().take();
     if let Some((list, files)) = new_fonts {
@@ -705,7 +711,6 @@ fn sync_agents(s: &mut State, tx: &mut Tx) -> bool {
     // The focused pane is an agent pane and no text field has the keys: its composer takes them.
     if let Some(block) = s.rex.focused().filter(|b| s.agents.contains_key(b))
         && s.input_focus.is_none()
-        && !s.settings_open
     {
         tx.focus_when_shown(agent::composer_key(&block), false);
     }
@@ -713,15 +718,13 @@ fn sync_agents(s: &mut State, tx: &mut Tx) -> bool {
 }
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
+    cx.zoom(f32::from(s.settings.zoom) / 100.);
     if s.settings.mode == "system" && s.only.is_none() {
         s.want_dark.set(cx.system_dark());
     }
     let t = s.theme();
     cx.foreground(t.c("text"));
-    let mut body = panels(s, cx);
-    if s.settings_open {
-        body = col().w_full().h_full().child(body).child(settings::sheet(s, cx));
-    }
+    let body = panels(s, cx);
     if s.only.is_some() {
         return body;
     }
@@ -758,22 +761,8 @@ fn panels(s: &State, cx: &mut Cx<State>) -> El {
     panels
 }
 
-/// Closing the sheet also stops a key it was recording.
-fn close_settings(s: &mut State) {
-    s.settings_open = false;
-    keymap::record(None);
-}
-
-pub fn toggle_settings(s: &mut State) {
-    if s.settings_open {
-        close_settings(s);
-    } else {
-        s.settings_open = true;
-    }
-}
-
 /// Keys the window takes before anything that has focus (a text field, the chat's composer): a
-/// key the settings sheet is recording, a pending confirmation's Enter or Escape (the rest wait),
+/// key the settings tab is recording, a pending confirmation's Enter or Escape (the rest wait),
 /// and the leader and the key after it.
 fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let input = keymap::Input { event: ev, code: tx.physical_key(), base: tx.key_base() };
@@ -798,7 +787,7 @@ fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             // The leader twice: the pane gets the leader.
             s.rex.key(ev, None, tx);
         } else if let Some(action) = s.keymap.after_leader(&input) {
-            run(s, action, ev, tx);
+            s.rex.key(ev, Some(action), tx);
         }
         // Escape, and a key with no action, only end the sequence.
         return true;
@@ -807,9 +796,10 @@ fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.leader = true;
         return true;
     }
-    // Going to a tab (Ctrl+1 to 9) works from a text field too: no field types those keys.
-    if let Some(action @ keymap::Action::GoTab(_)) = s.keymap.action(&input) {
-        return run(s, action, ev, tx);
+    // Tab shortcuts (including rebound next/previous) work from the chat composer too.
+    use keymap::Action::{GoTab, NextTab, PreviousTab, Settings};
+    if let Some(action @ (GoTab(_) | NextTab | PreviousTab | Settings)) = s.keymap.action(&input) {
+        return s.rex.key(ev, Some(action), tx);
     }
     false
 }
@@ -819,27 +809,16 @@ fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let input = keymap::Input { event: ev, code: tx.physical_key(), base: tx.key_base() };
     match s.keymap.action(&input) {
-        Some(action) => run(s, action, ev, tx),
-        None if ev.key == rune::Key::Escape && s.settings_open => {
-            close_settings(s);
+        Some(action) => s.rex.key(ev, Some(action), tx),
+        None if ev.key == rune::Key::Escape && s.rex.settings_active() => {
+            s.rex.close_settings();
             true
         }
         None => s.rex.key(ev, None, tx),
     }
 }
 
-/// Does a window action, pressed with `ev` (directly or after the leader).
-fn run(s: &mut State, action: keymap::Action, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    match action {
-        keymap::Action::Settings => {
-            toggle_settings(s);
-            true
-        }
-        action => s.rex.key(ev, Some(action), tx),
-    }
-}
-
-/// A press while the settings sheet records a key for an action: Escape stops; the leader starts
+/// A press while the settings tab records a key for an action: Escape stops; the leader starts
 /// a leader sequence (the next key completes it); a key becomes the action's only key (saved and
 /// applied); a key programs need is refused, saying why.
 fn record_key(s: &mut State, rec: keymap::Recording, input: &keymap::Input, tx: &mut Tx) {

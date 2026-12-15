@@ -1,9 +1,9 @@
-//! The settings sheet (the bar's settings button, or Ctrl+,), sliding in from the right. Its content
+//! The Settings tab (the bar's gear or Ctrl+,). Its content
 //! is the built-in `settings` shard (`shards/settings/init.js`), built from `@drovx/kit` like any
-//! panel. If that shard fails, the sheet says so and where the settings file is, so a broken shard
+//! panel. If that shard fails, the tab says so and where the settings file is, so a broken shard
 //! never locks the user out of the settings.
 //!
-//! The look the sheet sets, which the kit follows: two type sizes (body, small) with rank carried
+//! The look the tab sets, which the kit follows: two type sizes (body, small) with rank carried
 //! by weight, case and colour; depth by ground tone (canvas, card, surface, raised), never shadow;
 //! hairline rules; the accent only on what is picked or can be acted on; a picked item carries an
 //! accent band on its edge.
@@ -13,11 +13,9 @@ use rune::{Cx, El, TextStyle, col, text};
 use crate::State;
 use crate::theme::Settings;
 
-const WIDTH: f32 = 400.;
-
-pub fn sheet(s: &State, cx: &mut Cx<State>) -> El {
+pub fn pane(s: &State, cx: &mut Cx<State>) -> El {
     let t = s.theme();
-    let content = match s.builtin("settings") {
+    match s.builtin("settings") {
         Some(sh) if sh.failure().is_none() => col().w_full().h_full().child(sh.script.view(cx)),
         other => {
             let size = s.settings.font_size;
@@ -37,14 +35,5 @@ pub fn sheet(s: &State, cx: &mut Cx<State>) -> El {
                         .wrap_anywhere(),
                 )
         }
-    };
-    let width = s.builtin("settings").and_then(|sh| sh.manifest.width).unwrap_or(WIDTH);
-    col()
-        .key("settings")
-        .pin(None, Some(0.), Some(0.), Some(0.))
-        .w(width)
-        .fill(t.c("card"))
-        .border_sides([0., 0., 0., 1.], t.c("border"))
-        .transition(rune::Transition::offset(16., 0.).combined(rune::Transition::opacity()))
-        .child(content)
+    }
 }

@@ -6,14 +6,14 @@
 //!   helpers find shared modules in the lib folder (`~/.config/drovx/lib`, on `PYTHONPATH`).
 //! - `open(url)`: opens an http(s) URL in the browser (Windows' browser under WSL).
 //!
-//! `@drovx/app`, for built-in shards only (the settings sheet): the app's own settings.
-//! - `settings()` → `{ mode, themeDark, themeLight, fontSize, uiFont, monoFont, confirmClose, modelCycle: [id], treeSummary, fontsFound: { ui, mono }, path }`
+//! `@drovx/app`, for built-in shards only (the Settings tab): the app's own settings.
+//! - `settings()` → `{ mode, themeDark, themeLight, fontSize, zoom, uiFont, monoFont, confirmClose, modelCycle: [id], treeSummary, fontsFound: { ui, mono }, path }`
 //!   (`treeSummary`: what `/tree` does with the branch it leaves: `ask`, `none`, `summarize` or
 //!   `instructions` (summarize, asking what to keep))
 //! - `themes()` → `[{ name, dark, colors: { canvas, border, accent, success, warning, danger, info } }]`
 //!   (colours as `#rrggbb`, to preview a theme other than the current one)
 //! - `fonts()` → `{ interface: [family], code: [family] }`: the installed families
-//! - `set({ mode?, themeDark?, themeLight?, fontSize?, uiFont?, monoFont?, confirmClose?, modelCycle?, treeSummary? })`: saves the
+//! - `set({ mode?, themeDark?, themeLight?, fontSize?, zoom?, uiFont?, monoFont?, confirmClose?, modelCycle?, treeSummary? })`: saves the
 //!   settings and applies them
 //! - `ui.fontText(text, { family, size, color, weight })`: text in a named family (a font sample)
 //! - `keys()` → `{ actions: [{ name, label, group, keys: ["Ctrl+Shift+T", "Leader X"], defaults, custom, problem }],
@@ -22,7 +22,7 @@
 //! - `recordKey(name)`: the next key pressed becomes the action's key, or the leader then a key
 //!   (Escape stops; `recordKey(null)` too); `unbindKey(name)`, `resetKey(name)` (back to its defaults): each saved
 //!   to `settings.json`'s `keys` and applied
-//! - `close()`: closes the sheet the shard is shown in
+//! - `close()`: closes the Settings tab
 //! - `rex()` → `{ connected, status, workspaces: [{ id, label, picked, status }], tabs: [{ id, label, picked, status }] }`:
 //!   the Rex client's workspaces and the tabs of the one on screen (a tab's label is its name, else
 //!   its focused pane's: an agent's conversation title, a terminal's program and folder); each one's
@@ -111,7 +111,7 @@ fn install_app(host: &mut Host<'_>) -> JsResult<()> {
         let s = Settings::read();
         let (ui, mono) = (crate::font_installed(&s.ui_font), crate::font_installed(&s.mono_font));
         json(ctx, serde_json::json!({
-            "mode": s.mode, "themeDark": s.theme_dark, "themeLight": s.theme_light, "fontSize": s.font_size,
+            "mode": s.mode, "themeDark": s.theme_dark, "themeLight": s.theme_light, "fontSize": s.font_size, "zoom": s.zoom,
             "uiFont": s.ui_font, "monoFont": s.mono_font, "confirmClose": s.confirm_close, "fontsFound": { "ui": ui, "mono": mono },
             "modelCycle": s.model_cycle, "treeSummary": s.tree_summary, "path": Settings::path().display().to_string(),
         }))
@@ -129,7 +129,7 @@ fn install_app(host: &mut Host<'_>) -> JsResult<()> {
     });
     let set = ctx.new_local_fn("set", move |ctx, args| {
         let Data::Map(patch) = Data::from_val(ctx, args.get(0)) else {
-            return Err(ctx.error("set({ mode?, themeDark?, themeLight?, fontSize? }) takes an object"));
+            return Err(ctx.error("set({ mode?, themeDark?, themeLight?, fontSize?, zoom? }) takes an object"));
         };
         let mut s = Settings::read();
         for (key, value) in patch {
@@ -139,6 +139,8 @@ fn install_app(host: &mut Host<'_>) -> JsResult<()> {
                 ("themeLight", Data::String(t)) => s.theme_light = t,
                 ("fontSize", Data::Integer(n)) => s.font_size = (n as f32).clamp(10., 20.),
                 ("fontSize", Data::Number(n)) => s.font_size = (n as f32).clamp(10., 20.),
+                ("zoom", Data::Integer(n)) => s.zoom = n.clamp(75, 200) as u16,
+                ("zoom", Data::Number(n)) if n.is_finite() => s.zoom = n.round().clamp(75., 200.) as u16,
                 ("uiFont", Data::String(f)) if !f.trim().is_empty() => s.ui_font = f,
                 ("monoFont", Data::String(f)) if !f.trim().is_empty() => s.mono_font = f,
                 ("confirmClose", Data::Bool(b)) => s.confirm_close = b,
@@ -146,7 +148,7 @@ fn install_app(host: &mut Host<'_>) -> JsResult<()> {
                 ("modelCycle", value) => {
                     s.model_cycle = serde_json::from_value(json_of(&value)).map_err(|_| ctx.error("modelCycle takes a list of model IDs"))?;
                 }
-                (_, value) => return Err(ctx.error(&format!("set: bad {key}: {value:?} (mode: dark|light|system, themeDark, themeLight, uiFont, monoFont: names, fontSize: 10..20, confirmClose: true|false, treeSummary: ask|none|summarize|instructions)"))),
+                (_, value) => return Err(ctx.error(&format!("set: bad {key}: {value:?} (mode: dark|light|system, themeDark, themeLight, uiFont, monoFont: names, fontSize: 10..20, zoom: 75..200, confirmClose: true|false, treeSummary: ask|none|summarize|instructions)"))),
             }
         }
         if let Err(e) = s.write() {

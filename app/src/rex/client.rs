@@ -36,6 +36,16 @@ const SIDEBAR_W: f32 = 220.;
 /// Space between a pane's edge and its grid.
 const PAD: f32 = 8.;
 
+/// Settings is one local tab at the end of the strip, not a Rex window or a running shell.
+const SETTINGS_ID: &str = "drovx:settings";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsTab {
+    Closed,
+    Background,
+    Active,
+}
+
 /// A divider being dragged: the split it divides, and its ratio when the drag began and now.
 pub struct DividerDrag {
     session: String,
@@ -81,6 +91,7 @@ pub struct Client {
     /// Closing a pane asks first (the settings' `confirm_close`).
     pub confirm_close: bool,
     navigation: u64,
+    settings: SettingsTab,
     /// The window has the system's focus: the tab on screen is seen (Done reads Idle).
     window_focused: bool,
     /// Each tab's agent status, by tab, as of the last poll.
@@ -126,6 +137,7 @@ impl Client {
             confirm: None,
             confirm_close: true,
             navigation: 0,
+            settings: SettingsTab::Closed,
             window_focused: false,
             statuses: Default::default(),
             seen: Seen::default(),
@@ -219,10 +231,52 @@ impl Client {
     pub fn window_focus(&mut self, focused: bool) {
         if self.window_focused != focused {
             self.window_focused = focused;
-            self.news.store(true, Ordering::SeqCst);
-            if let Some(w) = &self.waker {
-                w();
-            }
+            self.invalidate();
+        }
+    }
+
+    // Local changes also affect the tab snapshot and which agent statuses count as seen.
+    fn invalidate(&self) {
+        self.news.store(true, Ordering::SeqCst);
+        if let Some(w) = &self.waker {
+            w();
+        }
+    }
+
+    pub fn settings_active(&self) -> bool {
+        self.settings == SettingsTab::Active
+    }
+
+    fn set_settings(&mut self, tab: SettingsTab) {
+        if self.settings != tab {
+            self.settings = tab;
+            self.invalidate();
+        }
+    }
+
+    pub fn toggle_settings(&mut self) {
+        if self.settings_active() {
+            self.close_settings();
+        } else {
+            self.set_settings(SettingsTab::Active);
+        }
+    }
+
+    pub fn close_settings(&mut self) {
+        self.set_settings(SettingsTab::Closed);
+    }
+
+    fn show_rex(&mut self) {
+        if self.settings_active() {
+            self.set_settings(SettingsTab::Background);
+        }
+    }
+
+    fn current_tab(&self) -> Option<&str> {
+        if self.settings_active() {
+            Some(SETTINGS_ID)
+        } else {
+            self.model.window()?.window_id.as_deref()
         }
     }
 
@@ -243,8 +297,8 @@ impl Client {
                 Some((w.window_id.clone()?, records.map(|r| r.state).max().unwrap_or_default()))
             })
             .collect();
-        let on_screen = m.window().and_then(|w| w.window_id.clone()).filter(|_| self.window_focused);
-        self.statuses = self.seen.update(&tabs, on_screen.as_deref());
+        let on_screen = m.window().filter(|_| self.window_focused && !self.settings_active()).and_then(|w| w.window_id.as_deref());
+        self.statuses = self.seen.update(&tabs, on_screen);
     }
 
     /// Tab `id`'s agent status (Idle when unknown).
@@ -255,6 +309,9 @@ impl Client {
     /// Takes size ownership of the panes on screen, once each, as rex-rune does: only the owner
     /// sizes a block, so the grid fits this window.
     fn claim_visible(&mut self) {
+        if self.settings_active() {
+            return;
+        }
         let Some(session) = self.model.selected.clone() else { return };
         let Some(window) = self.model.window() else { return };
         let blocks: Vec<String> = window
@@ -283,11 +340,11 @@ impl Client {
 
     /// The blocks of the tab on screen.
     pub fn shown(&self) -> HashSet<String> {
-        self.model.window().into_iter().flat_map(|w| &w.layers).flat_map(|l| &l.blocks).filter_map(|b| b.block_id.clone()).collect()
+        self.model.window().filter(|_| !self.settings_active()).into_iter().flat_map(|w| &w.layers).flat_map(|l| &l.blocks).filter_map(|b| b.block_id.clone()).collect()
     }
 
     pub fn focused(&self) -> Option<String> {
-        self.model.focused().map(str::to_owned)
+        self.model.focused().filter(|_| !self.settings_active()).map(str::to_owned)
     }
 
     /// A request about the workspace on screen.
@@ -303,8 +360,9 @@ impl Client {
     }
 
     /// A request that makes a terminal, started in the focused pane's folder when there is one.
-    fn open_terminal(&self, method: &str, mut payload: Value) {
+    fn open_terminal(&mut self, method: &str, mut payload: Value) {
         let Some(session) = self.model.selected.clone() else { return };
+        self.show_rex();
         payload["session_id"] = json!(session);
         self.send(match self.focused() {
             Some(block) => HostCommand::NewTerminal { method: method.into(), payload, cwd_from: block },
@@ -312,16 +370,18 @@ impl Client {
         });
     }
 
-    pub fn new_workspace(&self) {
+    pub fn new_workspace(&mut self) {
+        self.show_rex();
         self.send(HostCommand::CreateSession { label: None, shell: None });
     }
 
     pub fn show(&mut self, session: String, window: Option<String>) {
+        self.show_rex();
         self.navigation += 1;
         self.send(HostCommand::Navigate { id: self.navigation, deadline: Instant::now() + Duration::from_secs(5), session, window });
     }
 
-    pub fn new_tab(&self) {
+    pub fn new_tab(&mut self) {
         self.open_terminal("session.new_window", json!({"window_label": DEFAULT_TAB_LABEL, "layout": self.new_terminal(), "focus": true}));
     }
 
@@ -350,7 +410,7 @@ impl Client {
     }
 
     /// An agent pane in a new tab, in the focused pane's folder.
-    pub fn new_agent(&self) {
+    pub fn new_agent(&mut self) {
         self.open_terminal("session.new_window", json!({"window_label": DEFAULT_TAB_LABEL, "layout": self.new_agent_layout(), "focus": true}));
     }
 
@@ -372,7 +432,7 @@ impl Client {
 
     /// Splits the focused pane with a terminal, or an agent: `right` beside it, else below it.
     /// With no pane yet, it opens in a new tab.
-    pub fn split(&self, right: bool, agent: bool) {
+    pub fn split(&mut self, right: bool, agent: bool) {
         let layout = if agent { self.new_agent_layout() } else { self.new_terminal() };
         let Some(block) = self.focused() else {
             return self.open_terminal("session.new_window", json!({"window_label": DEFAULT_TAB_LABEL, "layout": layout, "focus": true}));
@@ -383,30 +443,39 @@ impl Client {
 
     /// The workspace's tabs, in the order the top bar shows them.
     fn tab_ids(&self) -> Vec<String> {
-        self.model.view().map(|v| v.windows.iter().filter_map(|w| w.window_id.clone()).collect()).unwrap_or_default()
+        let windows = self.model.view().into_iter().flat_map(|v| &v.windows).filter_map(|w| w.window_id.clone());
+        windows.chain((self.settings != SettingsTab::Closed).then(|| SETTINGS_ID.to_owned())).collect()
+    }
+
+    fn show_tab(&mut self, id: String) {
+        if id == SETTINGS_ID {
+            self.set_settings(SettingsTab::Active);
+        } else if let Some(session) = self.model.selected.clone() {
+            self.show(session, Some(id));
+        }
     }
 
     /// Shows tab `n` (from 1), if there is one.
     fn go_tab(&mut self, n: u8) {
-        let id = self.tab_ids().into_iter().nth(usize::from(n).saturating_sub(1));
-        if let (Some(session), Some(id)) = (self.model.selected.clone(), id) {
-            self.show(session, Some(id));
+        if let Some(id) = self.tab_ids().into_iter().nth(usize::from(n).saturating_sub(1)) {
+            self.show_tab(id);
         }
     }
 
     fn step_tab(&mut self, forward: bool) {
         let ids = self.tab_ids();
-        let current = self.model.window().and_then(|w| w.window_id.clone());
-        let Some(i) = ids.iter().position(|id| Some(id) == current.as_ref()) else { return };
+        let Some(current) = self.current_tab() else { return };
+        let Some(i) = ids.iter().position(|id| id == current) else { return };
         let next = if forward { (i + 1) % ids.len() } else { (i + ids.len() - 1) % ids.len() };
-        if let Some(session) = self.model.selected.clone() {
-            self.show(session, Some(ids[next].clone()));
-        }
+        self.show_tab(ids[next].clone());
     }
 
     /// Closes the pane of `block` (the focused one when `None`), after asking when the settings
     /// say so: its program ends.
     pub fn close_pane(&mut self, block: Option<String>) {
+        if block.is_none() && self.settings_active() {
+            return self.close_settings();
+        }
         let (Some(session), Some(block)) = (self.model.selected.clone(), block.or_else(|| self.focused())) else { return };
         let command = close(HumanClose::Pane, json!({"session_id": session, "block_id": block}));
         if self.confirm_close {
@@ -418,6 +487,9 @@ impl Client {
 
     /// Closes tab `window` with every pane in it, after asking when the settings say so.
     pub fn close_tab(&mut self, window: String) {
+        if window == SETTINGS_ID {
+            return self.close_settings();
+        }
         let Some(session) = self.model.selected.clone() else { return };
         let command = close(HumanClose::Tab, json!({"session_id": session, "window_id": window}));
         if self.confirm_close {
@@ -468,8 +540,8 @@ impl Client {
                 json!({ "id": w.session_id, "label": w.label, "picked": m.selected.as_deref() == Some(w.session_id.as_str()), "status": status.name() })
             })
             .collect();
-        let current = m.window().and_then(|w| w.window_id.clone());
-        let tabs: Vec<Value> = m
+        let current = self.current_tab();
+        let mut tabs: Vec<Value> = m
             .view()
             .map(|v| v.windows.as_slice())
             .unwrap_or_default()
@@ -478,9 +550,12 @@ impl Client {
                 let id = w.window_id.clone()?;
                 let blocks = w.layers.iter().flat_map(|l| &l.blocks).filter_map(|b| b.block_id.as_deref()).collect();
                 let label = tab_name(m, w.label.as_deref(), w.focused_block_id.as_deref(), blocks, &agent);
-                Some(json!({ "id": id, "label": label, "picked": current.as_ref() == Some(&id), "status": self.status_of(&id).name() }))
+                Some(json!({ "id": id, "label": label, "picked": current == Some(id.as_str()), "status": self.status_of(&id).name() }))
             })
             .collect();
+        if self.settings != SettingsTab::Closed {
+            tabs.push(json!({ "id": SETTINGS_ID, "label": "Settings", "picked": self.settings_active(), "status": "idle", "local": true }));
+        }
         // Before the worker connects, `connected` is false and the status says why.
         let status = if self.host.is_some() && !m.connected { m.status.clone() } else { String::new() };
         json!({ "connected": m.connected, "status": status, "workspaces": workspaces, "tabs": tabs }).to_string()
@@ -490,11 +565,7 @@ impl Client {
     pub fn act(&mut self, action: Action) {
         match action {
             Action::ShowWorkspace(id) => self.show(id, None),
-            Action::ShowTab(id) => {
-                if let Some(session) = self.model.selected.clone() {
-                    self.show(session, Some(id));
-                }
-            }
+            Action::ShowTab(id) => self.show_tab(id),
             Action::NewWorkspace => self.new_workspace(),
             Action::NewTab => self.new_tab(),
             Action::CloseWorkspace(id) => self.ask_close_workspace(id),
@@ -509,8 +580,8 @@ impl Client {
         use keymap::Action as A;
         let Some(action) = action else { return self.type_key(ev, tx) };
         match action {
-            // The window's own (main.rs).
-            A::Settings | A::Leader => return false,
+            A::Leader => return false,
+            A::Settings => self.toggle_settings(),
             A::NewAgent => self.new_agent(),
             A::SplitAgentRight => self.split(true, true),
             A::SplitAgentDown => self.split(false, true),
@@ -551,7 +622,9 @@ impl Client {
     }
 
     fn focus(&self, direction: &str) {
-        self.request("session.focus_direction", json!({"direction": direction}));
+        if !self.settings_active() {
+            self.request("session.focus_direction", json!({"direction": direction}));
+        }
     }
 
     fn type_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -646,7 +719,9 @@ fn body(s: &State, weight: f32) -> TextStyle {
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let t = s.theme();
     let c = &s.rex;
-    let mut main = col().grow(1.).min_w(0.).h_full().min_h(0.).child(panes(s, cx));
+    // Keep the zoom control reachable even when zoomed in on a narrow window.
+    let min_width = if c.settings_active() { 300. } else { 0. };
+    let mut main = col().grow(1.).min_w(min_width).h_full().min_h(0.).child(panes(s, cx));
     if let Some(confirm) = &c.confirm {
         main = main.child(
             row()
@@ -709,7 +784,7 @@ fn sidebar(s: &State, cx: &mut Cx<State>) -> El {
     let t = s.theme();
     let sh = s.builtin("workspaces");
     let width = sh.and_then(|sh| sh.manifest.width).unwrap_or(SIDEBAR_W);
-    let bar = col().key("workspaces").w(width).h_full().min_h(0.).fill(t.c("chrome")).border_sides([0., 1., 0., 0.], t.c("border"));
+    let bar = col().key("workspaces").w(width).shrink().clip_soft(0.).h_full().min_h(0.).fill(t.c("chrome")).border_sides([0., 1., 0., 0.], t.c("border"));
     match sh {
         Some(sh) if sh.failure().is_none() => bar.child(sh.script.view(cx)),
         other => {
@@ -729,14 +804,15 @@ pub fn tabs(s: &State, cx: &mut Cx<State>) -> El {
     bar.child(match s.builtin("tabs") {
         Some(sh) if sh.failure().is_none() => sh.script.view(cx),
         other => {
-            let current = s.rex.model.window().and_then(|w| w.window_id.clone());
+            let current = s.rex.current_tab();
             let windows = s.rex.model.view().map(|v| v.windows.as_slice()).unwrap_or_default();
             let list = windows.iter().enumerate().filter_map(|(i, w)| {
                 let id = w.window_id.clone()?;
                 let label = w.label.clone().filter(|l| !l.is_empty()).unwrap_or_else(|| format!("Tab {}", i + 1));
-                Some((label, current.as_ref() == Some(&id), Action::ShowTab(id)))
+                Some((label, current == Some(id.as_str()), Action::ShowTab(id)))
             });
-            fallback(s, "Tabs", other, list.collect()).row()
+            let settings = (s.rex.settings != SettingsTab::Closed).then(|| ("Settings".into(), s.rex.settings_active(), Action::ShowTab(SETTINGS_ID.into())));
+            fallback(s, "Tabs", other, list.chain(settings).collect()).row()
         }
     })
 }
@@ -794,6 +870,9 @@ fn panes(s: &State, cx: &mut Cx<State>) -> El {
     let t = s.theme();
     let c = &s.rex;
     let area = el().key("rex-area").grow(1.).w_full().min_h(0.).fill(t.c("canvas")).clip_soft(0.).on_layout(|s: &mut State, r| s.rex.area = r);
+    if c.settings_active() {
+        return area.child(crate::settings::pane(s, cx));
+    }
     let Some(window) = c.model.window() else {
         let new = match s.keymap.label(keymap::Action::NewWorkspace) {
             Some(keys) => format!("{keys} makes one, with a terminal in it."),
@@ -996,4 +1075,39 @@ fn divider(s: &State, d: &Divider, aw: f32, ah: f32) -> El {
                 s.rex.finish_drag();
             }
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_is_a_local_tab_and_never_targets_the_hidden_pane() {
+        let mut c = Client::new();
+        c.model.selected = Some("session".into());
+        c.model.views.insert("session".into(), serde_json::from_value(json!({
+            "revision": 1,
+            "windows": [{"window_id": "one", "focused_block_id": "shell", "layers": [{"kind": "tiled", "blocks": [{"block_id": "shell"}]}]}]
+        })).unwrap());
+        assert!(c.shown().contains("shell"));
+        c.toggle_settings();
+        assert_eq!(c.tab_ids(), ["one", SETTINGS_ID]);
+        assert!(c.shown().is_empty());
+        assert_eq!(c.focused(), None);
+        let snapshot: Value = serde_json::from_str(&c.snapshot(|_| None)).unwrap();
+        assert_eq!(snapshot["tabs"][0]["picked"], false);
+        assert_eq!(snapshot["tabs"][1]["picked"], true);
+
+        c.go_tab(1);
+        assert_eq!(c.focused().as_deref(), Some("shell"));
+        c.step_tab(true);
+        assert!(c.settings_active());
+        c.step_tab(false);
+        assert!(!c.settings_active());
+        c.go_tab(2);
+        c.close_pane(None);
+        assert_eq!(c.tab_ids(), ["one"]);
+        assert!(c.confirm.is_none());
+        assert_eq!(c.focused().as_deref(), Some("shell"));
+    }
 }

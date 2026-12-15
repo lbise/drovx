@@ -1,10 +1,11 @@
-// The settings sheet: a built-in shard, made from @drovx/kit like any panel. It reads and saves
+// The Settings tab: a built-in shard, made from @drovx/kit like any panel. It reads and saves
 // the app's settings through @drovx/app, which only built-in shards get.
 const ui = require("@rune/ui");
 const kit = require("@drovx/kit");
 const app = require("@drovx/app");
 
 const S = kit.size;
+const COLUMN = S.md * 30;
 
 // The page shown: the settings, a font picker ("ui" or "mono"), or the shortcuts ("keys").
 let page = null;
@@ -45,33 +46,48 @@ function fontRow(name, family, found, which) {
   ]);
 }
 
-/** The settings page. */
+/** The percentage doubles as a reset, so it stays in reach even at maximum zoom. */
+function zoomControl(value) {
+  const side = (icon, help, next) => value === next
+    ? ui.box({ key: `zoom-${icon}`, w: kit.CONTROL, h: kit.CONTROL, center: true }, [kit.icon(icon, { color: "dim" })])
+    : kit.iconButton(icon, () => app.set({ zoom: next }), { key: `zoom-${icon}`, help });
+  return ui.row({ h: kit.CONTROL, align: "center", radius: 6, border: "border", borderWidth: 1 }, [
+    side("minus", "Zoom out", Math.max(75, value - 5)),
+    ui.box({ key: "zoom-reset", w: S.md * 4, h: "full", center: true, hover: "surface", cursor: "pointer",
+      help: "Reset zoom to 100%", onPress: () => app.set({ zoom: 100 }) }, [
+      kit.body(`${value}%`, { weight: "semibold", tabular: true }),
+    ]),
+    side("plus", "Zoom in", Math.min(200, value + 5)),
+  ]);
+}
+
+/** General settings and themes sit side by side when there is room. */
 function settingsPage(s) {
   const themes = app.themes();
   const notes = [];
   if (!s.fontsFound.ui) notes.push(`${s.uiFont} is not installed: Inter stands in.`);
   if (!s.fontsFound.mono) notes.push(`${s.monoFont} is not installed: the system monospace stands in.`);
-  return [
+  const column = { w: "full", maxW: COLUMN, shrink: true, minW: 0 };
+  const general = ui.col(column, [
     block("Appearance", [
+      kit.field("Interface zoom", zoomControl(s.zoom)),
+      kit.field("Text size", kit.stepper(s.fontSize, (fontSize) => app.set({ fontSize }), { min: 10, max: 20 })),
       kit.field("Mode", kit.segmented(
         [{ value: "dark", label: "Dark" }, { value: "light", label: "Light" }, { value: "system", label: "System" }],
         s.mode, (mode) => app.set({ mode }))),
-      kit.field("Text size", kit.stepper(s.fontSize, (fontSize) => app.set({ fontSize }), { min: 10, max: 20 })),
     ]),
-    block("Dark theme", themeList(themes, true, s.themeDark)),
-    block("Light theme", themeList(themes, false, s.themeLight)),
     block("Fonts", [
       fontRow("Interface", s.uiFont, s.fontsFound.ui, "ui"),
       fontRow("Code", s.monoFont, s.fontsFound.mono, "mono"),
       notes.length > 0 && ui.text(notes.join("\n"), { size: S.xs, color: "dim", w: "full", px: kit.PAD, pt: 6 }),
     ]),
     block("Panes", [
-      kit.field("Closing a pane", kit.segmented(
-        [{ value: "ask", label: "Asks first" }, { value: "now", label: "Closes at once" }],
+      kit.field("On close", kit.segmented(
+        [{ value: "ask", label: "Ask first" }, { value: "now", label: "Close now" }],
         s.confirmClose ? "ask" : "now", (v) => app.set({ confirmClose: v === "ask" }))),
     ]),
     block("Chat", [
-      ui.text("When /tree leaves a branch of the conversation", { size: S.md, color: "muted", w: "full", px: kit.PAD, pb: 4 }),
+      ui.text("When /tree leaves a branch of the conversation", { size: S.md, color: "muted", w: "full", px: kit.PAD, pb: 4, wrap: true }),
       ...TREE_SUMMARY.map(([value, words]) => {
         const on = (s.treeSummary || "ask") === value;
         return kit.item({ key: `tree-${value}`, picked: on, onPress: () => app.set({ treeSummary: value }) }, [
@@ -81,7 +97,12 @@ function settingsPage(s) {
       }),
     ]),
     block("Keys", [keysRow(app.keys())]),
-  ];
+  ]);
+  const colours = ui.col(column, [
+    block("Dark theme", themeList(themes, true, s.themeDark)),
+    block("Light theme", themeList(themes, false, s.themeLight)),
+  ]);
+  return [ui.row({ w: "full", wrap: true, align: "start", justify: "center", gap: kit.PAD }, [general, colours])];
 }
 
 /** What /tree does with the branch it leaves: ask each time, or the answer remembered. */
@@ -191,16 +212,18 @@ module.exports = {
   loadHotState(saved) { page = (saved && saved.page) || null; },
   render() {
     const s = app.settings();
-    const title = page === "ui" ? "Interface font" : page === "mono" ? "Code font" : page === "keys" ? "Shortcuts" : "Settings";
+    const title = page === "ui" ? "Interface font" : page === "mono" ? "Code font" : "Shortcuts";
     const back = () => { if (page === "keys") app.recordKey(null); page = null; };
-    return ui.col({ grow: 1, h: "full" }, [
-      ui.row({ w: "full", h: kit.ROW + 12, pl: page ? kit.PAD - 6 : kit.PAD, pr: kit.PAD - 6, gap: 4, align: "center" }, [
-        page && kit.iconButton("caret-left", back, { help: "Back to settings", key: "back" }),
+    const width = page ? S.md * 48 : COLUMN * 2 + kit.PAD;
+    return ui.col({ w: "full", h: "full", align: "center" }, [
+      page && ui.row({ w: "full", maxW: width, h: kit.ROW + 12, px: kit.PAD - 6, gap: 4, align: "center" }, [
+        kit.iconButton("caret-left", back, { help: "Back to settings", key: "back" }),
         ui.text(title, { key: "title", size: S.md, weight: "semibold", grow: 1 }),
-        kit.iconButton("x", () => app.close(), { help: "Close (Esc)", key: "close" }),
       ]),
-      kit.rule(),
-      ui.col({ key: page || "settings", w: "full", grow: 1, minH: 0, scrollY: true, pb: 20 }, page === "keys" ? keysPage() : page ? fontPage(s, page) : settingsPage(s)),
+      page && kit.rule(),
+      ui.col({ key: page || "settings", w: "full", grow: 1, minH: 0, scrollY: true, align: "center", pb: 20 }, [
+        ui.col({ w: "full", maxW: width }, page === "keys" ? keysPage() : page ? fontPage(s, page) : settingsPage(s)),
+      ]),
     ]);
   },
 };

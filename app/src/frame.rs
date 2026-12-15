@@ -52,18 +52,16 @@ fn edges() -> [(ResizeEdge, Option<f32>, Option<f32>, Option<f32>, Option<f32>, 
 fn bar(s: &State, own_frame: bool, maximized: bool, cx: &mut Cx<State>) -> El {
     let t = s.theme();
     let (icon, hover) = (t.c("muted"), t.c("hover"));
-    let clear = Color { r: 0., g: 0., b: 0., a: 0. };
     let gear_icon = crate::icons::get("gear-six", "regular").expect("bundled icon");
-    // Open, it is marked as picked things are: an accent band (here along its bottom edge).
+    let help = s.keymap.label(crate::keymap::Action::Settings).map_or_else(|| "Settings".into(), |keys| format!("Settings ({keys})"));
     let gear = row()
         .h(TITLE_H)
         .w(BUTTON_W)
         .center()
         .hover(hover)
-        .help("Settings (Ctrl+,)")
-        .child(rune::icon(gear_icon, 16.).color(if s.settings_open { t.c("text") } else { icon }))
-        .child(el().pin(Some(10.), None, Some(10.), Some(0.)).h(2.).radius(1.).fill(if s.settings_open { t.c("accent") } else { clear }))
-        .on_press_tx(|s: &mut State, _: &mut Tx| crate::toggle_settings(s));
+        .help(help)
+        .child(rune::icon(gear_icon, 16.).color(if s.rex.settings_active() { t.c("text") } else { icon }))
+        .on_press_tx(|s: &mut State, _: &mut Tx| s.rex.toggle_settings());
     let mut bar = row()
         .w_full()
         .h(TITLE_H)
