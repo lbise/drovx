@@ -758,10 +758,14 @@ fn sync_agents(s: &mut State, tx: &mut Tx) -> bool {
             changed = true;
         }
     }
-    // The focused pane is an agent pane and no text field has the keys: its composer takes them.
-    if let Some(block) = s.rex.focused().map(|b| s.rex.agent_id(&b)).filter(|b| s.agents.contains_key(b))
-        && s.input_focus.is_none() && s.rex.dialog.is_none()
-    {
+    // Give the focused chat (including a recording in drovx check) the keys, but never
+    // take them back from another field or a transcript selection.
+    let chat = if s.only.is_some() {
+        s.shards.first().and_then(|sh| sh.chat.clone())
+    } else {
+        s.rex.focused().map(|b| s.rex.agent_id(&b)).filter(|b| s.agents.contains_key(b))
+    };
+    if let Some(block) = chat && s.input_focus.is_none() && s.rex.dialog.is_none() && tx.text_selection().is_none() {
         tx.focus_when_shown(agent::composer_key(&block), false);
     }
     changed
@@ -829,6 +833,15 @@ fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if let Some(rec) = keymap::recording() {
         record_key(s, rec, &input, tx);
+        return true;
+    }
+    // Literal chat text keeps the composer focused during a drag. Give that selection
+    // precedence over the field's Ctrl+C and the underlying terminal's Copy shortcut.
+    if !s.leader && let Some(selection) = tx.text_selection()
+        && (ev.is_command('c') && tx.text_focused() && !ev.mods.shift && !ev.mods.alt
+            || s.keymap.action(&input) == Some(keymap::Action::Copy))
+    {
+        tx.copy(selection.text().to_owned());
         return true;
     }
     if s.only.is_some() {

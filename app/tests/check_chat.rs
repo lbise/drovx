@@ -807,7 +807,7 @@ fn a_compaction_shows_while_it_runs_then_what_it_saved_or_why_it_failed() {
     assert!(tree.contains("The user toured the repo."), "the summary, opened");
     let rec = recording("compact-failed", "conversation.jsonl", None, &[at(json!({ "id": "c1", "turns": 1, "state": "failed", "error": "No API key for anthropic" }))]);
     let (_, tree) = play("compact-failed", &rec, &[]);
-    in_order(&tree, &["Compaction failed", "No API key for anthropic"]);
+    in_order(&tree, &["Compaction failed", "No API key for anthropic", "copy:error:compaction:c1"]);
 }
 
 // ---- The tree -----------------------------------------------------------------------------------
@@ -926,6 +926,41 @@ fn slash_new_runs_drovxs_action_and_never_reaches_the_agent() {
     assert!(tree.contains("forkrow:t1"), "Leo's messages to fork from");
 }
 
+fn failed_reply(name: &str, message: &str) -> PathBuf {
+    recording(name, "conversation.jsonl", Some("chat/turnStarted"), &[host_action(3, json!({
+        "type": "chat/error", "turnId": "t1", "duration": 5,
+        "part": { "kind": "error", "error": { "errorType": "agent", "message": message } }
+    }))])
+}
+
+#[test]
+fn a_chat_error_can_be_selected_and_copied_without_the_composer_taking_focus_back() {
+    let rec = failed_reply("select-error", "The model is temporarily unavailable. Retry later.");
+    let (_, tree) = play("select-error", &rec, &[
+        (json!({ "type": "drag", "key": "error-text:t1:0", "dx": -90, "dur": 0.3 }), 0.6),
+        (json!({ "type": "secondary-click", "key": "error-text:t1:0" }), 0.2),
+    ]);
+    let _ = std::fs::remove_file(rec);
+    let tree: Value = serde_json::from_str(&tree).unwrap();
+    let copy = &tree["popupMenu"]["items"][0];
+    assert_eq!(copy["id"], "copy");
+    assert_eq!(copy["enabled"], true, "selection lost: {copy}");
+}
+
+#[test]
+fn a_chat_error_explains_expired_anthropic_login_and_keeps_the_full_error() {
+    let message = "OAuth refresh failed for anthropic: HTTP request failed. status=400; body={\"error\":\"invalid_grant\",\"error_description\":\"Refresh token expired\"}\n    at postJson (anthropic.js:75)";
+    let rec = failed_reply("expired", message);
+    let (_, tree) = play("expired", &rec, &[
+        (json!({ "type": "click", "key": "details:t1:0" }), 0.3),
+        (json!({ "type": "click", "key": "copy:error:t1:0" }), 0.1),
+    ]);
+    let _ = std::fs::remove_file(rec);
+    assert!(tree.contains("pi auth login anthropic"));
+    assert!(tree.contains("Copied"));
+    assert!(tree.contains(&json!(message).to_string()));
+}
+
 #[test]
 fn refused_actions_and_errors_show_in_the_chat() {
     // While the agent works: refused here, with why.
@@ -941,7 +976,7 @@ fn refused_actions_and_errors_show_in_the_chat() {
     let rec = recording("refuse-host", "conversation.jsonl", None, &[refused]);
     let (_, tree) = play("refuse-host", &rec, &[]);
     let _ = std::fs::remove_file(&rec);
-    assert!(tree.contains("No conversation gone in this folder"), "{tree}");
+    in_order(&tree, &["No conversation gone in this folder", "copy:error:notice"]);
 }
 
 /// The height of the text in `tree` that contains `words`, in the picker row `row`.
@@ -1105,7 +1140,7 @@ fn an_agent_that_crashed_says_why_and_start_again_asks_the_host_to_start_it_agai
     let _ = std::fs::remove_file(&recording);
     assert_eq!(code, 0, "{stdout}");
     assert!(tree.contains("The agent exited (exit status: 134): FATAL ERROR: JavaScript heap out of memory"), "why, as a sentence");
-    assert!(tree.contains("Start again"));
+    in_order(&tree, &["copy:error:agent", "Start again"]);
     let sent: Vec<&str> = stdout.lines().filter(|l| l.contains("chat sends: ")).collect();
     assert_eq!(sent.len(), 1, "{stdout}");
     assert!(sent[0].contains(r#""type":"drovx/restartAgent""#), "{}", sent[0]);

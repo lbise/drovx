@@ -277,7 +277,8 @@ pub fn message(default_size: f32) -> HostNode {
             .color(color)
             .w_full()
             .wrap_anywhere()
-            .selectable(true))
+            .selectable(true)
+            .preserve_focus_on_press(true))
     })
     .props(|p| matches!(p, "key" | "size" | "mono" | "color"))
 }

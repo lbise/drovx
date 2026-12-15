@@ -724,9 +724,8 @@ function agentState(st) {
   const line = agentLine(st);
   if (!line) return null;
   if (!st.startAgain && line.tone !== "danger") return ui.row({ key: "agent", w: "full", gap: 6, align: "center" }, [kit.chip(line.text, line.tone)]);
-  return ui.row({ key: "agent", w: "full", gap: 10, align: "center", fill: "danger-bg", radius: 6, pl: 12, pr: 8, py: 8 }, [
-    kit.icon("warning-circle", { key: "icon", color: "danger" }),
-    ui.text(line.text, { key: "why", size: kit.size.sm, color: "text", grow: 1, minW: 0, maxLines: 8, selectable: true }),
+  return ui.col({ key: "agent", w: "full", gap: 6, fill: "danger-bg", radius: 6, pl: 12, pr: 8, py: 8 }, [
+    errorMessage("agent", line.text, "text"),
     st.startAgain && kit.button("Start again", () => { refused = chat.startAgain(); }, { key: "start-again", tone: "primary" }),
   ]);
 }
@@ -738,7 +737,7 @@ function setupCard(st) {
   const trust = s.trust;
   if (!trust && !s.problem) return null;
   return ui.col({ key: "setup", w: "full", gap: 6 }, [
-    s.problem && ui.box({ key: "problem", w: "full" }, [kit.meta(s.problem, { color: "warning", noWrap: false, maxLines: 6, selectable: true })]),
+    s.problem && errorMessage("problem", s.problem, "warning"),
     trust && kit.card({ key: "trust", fill: "popover", gap: 8 }, [
       ui.row({ key: "head", w: "full", gap: 6, align: "center" }, [
         kit.icon("arrow-clockwise", { size: kit.size.sm, color: "accent" }),
@@ -1244,12 +1243,30 @@ function filesChanged(t) {
   ]);
 }
 
+// Pi owns sign-in. Only a rejected refresh token calls for login, not a transient network error.
+const openErrors = {};
+
+function errorMessage(key, text, tone) {
+  const expired = text.startsWith("OAuth refresh failed for anthropic:") && text.includes("Refresh token expired");
+  const color = tone || "danger";
+  const size = tone ? kit.size.sm : kit.size.md;
+  const details = !!openErrors[key];
+  return ui.row({ key, w: "full", minW: 0, gap: 6, align: "start" }, [
+    ui.col({ grow: 1, minW: 0, gap: 6, ...(tone && { maxH: 160, scrollY: true }) }, [
+      expired && ui.message("Your Anthropic login expired. Run pi auth login anthropic in a terminal on the agent’s machine, then resend your message.", { key: "login", color: "text", size }),
+      expired && kit.button(details ? "Hide details" : "Show details", () => { openErrors[key] = !details; }, { key: `details:${key}` }),
+      (!expired || details) && ui.message(text, { key: `error-text:${key}`, color, size }),
+    ]),
+    copyButton(`error:${key}`, "Copy error", text),
+  ]);
+}
+
 // The answer: Markdown as it streams, errors in their colour.
 function answerParts(t) {
   const running = t.state === "running";
   return t.parts.map((p, i) => {
     if (p.kind === "error") {
-      return ui.box({ key: `e${i}`, w: "full", fill: "danger-bg", radius: 6, px: 12, py: 8 }, [ui.message(p.text, { color: "danger" })]);
+      return ui.box({ key: `e${i}`, w: "full", fill: "danger-bg", radius: 6, px: 12, py: 8 }, [errorMessage(`${t.id}:${i}`, p.text)]);
     }
     return ui.markdown(p.text, { key: p.id, streaming: running && i === t.parts.length - 1 });
   });
@@ -1326,16 +1343,21 @@ function replyBox(st, t) {
 // A compaction where it happened in the conversation: a quiet divider saying it runs, what it
 // saved (it opens to the summary), or why it failed.
 function compactionLine(c) {
+  if (c.state === "failed") {
+    return ui.col({ key: `compaction-${c.id}`, w: "full", gap: 4 }, [
+      kit.meta("Compaction failed", { color: "danger", weight: "semibold" }),
+      c.error && errorMessage(`compaction:${c.id}`, c.error, "danger"),
+    ]);
+  }
   const open = !!openCompactions[c.id];
   const auto = c.reason === "threshold" || c.reason === "overflow" ? " (automatic)" : "";
   const branch = c.kind === "branch";
   const said = branch ? [{ text: "Summary of the branch you left", color: "muted" }]
     : c.state === "running" ? [{ text: `Compacting the conversation${auto}…`, color: "muted" }]
     : c.state === "done" ? [{ text: `Compacted${auto}`, color: "muted" }, c.tokensBefore != null && { text: ` · ${tokens(c.tokensBefore)}${c.tokensAfter != null ? ` → ${tokens(c.tokensAfter)}` : ""} tokens`, color: "dim" }]
-    : c.state === "failed" ? [{ text: "Compaction failed", color: "danger" }, c.error && { text: `: ${c.error}`, color: "danger" }]
     : [{ text: "Compaction stopped", color: "warning" }];
   const icon = c.state === "running" ? spinner(kit.size.sm, "accent")
-    : kit.icon(c.state === "failed" ? "warning" : branch ? "git-branch" : "arrows-in-simple", { key: "icon", size: kit.size.sm, color: c.state === "failed" ? "danger" : "dim" });
+    : kit.icon(branch ? "git-branch" : "arrows-in-simple", { key: "icon", size: kit.size.sm, color: "dim" });
   const line = (key) => ui.box({ key, h: 1, grow: 1, minW: 16, fill: "border" }, []);
   const summary = c.state === "done" && c.summary;
   return ui.col({ key: `compaction-${c.id}`, w: "full", gap: 6, enter: "fade" }, [
@@ -1549,7 +1571,7 @@ function composer(st) {
       spinner(kit.size.sm, "accent"),
       kit.meta(st.moving.summarizing ? "Summarizing the branch you leave, then going back…" : "Going back…"),
     ]),
-    notice && ui.message(notice, { key: "notice", color: "warning", size: kit.size.sm }),
+    notice && errorMessage("notice", notice, "warning"),
     pendingList(st),
     ask ? askCard(ask) : picker ? pickerView(st) : items.length > 0 && commandMenu(items),
     // While the picker is open, the field filters it (the draft waits).
