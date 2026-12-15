@@ -30,7 +30,7 @@
 //!   its focused pane's program or Agent; title is the agent's conversation title); each one's
 //!   `status` is its most urgent agent status (`needs`, `error`, `working`, `done`, `idle`); the
 //!   shard redraws when it changes. `drovx check --rex snapshot.json` shows a snapshot of its own
-//! - `showWorkspace(id)`, `showTab(id)`, `newWorkspace()`, `newTab()`, `closeWorkspace(id)`
+//! - `showWorkspace(id)`, `showTab(id)`, `newWorkspace()`, `newTab()`, `renameWorkspace(id)` (opens the name field), `closeWorkspace(id)`
 //!   (asks first), `closeTab(id)` (every pane in it; asks first when the settings say so)
 
 use std::collections::BTreeMap;
@@ -253,6 +253,7 @@ fn install_app(host: &mut Host<'_>) -> JsResult<()> {
     };
     let show_workspace = ctx.new_local_fn("showWorkspace", move |ctx, args| workspace(ctx.as_str(args.get(1)), Action::ShowWorkspace(id(ctx, args.get(0), "showWorkspace")?)));
     let show_tab = ctx.new_local_fn("showTab", move |ctx, args| ask(Action::ShowTab(id(ctx, args.get(0), "showTab")?)));
+    let rename_workspace = ctx.new_local_fn("renameWorkspace", move |ctx, args| ask(Action::RenameWorkspace(id(ctx, args.get(0), "renameWorkspace")?)));
     let close_workspace = ctx.new_local_fn("closeWorkspace", move |ctx, args| ask(Action::CloseWorkspace(id(ctx, args.get(0), "closeWorkspace")?)));
     let new_workspace = ctx.new_local_fn("newWorkspace", move |ctx, args| workspace(ctx.as_str(args.get(0)), Action::NewWorkspace));
     let new_tab = ctx.new_local_fn("newTab", move |_, _| ask(Action::NewTab));
@@ -266,7 +267,7 @@ fn install_app(host: &mut Host<'_>) -> JsResult<()> {
     for (name, f) in [
         ("settings", settings), ("themes", themes), ("fonts", fonts), ("set", set), ("close", close), ("copy", copy), ("scrollToBottom", scroll_to_bottom), ("scrollCenter", scroll_center), ("rex", rex),
         ("keys", keys), ("recordKey", record_key), ("unbindKey", unbind_key), ("resetKey", reset_key),
-        ("connection", connection), ("showWorkspace", show_workspace), ("showTab", show_tab), ("newWorkspace", new_workspace), ("newTab", new_tab), ("closeWorkspace", close_workspace),
+        ("connection", connection), ("showWorkspace", show_workspace), ("showTab", show_tab), ("newWorkspace", new_workspace), ("newTab", new_tab), ("renameWorkspace", rename_workspace), ("closeWorkspace", close_workspace),
         ("closeTab", close_tab), ("usage", usage), ("refreshUsage", refresh_usage),
     ] {
         ctx.obj_set_str(module, name, f);

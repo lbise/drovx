@@ -760,7 +760,7 @@ fn sync_agents(s: &mut State, tx: &mut Tx) -> bool {
     }
     // The focused pane is an agent pane and no text field has the keys: its composer takes them.
     if let Some(block) = s.rex.focused().map(|b| s.rex.agent_id(&b)).filter(|b| s.agents.contains_key(b))
-        && s.input_focus.is_none() && s.rex.confirm.is_none()
+        && s.input_focus.is_none() && s.rex.dialog.is_none()
     {
         tx.focus_when_shown(agent::composer_key(&block), false);
     }
@@ -781,12 +781,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     // A paste no text field takes goes to the focused pane.
     // The window's focus says whether the tab on screen is seen (agent status: Done until seen).
     let mut window = frame::wrap(body, s, own_frame(), cx);
-    if let Some(confirm) = &s.rex.confirm {
-        window = window.child(rex::client::close_dialog(s, confirm));
+    if let Some(dialog) = &s.rex.dialog {
+        window = window.child(rex::client::dialog(s, dialog));
     }
     window
         .on_paste(|s: &mut State, text: &str, _: &mut Tx| {
-            if s.rex.confirm.is_none() {
+            if s.rex.dialog.is_none() {
                 s.rex.paste(text);
             }
         })
@@ -823,8 +823,8 @@ fn panels(s: &State, cx: &mut Cx<State>) -> El {
 /// key the settings tab is recording, and the leader and the key after it.
 fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let input = keymap::Input { event: ev, code: tx.physical_key(), base: tx.key_base() };
-    // Rune's modal handles Tab, Enter, Space and Escape. Don't run window shortcuts behind it.
-    if s.rex.confirm.is_some() {
+    // Don't run window shortcuts behind Rune's modal.
+    if s.rex.dialog.is_some() {
         return false;
     }
     if let Some(rec) = keymap::recording() {
@@ -853,9 +853,9 @@ fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.leader = true;
         return true;
     }
-    // Tab shortcuts (including rebound next/previous) work from the chat composer too.
-    use keymap::Action::{GoTab, NextTab, PreviousTab, Settings, Usage};
-    if let Some(action @ (GoTab(_) | NextTab | PreviousTab | Settings | Usage)) = s.keymap.action(&input) {
+    // Tab and workspace shortcuts work from the chat composer too.
+    use keymap::Action::{GoTab, NextTab, PreviousTab, RenameWorkspace, Settings, Usage};
+    if let Some(action @ (GoTab(_) | NextTab | PreviousTab | RenameWorkspace | Settings | Usage)) = s.keymap.action(&input) {
         return s.rex.key(ev, Some(action), tx);
     }
     false
@@ -864,7 +864,7 @@ fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 /// Keys nothing in the window took: the keymap's direct actions; Escape closes a local tab; the
 /// rest goes to the focused pane.
 fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if s.rex.confirm.is_some() {
+    if s.rex.dialog.is_some() {
         return true;
     }
     let input = keymap::Input { event: ev, code: tx.physical_key(), base: tx.key_base() };

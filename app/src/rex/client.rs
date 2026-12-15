@@ -16,7 +16,7 @@ use rex_rune::layout::{self, Divider, Placement};
 use rex_rune::settings::typography::Typography;
 use rex_rune::terminal::selection::Phase as SelectionPhase;
 use rex_rune::terminal_theme::TerminalTheme;
-use rune::{Cursor, Cx, El, KeyEvent, Mods, Phase, PointerButton, TextStyle, Tx, Waker, col, el, row, text};
+use rune::{Cursor, Cx, El, KeyEvent, Mods, Phase, PointerButton, TextEdit, TextStyle, Tx, Waker, col, el, row, text};
 use serde_json::{Value, json};
 
 use super::keys;
@@ -61,13 +61,29 @@ pub struct DividerDrag {
     pub ratio: f64,
 }
 
-/// Something that ends programs, waiting for Enter (or Escape to keep them).
-pub struct Confirm {
-    question: String,
-    consequence: &'static str,
-    command: HostCommand,
-    /// The connection it was asked on, when it must not outlive a reconnect.
-    epoch: Option<u64>,
+pub enum Dialog {
+    Close {
+        question: String,
+        consequence: &'static str,
+        command: HostCommand,
+        /// The connection it was asked on, when it must not outlive a reconnect.
+        epoch: Option<u64>,
+    },
+    Rename { session: String, epoch: u64 },
+}
+
+/// Rex's session.set_label treats a blank name as a reset, not a rename.
+fn workspace_name(input: &str) -> Result<&str, &'static str> {
+    let name = input.trim();
+    if name.is_empty() {
+        Err("Enter a workspace name.")
+    } else if name.chars().count() > 128 {
+        Err("Use 128 characters or fewer.")
+    } else if name.chars().any(char::is_control) {
+        Err("Remove control characters from the name.")
+    } else {
+        Ok(name)
+    }
 }
 
 /// A close Leo asked for, done at once: Rex ends the programs now. rex-rune's own
@@ -105,7 +121,9 @@ pub struct Client {
     /// The pane area in window points.
     pub area: [f32; 4],
     pub drag: Option<DividerDrag>,
-    pub confirm: Option<Confirm>,
+    pub dialog: Option<Dialog>,
+    // Rune can write back to the field after the key that closed the dialog.
+    name_edit: TextEdit,
     /// Closing a pane asks first (the settings' `confirm_close`).
     pub confirm_close: bool,
     navigation: u64,
@@ -156,7 +174,8 @@ impl Client {
             colors: TermColors::default(),
             area: [0.; 4],
             drag: None,
-            confirm: None,
+            dialog: None,
+            name_edit: TextEdit::default(),
             confirm_close: true,
             navigation: 0,
             local: LocalTabs::default(),
@@ -182,7 +201,7 @@ impl Client {
     /// Local tabs and window focus follow the window; all Rex state stays with its server.
     pub fn switch_to(&mut self, mut next: Client) -> Client {
         self.drag = None;
-        self.confirm = None;
+        self.dialog = None;
         self.background = true;
         next.background = false;
         next.area = self.area;
@@ -308,6 +327,11 @@ impl Client {
             let blocks = model.views.values().flat_map(|v| &v.windows).flat_map(|w| &w.layers).flat_map(|l| &l.blocks);
             let agents = blocks.filter(|b| b.label.as_deref() == Some(crate::agent::LABEL)).filter_map(|b| b.block_id.clone());
             remote.forward(agents.collect());
+        }
+        if let Some(Dialog::Rename { session, epoch }) = &self.dialog
+            && (!model.connected || *epoch != model.connection_epoch || !model.sessions.iter().any(|w| w.session_id == *session))
+        {
+            self.dialog = None;
         }
         self.model = model;
         if !self.background {
@@ -602,7 +626,7 @@ impl Client {
         let (Some(session), Some(block)) = (self.model.selected.clone(), block.or_else(|| self.focused())) else { return };
         let command = close(HumanClose::Pane, json!({"session_id": session, "block_id": block}));
         if self.confirm_close {
-            self.confirm = Some(Confirm { question: "Close this pane?".into(), consequence: "The program in this pane will stop.", command, epoch: None });
+            self.dialog = Some(Dialog::Close { question: "Close this pane?".into(), consequence: "The program in this pane will stop.", command, epoch: None });
         } else {
             self.send(command);
         }
@@ -616,23 +640,46 @@ impl Client {
         let Some(session) = self.model.selected.clone() else { return };
         let command = close(HumanClose::Tab, json!({"session_id": session, "window_id": window}));
         if self.confirm_close {
-            self.confirm = Some(Confirm { question: "Close this tab?".into(), consequence: "All programs in this tab will stop.", command, epoch: None });
+            self.dialog = Some(Dialog::Close { question: "Close this tab?".into(), consequence: "All programs in this tab will stop.", command, epoch: None });
         } else {
             self.send(command);
         }
     }
 
-    fn accept_close(&mut self) {
-        if let Some(c) = self.confirm.take()
-            && c.epoch.is_none_or(|e| e == self.model.connection_epoch)
-        {
-            self.send(c.command);
+    fn ask_rename_workspace(&mut self, session: String) {
+        if !self.model.connected {
+            return;
+        }
+        let Some(w) = self.model.sessions.iter().find(|w| w.session_id == session) else { return };
+        self.name_edit = TextEdit::new(&w.label);
+        self.name_edit.anchor = 0;
+        self.name_edit.focused = true;
+        self.dialog = Some(Dialog::Rename { session, epoch: self.model.connection_epoch });
+    }
+
+    fn accept_dialog(&mut self) {
+        if let Some(command) = self.take_dialog_command() {
+            self.send(command);
+        }
+    }
+
+    fn take_dialog_command(&mut self) -> Option<HostCommand> {
+        let dialog = self.dialog.take()?;
+        match dialog {
+            Dialog::Close { command, epoch, .. } => epoch.is_none_or(|e| e == self.model.connection_epoch).then_some(command),
+            Dialog::Rename { ref session, .. } => {
+                let Ok(label) = workspace_name(&self.name_edit.text) else {
+                    self.dialog = Some(dialog);
+                    return None;
+                };
+                Some(HostCommand::Request { method: "session.set_label".into(), payload: json!({"session_id": session, "label": label}) })
+            }
         }
     }
 
     pub fn ask_close_workspace(&mut self, session: String) {
         let label = self.model.sessions.iter().find(|s| s.session_id == session).map(|s| s.label.clone()).unwrap_or_default();
-        self.confirm = Some(Confirm {
+        self.dialog = Some(Dialog::Close {
             question: if label.is_empty() { "Close this workspace?".into() } else { format!("Close workspace “{label}”?") },
             consequence: "All programs in every tab of this workspace will stop.",
             command: close(HumanClose::Session, json!({"session_id": session})),
@@ -697,6 +744,7 @@ impl Client {
             Action::ShowTab(id) => self.show_tab(id),
             Action::NewWorkspace => self.new_workspace(),
             Action::NewTab => self.new_tab(),
+            Action::RenameWorkspace(id) => self.ask_rename_workspace(id),
             Action::CloseWorkspace(id) => self.ask_close_workspace(id),
             Action::CloseTab(id) => self.close_tab(id),
             Action::RestartAgent { block, conversation, cwd } => {
@@ -724,6 +772,11 @@ impl Client {
             // The composer's (`Keymap::action` never gives them): the key is the pane's.
             A::ChatSend | A::ChatFollowUp | A::ChatStop | A::ChatRecall | A::ChatModel | A::ChatCycleModel | A::ChatThinking | A::ChatConversations | A::ChatPrevious | A::ChatNext | A::ChatLatest => return self.type_key(ev, tx),
             A::NewWorkspace => self.new_workspace(),
+            A::RenameWorkspace => {
+                if let Some(id) = self.model.selected.clone() {
+                    self.ask_rename_workspace(id);
+                }
+            }
             A::NewTab => self.new_tab(),
             A::SplitRight => self.split(true, false),
             A::SplitDown => self.split(false, false),
@@ -813,6 +866,7 @@ pub enum Action {
     ShowWorkspace(String),
     ShowTab(String),
     NewWorkspace,
+    RenameWorkspace(String),
     NewTab,
     /// Asks first: every program in it ends.
     CloseWorkspace(String),
@@ -854,17 +908,16 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     // Keep the zoom control reachable even when zoomed in on a narrow window.
     let min_width = if c.local_active() { 300. } else { 0. };
     let mut main = col().grow(1.).min_w(min_width).h_full().min_h(0.).child(panes(s, cx));
-    if s.leader && c.confirm.is_none() {
+    if s.leader && c.dialog.is_none() {
         main = main.child(leader_bar(s));
     }
     row().w_full().h_full().min_h(0.).child(sidebar(s, cx)).child(main)
 }
 
 /// Pinned over the whole window: neither the grid size nor the tab layout changes.
-pub fn close_dialog(s: &State, confirm: &Confirm) -> El {
+pub fn dialog(s: &State, dialog: &Dialog) -> El {
     let t = s.theme();
-    let button = |label: &'static str, key: &'static str, destructive: bool| {
-        let ink = if destructive { t.c("danger") } else { t.c("text") };
+    let button = |label: &'static str, key: &'static str, ink: &str, hint: &str| {
         row()
             .key(label)
             .role("button")
@@ -874,24 +927,48 @@ pub fn close_dialog(s: &State, confirm: &Confirm) -> El {
             .focus_ring(2., 2., t.c("accent"))
             .cursor(Cursor::Pointer)
             .px(12.).py(8.).gap(8.).items_center().radius(6.)
-            .fill(if destructive { t.c("danger-bg") } else { t.c("surface") })
-            .hover(if destructive { ink.alpha(0.24) } else { t.c("hover") })
-            .child(text(label).font(body(s, 600.)).color(ink))
-            .child(text(key).font(small(s)).color(if destructive { ink } else { t.c("muted") }))
+            .child(text(label).font(body(s, 600.)).color(t.c(ink)))
+            .child(text(key).font(small(s)).color(t.c(hint)))
+    };
+    let (key, role, title, content, accept) = match dialog {
+        Dialog::Close { question, consequence, .. } => (
+            "close-dialog", "alertdialog", question.as_str(),
+            text(*consequence).font(body(s, 400.)).color(t.c("muted")).w_full().wrap(),
+            button("Close", "Enter", "danger", "danger").fill(t.c("danger-bg")).hover(t.c("danger").alpha(0.24)).autofocus(),
+        ),
+        Dialog::Rename { .. } => {
+            let edit = &s.rex.name_edit;
+            let input = rune::text_input(edit, body(s, 400.))
+                .key("workspace-name").label("Workspace name").single_line().w_full().autofocus()
+                .color(t.c("text")).caret(t.c("accent"), t.c("accent").alpha(0.32))
+                .on_edit(|s: &mut State| &mut s.rex.name_edit)
+                .on_submit(|s: &mut State, _| s.rex.accept_dialog());
+            let mut field = col().w_full().gap(6.).child(
+                el().w_full().px(10.).py(8.).radius(6.).fill(t.c("surface"))
+                    .border(1., t.c(if edit.focused { "accent" } else { "border" })).child(input),
+            );
+            let name = workspace_name(&edit.text);
+            if let Err(message) = name {
+                field = field.child(text(message).font(small(s)).color(t.c("danger")).w_full().wrap());
+            }
+            let rename = button("Rename", "Enter", "accent-text", "accent-text").fill(t.c("accent"))
+                .disabled(name.is_err()).opacity(if name.is_err() { 0.6 } else { 1. });
+            ("rename-dialog", "dialog", "Rename workspace", field, rename)
+        }
     };
     let dialog = col()
-        .key("close-dialog")
-        .role("alertdialog")
-        .label(confirm.question.clone())
-        .modal(false, |s: &mut State| s.rex.confirm = None)
+        .key(key)
+        .role(role)
+        .label(title.to_owned())
+        .modal(false, |s: &mut State| s.rex.dialog = None)
         .w_full().max_w(400.).padding(20.).gap(8.)
         .radius(6.).fill(t.c("card")).border(1., t.c("border"))
-        .child(text(confirm.question.clone()).font(body(s, 600.)).color(t.c("text")).w_full().wrap_anywhere().max_lines(3))
-        .child(text(confirm.consequence).font(body(s, 400.)).color(t.c("muted")).w_full().wrap())
+        .child(text(title.to_owned()).font(body(s, 600.)).color(t.c("text")).w_full().wrap_anywhere().max_lines(3))
+        .child(content)
         .child(
             row().w_full().justify_end().gap(8.).mt(12.)
-                .child(button("Cancel", "Esc", false).on_press(|s: &mut State| s.rex.confirm = None))
-                .child(button("Close", "Enter", true).autofocus().on_press(|s: &mut State| s.rex.accept_close())),
+                .child(button("Cancel", "Esc", "text", "muted").fill(t.c("surface")).hover(t.c("hover")).on_press(|s: &mut State| s.rex.dialog = None))
+                .child(accept.on_press(|s: &mut State| s.rex.accept_dialog())),
         );
     el().pin(Some(0.), Some(0.), Some(0.), Some(0.)).padding(16.).center()
         .fill(rune::Color::BLACK.alpha(0.48)).child(dialog)
@@ -1247,6 +1324,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rename_targets_the_workspace_that_opened_the_dialog() {
+        let mut c = Client::new();
+        c.model.connected = true;
+        c.model.sessions = serde_json::from_value(json!([{"session_id": "one", "label": "Old"}])).unwrap();
+        c.model.selected = Some("one".into());
+        c.act(Action::RenameWorkspace("one".into()));
+        assert_eq!(c.name_edit.text, "Old");
+        assert_eq!((c.name_edit.anchor, c.name_edit.focus), (0, 3));
+        c.name_edit.text.clear();
+        assert!(c.take_dialog_command().is_none());
+        c.model.selected = Some("two".into());
+        c.name_edit.text = "  New name  ".into();
+        let Some(HostCommand::Request { method, payload }) = c.take_dialog_command() else { panic!("no rename request") };
+        assert_eq!(method, "session.set_label");
+        assert_eq!(payload, json!({"session_id": "one", "label": "New name"}));
+        assert!(c.dialog.is_none());
+    }
+
+    #[test]
+    fn workspace_names_follow_rex_limits_without_resetting_blank_names() {
+        assert_eq!(workspace_name("  build tools  "), Ok("build tools"));
+        assert!(workspace_name("  ").is_err());
+        assert!(workspace_name("two\nlines").is_err());
+        assert!(workspace_name(&"é".repeat(128)).is_ok());
+        assert!(workspace_name(&"é".repeat(129)).is_err());
+    }
+
+    #[test]
     fn tabs_follow_the_focused_program_but_keep_custom_names() {
         let mut c = Client::new();
         c.model.selected = Some("session".into());
@@ -1368,7 +1473,7 @@ mod tests {
         assert_eq!(c.current_tab(), Some(USAGE_ID));
         c.close_pane(None);
         assert_eq!(c.tab_ids(), ["one"]);
-        assert!(c.confirm.is_none());
+        assert!(c.dialog.is_none());
         assert_eq!(c.focused().as_deref(), Some("shell"));
     }
 }

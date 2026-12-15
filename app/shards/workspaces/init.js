@@ -12,10 +12,13 @@ function withKey(words, action) {
 }
 
 function row(w, target) {
-  return kit.item({ key: w.id, picked: w.picked, onPress: () => app.showWorkspace(w.id, target) }, [
+  return kit.item({ key: w.id, picked: w.picked, help: w.label, onPress: () => app.showWorkspace(w.id, target) }, [
     ui.text(w.label, { size: kit.size.md, weight: w.picked ? "semibold" : "regular", color: w.picked ? "text" : "muted", grow: 1, minW: 0, truncate: true }),
     kit.agentMark(w.status, (word) => `${word}: the most urgent agent here`),
-    w.picked && kit.iconButton("x", () => app.closeWorkspace(w.id), { key: "close", size: kit.CONTROL - 4, help: "Close workspace" }),
+    w.picked && ui.row({ align: "center" }, [
+      kit.iconButton("pencil-simple", () => app.renameWorkspace(w.id), { key: "rename", size: kit.CONTROL - 4, help: withKey("Rename workspace", "workspace.rename") }),
+      kit.iconButton("x", () => app.closeWorkspace(w.id), { key: "close", size: kit.CONTROL - 4, help: "Close workspace" }),
+    ]),
   ]);
 }
 
