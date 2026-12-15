@@ -16,7 +16,7 @@ use rex_rune::layout::{self, Divider, Placement};
 use rex_rune::settings::typography::Typography;
 use rex_rune::terminal::selection::Phase as SelectionPhase;
 use rex_rune::terminal_theme::TerminalTheme;
-use rune::{Cursor, Cx, El, Key, KeyEvent, Mods, Phase, PointerButton, TextStyle, Tx, Waker, col, el, row, text};
+use rune::{Cursor, Cx, El, KeyEvent, Mods, Phase, PointerButton, TextStyle, Tx, Waker, col, el, row, text};
 use serde_json::{Value, json};
 
 use super::keys;
@@ -56,7 +56,8 @@ pub struct DividerDrag {
 
 /// Something that ends programs, waiting for Enter (or Escape to keep them).
 pub struct Confirm {
-    pub question: String,
+    question: String,
+    consequence: &'static str,
     command: HostCommand,
     /// The connection it was asked on, when it must not outlive a reconnect.
     epoch: Option<u64>,
@@ -192,7 +193,7 @@ impl Client {
 
     /// Takes the worker's news: the model, new and gone terminals, their frames. True when
     /// anything shown may have changed.
-    pub fn poll(&mut self) -> bool {
+    pub fn poll(&mut self, tx: &mut Tx) -> bool {
         if !self.news.swap(false, Ordering::SeqCst) {
             return false;
         }
@@ -218,6 +219,9 @@ impl Client {
         let cell = self.metrics.cell;
         for t in self.terms.values_mut() {
             t.refresh();
+            if let Some(text) = t.take_selected_text() && self.window_focused {
+                tx.copy(text);
+            }
             t.cache_images(self.images.as_ref());
             t.resize_if_owner(cell);
         }
@@ -479,7 +483,7 @@ impl Client {
         let (Some(session), Some(block)) = (self.model.selected.clone(), block.or_else(|| self.focused())) else { return };
         let command = close(HumanClose::Pane, json!({"session_id": session, "block_id": block}));
         if self.confirm_close {
-            self.confirm = Some(Confirm { question: "Close this pane? Its program ends.".into(), command, epoch: None });
+            self.confirm = Some(Confirm { question: "Close this pane?".into(), consequence: "The program in this pane will stop.", command, epoch: None });
         } else {
             self.send(command);
         }
@@ -493,32 +497,25 @@ impl Client {
         let Some(session) = self.model.selected.clone() else { return };
         let command = close(HumanClose::Tab, json!({"session_id": session, "window_id": window}));
         if self.confirm_close {
-            self.confirm = Some(Confirm { question: "Close this tab? Every program in it ends.".into(), command, epoch: None });
+            self.confirm = Some(Confirm { question: "Close this tab?".into(), consequence: "All programs in this tab will stop.", command, epoch: None });
         } else {
             self.send(command);
         }
     }
 
-    /// A key while a confirmation waits: Enter does it, Escape keeps, other keys wait (a lone
-    /// modifier too).
-    pub fn answer(&mut self, key: &Key) {
-        match key {
-            Key::Enter => {
-                if let Some(c) = self.confirm.take()
-                    && c.epoch.is_none_or(|e| e == self.model.connection_epoch)
-                {
-                    self.send(c.command);
-                }
-            }
-            Key::Escape => self.confirm = None,
-            _ => {}
+    fn accept_close(&mut self) {
+        if let Some(c) = self.confirm.take()
+            && c.epoch.is_none_or(|e| e == self.model.connection_epoch)
+        {
+            self.send(c.command);
         }
     }
 
     pub fn ask_close_workspace(&mut self, session: String) {
         let label = self.model.sessions.iter().find(|s| s.session_id == session).map(|s| s.label.clone()).unwrap_or_default();
         self.confirm = Some(Confirm {
-            question: format!("Close the workspace {label}? Every program in it ends."),
+            question: if label.is_empty() { "Close this workspace?".into() } else { format!("Close workspace “{label}”?") },
+            consequence: "All programs in every tab of this workspace will stop.",
             command: close(HumanClose::Session, json!({"session_id": session})),
             epoch: Some(self.model.connection_epoch),
         });
@@ -526,7 +523,7 @@ impl Client {
 
     /// What the built-in `workspaces` and `tabs` shards draw (`@drovx/app`'s `rex()`), as JSON:
     /// `{ connected, status, workspaces: [{ id, label, picked, status }], tabs: [{ id, label,
-    /// picked, status }] }`; a workspace's or tab's `status` is its most urgent agent status
+    /// icon, title?, picked, status }] }`; a workspace's or tab's `status` is its most urgent agent status
     /// (`idle`, `done`, `working`, `error`, `needs`).
     /// `agent` gives an agent pane's conversation title (`None`: not an agent pane).
     pub fn snapshot(&self, agent: impl Fn(&str) -> Option<String>) -> String {
@@ -548,13 +545,22 @@ impl Client {
             .iter()
             .filter_map(|w| {
                 let id = w.window_id.clone()?;
-                let blocks = w.layers.iter().flat_map(|l| &l.blocks).filter_map(|b| b.block_id.as_deref()).collect();
-                let label = tab_name(m, w.label.as_deref(), w.focused_block_id.as_deref(), blocks, &agent);
-                Some(json!({ "id": id, "label": label, "picked": current == Some(id.as_str()), "status": self.status_of(&id).name() }))
+                let mut panes = w.layers.iter().flat_map(|l| &l.blocks).filter(|b| b.block_id.is_some());
+                let pane = panes.clone().find(|b| b.block_id == w.focused_block_id).or_else(|| panes.next());
+                let block = pane.and_then(|b| b.block_id.as_deref());
+                let title = block.and_then(&agent);
+                let (name, icon) = if title.is_some() || pane.and_then(|b| b.label.as_deref()) == Some(crate::agent::LABEL) {
+                    ("Agent", "robot")
+                } else {
+                    terminal_label(block.and_then(|b| m.programs.get(b)).map(String::as_str))
+                };
+                // Keep explicit names, not Rex's default labels.
+                let label = w.label.as_deref().filter(|l| !l.is_empty() && *l != DEFAULT_TAB_LABEL && !l.starts_with("Window ")).unwrap_or(name);
+                Some(json!({ "id": id, "label": label, "icon": icon, "title": title, "picked": current == Some(id.as_str()), "status": self.status_of(&id).name() }))
             })
             .collect();
         if self.settings != SettingsTab::Closed {
-            tabs.push(json!({ "id": SETTINGS_ID, "label": "Settings", "picked": self.settings_active(), "status": "idle", "local": true }));
+            tabs.push(json!({ "id": SETTINGS_ID, "label": "Settings", "icon": "gear-six", "picked": self.settings_active(), "status": "idle", "local": true }));
         }
         // Before the worker connects, `connected` is false and the status says why.
         let status = if self.host.is_some() && !m.connected { m.status.clone() } else { String::new() };
@@ -575,7 +581,6 @@ impl Client {
     }
 
     /// A key press: the keymap's `action` for it, if any (`keymap.rs`), else the focused pane's.
-    /// (A pending confirmation has taken its keys before: `main.rs`'s key capture.)
     pub fn key(&mut self, ev: &KeyEvent, action: Option<keymap::Action>, tx: &mut Tx) -> bool {
         use keymap::Action as A;
         let Some(action) = action else { return self.type_key(ev, tx) };
@@ -688,21 +693,19 @@ pub enum Action {
     RestartAgent { block: String, conversation: Option<String>, cwd: Option<String> },
 }
 
-/// What the top bar calls a tab: the name it was given, else what its focused pane shows: an
-/// agent's conversation title (`Agent` before it has one), a terminal's program and folder.
-fn tab_name(m: &HostModel, label: Option<&str>, focused: Option<&str>, blocks: Vec<&str>, agent: &impl Fn(&str) -> Option<String>) -> String {
-    // Rex's default labels: drovx's own, and `Window <last 8 of the ID>`.
-    if let Some(label) = label.filter(|l| !l.is_empty() && *l != DEFAULT_TAB_LABEL && !l.starts_with("Window ")) {
-        return label.to_owned();
-    }
-    let Some(block) = focused.filter(|f| blocks.contains(f)).or_else(|| blocks.first().copied()) else {
-        return "Terminal".into();
+/// Use the process name, not a shell title or Rex's generated "program - directory".
+fn terminal_label(program: Option<&str>) -> (&str, &'static str) {
+    let name = program.unwrap_or("Terminal");
+    let icon = match name {
+        "vim" | "nvim" | "vi" | "helix" | "hx" | "nano" | "emacs" => "file-code",
+        "git" | "lazygit" | "tig" => "git-branch",
+        "ssh" | "mosh" => "plugs-connected",
+        "top" | "htop" | "btop" => "chart-bar",
+        "pi" | "claude" | "codex" | "opencode" => "robot",
+        "terminal-browser" => "browser",
+        _ => "terminal",
     };
-    match agent(block) {
-        Some(title) if !title.is_empty() => title,
-        Some(_) => "Agent".into(),
-        None => m.shown_title(block, true).map(|t| t.into_owned()).unwrap_or_else(|| "Terminal".into()),
-    }
+    (name, icon)
 }
 
 fn small(s: &State) -> TextStyle {
@@ -717,29 +720,51 @@ fn body(s: &State, weight: f32) -> TextStyle {
 /// screen, which fills the rest (the tabs are in the top bar: [`tabs`]). The panes stay here, in
 /// Rust.
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let t = s.theme();
     let c = &s.rex;
     // Keep the zoom control reachable even when zoomed in on a narrow window.
     let min_width = if c.settings_active() { 300. } else { 0. };
     let mut main = col().grow(1.).min_w(min_width).h_full().min_h(0.).child(panes(s, cx));
-    if let Some(confirm) = &c.confirm {
-        main = main.child(
-            row()
-                .w_full()
-                .h(36.)
-                .px(16.)
-                .gap(12.)
-                .items_center()
-                .fill(t.c("danger-bg"))
-                .border_sides([1., 0., 0., 0.], t.c("border"))
-                .child(text(confirm.question.clone()).font(body(s, 500.)).color(t.c("text")))
-                .child(el().grow(1.))
-                .child(text("Enter closes · Esc keeps").font(small(s)).color(t.c("muted"))),
-        );
-    } else if s.leader {
+    if s.leader && c.confirm.is_none() {
         main = main.child(leader_bar(s));
     }
     row().w_full().h_full().min_h(0.).child(sidebar(s, cx)).child(main)
+}
+
+/// Pinned over the whole window: neither the grid size nor the tab layout changes.
+pub fn close_dialog(s: &State, confirm: &Confirm) -> El {
+    let t = s.theme();
+    let button = |label: &'static str, key: &'static str, destructive: bool| {
+        let ink = if destructive { t.c("danger") } else { t.c("text") };
+        row()
+            .key(label)
+            .role("button")
+            .label(label)
+            .focusable(true)
+            .press_on_return()
+            .focus_ring(2., 2., t.c("accent"))
+            .cursor(Cursor::Pointer)
+            .px(12.).py(8.).gap(8.).items_center().radius(6.)
+            .fill(if destructive { t.c("danger-bg") } else { t.c("surface") })
+            .hover(if destructive { ink.alpha(0.24) } else { t.c("hover") })
+            .child(text(label).font(body(s, 600.)).color(ink))
+            .child(text(key).font(small(s)).color(if destructive { ink } else { t.c("muted") }))
+    };
+    let dialog = col()
+        .key("close-dialog")
+        .role("alertdialog")
+        .label(confirm.question.clone())
+        .modal(false, |s: &mut State| s.rex.confirm = None)
+        .w_full().max_w(400.).padding(20.).gap(8.)
+        .radius(6.).fill(t.c("card")).border(1., t.c("border"))
+        .child(text(confirm.question.clone()).font(body(s, 600.)).color(t.c("text")).w_full().wrap_anywhere().max_lines(3))
+        .child(text(confirm.consequence).font(body(s, 400.)).color(t.c("muted")).w_full().wrap())
+        .child(
+            row().w_full().justify_end().gap(8.).mt(12.)
+                .child(button("Cancel", "Esc", false).on_press(|s: &mut State| s.rex.confirm = None))
+                .child(button("Close", "Enter", true).autofocus().on_press(|s: &mut State| s.rex.accept_close())),
+        );
+    el().pin(Some(0.), Some(0.), Some(0.), Some(0.)).padding(16.).center()
+        .fill(rune::Color::BLACK.alpha(0.48)).child(dialog)
 }
 
 /// While the leader waits for its key: what each key does, and how to back out. It floats over
@@ -1041,6 +1066,10 @@ fn pointer(s: &mut State, block: &str, d: &mut rune::Drag, tx: &mut Tx) {
         Phase::Up => SelectionPhase::Up,
     };
     t.selection_event(phase, d.x, d.y, cell);
+    // The worker returns the final text with the release's frame, not the drag preview.
+    if d.phase == Phase::Up {
+        t.want_selected_text();
+    }
 }
 
 /// A divider: a hairline, with a wider invisible handle that drags it.
@@ -1082,6 +1111,95 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tabs_follow_the_focused_program_but_keep_custom_names() {
+        let mut c = Client::new();
+        c.model.selected = Some("session".into());
+        c.model.views.insert("session".into(), serde_json::from_value(json!({
+            "revision": 1,
+            "windows": [
+                {"window_id": "one", "label": "Shell", "focused_block_id": "editor",
+                 "layers": [{"kind": "tiled", "blocks": [{"block_id": "shell"}, {"block_id": "editor"}]}]},
+                {"window_id": "two", "label": "Window 12345678", "layers": [{"kind": "tiled", "blocks": [{"block_id": "agent"}]}]},
+                {"window_id": "three", "label": "Build", "layers": [{"kind": "tiled", "blocks": [{"block_id": "shell"}]}]}
+            ]
+        })).unwrap());
+        c.model.programs.insert("editor".into(), "nvim".into());
+        c.model.programs.insert("shell".into(), "zsh".into());
+        let snapshot: Value = serde_json::from_str(&c.snapshot(|b| (b == "agent").then(|| "Chat".into()))).unwrap();
+        let tabs = &snapshot["tabs"];
+        assert_eq!(tabs[0]["label"], "nvim");
+        assert_eq!(tabs[0]["icon"], "file-code");
+        assert_eq!(tabs[1]["label"], "Agent");
+        assert_eq!(tabs[1]["icon"], "robot");
+        assert_eq!(tabs[2]["label"], "Build");
+        assert_eq!(tabs[2]["icon"], "terminal");
+    }
+
+    // Point REX_SERVER at a private Rex with one terminal displaying "hello world" on row 1.
+    #[test]
+    #[ignore = "needs a test REX_SERVER and isolated DROVX_HOME"]
+    fn terminal_drag_copies() {
+        assert!(rex_rune::platform::local::env_endpoint().is_some() && crate::drovx_home().is_some());
+        let size = (900., 420.);
+        let spec = rune::AppSpec {
+            setup: Some(|s: &mut State, wake| s.rex.connect(wake)),
+            poll: Some(crate::poll),
+            on_key: Some(crate::on_key),
+            ..rune::AppSpec::new("Test", size, crate::init, crate::view)
+        };
+        let mut rt = rune::App::new(spec).on_key_capture(crate::on_key_capture).headless_runtime(size, rune::Env::new(true, 1.));
+        let clip = rune::clipboard::memory();
+        rt.use_clipboard(&clip);
+        rt.window_focus(true);
+        let tick = |rt: &mut rune::Runtime<State>| {
+            std::thread::sleep(Duration::from_millis(8));
+            rt.frame(1. / 60.);
+        };
+        let start = Instant::now();
+        let (block, x, y, cw) = loop {
+            tick(&mut rt);
+            let c = &rt.state.rex;
+            if let Some(block) = c.focused()
+                && let Some(t) = c.terms.get(&block)
+                && t.frame.is_some() && t.rect[2] > 0.
+            {
+                let (cw, ch) = c.metrics.cell;
+                break (block, t.rect[0], t.rect[1] + ch * 0.5, cw);
+            }
+            assert!(start.elapsed() < Duration::from_secs(3), "no test terminal");
+        };
+        rt.pointer_down(x + 0.1 * cw, y);
+        rt.pointer_move(x + 4.9 * cw, y);
+        rt.pointer_up(x + 4.9 * cw, y);
+        let settle = |rt: &mut rune::Runtime<State>| {
+            let start = Instant::now();
+            loop {
+                tick(rt);
+                let t = &rt.state.rex.terms[&block];
+                if t.frame.as_ref().is_some_and(|f| f.selection_revision == t.selection_revision) {
+                    break;
+                }
+                assert!(start.elapsed() < Duration::from_secs(3), "selection did not settle");
+            }
+        };
+        settle(&mut rt);
+        assert_eq!(clip.text().as_ref().map(|s| s.as_str()), Some("hello"), "clipboard after release");
+        clip.set_text("changed");
+        rt.key_with(KeyEvent { key: rune::Key::Command('c'), mods: Mods { ctrl: true, shift: true, ..Default::default() } }, rune::PhysicalKeyCode::KeyC, Some('c'));
+        tick(&mut rt);
+        assert_eq!(clip.text().as_ref().map(|s| s.as_str()), Some("hello"), "manual copy");
+        clip.set_text("keep");
+        rt.pointer_down(x + 8. * cw, y);
+        rt.pointer_up(x + 8. * cw, y);
+        settle(&mut rt);
+        assert_eq!(clip.text().as_ref().map(|s| s.as_str()), Some("keep"), "plain click");
+        rt.pointer_down(x + 8. * cw, y);
+        rt.pointer_up(x + 8. * cw, y);
+        settle(&mut rt);
+        assert_eq!(clip.text().as_ref().map(|s| s.as_str()), Some("world"), "double click");
+    }
+
+    #[test]
     fn settings_is_a_local_tab_and_never_targets_the_hidden_pane() {
         let mut c = Client::new();
         c.model.selected = Some("session".into());
@@ -1097,6 +1215,7 @@ mod tests {
         let snapshot: Value = serde_json::from_str(&c.snapshot(|_| None)).unwrap();
         assert_eq!(snapshot["tabs"][0]["picked"], false);
         assert_eq!(snapshot["tabs"][1]["picked"], true);
+        assert_eq!(snapshot["tabs"][1]["icon"], "gear-six");
 
         c.go_tab(1);
         assert_eq!(c.focused().as_deref(), Some("shell"));

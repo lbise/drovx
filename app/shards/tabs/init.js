@@ -15,11 +15,12 @@ function withKey(words, action) {
 
 function tab(t, i) {
   const look = t.picked ? { fill: "canvas" } : { hover: "hover" };
-  return ui.row(Object.assign({ key: t.id, h: "full", maxW: 240, minW: 72, shrink: true, pl: 10, pr: 4, gap: 6, align: "center",
-    cursor: "pointer", help: withKey(t.label, `tab.go_${i + 1}`), onPress: () => app.showTab(t.id) }, look), [
+  return ui.row(Object.assign({ key: t.id, h: "full", maxW: 240, minW: 72, shrink: true, pl: 8, pr: 2, gap: 4, align: "center",
+    cursor: "pointer", help: withKey(t.title || t.label, `tab.go_${i + 1}`), onPress: () => app.showTab(t.id) }, look), [
     i < 9 && kit.meta(String(i + 1), { color: "dim" }),
-    kit.agentMark(t.status, (word) => `${word}: the most urgent agent in this tab`),
+    kit.icon(t.icon || "terminal", { key: "app", color: t.picked ? "text" : "muted" }),
     ui.text(t.label, { size: kit.size.md, weight: t.picked ? "semibold" : "regular", color: t.picked ? "text" : "muted", truncate: true, grow: 1, minW: 0 }),
+    kit.agentMark(t.status, (word) => `${word}: the most urgent agent in this tab`),
     kit.iconButton("x", () => app.closeTab(t.id), { key: "close", size: kit.CONTROL - 6, help: t.local ? "Close Settings" : "Close the tab and every pane in it" }),
     // The accent band along the picked tab's bottom edge.
     ui.box(Object.assign({ key: "band", pin: { left: 8, right: 8, bottom: 0 }, h: 2, radius: 1 }, t.picked && { fill: "accent" }), []),

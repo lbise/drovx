@@ -722,7 +722,7 @@ impl Conversation {
         d
     }
 
-    /// The conversation's title (empty until it has one): the top bar names its tab by it.
+    /// The conversation's title (empty until it has one): the top bar shows it on hover.
     pub fn title(&self) -> String {
         self.view.lock().unwrap().chat.as_ref().map(|c| c.title.clone()).unwrap_or_default()
     }

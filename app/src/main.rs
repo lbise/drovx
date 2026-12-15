@@ -599,7 +599,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         keymap::record(None);
         refresh_settings(s);
     }
-    let rex_changed = s.rex.poll() | sync_agents(s, tx);
+    let rex_changed = s.rex.poll(tx) | sync_agents(s, tx);
     changed |= rex_changed;
     // The workspace list and tab bar redraw when what they show changed, not for terminal output.
     if rex_changed {
@@ -710,7 +710,7 @@ fn sync_agents(s: &mut State, tx: &mut Tx) -> bool {
     }
     // The focused pane is an agent pane and no text field has the keys: its composer takes them.
     if let Some(block) = s.rex.focused().filter(|b| s.agents.contains_key(b))
-        && s.input_focus.is_none()
+        && s.input_focus.is_none() && s.rex.confirm.is_none()
     {
         tx.focus_when_shown(agent::composer_key(&block), false);
     }
@@ -730,8 +730,16 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     // A paste no text field takes goes to the focused pane.
     // The window's focus says whether the tab on screen is seen (agent status: Done until seen).
-    frame::wrap(body, s, own_frame(), cx)
-        .on_paste(|s: &mut State, text: &str, _: &mut Tx| s.rex.paste(text))
+    let mut window = frame::wrap(body, s, own_frame(), cx);
+    if let Some(confirm) = &s.rex.confirm {
+        window = window.child(rex::client::close_dialog(s, confirm));
+    }
+    window
+        .on_paste(|s: &mut State, text: &str, _: &mut Tx| {
+            if s.rex.confirm.is_none() {
+                s.rex.paste(text);
+            }
+        })
         .on_window_focus(|s: &mut State, focused, _: &mut Tx| s.rex.window_focus(focused))
 }
 
@@ -762,10 +770,13 @@ fn panels(s: &State, cx: &mut Cx<State>) -> El {
 }
 
 /// Keys the window takes before anything that has focus (a text field, the chat's composer): a
-/// key the settings tab is recording, a pending confirmation's Enter or Escape (the rest wait),
-/// and the leader and the key after it.
+/// key the settings tab is recording, and the leader and the key after it.
 fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let input = keymap::Input { event: ev, code: tx.physical_key(), base: tx.key_base() };
+    // Rune's modal handles Tab, Enter, Space and Escape. Don't run window shortcuts behind it.
+    if s.rex.confirm.is_some() {
+        return false;
+    }
     if let Some(rec) = keymap::recording() {
         record_key(s, rec, &input, tx);
         return true;
@@ -774,10 +785,6 @@ fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     let modifier = matches!(ev.key, rune::Key::Modifier { .. });
-    if s.rex.confirm.is_some() {
-        s.rex.answer(&ev.key);
-        return !modifier;
-    }
     if s.leader {
         if modifier {
             return false;
@@ -807,6 +814,9 @@ fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 /// Keys nothing in the window took: the keymap's direct actions; Escape closes the settings; the
 /// rest goes to the focused pane.
 fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.rex.confirm.is_some() {
+        return true;
+    }
     let input = keymap::Input { event: ev, code: tx.physical_key(), base: tx.key_base() };
     match s.keymap.action(&input) {
         Some(action) => s.rex.key(ev, Some(action), tx),
@@ -1127,7 +1137,7 @@ fn main() {
     let (sans, mono) = families(&settings);
     let families: (&'static str, &'static str) = (Box::leak(sans.into_boxed_str()), Box::leak(mono.into_boxed_str()));
     let spec = AppSpec { setup: Some(setup), poll: Some(poll), on_key: Some(on_key), families, ..AppSpec::new("drovx", (1280., 800.), init, view) };
-    // The leader, a pending confirmation and a key being recorded come before any focused field.
+    // The leader and a key being recorded come before any focused field.
     // Under WSLg, Rune's window loses its Wayland connection right after it maps ("Broken pipe")
     // unless it is borderless, so there drovx draws its own frame (frame.rs). (Through X11 the
     // normal frame works, but WSLg hides the mouse pointer over the window.)
