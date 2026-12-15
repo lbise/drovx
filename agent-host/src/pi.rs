@@ -260,7 +260,7 @@ struct Pending {
     id: String,
     /// Steering (delivered after the current step), else queued (when the run is done).
     steering: bool,
-    text: String,
+    message: ahp_types::state::Message,
     /// Sent to the agent; and the agent said it queued it.
     sent: bool,
     queued: bool,
@@ -385,8 +385,32 @@ pub fn act(v: Value) -> StateAction {
     serde_json::from_value(v).unwrap_or_else(|e| StateAction::Unknown(json!({ "type": "drovx/invalid", "error": e.to_string() })))
 }
 
-fn user_message(text: &str) -> Value {
-    json!({ "text": text, "origin": { "kind": "user" } })
+// AHP carries screenshots with the message itself, so replay and snapshots need no side channel.
+fn user_message(content: &Value) -> Value {
+    let mut message = json!({ "text": text_of(content), "origin": { "kind": "user" } });
+    let images: Vec<_> = content.as_array().into_iter().flatten()
+        .filter(|b| b["type"] == "image" && b["data"].is_string() && b["mimeType"].is_string())
+        .enumerate().map(|(i, b)| json!({
+            "type": "embeddedResource", "displayKind": "image", "label": format!("Image {}", i + 1),
+            "contentType": b["mimeType"], "data": b["data"],
+        })).collect();
+    if !images.is_empty() {
+        message["attachments"] = images.into();
+    }
+    message
+}
+
+fn prompt_record(id: &str, message: &ahp_types::state::Message) -> Value {
+    let mut record = json!({ "id": id, "type": "prompt", "message": message.text });
+    let images: Vec<_> = message.attachments.iter().flatten().filter_map(|a| match a {
+        ahp_types::state::MessageAttachment::EmbeddedResource(r) if r.content_type.starts_with("image/") =>
+            Some(json!({ "type": "image", "mimeType": r.content_type, "data": r.data })),
+        _ => None,
+    }).collect();
+    if !images.is_empty() {
+        record["images"] = images.into();
+    }
+    record
 }
 
 /// The text of a Pi message's `content`: a string, or text blocks.
@@ -829,10 +853,10 @@ impl Agent {
     }
 
     /// A turn drovx started (already published): send it to the agent.
-    pub fn prompt(&mut self, turn: &str, text: &str) {
+    pub fn prompt(&mut self, turn: &str, message: &ahp_types::state::Message) {
         self.run = Some(Run::new(turn, false));
-        log(&format!("working: {}", text.lines().next().unwrap_or("")));
-        self.send(json!({ "id": turn, "type": "prompt", "message": text }));
+        log(&format!("working: {}", message.text.lines().next().unwrap_or("")));
+        self.send(prompt_record(turn, message));
     }
 
     /// drovx cancelled `turn`: abort the agent, and drop the pending messages. Returns the turn's
@@ -873,9 +897,9 @@ impl Agent {
     }
 
     /// A message to deliver while the agent works (its `chat/pendingMessageSet` published).
-    pub fn queue(&mut self, hub: &mut crate::hub::Hub, id: &str, steering: bool, text: &str) {
-        log(&format!("{}: {}", if steering { "steering" } else { "queued" }, text.lines().next().unwrap_or("")));
-        self.pending.push(Pending { id: id.to_owned(), steering, text: text.to_owned(), sent: false, queued: false });
+    pub fn queue(&mut self, hub: &mut crate::hub::Hub, id: &str, steering: bool, message: ahp_types::state::Message) {
+        log(&format!("{}: {}", if steering { "steering" } else { "queued" }, message.text.lines().next().unwrap_or("")));
+        self.pending.push(Pending { id: id.to_owned(), steering, message, sent: false, queued: false });
         self.flush(hub);
     }
 
@@ -893,7 +917,8 @@ impl Agent {
                 for p in self.pending.iter_mut().filter(|p| !p.sent) {
                     p.sent = true;
                     let behavior = if p.steering { "steer" } else { "followUp" };
-                    let record = json!({ "id": p.id, "type": "prompt", "message": p.text, "streamingBehavior": behavior });
+                    let mut record = prompt_record(&p.id, &p.message);
+                    record["streamingBehavior"] = behavior.into();
                     if let Some(tx) = &self.stdin {
                         let _ = tx.send(record.to_string());
                     }
@@ -916,9 +941,9 @@ impl Agent {
                 let Some(i) = self.next_pending(|p| !p.sent) else { return };
                 let p = self.pending.remove(i);
                 let turn = format!("turn-{}", hub.seq() + 1);
-                let started = json!({ "type": "chat/turnStarted", "turnId": turn, "startedAt": crate::hub::now(), "message": user_message(&p.text), "queuedMessageId": p.id });
+                let started = json!({ "type": "chat/turnStarted", "turnId": turn, "startedAt": crate::hub::now(), "message": p.message, "queuedMessageId": p.id });
                 hub.emit(&hub.chat_uri.clone(), act(started), None);
-                self.prompt(&turn, &p.text);
+                self.prompt(&turn, &p.message);
             }
             None => {}
         }
@@ -937,14 +962,14 @@ impl Agent {
         }
     }
 
-    /// A user message started (`text`, as the agent has it) with no turn running, or mid-run (a
+    /// A user message started (`content`, as the agent has it) with no turn running, or mid-run (a
     /// message Pi delivered): a new turn, from the pending message it is when it is one.
-    fn begin(&mut self, hub: &mut crate::hub::Hub, text: &str) {
+    fn begin(&mut self, hub: &mut crate::hub::Hub, content: &Value) {
         let turn = format!("turn-{}", hub.seq() + 1);
-        let mut started = json!({ "type": "chat/turnStarted", "turnId": turn, "startedAt": crate::hub::now(), "message": user_message(text) });
+        let mut started = json!({ "type": "chat/turnStarted", "turnId": turn, "startedAt": crate::hub::now(), "message": user_message(content) });
         if let Some(i) = self.next_pending(|p| p.sent) {
             let p = self.pending.remove(i);
-            started["message"] = user_message(&p.text);
+            started["message"] = json!(p.message);
             started["queuedMessageId"] = p.id.into();
         }
         hub.emit(&hub.chat_uri.clone(), act(started), None);
@@ -1226,7 +1251,7 @@ impl Agent {
                 self.flush(hub);
             }
             "message_start" if v["message"]["role"] == "user" => {
-                let text = text_of(&v["message"]["content"]);
+                let content = &v["message"]["content"];
                 match self.run.as_mut() {
                     Some(run) if run.cancelled => {}
                     // The turn's own message: the agent takes pending messages from now on.
@@ -1239,10 +1264,10 @@ impl Agent {
                         let (turn, duration) = (run.turn.clone(), run.started.elapsed().as_millis() as i64);
                         self.end_dialogs(hub);
                         hub.emit(&chat, act(json!({ "type": "chat/turnComplete", "turnId": turn, "duration": duration })), None);
-                        self.begin(hub, &text);
+                        self.begin(hub, content);
                     }
                     // A turn the agent started itself (an extension's prompt, a message it queued).
-                    None => self.begin(hub, &text),
+                    None => self.begin(hub, content),
                 }
             }
             "message_start" if v["message"]["role"] == "assistant" => {
@@ -1418,7 +1443,7 @@ impl Agent {
                     end(hub, turn.take(), &mut usage);
                     let id = format!("past-{n}");
                     let started = jiff::Timestamp::from_millisecond(at(m)).map(|t| t.to_string()).unwrap_or_else(|_| crate::hub::now());
-                    let message = user_message(&text_of(&m["content"]));
+                    let message = user_message(&m["content"]);
                     hub.emit(&chat, act(json!({ "type": "chat/turnStarted", "turnId": id, "startedAt": started, "message": message })), None);
                     turn = Some((id, at(m), at(m), Value::Null));
                 }

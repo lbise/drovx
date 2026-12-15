@@ -271,6 +271,8 @@ pub enum Request {
     Rex(rex::client::Action),
     /// Put this text on the clipboard.
     Copy(String),
+    PickImages(String),
+    CopyImage(String, String),
     /// Glide the scroll viewport keyed so (or holding the element keyed so) to its end.
     ScrollToBottom(String),
     /// Scroll the element keyed so into the middle of its viewport.
@@ -581,6 +583,23 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             Request::Close => close_settings(s),
             Request::Rex(action) => s.rex.act(action),
             Request::Copy(text) => tx.copy(&text),
+            Request::PickImages(id) => {
+                let options = rune::FileDialogOptions { title: "Attach images".into(), ..Default::default() }
+                    .filter("Images", agent::images::EXTENSIONS);
+                tx.open_files(options, move |_: &mut State, result, _| {
+                    let Some(c) = agent::get(&id) else { return };
+                    match result {
+                        Ok(Some(paths)) => c.attach_files(paths),
+                        Ok(None) => {}
+                        Err(e) => c.attached(Err(format!("Cannot open the image picker: {e}"))),
+                    }
+                });
+            }
+            Request::CopyImage(id, src) => {
+                if let Ok((image, _)) = nodes::picture(&src, Some(&id)) {
+                    tx.copy_image(&image);
+                }
+            }
             Request::ScrollToBottom(key) => tx.scroll_to_bottom(key),
             Request::ScrollCenter(key) => tx.scroll_center(key),
         }
@@ -628,6 +647,11 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         p.shard.note_error();
     }
     for sh in &mut s.shards {
+        // A recorded chat in drovx check has no Rex pane to deliver clipboard/dialog changes.
+        if sh.chat.as_deref().and_then(agent::get).is_some_and(|c| c.news.swap(false, std::sync::atomic::Ordering::SeqCst)) {
+            sh.refresh(&s.looks, s.dark);
+            changed = true;
+        }
         changed |= sh.script.poll(now, tx);
         sh.note_error();
         if s.only.is_some() {

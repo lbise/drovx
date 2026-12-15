@@ -1069,6 +1069,7 @@ dependencies = [
  "ahp-types",
  "base64 0.22.1",
  "ghostty-vt",
+ "image",
  "jiff",
  "rex-rune",
  "rune",

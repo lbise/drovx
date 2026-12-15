@@ -100,6 +100,26 @@ fn enter_in_the_composer_sends_the_prompt_as_an_ahp_action() {
     assert!(tree.contains("sending"), "the prompt shows as sending until the host echoes it");
 }
 
+#[test]
+fn pasting_an_image_previews_it_then_sends_it_inline_without_the_clipboard_text() {
+    use base64::Engine;
+    let name = "image-paste";
+    let path = std::env::temp_dir().join(format!("drovx-image-{}.png", std::process::id()));
+    image::RgbImage::new(32, 20).save(&path).unwrap();
+    let paste = json!({ "type": "paste", "png": path, "text": "clipboard fallback" });
+    let (_, preview) = play(name, &fixture("conversation.jsonl"), &[(paste.clone(), 0.4)]);
+    assert!(preview.contains("Pasted image") && preview.contains("remove:chat-image:"), "removable preview");
+    let (stdout, sent) = play(name, &fixture("conversation.jsonl"), &[(paste, 0.4), (json!({ "type": "key", "name": "Enter" }), 0.4)]);
+    let action = &actions(&stdout)[0];
+    assert_eq!(action["message"]["text"], "");
+    let image = &action["message"]["attachments"][0];
+    assert_eq!(image["type"], "embeddedResource");
+    assert_eq!(image["contentType"], "image/png");
+    assert_eq!(image["data"], base64::engine::general_purpose::STANDARD.encode(std::fs::read(&path).unwrap()));
+    assert!(sent.contains("Pasted image") && !sent.contains("remove:chat-image:"), "inline, no longer in the composer");
+    let _ = std::fs::remove_file(path);
+}
+
 /// A script of clicks on elements by key, one every half second.
 fn clicks(keys: &[&str]) -> PathBuf {
     let events: Vec<serde_json::Value> = keys.iter().enumerate().map(|(i, k)| serde_json::json!({ "t": 0.4 + 0.5 * i as f64, "type": "click", "key": k })).collect();
@@ -132,10 +152,8 @@ fn each_turn_shows_its_message_then_a_reply_with_the_work_folded_and_the_files_c
     in_order(&tree, &[
         "You",
         "Fix the failing parser test",
-        // The reply box: its work folded to the steps counted by kind, the lines edited, the failures.
-        "10 steps",
-        "+1 \u{2212}1",
-        "2 failed",
+        // The trace keeps just the tail and links back to the earlier steps.
+        "7 earlier", "trace:t1/c5", "Read", "trace:t1/c6", "Failed", "trace:t1/c7", "Passed",
         "48 s",
         "Fixed: ",
         // Then the files the turn changed.
@@ -143,7 +161,7 @@ fn each_turn_shows_its_message_then_a_reply_with_the_work_folded_and_the_files_c
         "src/parse.c",
         "Now run the benchmarks",
         "stopped",
-        "2 steps",
+        "trace:t2/s1", "Stopped",
         "9 s",
     ]);
     for hidden in ["$ make test", "parse_line does not check", "I should run the tests"] {
@@ -152,10 +170,11 @@ fn each_turn_shows_its_message_then_a_reply_with_the_work_folded_and_the_files_c
 }
 
 #[test]
-fn opening_the_work_line_lists_every_step_in_order_with_its_label() {
+fn opening_the_trace_pages_through_steps_in_order_with_their_labels() {
     let (_, tree) = work("steps", &["work:t1"]);
     // Each step: what it did, to what (a file, a command line, a pattern), and its facts.
     in_order(&tree, &[
+        "All 10", "Read 3", "Search 1", "Edit 1", "Run 2", "Failed 2", "1–8 of 10",
         "Thought", "The user says the build fails.",
         "Wrote", "Let me run the tests.",
         "Read", "src/parse.c", "lines 40\u{2013}90",
@@ -164,11 +183,14 @@ fn opening_the_work_line_lists_every_step_in_order_with_its_label() {
         "Thought", "parse_line does not check for NULL.",
         "Edited", "src/parse.c  +1 \u{2212}1",
         "Read", "docs/screenshot.png",
-        "Read", "docs/old-notes.md", "failed",
-        "Ran", "$ make test", "exit 0",
-        "Fixed: ",
     ]);
     assert!(!tree.contains("segfault"), "steps stay closed until opened");
+    assert!(!tree.contains("step:t1/c7"), "only one page is built");
+    let (_, last) = work("last-page", &["work:t1", "log:t1:caret-right"]);
+    in_order(&last, &["9–10 of 10", "Read", "docs/old-notes.md", "failed", "Ran", "$ make test", "exit 0", "Fixed: "]);
+    let (_, failures) = work("failures", &["work:t1", "filter:t1:failed"]);
+    in_order(&failures, &["Failed 2", "$ make test", "exit 2", "docs/old-notes.md"]);
+    assert!(!failures.contains("step:t1/c1"));
 }
 
 #[test]
@@ -207,7 +229,7 @@ fn while_the_agent_works_the_timeline_shows_each_step_live() {
     let _ = std::fs::remove_file(&cut);
     assert_eq!(code, 0, "{stdout}");
     // The timeline, live: the steps done, the command running with its output so far.
-    in_order(&tree, &["Fix the failing parser test", "Working", "Thought", "Read", "Running", "$ make test", "cc -c src/parse.c"]);
+    in_order(&tree, &["Working", "Fix the failing parser test", "earlier", "Read", "Running", "$ make test", "cc -c src/parse.c"]);
     assert!(!tree.contains("Fixed: "), "no answer yet");
 }
 
@@ -549,14 +571,12 @@ fn each_reply_names_its_model_provider_and_thinking_level_and_what_it_used_and_c
     let (_, tree) = play("usage", &rec, &[]);
     let _ = std::fs::remove_file(&rec);
     in_order(&tree, &[
-        // The conversation's cost in the header.
-        "$0.115", "2 turns",
-        "Fix the failing parser test",
-        // The model's name from the agent's list, the provider, the level; tokens in (cache
-        // included) and out, and the cost.
-        "Claude Sonnet 4", "anthropic", "high", "50.6k \u{2192} 1.8k", "$0.084",
+        "2 turns", "Fix the failing parser test",
+        "Claude Sonnet 4", "anthropic", "high", "$0.084",
+        "12.4k in · 1.8k out", "38.2k cached",
         "Now run the benchmarks",
         "Claude Sonnet 4", "anthropic", "medium", "stopped", "$0.031",
+        "composer:check", "Session", "$0.115",
     ]);
     assert!(tree.contains("12,400 input tokens, 38,200 read from the cache, 1,820 output"), "exact counts on hover");
 }

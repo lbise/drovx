@@ -494,9 +494,34 @@ fn install_chat(host: &mut Host<'_>, id: &str) -> JsResult<()> {
         crate::agent::touch_all();
         answer(ctx, r)
     });
-    let module = ctx.new_object(24);
+    let (picker, remove, copy) = (id.to_owned(), id.to_owned(), id.to_owned());
+    let pick_images = ctx.new_local_fn("pickImages", move |_, _| {
+        crate::request(crate::Request::PickImages(picker.clone()));
+        Ok(Val::UNDEFINED)
+    });
+    let remove_image = ctx.new_local_fn("removeImage", move |ctx, args| {
+        if let Some(c) = crate::agent::get(&remove) {
+            c.remove_image(&ctx.as_str(args.get(0)).unwrap_or_default());
+        }
+        Ok(Val::UNDEFINED)
+    });
+    let copy_image = ctx.new_local_fn("copyImage", move |ctx, args| {
+        let src = ctx.as_str(args.get(0)).unwrap_or_default();
+        if src.starts_with("chat-image:") || src.starts_with("data:image/") {
+            crate::request(crate::Request::CopyImage(copy.clone(), src.to_owned()));
+        }
+        Ok(Val::UNDEFINED)
+    });
+    let reuse = id.to_owned();
+    let reuse_images = ctx.new_local_fn("reuseImages", move |ctx, args| {
+        let turn = ctx.as_str(args.get(0)).unwrap_or_default();
+        let r = crate::agent::get(&reuse).ok_or_else(|| missing(&reuse)).and_then(|c| c.reuse_images(&turn));
+        answer(ctx, r)
+    });
+    let module = ctx.new_object(28);
     for (name, f) in [
         ("startAgain", start_again), ("trustRule", trust_rule),
+        ("pickImages", pick_images), ("removeImage", remove_image), ("copyImage", copy_image), ("reuseImages", reuse_images),
         ("state", state), ("step", step), ("send", send), ("cancel", cancel),
         ("steer", steer), ("followUp", follow_up), ("complete", complete), ("setDraft", set_draft), ("keys", keys),
         ("models", models), ("setModel", set_model), ("setThinking", set_thinking), ("cycleThinking", cycle_thinking),

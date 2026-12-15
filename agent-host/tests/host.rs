@@ -381,6 +381,30 @@ fn a_prompt_streams_the_answer_in_deltas_and_ends_the_turn() {
 }
 
 #[test]
+fn images_reach_pi_and_the_transcript_on_both_normal_and_queued_turns() {
+    let h = host(json!({ "reply": ["one", "two"], "delay": 0.15 }), None, &[]);
+    let mut c = Client::connect(&h.socket, "pictures");
+    c.open();
+    let message = json!({ "text": "compare", "origin": { "kind": "user" }, "attachments": [
+        { "type": "embeddedResource", "label": "Image", "contentType": "image/png", "data": "YWJj" }
+    ] });
+    c.dispatch(1, json!({ "type": "chat/turnStarted", "turnId": "first", "startedAt": "2026-01-01T00:00:00Z", "message": message }));
+    c.until("streaming", |e| kind(e) == "chat/delta");
+    c.dispatch(2, json!({ "type": "chat/pendingMessageSet", "kind": "queued", "id": "later", "message": message }));
+    c.until("follow-up", |e| started_from(e, "later"));
+    c.until("done", |e| kind(e) == "chat/turnComplete");
+    assert_eq!(c.chat().turns.len(), 2);
+    for t in &c.chat().turns {
+        assert_eq!(json!(t.message)["attachments"], message["attachments"]);
+    }
+    let prompts: Vec<_> = agent_commands(&h).into_iter().filter(|a| a["type"] == "prompt").collect();
+    assert_eq!(prompts.len(), 2);
+    for p in prompts {
+        assert_eq!(p["images"], json!([{ "type": "image", "mimeType": "image/png", "data": "YWJj" }]));
+    }
+}
+
+#[test]
 fn a_second_prompt_while_the_agent_works_is_refused_with_a_reason() {
     let h = host(json!({ "reply": REPLY, "delay": 0.2 }), None, &[]);
     let mut c = Client::connect(&h.socket, "test-b");
@@ -1020,7 +1044,7 @@ fn a_resumed_conversation_keeps_what_each_turn_used() {
     let answer = |text: &str, usage: Value, at: i64| json!({ "role": "assistant", "stopReason": "stop", "timestamp": at, "provider": "anthropic", "model": "claude-sonnet-4",
         "usage": usage, "content": [{ "type": "text", "text": text }] });
     let history = json!([
-        { "role": "user", "content": "one", "timestamp": 1_000 }, answer("A.", pi_usage(100, 0, 10, 0.002), 2_000),
+        { "role": "user", "content": [{ "type": "text", "text": "one" }, { "type": "image", "mimeType": "image/png", "data": "YWJj" }], "timestamp": 1_000 }, answer("A.", pi_usage(100, 0, 10, 0.002), 2_000),
         { "role": "user", "content": "two", "timestamp": 3_000 }, answer("B.", pi_usage(300, 100, 30, 0.004), 4_000),
     ]);
     let dir = std::env::temp_dir().join(format!("drovx-host-{}-resumed-usage", std::process::id()));
@@ -1036,6 +1060,10 @@ fn a_resumed_conversation_keeps_what_each_turn_used() {
         assert!(Instant::now() < end, "the earlier turns never loaded");
         c = Client::connect(&h.socket, "resumed-usage");
     }
+    let first = json!(c.chat().turns[0].message);
+    assert_eq!(first["text"], "one");
+    assert_eq!(first["attachments"][0]["data"], "YWJj");
+    assert_eq!(first["attachments"][0]["contentType"], "image/png");
     let used: Vec<_> = c.chat().turns.iter().map(|t| t.usage.clone().map(|u| (u.input_tokens, u.cache_read_tokens, u.output_tokens))).collect();
     assert_eq!(used, [Some((Some(100), Some(0), Some(10))), Some((Some(300), Some(100), Some(30)))], "each turn its own");
     let meta = c.chat().turns[1].usage.clone().unwrap().meta.unwrap();

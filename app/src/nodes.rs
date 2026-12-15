@@ -7,7 +7,7 @@
 //! - `ui.input({ key, value, placeholder, label, onChange, onSubmit, keys, onKey, disabled })`: a
 //!   multi-line text field, controlled: it shows `value`, and each edit calls `onChange(e)` with
 //!   `e.value` (set your state to it); Enter calls `onSubmit(e)`, Shift+Enter breaks the line.
-//!   `onHeight(e)` reports the laid-out field height in points (`e.height`).
+//!   `onHeight(e)` reports the laid-out field size in points (`e.height`, `e.width`).
 //!   `keys` lists the keys the shard handles itself while the field has focus, spelled as
 //!   `settings.json`'s `keys` spells chords (`"enter"`, `"alt+enter"`, `"escape"`, `"up"`,
 //!   `"tab"`, `"ctrl+k"`): each calls `onKey(e)` with `e.chord` (as listed) and `e.value`,
@@ -59,7 +59,7 @@ fn mirror(s: &mut State, key: &str) {
 }
 
 /// `ui.input`, in the settings' interface font at the text size.
-pub fn input(size: f32, owner: String) -> HostNode {
+pub fn input(size: f32, owner: String, chat: Option<String>) -> HostNode {
     HostNode::new("input", move |a| {
         let key = a.string("key").filter(|k| !k.is_empty()).ok_or("ui.input needs a `key`, unique in the window")?.to_owned();
         let mut edit = EDITS.with(|m| m.borrow().get(&key).cloned()).unwrap_or_default();
@@ -143,9 +143,28 @@ pub fn input(size: f32, owner: String) -> HostNode {
                 true
             });
         }
+        // Only the built-in chat, and only when composing a message (not filtering a picker).
+        if a.flag("acceptImages") && let Some(id) = chat.clone() {
+            let dest = id.clone();
+            field = field.on_input_paste(move |_: &mut State, content, _| {
+                let Some(c) = crate::agent::get(&dest) else { return false };
+                if let Some(image) = content.image() {
+                    c.paste_image(image.png());
+                } else if !content.files().is_empty() {
+                    c.attach_files(content.files().to_vec());
+                } else {
+                    return false; // Rune pastes text at the actual selection.
+                }
+                true
+            }).on_drop_files(move |_: &mut State, paths, _| {
+                if let Some(c) = crate::agent::get(&id) {
+                    c.attach_files(paths.to_vec());
+                }
+            }).accepts_extensions(crate::agent::images::EXTENSIONS);
+        }
         if let Some(report) = a.press_later("onHeight") {
-            field = field.on_layout_tx(move |s: &mut State, [_, _, _, h], tx| {
-                report.run(s, tx, vec![("height", Data::Number(h.into()))]);
+            field = field.on_layout_tx(move |s: &mut State, [_, _, w, h], tx| {
+                report.run(s, tx, vec![("height", Data::Number(h.into())), ("width", Data::Number(w.into()))]);
             });
         }
         if a.flag("newlineOnEnter") {
@@ -156,7 +175,7 @@ pub fn input(size: f32, owner: String) -> HostNode {
         }
         Ok(field)
     })
-    .props(|p| matches!(p, "key" | "value" | "placeholder" | "label" | "onChange" | "onSubmit" | "onHeight" | "keys" | "onKey" | "newlineOnEnter" | "disabled"))
+    .props(|p| matches!(p, "key" | "value" | "placeholder" | "label" | "onChange" | "onSubmit" | "onHeight" | "acceptImages" | "keys" | "onKey" | "newlineOnEnter" | "disabled"))
 }
 
 /// Decoded pictures, by their `src`, so a redraw does not decode them again.
@@ -170,9 +189,10 @@ thread_local! {
 }
 
 /// The picture `src` names (a `data:` URL or an absolute path), decoded: its handle and size.
-fn picture(src: &str) -> Result<(rune::Image, [u32; 2]), String> {
+pub fn picture(src: &str, chat: Option<&str>) -> Result<(rune::Image, [u32; 2]), String> {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
+    chat.hash(&mut h);
     src.hash(&mut h);
     let key = h.finish();
     PICTURES.with(|p| {
@@ -181,7 +201,12 @@ fn picture(src: &str) -> Result<(rune::Image, [u32; 2]), String> {
         if let Some(found) = p.decoded.get(&key) {
             return found.clone();
         }
-        let decoded = bytes(src).and_then(|b| {
+        let data = if src.starts_with("chat-image:") {
+            chat.and_then(crate::agent::get).ok_or("No conversation")?.image_bytes(src)
+        } else {
+            bytes(src)
+        };
+        let decoded = data.and_then(|b| {
             let image = p.cache.load(b);
             // Decoding happens once per picture; waiting gives its size for the layout now.
             let size = image.wait().map_err(|e| format!("cannot decode the picture: {}", e.0))?;
@@ -213,11 +238,11 @@ fn bytes(src: &str) -> Result<Vec<u8>, String> {
 }
 
 /// `ui.image`: a picture at its own aspect ratio, as wide as it may be.
-pub fn image(size: f32) -> HostNode {
+pub fn image(size: f32, chat: Option<String>) -> HostNode {
     HostNode::new("image", move |a| {
         let src = a.string("src").filter(|s| !s.is_empty()).ok_or("ui.image needs a `src`: a data: URL or an absolute path")?;
         let label = a.string("label").unwrap_or("Picture").to_owned();
-        let (image, [w, h]) = match picture(src) {
+        let (image, [w, h]) = match picture(src, chat.as_deref()) {
             Ok(p) => p,
             Err(why) => {
                 let color = a.palette("dim").unwrap_or(rune::Color::WHITE);

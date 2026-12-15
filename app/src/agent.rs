@@ -40,6 +40,8 @@
 //! the lines the host sent (snapshots and actions), one JSON message per line; what the chat
 //! sends goes to the check's log instead of a host.
 
+pub mod images;
+
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -189,6 +191,7 @@ pub struct View {
     moving: Option<bool>,
     /// The composer's unsent text.
     pub draft: String,
+    images: images::Images,
     /// The question the chat answered or dismissed, until the host says (its card goes at once).
     answered: Option<String>,
     /// The host speaks another drovx protocol than this drovx (it comes from another build):
@@ -289,6 +292,7 @@ impl View {
                 return Next::Nothing;
             }
             self.incompatible = None;
+            self.images.supported = r["_meta"]["drovx/images"] == true;
         }
         if let Some(run) = r["_meta"]["drovx/instance"].as_str() {
             self.instance = run.to_owned();
@@ -338,6 +342,7 @@ impl View {
             && let Ok(chat) = serde_json::from_value::<ChatState>(s["state"].clone())
         {
             self.chat_uri = s["resource"].as_str().unwrap_or(&self.chat_uri).to_owned();
+            self.images.history = images::revision();
             self.chat = Some(chat);
             self.seq = self.seq.max(s["fromSeq"].as_i64().unwrap_or(0));
         }
@@ -352,6 +357,7 @@ impl View {
         };
         if self.pending.as_ref().is_some_and(|(id, _)| pending_turn(&env.action).as_ref() == Some(id)) {
             self.pending = None;
+            self.images.sending.clear();
         }
         if mine && matches!(&env.action, StateAction::Unknown(raw) if raw["type"] == "drovx/treeConversation") {
             self.moving = None;
@@ -359,6 +365,14 @@ impl View {
         if let Some(why) = &env.rejection_reason {
             if mine {
                 self.notice = Some(why.clone());
+                let message = match &env.action {
+                    StateAction::ChatTurnStarted(a) => Some(&a.message),
+                    StateAction::ChatPendingMessageSet(a) => Some(&a.message),
+                    _ => None,
+                };
+                if let Some(attachments) = message.and_then(|m| m.attachments.clone()) {
+                    self.images.restore(attachments);
+                }
                 // A refused answer: the question is back.
                 if matches!(env.action, StateAction::ChatInputCompleted(_)) {
                     self.answered = None;
@@ -383,6 +397,8 @@ impl View {
         if let StateAction::Unknown(raw) = &env.action {
             apply_drovx(chat, raw);
             if raw["type"] == "drovx/conversationChanged" {
+                self.images.history = images::revision();
+                self.images.sending.clear();
                 // A prompt in flight went to the conversation left; the list's current one changed.
                 self.pending = None;
                 self.conversations = None;
@@ -410,7 +426,7 @@ impl View {
                 let state = serde_json::to_value(t.state).unwrap_or(Value::Null);
                 let at = ms(t.started_at.as_deref());
                 let (work, parts) = crate::work::turn(&t.response_parts, false, t.duration, at, cwd);
-                turns.push(json!({ "id": t.id, "user": t.message.text, "at": at, "duration": t.duration, "work": work, "parts": parts, "state": state, "asks": asks(&t.response_parts), "usage": self.usage(t.usage.as_ref()) }));
+                turns.push(json!({ "id": t.id, "user": t.message.text, "images": self.images.refs(&t.id, t.message.attachments.as_deref().unwrap_or_default()), "at": at, "duration": t.duration, "work": work, "parts": parts, "state": state, "asks": asks(&t.response_parts), "usage": self.usage(t.usage.as_ref()) }));
             }
             if let Some(t) = &chat.active_turn {
                 working = true;
@@ -418,7 +434,7 @@ impl View {
                 let (work, parts) = crate::work::turn(&t.response_parts, true, None, at, cwd);
                 // The question open now is the card over the composer, not part of the turn yet.
                 let past: Vec<Value> = asks(&t.response_parts).into_iter().filter(|a| a["state"] != "open").collect();
-                turns.push(json!({ "id": t.id, "user": t.message.text, "at": at, "work": work, "parts": parts, "state": "running", "asks": past, "usage": self.usage(t.usage.as_ref()) }));
+                turns.push(json!({ "id": t.id, "user": t.message.text, "images": self.images.refs(&t.id, t.message.attachments.as_deref().unwrap_or_default()), "at": at, "work": work, "parts": parts, "state": "running", "asks": past, "usage": self.usage(t.usage.as_ref()) }));
                 ask = t.response_parts.iter().find_map(|p| match p {
                     ResponsePart::InputRequest(r) if r.response.is_none() && self.answered.as_deref() != Some(r.request.id.as_str()) => Some(crate::ask::describe(r)),
                     _ => None,
@@ -426,13 +442,13 @@ impl View {
             }
         }
         if let Some((turn, text)) = &self.pending {
-            turns.push(json!({ "id": turn, "user": text, "work": null, "parts": [], "state": "sending" }));
+            turns.push(json!({ "id": turn, "user": text, "images": self.images.refs(turn, &self.images.sending), "work": null, "parts": [], "state": "sending" }));
         }
         // Steering messages first: the agent takes them first.
         let mut pending: Vec<&ahp_types::state::PendingMessage> = self.chat.iter().flat_map(|c| c.queued_messages.iter().flatten()).collect();
         let steering = |m: &ahp_types::state::PendingMessage| m.kind == Some(ahp_types::state::PendingMessageKind::Steering);
         pending.sort_by_key(|m| !steering(m));
-        let pending: Vec<Value> = pending.iter().map(|m| json!({ "id": m.id, "kind": if steering(m) { "steering" } else { "queued" }, "text": m.message.text })).collect();
+        let pending: Vec<Value> = pending.iter().map(|m| json!({ "id": m.id, "kind": if steering(m) { "steering" } else { "queued" }, "text": m.message.text, "images": self.images.refs(&m.id, m.message.attachments.as_deref().unwrap_or_default()) })).collect();
         let completions = self.completions.as_ref().map(|(text, items)| json!({ "text": text, "items": items }));
         let conversations = (self.conversations.is_some() || self.listing.is_some() || self.listing_error.is_some())
             .then(|| json!({ "loading": self.listing.is_some(), "error": self.listing_error, "items": self.conversations.clone().unwrap_or_default() }));
@@ -452,7 +468,7 @@ impl View {
             "id": id, "title": title, "cwd": cwd, "connected": self.connected, "ended": self.ended, "status": self.status, "startAgain": self.can_start_again(),
             "loaded": self.chat.is_some(), "agent": agent, "agentStatus": agent_status, "notice": self.notice,
             "working": working, "turns": turns, "pending": pending,
-            "completions": completions, "draft": self.draft, "conversations": conversations, "compactions": compactions,
+            "completions": completions, "draft": self.draft, "images": self.images.refs("", &self.images.draft), "conversations": conversations, "compactions": compactions,
             "tree": tree, "moving": moving,
             "contextWindow": context_window, "contextTokens": usage.and_then(|u| u["tokens"].as_u64()),
             "model": model, "thinking": self.selected(THINKING), "thinkingLevels": self.thinking_levels(), "ask": ask,
@@ -681,6 +697,7 @@ impl Conversation {
                 if let Next::Subscribe(_) = v.take(&msg, &conv.client_id) {}
             }
             v.connected = v.chat.is_some();
+            v.images.supported = true;
             v.status = if v.connected { String::new() } else { "The recording has no chat snapshot".into() };
         }
         let conv = Arc::new(conv);
@@ -717,17 +734,15 @@ impl Conversation {
     /// Sends a prompt: a new turn. Err says why it cannot be sent now.
     pub fn send(&self, text: &str) -> Result<(), String> {
         let text = text.trim_end();
-        if text.trim().is_empty() {
-            return Err("Nothing to send".into());
-        }
         let mut v = self.view.lock().unwrap();
         if v.pending.is_some() || v.chat.as_ref().is_some_and(|c| c.active_turn.is_some()) {
             return Err("The agent is working; wait for it to finish".into());
         }
         let n = self.client_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let turn = format!("{}-{}-{n}", self.client_id, jiff::Timestamp::now().as_millisecond());
-        let action = json!({ "type": "chat/turnStarted", "turnId": turn, "startedAt": now(), "message": { "text": text, "origin": { "kind": "user" } } });
+        let action = json!({ "type": "chat/turnStarted", "turnId": turn, "startedAt": now(), "message": v.message(text)? });
         self.dispatch(&v.chat_uri, n, action)?;
+        v.images.sending = std::mem::take(&mut v.images.draft);
         v.pending = Some((turn, text.to_owned()));
         v.notice = None;
         drop(v);
@@ -739,14 +754,12 @@ impl Conversation {
     /// queued one (`queued`: when it finishes), pending until the agent takes it. Err says why not.
     fn pending_message(&self, text: &str, kind: &str) -> Result<(), String> {
         let text = text.trim_end();
-        if text.trim().is_empty() {
-            return Err("Nothing to send".into());
-        }
         let mut v = self.view.lock().unwrap();
         let n = self.client_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let id = format!("{}-{}-{n}", self.client_id, jiff::Timestamp::now().as_millisecond());
-        let action = json!({ "type": "chat/pendingMessageSet", "kind": kind, "id": id, "message": { "text": text, "origin": { "kind": "user" } } });
+        let action = json!({ "type": "chat/pendingMessageSet", "kind": kind, "id": id, "message": v.message(text)? });
         self.dispatch(&v.chat_uri, n, action)?;
+        v.images.draft.clear();
         v.notice = None;
         Ok(())
     }
@@ -987,12 +1000,16 @@ impl Conversation {
 
     /// Stops the turn the agent is working on.
     pub fn cancel(&self) -> Result<(), String> {
-        let v = self.view.lock().unwrap();
+        let mut v = self.view.lock().unwrap();
         let Some(turn) = v.chat.as_ref().and_then(|c| c.active_turn.as_ref()).map(|t| t.id.clone()) else {
             return Err("The agent is not working".into());
         };
         let n = self.client_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        self.dispatch(&v.chat_uri, n, json!({ "type": "chat/turnCancelled", "turnId": turn, "duration": 0 }))
+        self.dispatch(&v.chat_uri, n, json!({ "type": "chat/turnCancelled", "turnId": turn, "duration": 0 }))?;
+        let images: Vec<_> = v.chat.iter().flat_map(|c| c.queued_messages.iter().flatten())
+            .flat_map(|m| m.message.attachments.iter().flatten().cloned()).collect();
+        v.images.restore(images);
+        Ok(())
     }
 
     fn dispatch(&self, channel: &str, n: i64, action: Value) -> Result<(), String> {
@@ -1026,6 +1043,8 @@ impl Conversation {
                     // A prompt in flight may be lost with the connection: the replay shows it
                     // if the host took it. A listing asked for is lost with it.
                     v.pending = None;
+                    v.images.sending.clear();
+                    v.images.supported = false;
                     v.listing = None;
                     v.tree_listing = None;
                     // The host may have gone back meanwhile: the replay or snapshot shows it.
@@ -1152,6 +1171,23 @@ mod tests {
         assert_eq!(d["working"], false);
         assert_eq!(d["turns"][0]["state"], "complete");
         assert_eq!(v.seq, 8);
+    }
+
+    #[test]
+    fn a_refused_image_returns_to_the_draft_and_never_sends_to_an_old_host() {
+        let mut v = View::default();
+        v.take(&snapshot(), "me");
+        let mut prompt = started("t1", "");
+        prompt["message"]["attachments"] = json!([{ "type": "embeddedResource", "contentType": "image/png", "data": "YWJj", "label": "Screenshot" }]);
+        let mut refused = action(4, prompt.clone(), Some("me"));
+        refused["params"]["rejectionReason"] = json!("The agent is not running");
+        v.take(&refused, "me");
+        let state = v.describe("x");
+        assert_eq!(state["images"][0]["label"], "Screenshot");
+        assert!(!state.to_string().contains("YWJj"), "no payload on each render");
+        assert!(v.message("look").unwrap_err().contains("host"));
+        v.images.supported = true;
+        assert_eq!(v.message("").unwrap(), prompt["message"]);
     }
 
     #[test]
@@ -1662,24 +1698,24 @@ mod tests {
         let lines = [snapshot(), action(4, started("t1", "hi"), Some("other")), action(5, json!({ "type": "chat/turnComplete", "turnId": "t1", "duration": 5 }), None)]
             .map(|l| l.to_string())
             .join("\n");
-        let conv = Conversation::recorded("test-converse", &lines).unwrap();
+        // Other tests record actions into the same log concurrently. Give this chat its own channel.
+        let conv = Conversation::recorded("test-converse", &lines.replace("ahp-chat:/x", "ahp-chat:/converse")).unwrap();
         conv.new_conversation().unwrap();
         conv.resume("abc").unwrap();
         conv.fork("t1").unwrap();
         conv.compact("  keep the API notes ").unwrap();
         conv.compact("").unwrap();
         let log = crate::shard::CHECK_LOG.lock().unwrap();
-        // Not the tree test's, which may send at the same time.
-        let sent: Vec<Value> = log.iter().filter_map(|l| l.split_once("chat sends: ")).map(|(_, m)| serde_json::from_str::<Value>(m).unwrap()).map(|m| m["params"]["action"].clone())
-            .filter(|a| a["type"] != "drovx/treeConversation").collect();
+        let sent: Vec<Value> = log.iter().filter_map(|l| l.split_once("chat sends: ")).map(|(_, m)| serde_json::from_str::<Value>(m).unwrap())
+            .filter(|m| m["params"]["channel"] == "ahp-chat:/converse").map(|m| m["params"]["action"].clone()).collect();
         drop(log);
-        assert!(sent.ends_with(&[
+        assert_eq!(sent, [
             json!({ "type": "drovx/newConversation" }),
             json!({ "type": "drovx/resumeConversation", "conversation": "abc" }),
             json!({ "type": "drovx/forkConversation", "turnId": "t1" }),
             json!({ "type": "drovx/compactConversation", "instructions": "keep the API notes" }),
             json!({ "type": "drovx/compactConversation" }),
-        ]), "{sent:?}");
+        ]);
         conv.close();
         let working = [snapshot(), action(4, started("t1", "hi"), Some("other"))].map(|l| l.to_string()).join("\n");
         let conv = Conversation::recorded("test-converse-working", &working).unwrap();

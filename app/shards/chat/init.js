@@ -39,22 +39,11 @@
 // anyway). While the agent goes back (and summarizes), a line over the composer says so. A
 // branch's summary shows where it was made, as a compaction does.
 //
-// Each turn reads as two boxes. Leo's message (when he sent it; copy and fork on hover), then the
-// reply: a strip naming the model that answered, its provider and thinking level, the tokens the
-// turn read (cache included) and wrote and what it cost (as the agent prices it; so far while it
-// works; exact counts on hover), stopped or failed when it was, and copy the answer on hover;
-// while it works, a live timeline of its steps (a node per step, what it did to what: a file and
-// its lines, a command line and its exit code, a search pattern, an edit's +/− lines;
-// the step running now spins and shows its last lines of output or thinking; only the last 8
-// steps until opened); once done, the timeline folds into one work line (the steps counted by
-// kind, the lines edited, failures, how long) that opens to every step again. Then the agent's
-// questions and Leo's answers, the answer as Markdown, and the files the turn changed, each
-// opening to its diff. A step opens to its input, output, diff or picture, each with a copy
-// button. Selecting Markdown copies its source. Failed and stopped steps are marked.
-//
-// The header: the agent status, the conversation's cost, its turns and how long the agent worked. The
-// composer's toolbar: model and provider, thinking level, what the keys do now, the context meter
-// (used of the most; warning from 80 %; a click opens Compact), Stop while the agent works, Send.
+// Two messages per turn. Three recent steps stream live; at rest the trace opens to the
+// selected step or a filterable, paged history. A reply owns its model, provider, effort,
+// cost and token counts. Images can be pasted, dropped or picked in the composer, removed
+// before sending, enlarged or copied. Rust keeps the payload with the conversation.
+// The header shows status and time. Context usage and session cost follow the composer.
 // Alt+Up and Alt+Down (`chat.previous_message`, `chat.next_message`) go from one of Leo's
 // messages to the next; Ctrl+End (`chat.latest`) or the "Latest" button, shown while he reads
 // further up, goes back to the end, which the chat then follows again.
@@ -78,6 +67,7 @@ let draft = null;
 // The composer grows with the draft until dragged. A click on the grip restores automatic height.
 let editorHeight = null;
 let textHeight = 0;
+let editorWidth = kit.size.md * 32;
 let dragStart = 0;
 // The last message sent (Up in an empty composer brings it back).
 let lastSent = null;
@@ -94,7 +84,7 @@ let refused = null;
 let picker = null;
 // The compactions opened to their summary.
 let openCompactions = {};
-// The turns whose work line is open ("all": every step of the running turn, not only its last),
+// The open traces (filter and page, or a selected station),
 // the steps open (`turn/step`), and the changed files open to their diff (`turn:path`).
 let openWork = {};
 let openSteps = {};
@@ -552,8 +542,8 @@ function builtin(text) {
 }
 
 // Sends `text`: `how` is send (a new turn), steer or followUp. A built-in runs instead.
-function send(text, how) {
-  if (!text.trim()) return;
+function send(st, text, how) {
+  if (!text.trim() && !st.images.length) return;
   const run = builtin(text);
   if (run) {
     setDraft("");
@@ -686,33 +676,33 @@ function onKey(e, st, items, K) {
     else pick(items[Math.min(picked, items.length - 1)]);
     return;
   }
-  if (K.send.keys.includes(e.chord)) send(e.value, st.working ? "steer" : "send");
-  else if (K.followUp.keys.includes(e.chord)) send(e.value, st.working ? "followUp" : "send");
+  if (K.send.keys.includes(e.chord)) send(st, e.value, st.working ? "steer" : "send");
+  else if (K.followUp.keys.includes(e.chord)) send(st, e.value, st.working ? "followUp" : "send");
   else if (K.stop.keys.includes(e.chord) && st.working) stop(st);
   else if (K.recall.keys.includes(e.chord) && e.value === "") recall(st);
 }
 
-// The composer's toolbar: model and thinking level, what the keys do now, the context meter,
+// The composer's toolbar: image picker, model and thinking level, what the keys do now,
 // Stop while the agent works, and Send (Steer while it works).
 function composerTools(st, K) {
-  const ready = !!draft.trim();
+  const ready = !!draft.trim() || st.images.length > 0;
   const action = st.working ? "Steer the agent" : "Send message";
   const hint = st.working
     ? [K.send.label && `${K.send.label} steers`, K.followUp.label && `${K.followUp.label} queues`, K.stop.label && `${K.stop.label} stops`]
     : ["/ for commands", `${K.send.keys.includes("enter") ? "Shift+Enter" : "Enter"}: new line`];
-  // In a narrow pane the hint goes first; then the meter and buttons wrap under the chips.
-  return ui.row({ key: "tools", w: "full", minH: kit.CONTROL + 8, pl: 6, pr: 6, pb: 6, gap: 2, align: "center", wrap: true }, [
+  // Keep send and stop accessible when the model name is long.
+  return ui.row({ key: "tools", w: "full", minH: kit.CONTROL + 8, pl: 6, pr: 6, pb: 6, gap: 2, align: "center" }, [
+    kit.iconButton("paperclip", () => chat.pickImages(), { key: "attach", help: "Attach images · Paste or drop on the message field" }),
     modelChips(st, K),
     kit.meta(hint.filter(Boolean).join(" · "), { key: "hint", color: "dim", truncate: true, grow: 1, minW: 0, w: 0, pl: 6 }),
-    contextMeter(st),
     st.working && ui.box({
       key: "stop", w: kit.CONTROL, h: kit.CONTROL, center: true, radius: 6, fill: "surface", border: "border", borderWidth: 1, hover: "raised", press: "selected",
       cursor: "pointer", help: withKey("Stop the agent", K.stop), onPress: () => stop(st), enter: "fade scale",
     }, [kit.icon("stop", { color: "text", weight: "fill", size: kit.size.sm })]),
     ui.box({
       key: "send", w: kit.CONTROL, h: kit.CONTROL, center: true, radius: 6, ml: 4,
-      fill: ready ? "accent" : "surface", disabled: !ready, cursor: ready ? "pointer" : "default",
-      help: K.send.label ? `${action} (${K.send.label})` : action, onPress: () => send(draft, st.working ? "steer" : "send"),
+      fill: ready ? "accent" : "raised", disabled: !ready, cursor: ready ? "pointer" : "default",
+      help: K.send.label ? `${action} (${K.send.label})` : action, onPress: () => send(st, draft, st.working ? "steer" : "send"),
     }, [kit.icon("arrow-up", { color: ready ? "accent-text" : "dim", weight: "bold", size: kit.size.sm })]),
   ]);
 }
@@ -816,9 +806,6 @@ function copyButton(key, help, text) {
   }, [kit.icon(done ? "check" : "copy", { key: done ? "done" : "copy", size: kit.size.sm, color: done ? "accent" : "muted", weight: done ? "bold" : "regular" })]);
 }
 
-// Buttons that show while the pointer is over their box (its `hoverGroup`).
-const onHover = (key, children) => ui.row({ key, gap: 2, align: "center", revealOnHover: true }, children);
-
 // ---- The header -------------------------------------------------------------------------------------
 
 // How long the agent worked in the conversation, in ms (the turn running counted so far).
@@ -835,8 +822,6 @@ function header(st) {
   const status = STATUS[st.agentStatus] || STATUS.idle;
   const turns = st.turns.filter((t) => t.state !== "sending").length;
   const ms = worked(st);
-  const priced = st.turns.filter((t) => t.usage && t.usage.cost != null);
-  const cost = priced.reduce((sum, t) => sum + t.usage.cost, 0);
   return ui.col({ key: "header", w: "full", fill: "chrome" }, [
     ui.row({ w: "full", minH: kit.ROW + 4, py: 4, pl: kit.PAD, pr: kit.PAD - 6, gap: 10, align: "center" }, [
       kit.icon("robot", { size: kit.size.lg, color: "accent", weight: "fill" }),
@@ -846,10 +831,9 @@ function header(st) {
         kit.meta(status[0], { color: status[1], weight: "medium" }),
       ]),
       turns > 0 && ui.box({ key: "bar", w: 1, h: kit.size.md, fill: "border" }, []),
-      turns > 0 && ui.row({ key: "totals", gap: 8, align: "center", help: `This conversation: ${priced.length ? "what it cost (as the agent prices it), " : ""}its turns, and how long the agent worked` }, [
-        priced.length > 0 && kit.meta(dollars(cost), { key: "cost", color: "text", weight: "medium" }),
+      turns > 0 && ui.row({ key: "totals", gap: 8, align: "center", help: "Conversation length and time spent working" }, [
         kit.meta(`${turns} turn${turns === 1 ? "" : "s"}`),
-        ms > 0 && kit.meta(seconds(ms), { key: "worked", color: "dim" }),
+        ms > 0 && editorWidth > kit.size.md * 25 && kit.meta(seconds(ms), { key: "worked" }),
       ]),
       kit.iconButton("chats", () => openPicker("menu"), { key: "conversations", help: withKey("New, resume, fork, compact or go back in the conversation", K.conversations) }),
     ]),
@@ -862,16 +846,19 @@ function header(st) {
 function chipControl(key, iconName, words, aside, onPress, help) {
   return ui.row(Object.assign({ key, h: kit.CONTROL, px: 6, gap: 6, align: "center", radius: 6, help, shrink: true, minW: 0 },
     onPress && { hover: "raised", press: "selected", cursor: "pointer", onPress }), [
-    kit.icon(iconName, { size: kit.size.sm, color: "muted" }),
-    kit.meta(words, { color: "text", truncate: true, shrink: true, minW: 0 }),
-    aside && ui.box({ key: "aside", maxW: kit.size.xs * 10, shrink: true, minW: 0 }, [kit.meta(aside, { color: "dim", truncate: true })]),
+    editorWidth >= kit.size.md * 25 && kit.icon(iconName, { size: kit.size.sm, color: "muted" }),
+    (editorWidth < kit.size.md * 27 ? ui.col : ui.row)({ key: "choice", gap: editorWidth < kit.size.md * 27 ? 0 : 6, shrink: true, minW: 0 }, [
+      kit.meta(words, { color: "text", truncate: true, shrink: true, minW: 0 }),
+      aside && kit.meta(aside, { key: "aside", truncate: true, shrink: true, minW: 0 }),
+    ]),
+    onPress && kit.icon("caret-down", { key: "more", size: kit.size.xs }),
   ]);
 }
 
 function modelChips(st, K) {
   const m = st.model;
   const canThink = st.thinkingLevels && st.thinkingLevels.length > 1;
-  return ui.row({ key: "models", shrink: false, gap: 2, align: "center" }, [
+  return ui.row({ key: "models", shrink: true, minW: 0, gap: 2, align: "center" }, [
     m && chipControl("model", "cpu", m.name, m.provider, () => openPicker("model"),
       withKey(`${[m.name, m.provider].filter(Boolean).join(" · ")}: pick a model`, K.model) + (K.cycleModel.label ? ` · Next model (${K.cycleModel.label})` : "")),
     st.thinking && chipControl("thinking", "brain", st.thinking, null, canThink ? () => { refused = chat.cycleThinking(); } : null,
@@ -887,16 +874,31 @@ function contextMeter(st) {
   if (!(max > 0)) return null;
   const share = used == null ? null : Math.min(1, used / max);
   const tone = share != null && share >= 0.8 ? "warning" : "accent";
-  const W = kit.size.md * 4.5;
+  const W = kit.size.md * (editorWidth < kit.size.md * 27 ? 2.5 : 5);
   const help = used == null
     ? `Context window: ${count(max)} tokens. The agent has not said how much it uses yet.`
-    : `Context: ${count(used)} of ${count(max)} tokens used (${Math.round(100 * share)} %).\nClick to compact the conversation and free some.`;
-  return ui.row({ key: "context", h: kit.CONTROL, px: 8, gap: 8, align: "center", radius: 6, hover: "raised", cursor: "pointer", help, onPress: () => openPicker("compact") }, [
+    : `Context: ${count(used)} of ${count(max)} tokens used (${Math.round(100 * share)} %). ${count(Math.max(0, max - used))} tokens remaining.\nClick to compact the conversation and free some.`;
+  return ui.row({ key: "context", h: kit.CONTROL, px: 4, gap: 6, align: "center", radius: 6, hover: "raised", cursor: "pointer", help, onPress: () => openPicker("compact") }, [
     ui.box({ key: "track", w: W, h: 4, radius: 2, fill: "raised" }, [
       share != null && ui.box({ key: "used", w: Math.max(2, Math.round(W * share)), h: 4, radius: 2, fill: tone, layout: true }, []),
     ]),
+    editorWidth >= kit.size.md * 25 && kit.meta("Context", { key: "label" }),
     share != null && kit.meta(`${Math.round(100 * share)} %`, { key: "share", color: share >= 0.8 ? "warning" : "text" }),
-    kit.meta(used == null ? `${tokens(max)} max` : `${tokens(used)} / ${tokens(max)}`, { key: "tokens", color: "dim" }),
+    kit.meta(used == null ? `${tokens(max)} max` : `${tokens(used)} / ${tokens(max)}`, { key: "tokens" }),
+  ]);
+}
+
+function statusLine(st) {
+  const priced = st.turns.filter((t) => t.usage && t.usage.cost != null);
+  if (!st.contextWindow && !priced.length) return null;
+  const total = priced.reduce((sum, t) => sum + t.usage.cost, 0);
+  return ui.row({ key: "status", w: "full", align: "center", gap: 4, wrap: true }, [
+    contextMeter(st),
+    ui.spacer(),
+    priced.length > 0 && ui.row({ key: "session", align: "center", gap: 6, help: `Reported cost for ${priced.length} of ${st.turns.length} turns` }, [
+      editorWidth >= kit.size.md * 25 && kit.meta("Session"),
+      kit.meta(dollars(total), { color: "text", weight: "medium", mono: true }),
+    ]),
   ]);
 }
 
@@ -905,26 +907,58 @@ function contextMeter(st) {
 // The message Alt+Up and Alt+Down went to, briefly outlined.
 let focusTurn = null;
 
+// Image handles point at the Rust conversation. No image payload crosses the JS heap.
+let enlarged = null;
+function pictures(images, composing) {
+  if (!images || !images.length) return null;
+  return ui.row({ key: "images", w: "full", gap: 8, wrap: true, align: "center" }, images.map((pic) => {
+    const large = enlarged === pic.src;
+    const width = Math.min(editorWidth, large ? COLUMN : composing ? 88 : 192);
+    return ui.col({ key: pic.src, w: width, shrink: true, gap: 2, enter: "fade", layout: true }, [
+      ui.box({ key: "picture", w: "full", cursor: "pointer", help: large ? "Shrink image" : "Enlarge image",
+        onPress: () => { enlarged = large ? null : pic.src; } }, [
+        ui.image({ src: pic.src, label: pic.label, maxW: width, maxH: large ? (composing ? 160 : 620) : composing ? 60 : 132, radius: 6 }),
+      ]),
+      ui.row({ key: "actions", w: "full", gap: 2, align: "center" }, [
+        !composing && kit.meta(pic.label, { key: "label", grow: 1, minW: 0, truncate: true, help: pic.label }),
+        kit.iconButton("copy", () => chat.copyImage(pic.src), { key: "copy", help: "Copy image" }),
+        composing && kit.iconButton("x", () => { refused = null; chat.removeImage(pic.src); }, { key: `remove:${pic.src}`, help: "Remove image" }),
+      ]),
+    ]);
+  }));
+}
+
+function reuse(st, t) {
+  refused = t.images.length ? chat.reuseImages(t.id) : null;
+  if (refused) return;
+  picker = null;
+  setDraft([draft, t.user].filter(Boolean).join("\n\n"));
+  jumpToLatest(st);
+}
+
 function userBox(st, t) {
   const fork = t.state !== "sending" && t.state !== "running";
   const call = skillCall(t.user);
   const focused = focusTurn === t.id;
   return ui.col({
-    key: `u:${st.id}:${t.id}`, w: "full", fill: "accent-bg", radius: 8, px: 14, pt: 6, pb: 12, gap: 6, hoverGroup: true,
-    border: focused ? "accent" : "accent-bg", borderWidth: 1, enter: "fade slide-up",
+    key: `u:${st.id}:${t.id}`, w: "full", fill: "surface", radius: 12, px: 16, pt: 10, pb: 16, gap: 8,
+    border: focused ? "accent" : "border", borderWidth: 1, enter: "fade slide-up",
   }, [
     ui.row({ key: "head", w: "full", h: kit.size.md + 12, gap: 8, align: "center" }, [
-      kit.meta("You", { color: "accent", weight: "semibold" }),
-      t.at != null && kit.meta(clock(t.at), { key: "at", color: "dim", help: new Date(t.at).toString() }),
+      kit.icon("user", { size: kit.size.md, color: "accent" }),
+      kit.body("You", { color: "accent", weight: "semibold" }),
+      t.at != null && kit.meta(clock(t.at), { key: "at", color: "dim", truncate: true, shrink: true, minW: 0, help: new Date(t.at).toString() }),
       call.skill && kit.chip(`skill:${call.skill}`, "neutral", { key: "skill" }),
       t.state === "sending" && kit.meta("sending…", { key: "sending", color: "dim" }),
       ui.spacer(),
-      onHover("actions", [
-        copyButton(`u:${t.id}`, "Copy your message", t.user),
+      ui.row({ key: "actions", gap: 4 }, [
+        t.user && copyButton(`u:${t.id}`, "Copy your message", t.user),
+        !st.ask && t.state !== "sending" && kit.iconButton("arrow-bend-up-left", () => reuse(st, t), { key: `reuse:${t.id}`, size: kit.size.md + 10, help: "Add this message to the draft" }),
         fork && kit.iconButton("git-fork", () => forkFrom(t), { key: `fork:${t.id}`, size: kit.size.md + 10, help: "Fork: a new conversation from this message, its text back in the composer" }),
       ]),
     ]),
-    ui.col({ key: "text", w: "full" }, [ui.message(call.skill && call.text.trim() ? call.text : t.user)]),
+    t.user && ui.col({ key: "text", w: "full" }, [ui.message(call.skill && call.text.trim() ? call.text : t.user)]),
+    pictures(t.images, false),
   ]);
 }
 
@@ -987,12 +1021,12 @@ function cut(text) {
 
 // A block of monospaced text (a step's input or output), selectable, scrolling when long, with
 // its copy button.
-function codeBlock(key, text, color, copyKey, copyHelp) {
+function codeBlock(key, text, color, copyKey, copyHelp, source) {
   return ui.box({ key, w: "full", fill: "surface", radius: 6, hoverGroup: true }, [
     ui.box({ key: "scroll", w: "full", px: 10, py: 6, maxH: 320, scrollY: true }, [
       ui.message(cut(text), { size: kit.size.xs, mono: true, color: color || "text" }),
     ]),
-    ui.box({ key: "copy", pin: { top: 4, right: 4 }, fill: "surface", radius: 4, revealOnHover: true }, [copyButton(copyKey, copyHelp || "Copy", text)]),
+    ui.box({ key: "copy", pin: { top: 4, right: 4 }, fill: "surface", radius: 4, revealOnHover: true }, [copyButton(copyKey, copyHelp || "Copy", source || text)]),
   ]);
 }
 
@@ -1011,11 +1045,14 @@ function stepBody(t, s, indent) {
   } else {
     // A command shows as its command line, an edit as its diff; other tools as their input.
     if (d.input && s.group !== "command" && !(s.group === "edit" && d.diff)) parts.push(kit.label("Input", { key: "input-label" }), codeBlock("input", d.input, null, `${k}:in`, "Copy the input"));
-    if (s.group === "command" && d.input) parts.push(codeBlock("command", `$ ${d.input}`, null, `${k}:cmd`, "Copy the command"));
+    if (s.group === "command" && d.input) parts.push(codeBlock("command", `$ ${d.input}`, null, `${k}:cmd`, "Copy the command", d.input));
     (d.images || []).forEach((src, i) => parts.push(ui.col({ key: `image-${i}`, w: "full" }, [
       ui.image({ src, label: `Picture the agent read (${s.label})`, maxW: 480, maxH: 360, radius: 6 }),
+      kit.iconButton("copy", () => chat.copyImage(src), { key: "copy", help: "Copy image" }),
     ])));
-    if (d.diff) parts.push(kit.label("Diff", { key: "diff-label" }), ui.markdown("```diff\n" + d.diff.replace(/\n$/, "") + "\n```", { key: "diff" }));
+    if (d.diff) parts.push(ui.row({ key: "diff-label", w: "full", align: "center" }, [
+      kit.label("Diff", { grow: 1 }), copyButton(`${k}:diff`, "Copy diff", d.diff),
+    ]), ui.markdown("```diff\n" + d.diff.replace(/\n$/, "") + "\n```", { key: "diff" }));
     if (d.output) parts.push(kit.label("Output", { key: "output-label" }), codeBlock("output", d.output, d.state === "failed" ? "danger" : "text", `${k}:out`, "Copy the output"));
     if (d.error) parts.push(codeBlock("error", d.error, "danger", `${k}:err`, "Copy the error"));
   }
@@ -1040,7 +1077,7 @@ function liveTail(t, s, indent) {
 function step(t, s, first, last) {
   const key = `${t.id}/${s.id}`;
   const open = !!openSteps[key];
-  const failed = s.state === "failed" || (s.exitCode != null && s.exitCode !== 0);
+  const failed = failedStep(s);
   const live = s.state === "running" || s.state === "preparing";
   const indent = 30;
   const node = live ? spinner(kit.size.sm, "accent")
@@ -1064,60 +1101,109 @@ function step(t, s, first, last) {
   ]);
 }
 
-// While the agent works, the timeline shows its last steps; the earlier ones behind one row.
-const LIVE_STEPS = 8;
+// Keep every operation addressable, but only build the tail or one page of rows.
+// Live and finished turns share the same log. Looking back never chases the live tail.
+const PAGE = 8;
+const failedStep = (s) => s.state === "failed" || (s.exitCode != null && s.exitCode !== 0);
+const filters = [["all", "All"], ["read", "Read"], ["search", "Search"], ["edit", "Edit"], ["command", "Run"], ["other", "Other"], ["thinking", "Thinking"], ["text", "Text"], ["failed", "Failed"]];
 
-function timeline(t) {
+function logControl(key, words, active, run, tone) {
+  return ui.row({ key, h: kit.CONTROL, px: 6, center: true, radius: 5, fill: active ? "raised" : null, hover: "surface", cursor: "pointer", onPress: run }, [
+    kit.meta(words, { color: tone || (active ? "accent" : "muted"), weight: active ? "medium" : "regular" }),
+  ]);
+}
+
+function stepLog(t, state) {
   const steps = t.work.steps;
-  const all = t.state !== "running" || openWork[t.id] === "all";
-  const hidden = all ? 0 : Math.max(0, steps.length - LIVE_STEPS);
-  const shown = steps.slice(hidden);
-  return ui.col({ key: "steps", w: "full", px: 8, pt: 6, pb: 6, layout: true, enter: "fade", exit: "fade" }, [
-    hidden > 0 && ui.row({
-      key: "earlier", w: "full", h: kit.CONTROL, pl: 30, gap: 6, align: "center", radius: 6, hover: "hover", cursor: "pointer",
-      help: "Show every step", onPress: () => { openWork[t.id] = "all"; },
-    }, [kit.icon("dots-three", { size: kit.size.sm, color: "dim" }), kit.meta(`${hidden} earlier step${hidden === 1 ? "" : "s"}`)]),
-    ...shown.map((s, i) => step(t, s, i === 0 && hidden === 0, i === shown.length - 1)),
-  ]);
-}
-
-// The steps counted by what they did, as icon and number; an edit's lines; failures.
-function countPills(t) {
-  const c = { read: 0, search: 0, edit: 0, command: 0, other: 0, failed: 0, added: 0, removed: 0 };
-  for (const s of t.work.steps) {
-    if (s.kind === "tool") c[s.group] = (c[s.group] || 0) + 1;
-    if (s.state === "failed" || (s.exitCode != null && s.exitCode !== 0)) c.failed += 1;
-    c.added += s.added || 0;
-    c.removed += s.removed || 0;
+  const counts = { all: steps.length, failed: 0 };
+  for (const s of steps) {
+    counts[s.group] = (counts[s.group] || 0) + 1;
+    if (failedStep(s)) counts.failed++;
   }
-  const pill = (group, n, words) => n > 0 && ui.row({ key: group, gap: 3, align: "center", help: words }, [
-    kit.icon(ICONS[group], { size: kit.size.sm, color: "dim" }),
-    kit.meta(String(n), { color: "muted" }),
+  const filter = counts[state.filter] ? state.filter : "all";
+  const rows = filter === "all" ? steps : steps.filter((s) => filter === "failed" ? failedStep(s) : s.group === filter);
+  const last = Math.floor((rows.length - 1) / PAGE);
+  const page = Math.min(state.page || 0, last);
+  const start = page * PAGE;
+  const go = (to) => { openWork[t.id] = { filter, page: to }; };
+  const nav = (icon, label, to) => ui.box({
+    key: `log:${t.id}:${icon}`, w: kit.CONTROL, h: kit.CONTROL, center: true, radius: 4, hover: "surface", cursor: "pointer",
+    help: label, disabled: to === page || to < 0 || to > last, onPress: () => go(to),
+  }, [kit.icon(icon, { size: kit.size.sm })]);
+  return ui.col({ key: "log", w: "full", px: 10, pb: 8, gap: 4, enter: "fade" }, [
+    ui.row({ key: "filters", w: "full", gap: 2, wrap: true, align: "center" }, [
+      ...filters.filter(([f]) => counts[f]).map(([f, label]) => logControl(`filter:${t.id}:${f}`, `${label} ${counts[f]}`, filter === f,
+        () => { openWork[t.id] = { filter: f, page: 0 }; }, f === "failed" ? "warning" : null)),
+      ui.spacer(),
+      last > 0 && ui.row({ key: "pages", gap: 2, align: "center" }, [
+        kit.meta(`${start + 1}–${Math.min(start + PAGE, rows.length)} of ${rows.length}`),
+        nav("caret-double-left", "First page", 0), nav("caret-left", "Previous page", page - 1),
+        nav("caret-right", "Next page", page + 1), nav("caret-double-right", "Last page", last),
+      ]),
+    ]),
+    ...rows.slice(start, start + PAGE).map((s, i) => step(t, s, i === 0, i === PAGE - 1 || i + start + 1 === rows.length)),
   ]);
-  const files = (t.work.files || []).length;
-  return [
-    pill("read", c.read, `Read ${c.read} time${c.read === 1 ? "" : "s"}`),
-    pill("search", c.search, `Searched ${c.search} time${c.search === 1 ? "" : "s"}`),
-    pill("edit", c.edit, `Edited ${files || c.edit} file${(files || c.edit) === 1 ? "" : "s"}`),
-    c.added + c.removed > 0 && ui.rich([{ text: `+${c.added}`, color: "success" }, { text: ` −${c.removed}`, color: "danger" }].map((r) => Object.assign({ size: kit.size.xs }, r)), { key: "lines", help: `${c.added} lines added, ${c.removed} removed` }),
-    pill("command", c.command, `Ran ${c.command} command${c.command === 1 ? "" : "s"}`),
-    pill("other", c.other, `Used ${c.other} other tool${c.other === 1 ? "" : "s"}`),
-    c.failed > 0 && kit.chip(`${c.failed} failed`, "danger", { key: "failed" }),
-  ];
 }
 
-// A finished turn's work, folded: one line of counts and how long it took; it opens to the steps.
-function workLine(t) {
-  const open = !!openWork[t.id];
-  const n = t.work.steps.length;
-  return ui.row({
-    key: `work:${t.id}`, w: "full", minH: kit.CONTROL + 6, px: 14, gap: 12, align: "center", hover: "hover", cursor: "pointer", enter: "fade",
-    help: open ? "Hide the steps" : "Show every step", onPress: () => { openWork[t.id] = !open; },
+// A test command can be named as such; an arbitrary shell command is never a passing test.
+function stationLabel(s) {
+  if (s.state === "cancelled") return "Stopped";
+  const test = s.group === "command" && /^(?:(?:cargo|go|make|npm|pnpm|yarn|bun) test|(?:python3? -m )?pytest|ctest|vitest|jest)(?:\s|$)/.test(s.target || "");
+  if (failedStep(s)) return test ? "Test failed" : "Failed";
+  if (test && s.exitCode === 0) return "Passed";
+  return ({ read: "Read", edit: "Edit", search: "Search", command: "Run", thinking: "Thought", text: "Wrote" })[s.group] || s.tool || "Tool";
+}
+
+function workTrace(t) {
+  const steps = t.work.steps;
+  const live = t.state === "running";
+  const state = openWork[t.id];
+  const expanded = state && !state.detail;
+  const narrow = editorWidth < kit.size.md * 38;
+  const limit = live || steps.length > 5 || editorWidth < kit.size.md * 22 ? 3 : 5;
+  const shown = steps.slice(-limit);
+  const hidden = steps.length - shown.length;
+  const failures = steps.filter(failedStep).length;
+  const title = `${steps.length} step${steps.length === 1 ? "" : "s"}${failures ? ` · ${failures} failed` : ""}`;
+  const toggle = () => { openWork[t.id] = expanded ? null : { filter: "all", page: 0 }; };
+  const history = ui.row({
+    key: `work:${t.id}`, minH: kit.CONTROL, align: "center", gap: 4, px: 4, radius: 5, hover: "surface", cursor: "pointer",
+    help: `${expanded ? "Hide" : "Show"} all ${title}`, onPress: toggle,
   }, [
-    kit.icon(open ? "caret-down" : "caret-right", { key: "caret", size: kit.size.sm, color: "dim" }),
-    kit.meta(`${n} step${n === 1 ? "" : "s"}`, { key: "n", color: "text", weight: "medium" }),
-    ui.row({ key: "pills", gap: 10, align: "center", grow: 1, minW: 0, wrap: true }, countPills(t)),
-    t.work.duration != null && kit.meta(seconds(t.work.duration), { key: "took", color: "dim" }),
+    kit.icon(expanded ? "caret-down" : "caret-right", { size: kit.size.sm, color: failures > shown.filter(failedStep).length ? "warning" : "muted" }),
+    (hidden > 0 || expanded) && kit.meta(expanded ? `${steps.length} steps` : `${hidden} earlier`, { color: "text" }),
+  ]);
+  if (live) return ui.col({ key: "live", w: "full", px: 8, py: 6, fill: "canvas", layout: true }, [
+    (hidden > 0 || expanded) && history,
+    expanded ? stepLog(t, state) : shown.map((s, i) => step(t, s, i === 0, i === shown.length - 1)),
+  ]);
+
+  const detail = state && steps.find((s) => s.id === state.detail);
+  const rail = [history];
+  for (const s of shown) {
+    const failed = failedStep(s);
+    const selected = detail === s;
+    const tone = failed || s.state === "cancelled" ? "warning" : "accent";
+    if (rail.length > 1 || hidden) rail.push(ui.box({ key: `link:${s.id}`, grow: 1, minW: 0, h: 1, fill: tone, opacity: 0.4 }, []));
+    const layout = narrow ? ui.col : ui.row;
+    rail.push(layout({
+      key: `trace:${t.id}/${s.id}`, gap: narrow ? 3 : 6, align: "center", px: 3, py: 4, radius: 6, minW: 0, shrink: true,
+      fill: selected ? "raised" : null, hover: "surface", cursor: "pointer", help: s.target || s.label,
+      onPress: () => { openWork[t.id] = selected ? null : { detail: s.id }; },
+    }, [
+      ui.box({ w: 22, h: 22, radius: 11, center: true, fill: `${tone}-bg` }, [
+        kit.icon(failed ? "x" : s.state === "cancelled" ? "stop" : ICONS[s.group] || "wrench", { size: kit.size.sm, color: tone }),
+      ]),
+      kit.meta(stationLabel(s), { weight: "medium", color: failed ? "warning" : "text", truncate: true, minW: 0, shrink: true }),
+    ]));
+  }
+  if (t.work.duration != null && editorWidth >= kit.size.md * 29) {
+    rail.push(ui.box({ key: "bar", w: 1, h: kit.size.md, fill: "input", mx: 5 }, []), kit.meta(seconds(t.work.duration), { key: "duration" }));
+  }
+  return ui.col({ key: "trace", w: "full", fill: "canvas", enter: "fade", layout: true }, [
+    ui.row({ key: "rail", w: "full", px: narrow ? 6 : 14, py: 7, gap: narrow ? 2 : 6, align: "center" }, rail),
+    expanded && stepLog(t, state),
+    detail && stepBody(t, detail, 12),
   ]);
 }
 
@@ -1134,20 +1220,25 @@ function filesChanged(t) {
     ...files.map((f) => {
       const k = `${t.id}:${f.path}`;
       const open = !!openFiles[k];
+      const diff = open ? diffs(f.path).join("\n") : "";
       return ui.col({ key: `file:${f.path}`, w: "full" }, [
         ui.row({
-          key: "row", w: "full", h: kit.CONTROL, px: 6, gap: 8, align: "center", radius: 6, hover: "hover", cursor: "pointer", hoverGroup: true,
+          key: "row", w: "full", h: kit.CONTROL, px: 6, gap: 8, align: "center", radius: 6, hover: "hover", cursor: "pointer",
           help: open ? "Hide the diff" : `Show the diff of ${f.path}`, onPress: () => { openFiles[k] = !open; },
         }, [
-          kit.icon(open ? "caret-down" : "file-code", { key: "icon", size: kit.size.sm, color: "dim" }),
+          kit.icon(open ? "caret-down" : "caret-right", { key: "toggle", size: kit.size.xs }),
+          kit.icon("file-code", { key: "icon", size: kit.size.sm, color: "info" }),
           ui.text(f.path, { key: "path", size: kit.size.xs, mono: true, color: "text", truncate: true, grow: 1, minW: 0 }),
-          onHover("copy", [copyButton(`path:${k}`, "Copy the path", f.path)]),
+          copyButton(`path:${k}`, "Copy the path", f.path),
           f.added == null
             ? kit.meta("written", { key: "lines", color: "dim", help: "Written whole: no lines counted" })
             : ui.rich([{ text: `+${f.added}`, color: "success" }, f.removed > 0 && { text: `  −${f.removed}`, color: "danger" }].filter(Boolean)
               .map((r) => Object.assign({ size: kit.size.xs, mono: true }, r)), { key: "lines" }),
         ]),
-        open && ui.col({ key: "diff", w: "full", pl: 6, pb: 6, enter: "fade" }, [ui.markdown("```diff\n" + diffs(f.path).join("\n") + "\n```", { key: "md" })]),
+        open && ui.col({ key: "diff", w: "full", pl: 6, pb: 6, enter: "fade" }, [
+          diff ? ui.row({ w: "full", align: "center" }, [kit.meta("Diff", { grow: 1 }), copyButton(`diff:${k}`, "Copy diff", diff)]) : kit.meta("No diff reported for this file."),
+          diff && ui.markdown("```diff\n" + diff + "\n```", { key: "md" }),
+        ]),
       ]);
     }),
   ]);
@@ -1167,40 +1258,45 @@ function answerParts(t) {
 // The answer as Markdown, for its copy button.
 const answerText = (t) => t.parts.filter((p) => p.kind !== "error").map((p) => p.text).join("\n\n");
 
-// The reply box: a strip (what the agent is doing or did, how long, copy), the work (a live
-// timeline while it runs, folded after), the questions it asked, the answer, the files changed.
-// The reply's strip: who answered (model, provider, thinking level: what the turn used, else
-// while it runs the chat's model now), its state when news, what it used and cost (so far, while
-// it runs), how long while it runs, and copy the answer.
+// Use only the turn's recorded identity for history. Changing the composer must not relabel old replies.
 function replyStrip(st, t, o) {
   const u = t.usage;
-  const running = t.state === "running";
-  const now = !u && o.live ? st.model : null;
-  const name = u ? u.name : now ? now.name : null;
-  const provider = u ? u.provider : now ? now.provider : null;
-  const thinking = u ? u.thinking : now ? st.thinking : null;
+  const now = u || (o.live && st.model) || {};
+  const thinking = u ? u.thinking : o.live ? st.thinking : null;
   const state = t.state === "sending" ? ["sending", "neutral"] : t.state === "cancelled" ? ["stopped", "warning"] : o.failed ? ["failed", "danger"] : null;
-  const prompt = u ? (u.input || 0) + (u.cacheRead || 0) + (u.cacheWrite || 0) : 0;
-  const used = u && [
-    `${count(u.input || 0)} input tokens`,
-    u.cacheRead ? `${count(u.cacheRead)} read from the cache` : null,
-    u.cacheWrite ? `${count(u.cacheWrite)} written to it` : null,
-    `${count(u.output || 0)} output`,
-  ].filter(Boolean).join(", ") + (u.cost != null ? `\n${dollars(u.cost)} as the agent prices it${running ? ", so far" : ""}` : "");
-  return ui.row({ key: "strip", w: "full", h: kit.CONTROL + 6, pl: 14, pr: 8, gap: 8, align: "center", fill: "surface" }, [
-    o.live ? spinner(kit.size.sm, "accent") : kit.icon("robot", { key: "mark", size: kit.size.sm, color: "accent", weight: "fill" }),
-    kit.meta(name || "Agent", { key: "name", color: "text", weight: "semibold", truncate: true, shrink: true, minW: 0, help: u && u.model ? u.model : name || undefined }),
-    provider && kit.meta(provider, { key: "provider", color: "muted", noWrap: true }),
-    thinking && kit.chip(thinking, "neutral", { key: "thinking", help: "Thinking level" }),
+  const small = editorWidth < kit.size.md * 32;
+  const meta = ui.row({ key: "identity", gap: 7, minW: 0, shrink: true, align: "center" }, [
+    now.provider && kit.meta(now.provider, { key: "provider", truncate: true, shrink: true, minW: 0, help: now.provider }),
+    thinking && kit.icon("brain", { key: "effort", size: kit.size.sm }),
+    thinking && kit.meta(thinking, { key: "thinking", help: "Thinking level" }),
     state && kit.chip(state[0], state[1], { key: "state" }),
-    ui.spacer(),
-    u && ui.row({ key: "used", gap: 8, align: "center", help: used }, [
-      kit.meta(running ? `${tokens(prompt)} in` : `${tokens(prompt)} \u2192 ${tokens(u.output || 0)}`, { key: "tokens", color: "dim" }),
-      u.cost != null && kit.meta(running ? `${dollars(u.cost)} so far` : dollars(u.cost), { key: "cost", color: running ? "dim" : "text", weight: running ? "regular" : "medium" }),
+  ]);
+  return ui.col({ key: "strip", w: "full", pl: 16, pr: 12, py: 10, gap: 3 }, [
+    ui.row({ key: "speaker", w: "full", gap: 8, align: "center", minH: kit.CONTROL }, [
+      o.live ? spinner(kit.size.md, "accent") : kit.icon("stack", { key: "mark", size: kit.size.lg, color: "accent", weight: "fill" }),
+      kit.body(now.name || "Agent", { key: "name", weight: "semibold", truncate: true, shrink: true, minW: 0, help: u && u.model ? u.model : now.name }),
+      !small && meta,
+      ui.spacer(),
+      u && u.cost != null && kit.meta(dollars(u.cost), { key: "cost", mono: true, color: "text", help: o.live ? "Turn cost so far" : "Turn cost" }),
+      o.ms != null && o.ms >= 1000 && (o.live || !t.work || editorWidth < kit.size.md * 29) && kit.meta(seconds(o.ms), { key: "took" }),
+      o.answer && copyButton(`a:${t.id}`, "Copy the answer (Markdown)", o.answer),
     ]),
-    // Once done, the work line says how long it took.
-    o.ms != null && o.ms >= 1000 && (o.live || !t.work) && kit.meta(seconds(o.ms), { key: "took", color: "dim" }),
-    !o.live && o.answer && onHover("actions", [copyButton(`a:${t.id}`, "Copy the answer (Markdown)", o.answer)]),
+    small && (now.provider || thinking || state) && meta,
+  ]);
+}
+
+function usageLine(t) {
+  const u = t.usage;
+  if (!u) return null;
+  const cached = (u.cacheRead || 0) + (u.cacheWrite || 0);
+  const help = [`${count(u.input || 0)} input tokens`, u.cacheRead ? `${count(u.cacheRead)} read from the cache` : null,
+    u.cacheWrite ? `${count(u.cacheWrite)} written to it` : null, `${count(u.output || 0)} output`].filter(Boolean).join(", ");
+  return ui.row({ key: "usage", w: "full", px: 16, pb: 12, gap: 8, align: "center", wrap: true, help }, [
+    kit.icon("chart-bar", { size: kit.size.sm }),
+    kit.meta(`${tokens(u.input || 0)} in · ${tokens(u.output || 0)} out`),
+    cached > 0 && kit.meta(`· ${tokens(cached)} cached`, { key: "cached" }),
+    ui.spacer(),
+    t.at != null && t.duration != null && kit.meta(clock(t.at + t.duration), { key: "finished" }),
   ]);
 }
 
@@ -1213,16 +1309,16 @@ function replyBox(st, t) {
   const failed = t.state === "error" || t.parts.some((p) => p.kind === "error");
   const answer = answerText(t);
   const sections = [];
-  if (w) sections.push(running ? timeline(t) : workLine(t));
-  if (w && !running && openWork[t.id]) sections.push(timeline(t));
+  if (w && w.steps.length) sections.push(workTrace(t));
   for (const a of t.asks || []) sections.push(askLine(a));
-  if (parts.length) sections.push(ui.col({ key: "answer", w: "full", px: 14, pt: 10, pb: 12, gap: 8, enter: "fade" }, parts));
+  if (parts.length) sections.push(ui.col({ key: "answer", w: "full", px: 16, py: 14, gap: 10, enter: "fade" }, parts));
   if (!running) sections.push(filesChanged(t));
   const body = sections.filter(Boolean);
-  return ui.col({ key: `r:${st.id}:${t.id}`, w: "full", fill: "card", border: "border", borderWidth: 1, radius: 8, clip: 8, hoverGroup: true, layout: true, enter: "fade slide-up" }, [
+  return ui.col({ key: `r:${st.id}:${t.id}`, w: "full", fill: "card", border: "border", borderWidth: 1, radius: 12, clip: 12, layout: true, enter: "fade slide-up" }, [
     replyStrip(st, t, { live, ms, failed, answer }),
     // A hairline between each part of the box.
     ...body.flatMap((b, i) => [ui.box({ key: `rule-${i}`, w: "full", h: 1, fill: "border" }, []), b]),
+    usageLine(t),
   ]);
 }
 // A compaction where it happened in the conversation: a quiet divider saying it runs, what it
@@ -1255,7 +1351,7 @@ function compactionLine(c) {
 }
 
 // Cap the reading measure when a chat is zoomed to fill the workspace.
-const COLUMN = kit.size.md * 60;
+const COLUMN = kit.size.md * 66;
 
 // Whether the transcript shows its end (it follows the answer then); else "Jump to latest" shows.
 let atBottom = true;
@@ -1304,7 +1400,7 @@ function transcript(st) {
       ui.col({ w: "full", maxW: COLUMN, px: kit.PAD, py: 16, gap: 20 }, [
         ...compactions.filter((c) => !c.turns).map(compactionLine),
         ...st.turns.flatMap((t, i) => [
-          ui.col({ key: t.id, w: "full", gap: 8, layout: true }, [userBox(st, t), replyBox(st, t)]),
+          ui.col({ key: t.id, w: "full", gap: 14, layout: true }, [userBox(st, t), replyBox(st, t)]),
           ...compactions.filter((c) => c.turns === i + 1).map(compactionLine),
         ]),
         // Any after the turns shown (a turn still on its way).
@@ -1331,6 +1427,7 @@ function pendingList(st) {
     return ui.row({ key: p.id, w: "full", gap: 8, align: "center", px: 10, py: 4, radius: 6, fill: "surface", enter: "fade" }, [
       kit.icon(steering ? "arrow-bend-down-right" : "clock", { size: kit.size.sm, color: "dim" }),
       ui.col({ grow: 1, minW: 0 }, [ui.message(p.text, { size: kit.size.sm, color: "muted" })]),
+      p.images.length > 0 && kit.meta(`${p.images.length} image${p.images.length === 1 ? "" : "s"}`, { key: "images" }),
       kit.chip(steering ? "after this step" : "when done", steering ? "accent" : "neutral"),
     ]);
   }));
@@ -1454,15 +1551,17 @@ function composer(st) {
     pendingList(st),
     ask ? askCard(ask) : picker ? pickerView(st) : items.length > 0 && commandMenu(items),
     // While the picker is open, the field filters it (the draft waits).
-    ui.col({ key: "field", w: "full", minH: 0, shrink: true, fill: "card", border: "input", borderWidth: 1, radius: 8 }, [
+    ui.col({ key: "field", w: "full", minH: 0, shrink: true, fill: "card", border: "input", borderWidth: 1, radius: 12 }, [
       resizable && ui.box({
         key: "resize-editor", w: "full", h: 12, center: true, cursor: "row-resize", onDrag: resizeEditor,
         help: "Drag to resize · Click to fit the draft",
       }, [ui.box({ w: 36, h: 3, radius: 2, fill: "input" }, [])]),
+      resizable && st.images.length > 0 && ui.col({ key: "attachments", w: "full", px: 12, pb: 6, maxH: 192, scrollY: true }, [pictures(st.images, true)]),
       ui.box({ key: "editor", w: "full", px: 12, pt: resizable ? 0 : 10, pb: 8, minH: kit.CONTROL, shrink: true, scrollY: true, ...height }, [
         ui.input({
           key: `composer:${st.id}`,
-          onHeight: (e) => { textHeight = e.height; },
+          acceptImages: resizable,
+          onHeight: (e) => { textHeight = e.height; editorWidth = e.width; },
           value: ask ? asking.replies[asking.at].words : picker ? picker.filter : draft,
           label: ask ? "Your answer to the agent's question" : picker ? LABELS[picker.kind] : "Message to the agent",
           placeholder: ask ? askPlaceholder(ask) : picker ? LABELS[picker.kind] : st.working ? "Steer or queue a follow-up" : "Ask the agent",
@@ -1482,6 +1581,7 @@ function composer(st) {
         ? kit.meta(pickerHint(K), { px: 12, pb: 8, w: "full", noWrap: false, wrap: true })
         : composerTools(st, K)),
     ]),
+    !ask && !picker && statusLine(st),
   ]);
 }
 

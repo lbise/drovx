@@ -165,8 +165,8 @@ fn start(name: &str, chat: Option<&str>, dir: &Path, log: &Rc<RefCell<Log>>, err
         .shadows(Rc::new(shadows))
         .node(crate::icons::node(settings.font_size))
         .node(crate::nodes::markdown(settings.font_size))
-        .node(crate::nodes::input(settings.font_size, script_name.clone()))
-        .node(crate::nodes::image(settings.font_size));
+        .node(crate::nodes::input(settings.font_size, script_name.clone(), chat.map(str::to_owned)))
+        .node(crate::nodes::image(settings.font_size, chat.map(str::to_owned)));
     if app {
         options = options.node(crate::host::font_text_node(settings.font_size));
     }

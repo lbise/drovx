@@ -265,7 +265,7 @@ fn respond(h: &mut Host, client: &mut Option<(u64, String)>, tx: &std::sync::mps
                 "protocolVersion": version,
                 "serverSeq": h.hub.seq(),
                 "serverInfo": { "name": "drovx-agent-host", "version": env!("CARGO_PKG_VERSION") },
-                "_meta": { "drovx/chat": h.hub.chat_uri, "drovx/instance": h.hub.instance, "drovx/protocol": PROTOCOL },
+                "_meta": { "drovx/chat": h.hub.chat_uri, "drovx/instance": h.hub.instance, "drovx/protocol": PROTOCOL, "drovx/images": true },
                 "snapshots": snapshots,
                 "completionTriggerCharacters": ["/"],
             });
@@ -283,7 +283,7 @@ fn respond(h: &mut Host, client: &mut Option<(u64, String)>, tx: &std::sync::mps
             // A client of an earlier run of the host (the pane's program came back after a Rex
             // restart) gets a fresh snapshot: that run's sequence numbers mean nothing here.
             let same_run = params["_meta"]["drovx/instance"].as_str().is_none_or(|i| i == h.hub.instance);
-            let meta = json!({ "drovx/instance": h.hub.instance, "drovx/protocol": PROTOCOL });
+            let meta = json!({ "drovx/instance": h.hub.instance, "drovx/protocol": PROTOCOL, "drovx/images": true });
             let value = match h.hub.replay(last, &subs).filter(|_| same_run) {
                 Some(actions) => json!({ "type": "replay", "actions": actions, "missing": missing, "_meta": meta }),
                 None => {
@@ -371,9 +371,9 @@ fn dispatch(h: &mut Host, client_id: &str, params: &Value) {
                 h.hub.reject(&channel, action, origin, &why);
             }
             None => {
-                let (turn, text) = (a.turn_id.clone(), a.message.text.clone());
+                let (turn, message) = (a.turn_id.clone(), a.message.clone());
                 h.hub.emit(&channel, action, origin);
-                h.agent.prompt(&turn, &text);
+                h.agent.prompt(&turn, &message);
             }
         },
         StateAction::ChatPendingMessageSet(a) => match h.agent.refuse_pending(&a.id) {
@@ -381,9 +381,9 @@ fn dispatch(h: &mut Host, client_id: &str, params: &Value) {
                 h.hub.reject(&channel, action, origin, &why);
             }
             None => {
-                let (id, steering, text) = (a.id.clone(), a.kind == ahp_types::state::PendingMessageKind::Steering, a.message.text.clone());
+                let (id, steering, message) = (a.id.clone(), a.kind == ahp_types::state::PendingMessageKind::Steering, a.message.clone());
                 h.hub.emit(&channel, action, origin);
-                h.agent.queue(&mut h.hub, &id, steering, &text);
+                h.agent.queue(&mut h.hub, &id, steering, message);
             }
         },
         StateAction::ChatConfigChanged(a) => {
