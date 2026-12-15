@@ -113,6 +113,7 @@ fn install_app(host: &mut Host<'_>) -> JsResult<()> {
         json(ctx, serde_json::json!({
             "mode": s.mode, "themeDark": s.theme_dark, "themeLight": s.theme_light, "fontSize": s.font_size, "zoom": s.zoom,
             "uiFont": s.ui_font, "monoFont": s.mono_font, "confirmClose": s.confirm_close, "fontsFound": { "ui": ui, "mono": mono },
+            "hosts": s.hosts, "hostError": s.invalid_hosts.map(|(why, _)| why),
             "modelCycle": s.model_cycle, "treeSummary": s.tree_summary, "path": Settings::path().display().to_string(),
         }))
     });
@@ -145,6 +146,12 @@ fn install_app(host: &mut Host<'_>) -> JsResult<()> {
                 ("monoFont", Data::String(f)) if !f.trim().is_empty() => s.mono_font = f,
                 ("confirmClose", Data::Bool(b)) => s.confirm_close = b,
                 ("treeSummary", Data::String(t)) if crate::theme::TREE_SUMMARY.contains(&t.as_str()) => s.tree_summary = t,
+                ("hosts", value) => {
+                    if let Some((why, _)) = s.invalid_hosts {
+                        return Err(ctx.error(why));
+                    }
+                    s.hosts = crate::ssh::hosts(&json_of(&value)).map_err(|e| ctx.error(e))?;
+                }
                 ("modelCycle", value) => {
                     s.model_cycle = serde_json::from_value(json_of(&value)).map_err(|_| ctx.error("modelCycle takes a list of model IDs"))?;
                 }
@@ -229,17 +236,30 @@ fn install_app(host: &mut Host<'_>) -> JsResult<()> {
         Ok(Val::UNDEFINED)
     };
     let id = |ctx: &mut HostCtx<'_>, arg: Val, name: &str| ctx.as_str(arg).ok_or_else(|| ctx.error(&format!("{name}(id) takes an id string")));
-    let show_workspace = ctx.new_local_fn("showWorkspace", move |ctx, args| ask(Action::ShowWorkspace(id(ctx, args.get(0), "showWorkspace")?)));
+    let connection = ctx.new_local_fn("connection", move |ctx, args| {
+        let target = id(ctx, args.get(0), "connection")?;
+        let Data::Bool(connect) = Data::from_val(ctx, args.get(1)) else { return Err(ctx.error("connection(target, connect) takes a boolean")) };
+        crate::request(crate::Request::Connection(target, connect));
+        Ok(Val::UNDEFINED)
+    });
+    let workspace = move |target: Option<String>, action: Action| {
+        match target {
+            Some(t) => crate::request(crate::Request::Workspace(t, action)),
+            None => crate::request(crate::Request::Rex(action)),
+        }
+        Ok(Val::UNDEFINED)
+    };
+    let show_workspace = ctx.new_local_fn("showWorkspace", move |ctx, args| workspace(ctx.as_str(args.get(1)), Action::ShowWorkspace(id(ctx, args.get(0), "showWorkspace")?)));
     let show_tab = ctx.new_local_fn("showTab", move |ctx, args| ask(Action::ShowTab(id(ctx, args.get(0), "showTab")?)));
     let close_workspace = ctx.new_local_fn("closeWorkspace", move |ctx, args| ask(Action::CloseWorkspace(id(ctx, args.get(0), "closeWorkspace")?)));
-    let new_workspace = ctx.new_local_fn("newWorkspace", move |_, _| ask(Action::NewWorkspace));
+    let new_workspace = ctx.new_local_fn("newWorkspace", move |ctx, args| workspace(ctx.as_str(args.get(0)), Action::NewWorkspace));
     let new_tab = ctx.new_local_fn("newTab", move |_, _| ask(Action::NewTab));
     let close_tab = ctx.new_local_fn("closeTab", move |ctx, args| ask(Action::CloseTab(id(ctx, args.get(0), "closeTab")?)));
     let module = ctx.new_object(16);
     for (name, f) in [
         ("settings", settings), ("themes", themes), ("fonts", fonts), ("set", set), ("close", close), ("copy", copy), ("scrollToBottom", scroll_to_bottom), ("scrollCenter", scroll_center), ("rex", rex),
         ("keys", keys), ("recordKey", record_key), ("unbindKey", unbind_key), ("resetKey", reset_key),
-        ("showWorkspace", show_workspace), ("showTab", show_tab), ("newWorkspace", new_workspace), ("newTab", new_tab), ("closeWorkspace", close_workspace),
+        ("connection", connection), ("showWorkspace", show_workspace), ("showTab", show_tab), ("newWorkspace", new_workspace), ("newTab", new_tab), ("closeWorkspace", close_workspace),
         ("closeTab", close_tab),
     ] {
         ctx.obj_set_str(module, name, f);

@@ -1,4 +1,4 @@
-//! drovx's Rex client: one connection to the local Rex server, its workspaces (Rex sessions),
+//! drovx's Rex client: one connection to a Rex server, its workspaces (Rex sessions),
 //! each workspace's tabs (Rex windows) and the panes (terminal blocks) of the tab on screen.
 //! Nothing is created or started on its own: the person makes workspaces and panes.
 //!
@@ -70,7 +70,17 @@ fn close(kind: HumanClose, payload: Value) -> HostCommand {
     HostCommand::Request { method: kind.method().into(), payload }
 }
 
+enum Launch {
+    Tab,
+    Split(bool),
+    Restart { block: String, conversation: Option<String>, cwd: Option<String> },
+}
+
 pub struct Client {
+    pub remote: Option<crate::ssh::Tunnel>,
+    background: bool,
+    pending: Option<(String, Option<String>, Launch)>,
+    notice: String,
     host: Option<HostConnection>,
     /// The host worker's model as of the last poll.
     pub model: HostModel,
@@ -123,6 +133,10 @@ fn terminal_theme(t: &Theme) -> TerminalTheme {
 impl Client {
     pub fn new() -> Client {
         Client {
+            remote: None,
+            background: false,
+            pending: None,
+            notice: String::new(),
             host: None,
             model: HostModel::default(),
             terms: HashMap::new(),
@@ -146,11 +160,47 @@ impl Client {
         }
     }
 
-    /// Connects to the local Rex server (Rex's own default endpoint); the worker reconnects on
-    /// its own when the server goes and comes back.
+    pub fn target(&self) -> &str {
+        self.remote.as_ref().map_or("", |r| &r.host.target)
+    }
+
+    /// Rex block IDs are local to a server. Keep existing local drafts at their old paths.
+    pub fn agent_id(&self, block: &str) -> String {
+        match &self.remote {
+            Some(r) => format!("ssh:{}:{}:{block}", r.host.target, r.host.port),
+            None => block.to_owned(),
+        }
+    }
+
+    /// Settings and window focus follow the window; all Rex state stays with its server.
+    pub fn switch_to(&mut self, mut next: Client) -> Client {
+        self.drag = None;
+        self.confirm = None;
+        self.background = true;
+        next.background = false;
+        next.area = self.area;
+        std::mem::swap(&mut self.settings, &mut next.settings);
+        std::mem::swap(&mut self.window_focused, &mut next.window_focused);
+        self.send(HostCommand::Visibility(false));
+        next.send(HostCommand::Visibility(true));
+        next.invalidate();
+        std::mem::replace(self, next)
+    }
+
     pub fn connect(&mut self, waker: Waker) {
-        let endpoint = rex_rune::transport::local_endpoint();
-        let host = HostConnection::spawn(endpoint, None, None, None, true, self.theme.as_ref().map(TerminalTheme::args));
+        self.background = self.remote.is_some();
+        self.images = Some(rune::ImageCache::new(waker.clone()));
+        self.waker = Some(waker);
+        // Start the remote worker only once SSH has bound its socket. Otherwise the first
+        // thing every host shows is ENOENT, and Rex backs off before it can connect.
+        if self.remote.is_none() {
+            self.attach(rex_rune::transport::local_endpoint());
+        }
+    }
+
+    fn attach(&mut self, endpoint: String) {
+        let waker = self.waker.as_ref().unwrap();
+        let host = HostConnection::spawn(endpoint, None, None, None, !self.background, self.theme.as_ref().map(TerminalTheme::args));
         let (wake, news, w) = (host.wake.clone(), self.news.clone(), waker.clone());
         std::thread::spawn(move || {
             while wake.recv().is_ok() {
@@ -159,8 +209,6 @@ impl Client {
             }
         });
         self.host = Some(host);
-        self.images = Some(rune::ImageCache::new(waker.clone()));
-        self.waker = Some(waker);
     }
 
     /// Follows the text size, the code font and the theme: the grid's cell, the colours drawn
@@ -194,10 +242,33 @@ impl Client {
     /// Takes the worker's news: the model, new and gone terminals, their frames. True when
     /// anything shown may have changed.
     pub fn poll(&mut self, tx: &mut Tx) -> bool {
-        if !self.news.swap(false, Ordering::SeqCst) {
-            return false;
+        let mut changed = false;
+        while let Some(update) = self.remote.as_ref().and_then(|r| r.updates.try_recv().ok()) {
+            changed = true;
+            match update {
+                crate::ssh::Update::Status(status) => {
+                    let remote = self.remote.as_mut().unwrap();
+                    remote.status = status;
+                    if remote.status.is_empty() && self.host.is_none() {
+                        let endpoint = remote.endpoint();
+                        self.attach(endpoint);
+                    }
+                }
+                crate::ssh::Update::Installed(result) => {
+                    let Some((session, block, launch)) = self.pending.take() else { continue };
+                    self.notice.clear();
+                    match result {
+                        Err(e) => self.notice = format!("Cannot install the agent host: {e}"),
+                        Ok(path) if !self.background && self.model.connected && self.model.selected.as_ref() == Some(&session) && self.focused() == block => self.launch(launch, path),
+                        Ok(_) => self.notice = "Pane changed. Choose New agent again.".into(),
+                    }
+                }
+            }
         }
-        let Some(host) = &self.host else { return false };
+        if !self.news.swap(false, Ordering::SeqCst) {
+            return changed;
+        }
+        let Some(host) = &self.host else { return changed };
         let Ok(model) = host.model.lock().map(|m| m.clone()) else { return false };
         for (block, connection) in &model.terminals {
             let fresh = self.terms.get(block).is_none_or(|t| !Arc::ptr_eq(&t.connection.model, &connection.model));
@@ -225,8 +296,16 @@ impl Client {
             t.cache_images(self.images.as_ref());
             t.resize_if_owner(cell);
         }
+        // Remote panes advertise themselves by label. Preserve forwards during a reconnect.
+        if let Some(remote) = &mut self.remote && model.connected {
+            let blocks = model.views.values().flat_map(|v| &v.windows).flat_map(|w| &w.layers).flat_map(|l| &l.blocks);
+            let agents = blocks.filter(|b| b.label.as_deref() == Some(crate::agent::LABEL)).filter_map(|b| b.block_id.clone());
+            remote.forward(agents.collect());
+        }
         self.model = model;
-        self.claim_visible();
+        if !self.background {
+            self.claim_visible();
+        }
         self.track();
         true
     }
@@ -240,7 +319,7 @@ impl Client {
     }
 
     // Local changes also affect the tab snapshot and which agent statuses count as seen.
-    fn invalidate(&self) {
+    pub fn invalidate(&self) {
         self.news.store(true, Ordering::SeqCst);
         if let Some(w) = &self.waker {
             w();
@@ -344,7 +423,7 @@ impl Client {
 
     /// The blocks of the tab on screen.
     pub fn shown(&self) -> HashSet<String> {
-        self.model.window().filter(|_| !self.settings_active()).into_iter().flat_map(|w| &w.layers).flat_map(|l| &l.blocks).filter_map(|b| b.block_id.clone()).collect()
+        self.model.window().filter(|_| !self.settings_active()).into_iter().flat_map(|w| &w.layers).flat_map(|l| &l.blocks).filter_map(|b| b.block_id.as_ref().map(|id| self.agent_id(id))).collect()
     }
 
     pub fn focused(&self) -> Option<String> {
@@ -394,9 +473,9 @@ impl Client {
     /// the pane shows the chat once the host is up. The block is labelled an agent pane, and
     /// stays when its host ends: the chat says the agent ended, and a host that could not start
     /// leaves what it said.
-    fn agent_layout(&self, conversation: Option<&str>, cwd: Option<&str>) -> Value {
+    fn agent_layout(&self, program: String, conversation: Option<&str>, cwd: Option<&str>) -> Value {
         let mut layout = self.new_terminal();
-        let mut command = vec![crate::install::host_program()];
+        let mut command = vec![program];
         if let Some(id) = conversation {
             command.extend(["--session".to_owned(), id.to_owned()]);
         }
@@ -409,13 +488,30 @@ impl Client {
         layout
     }
 
-    fn new_agent_layout(&self) -> Value {
-        self.agent_layout(None, None)
+    fn start_agent(&mut self, launch: Launch) {
+        let Some(session) = self.model.selected.clone() else { return };
+        if let Some(remote) = &self.remote {
+            if self.pending.is_none() && self.model.connected {
+                self.pending = Some((session, self.focused(), launch));
+                self.notice = "Installing agent host…".into();
+                remote.install();
+                self.invalidate();
+            }
+        } else {
+            self.launch(launch, crate::install::host_program());
+        }
     }
 
-    /// An agent pane in a new tab, in the focused pane's folder.
+    fn launch(&mut self, launch: Launch, program: String) {
+        match launch {
+            Launch::Tab => self.open_terminal("session.new_window", json!({"window_label": DEFAULT_TAB_LABEL, "layout": self.agent_layout(program, None, None), "focus": true})),
+            Launch::Split(right) => self.split_layout(right, self.agent_layout(program, None, None)),
+            Launch::Restart { block, conversation, cwd } => self.restart_agent(program, block, conversation, cwd),
+        }
+    }
+
     pub fn new_agent(&mut self) {
-        self.open_terminal("session.new_window", json!({"window_label": DEFAULT_TAB_LABEL, "layout": self.new_agent_layout(), "focus": true}));
+        self.start_agent(Launch::Tab);
     }
 
     /// The workspace `block` is in.
@@ -426,9 +522,9 @@ impl Client {
     /// Starts the agent pane of `block` again, whose host is gone: a new agent pane takes its
     /// place, on `conversation` (else a new one) in `cwd` (else the home folder), and the old
     /// pane closes. Rex cannot start a block's program again, so the pane is a new block.
-    pub fn restart_agent(&self, block: String, conversation: Option<String>, cwd: Option<String>) {
+    fn restart_agent(&self, program: String, block: String, conversation: Option<String>, cwd: Option<String>) {
         let Some(session) = self.session_of(&block) else { return };
-        let layout = self.agent_layout(conversation.as_deref(), cwd.as_deref());
+        let layout = self.agent_layout(program, conversation.as_deref(), cwd.as_deref());
         let split = json!({"session_id": session, "anchor_id": block, "direction": "horizontal", "side": "after", "layout": layout, "focus": true});
         self.send(HostCommand::Request { method: "session.new_split".into(), payload: split });
         self.send(close(HumanClose::Pane, json!({"session_id": session, "block_id": block})));
@@ -437,7 +533,14 @@ impl Client {
     /// Splits the focused pane with a terminal, or an agent: `right` beside it, else below it.
     /// With no pane yet, it opens in a new tab.
     pub fn split(&mut self, right: bool, agent: bool) {
-        let layout = if agent { self.new_agent_layout() } else { self.new_terminal() };
+        if agent {
+            self.start_agent(Launch::Split(right));
+        } else {
+            self.split_layout(right, self.new_terminal());
+        }
+    }
+
+    fn split_layout(&mut self, right: bool, layout: Value) {
         let Some(block) = self.focused() else {
             return self.open_terminal("session.new_window", json!({"window_label": DEFAULT_TAB_LABEL, "layout": layout, "focus": true}));
         };
@@ -521,12 +624,8 @@ impl Client {
         });
     }
 
-    /// What the built-in `workspaces` and `tabs` shards draw (`@drovx/app`'s `rex()`), as JSON:
-    /// `{ connected, status, workspaces: [{ id, label, picked, status }], tabs: [{ id, label,
-    /// icon, title?, picked, status }] }`; a workspace's or tab's `status` is its most urgent agent status
-    /// (`idle`, `done`, `working`, `error`, `needs`).
-    /// `agent` gives an agent pane's conversation title (`None`: not an agent pane).
-    pub fn snapshot(&self, agent: impl Fn(&str) -> Option<String>) -> String {
+    /// This server's sidebar group, with the most urgent agent status of each workspace.
+    pub fn group(&self) -> Value {
         let m = &self.model;
         let workspaces: Vec<Value> = m
             .sessions
@@ -534,9 +633,17 @@ impl Client {
             .map(|w| {
                 let tabs = m.views.get(&w.session_id).into_iter().flat_map(|v| &v.windows).filter_map(|t| t.window_id.as_deref());
                 let status = status::rollup(tabs.map(|t| self.status_of(t)));
-                json!({ "id": w.session_id, "label": w.label, "picked": m.selected.as_deref() == Some(w.session_id.as_str()), "status": status.name() })
+                json!({ "id": w.session_id, "label": w.label, "picked": !self.background && m.selected.as_deref() == Some(w.session_id.as_str()), "status": status.name() })
             })
             .collect();
+        let status = self.remote.as_ref().map(|r| r.status.as_str()).filter(|s| !s.is_empty())
+            .unwrap_or_else(|| if self.host.is_some() && !m.connected { &m.status } else { &self.notice });
+        json!({ "target": self.target(), "connected": m.connected, "status": status, "workspaces": workspaces })
+    }
+
+    /// The foreground server's tabs, with agent titles from their conversations.
+    pub fn snapshot(&self, agent: impl Fn(&str) -> Option<String>) -> Value {
+        let m = &self.model;
         let current = self.current_tab();
         let mut tabs: Vec<Value> = m
             .view()
@@ -548,7 +655,7 @@ impl Client {
                 let mut panes = w.layers.iter().flat_map(|l| &l.blocks).filter(|b| b.block_id.is_some());
                 let pane = panes.clone().find(|b| b.block_id == w.focused_block_id).or_else(|| panes.next());
                 let block = pane.and_then(|b| b.block_id.as_deref());
-                let title = block.and_then(&agent);
+                let title = block.and_then(|b| agent(&self.agent_id(b)));
                 let (name, icon) = if title.is_some() || pane.and_then(|b| b.label.as_deref()) == Some(crate::agent::LABEL) {
                     ("Agent", "robot")
                 } else {
@@ -562,9 +669,9 @@ impl Client {
         if self.settings != SettingsTab::Closed {
             tabs.push(json!({ "id": SETTINGS_ID, "label": "Settings", "icon": "gear-six", "picked": self.settings_active(), "status": "idle", "local": true }));
         }
-        // Before the worker connects, `connected` is false and the status says why.
-        let status = if self.host.is_some() && !m.connected { m.status.clone() } else { String::new() };
-        json!({ "connected": m.connected, "status": status, "workspaces": workspaces, "tabs": tabs }).to_string()
+        let mut snapshot = self.group();
+        snapshot["tabs"] = Value::Array(tabs);
+        snapshot
     }
 
     /// Does what a built-in shard asked.
@@ -576,7 +683,12 @@ impl Client {
             Action::NewTab => self.new_tab(),
             Action::CloseWorkspace(id) => self.ask_close_workspace(id),
             Action::CloseTab(id) => self.close_tab(id),
-            Action::RestartAgent { block, conversation, cwd } => self.restart_agent(block, conversation, cwd),
+            Action::RestartAgent { block, conversation, cwd } => {
+                let (blocks, _) = self.blocks();
+                if let Some(id) = blocks.into_iter().find(|b| self.agent_id(b) == block) {
+                    self.start_agent(Launch::Restart { block: id, conversation, cwd });
+                }
+            }
         }
     }
 
@@ -634,7 +746,7 @@ impl Client {
 
     fn type_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         // An agent pane's keys are its composer's: one that reaches here gives it the focus.
-        if let Some(block) = self.focused().filter(|b| crate::agent::get(b).is_some()) {
+        if let Some(block) = self.focused().map(|b| self.agent_id(&b)).filter(|b| crate::agent::get(b).is_some()) {
             tx.focus(crate::agent::composer_key(&block), false);
             return true;
         }
@@ -653,7 +765,7 @@ impl Client {
     }
 
     pub fn paste(&mut self, text: &str) {
-        if self.focused().is_some_and(|b| crate::agent::get(&b).is_some()) {
+        if self.focused().is_some_and(|b| crate::agent::get(&self.agent_id(&b)).is_some()) {
             return;
         }
         if let Some(t) = self.focused().and_then(|b| self.terms.get_mut(&b)) {
@@ -918,7 +1030,7 @@ fn panes(s: &State, cx: &mut Cx<State>) -> El {
     let mut area = area;
     for p in &placements {
         let outlined = several && focused.as_deref() == Some(p.block.as_str());
-        area = area.child(match s.agents.get(&p.block) {
+        area = area.child(match s.agents.get(&c.agent_id(&p.block)) {
             Some(agent) => agent_pane(s, p, aw, ah, outlined, agent, cx),
             None => pane(s, p, aw, ah, outlined),
         });
@@ -1125,7 +1237,7 @@ mod tests {
         })).unwrap());
         c.model.programs.insert("editor".into(), "nvim".into());
         c.model.programs.insert("shell".into(), "zsh".into());
-        let snapshot: Value = serde_json::from_str(&c.snapshot(|b| (b == "agent").then(|| "Chat".into()))).unwrap();
+        let snapshot = c.snapshot(|b| (b == "agent").then(|| "Chat".into()));
         let tabs = &snapshot["tabs"];
         assert_eq!(tabs[0]["label"], "nvim");
         assert_eq!(tabs[0]["icon"], "file-code");
@@ -1212,7 +1324,7 @@ mod tests {
         assert_eq!(c.tab_ids(), ["one", SETTINGS_ID]);
         assert!(c.shown().is_empty());
         assert_eq!(c.focused(), None);
-        let snapshot: Value = serde_json::from_str(&c.snapshot(|_| None)).unwrap();
+        let snapshot = c.snapshot(|_| None);
         assert_eq!(snapshot["tabs"][0]["picked"], false);
         assert_eq!(snapshot["tabs"][1]["picked"], true);
         assert_eq!(snapshot["tabs"][1]["icon"], "gear-six");

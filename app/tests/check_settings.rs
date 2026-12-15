@@ -10,14 +10,18 @@ fn check(name: &str, clicks: &[&str]) -> (Value, Value) {
     fs::write(&settings, r#"{"font_size": 15}"#).unwrap();
     let script = dir.join("clicks.json");
     let events: Vec<_> = clicks.iter().enumerate().map(|(i, key)| {
-        serde_json::json!({"t": 0.3 + i as f64 * 0.4, "type": "click", "key": key})
+        let t = 0.3 + i as f64 * 0.6;
+        match key.strip_prefix("type:") {
+            Some(text) => serde_json::json!({"t": t, "type": "type", "text": text}),
+            None => serde_json::json!({"t": t, "type": "click", "key": key}),
+        }
     }).collect();
     fs::write(&script, serde_json::to_vec(&events).unwrap()).unwrap();
     let tree = dir.join("tree.json");
     let out = Command::new(env!("CARGO_BIN_EXE_drovx"))
         .env("DROVX_HOME", &dir)
         .env("DROVX_SHARDS", dir.join("shards"))
-        .args(["check", "settings", "--size", "630x420", "--script"])
+        .args(["check", "settings", "--size", "630x540", "--wait", "8", "--script"])
         .arg(&script)
         .arg("--out")
         .arg(dir.join("out.png"))
@@ -40,6 +44,26 @@ fn the_menu_switches_sections_and_only_shows_the_current_settings() {
     let has = |key: &str| drawn["elements"].as_array().unwrap().iter().any(|e| e["key"] == key);
     assert!(has("section-appearance") && has("app.settings"));
     assert!(!has("zoom-plus") && !has("tree-none") && !has("now"));
+}
+
+#[test]
+fn hosts_are_saved_edited_and_removed_without_connecting_in_check() {
+    let add = ["section-hosts", "add-host", "host-target", "type:dev@box", "host-port", "type:2200", "save-host"];
+    let (saved, _) = check("host", &add);
+    assert_eq!(saved["hosts"][0]["target"], "dev@box");
+    assert_eq!(saved["hosts"][0]["port"], "2200");
+    assert_eq!(saved["hosts"][0]["startup"], true);
+    let (saved, _) = check("edit", &[&add[..], &["edit-dev@box", "seg-No", "save-host"]].concat());
+    assert_eq!(saved["hosts"][0]["startup"], false);
+    let (saved, _) = check("remove", &[&add[..], &["remove-dev@box", "confirm-remove"]].concat());
+    assert!(saved["hosts"].is_null() || saved["hosts"] == serde_json::json!([]));
+}
+
+#[test]
+fn ssh_options_are_not_destinations() {
+    let (saved, drawn) = check("bad-host", &["section-hosts", "add-host", "host-target", "type:-V", "save-host"]);
+    assert!(saved["hosts"].is_null());
+    assert!(drawn["elements"].as_array().unwrap().iter().any(|e| e["text"].as_str().is_some_and(|s| s.contains("SSH alias"))));
 }
 
 #[test]

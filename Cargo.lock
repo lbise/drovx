@@ -1075,7 +1075,9 @@ dependencies = [
  "rune",
  "rune-kit",
  "rune-psychoscript",
+ "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

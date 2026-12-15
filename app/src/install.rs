@@ -96,29 +96,32 @@ pub struct Local {
 
 impl Machine for Local {
     fn sh(&self, script: &str, args: &[&str], input: Option<&[u8]>) -> Result<String, String> {
-        use std::io::Write;
-        use std::process::{Command, Stdio};
-        let mut child = Command::new("sh")
-            .arg("-c")
-            .arg(script)
-            .arg("sh")
-            .args(args)
-            .envs(self.env.iter().map(|(k, v)| (k, v)))
-            .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("cannot run sh: {e}"))?;
-        if let (Some(bytes), Some(mut stdin)) = (input, child.stdin.take()) {
-            stdin.write_all(bytes).map_err(|e| format!("cannot write to sh: {e}"))?;
-        }
-        let out = child.wait_with_output().map_err(|e| format!("sh: {e}"))?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            return Err(format!("{} ({})", err.trim(), out.status));
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        run(std::process::Command::new("sh").args(["-c", script, "sh"]).args(args).envs(self.env.iter().map(|(k, v)| (k, v))), input)
     }
+}
+
+pub fn run(cmd: &mut std::process::Command, input: Option<&[u8]>) -> Result<String, String> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = cmd
+        .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot run command: {e}"))?;
+    if let (Some(bytes), Some(mut stdin)) = (input, child.stdin.take())
+        && let Err(e) = stdin.write_all(bytes)
+    {
+        drop(stdin);
+        let _ = child.wait();
+        return Err(format!("cannot send input: {e}"));
+    }
+    let out = child.wait_with_output().map_err(|e| format!("sh: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("{} ({})", err.trim(), out.status));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// Installs the carried host (`carried`) on the machine unless the copy there says the same
@@ -135,8 +138,11 @@ pub fn install(m: &dyn Machine, carried: &Path) -> Result<String, String> {
     }
     let bytes = std::fs::read(carried).map_err(|e| format!("cannot read {}: {e}", carried.display()))?;
     // Written beside it, then renamed over it: a host running from the old copy keeps its file.
-    let copy = r#"f="$1"; mkdir -p "${f%/*}" && cat > "$f.new.$$" && chmod 755 "$f.new.$$" && mv -f "$f.new.$$" "$f""#;
-    m.sh(copy, &[&path], Some(&bytes)).map_err(|e| format!("cannot install the agent host in {path}: {e}"))?;
+    // Check compatibility on the destination before replacing a working binary.
+    let copy = r#"f="$1"; tmp="$f.new.$$"; trap 'rm -f "$tmp"' EXIT
+        mkdir -p "${f%/*}" && cat > "$tmp" && chmod 755 "$tmp" &&
+        [ "$("$tmp" --version)" = "$2" ] && mv -f "$tmp" "$f""#;
+    m.sh(copy, &[&path, &want], Some(&bytes)).map_err(|e| format!("cannot install the agent host in {path}: {e}"))?;
     Ok(path)
 }
 

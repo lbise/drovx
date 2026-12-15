@@ -19,17 +19,16 @@ function menu(keys, pickingFont) {
       if (page === "keys") app.recordKey(null);
       page = id;
     };
-    return ui.row({ key: `section-${id}`, h: kit.ROW, grow: 1, minW: 0, gap: 6, center: true, radius: 6,
+    return ui.row({ key: `section-${id}`, h: kit.ROW, grow: 1, minW: S.md * 7.6, gap: 6, center: true, radius: 6,
       fill: picked ? "surface" : "canvas", hover: picked ? "surface" : "hover", cursor: "pointer", onPress: select }, [
       kit.icon(warning ? "warning" : icon, { color: warning ? "warning" : picked ? "accent" : "muted", weight: picked ? "fill" : "regular" }),
       kit.body(label, { weight: picked ? "semibold" : "regular", color: picked ? "text" : "muted", truncate: true, shrink: true }),
     ]);
   }
-  // Wrap in pairs so a narrow pane gets two balanced rows.
-  const pair = { w: "full", maxW: (WIDTH - 2 * kit.PAD - 4) / 2, gap: 4 };
+
   return ui.row({ w: "full", maxW: WIDTH, px: kit.PAD, py: 8, wrap: true, justify: "center", gap: 4 }, [
-    ui.row(pair, [entry("appearance", "Appearance", "palette"), entry("chat", "Chat", "chat-circle")]),
-    ui.row(pair, [entry("panes", "Panes", "columns"), entry("keys", "Keybindings", "keyboard")]),
+    entry("appearance", "Appearance", "palette"), entry("chat", "Chat", "chat-circle"),
+    entry("panes", "Panes", "columns"), entry("hosts", "Hosts", "hard-drives"), entry("keys", "Keybindings", "keyboard"),
   ]);
 }
 
@@ -112,6 +111,85 @@ function choice(key, words, picked, onPress) {
     kit.body(words, { weight: picked ? "semibold" : "regular", color: picked ? "text" : "muted", grow: 1, minW: 0, truncate: true }),
     picked && kit.icon("check", { color: "accent", weight: "bold" }),
   ]);
+}
+
+let editing = null;
+let removing = "";
+let hostError = "";
+
+function hostsPage({ hosts, hostError: invalid, path }) {
+  const live = app.rex().hosts || [];
+  const note = (words, color) => kit.meta(words, { w: "full", wrap: true, noWrap: false, color: color || "muted" });
+  function cancel() {
+    editing = null;
+    removing = hostError = "";
+  }
+  function save(list) {
+    try {
+      app.set({ hosts: list });
+      cancel();
+    } catch (e) { hostError = e.message || String(e); }
+  }
+  if (invalid) return [block("SSH hosts", [
+    kit.body("Fix hosts in " + path + ": " + invalid, { w: "full", px: kit.PAD, wrap: true, color: "warning" }),
+  ])];
+  if (editing) {
+    const h = editing;
+    function submit() {
+      const next = { target: h.target.trim(), port: h.port.trim(), socket: h.socket.trim(), startup: h.startup };
+      save(h.original ? hosts.map(x => x.target === h.original ? next : x) : hosts.concat(next));
+    }
+    function field(name, label, placeholder) {
+      return ui.col({ w: "full", gap: 4, key: name }, [
+        kit.body(label),
+        ui.box({ w: "full", fill: "surface", border: "border", borderWidth: 1, radius: 6, px: 10, py: 6 }, [
+          ui.input({ key: "host-" + name, label, placeholder, value: h[name], onSubmit: submit,
+            keys: ["escape"], onKey: cancel, onChange: e => { h[name] = e.value; hostError = ""; } }),
+        ]),
+      ]);
+    }
+    return [block(h.original ? "Edit SSH host" : "Add SSH host", [
+      ui.col({ w: "full", gap: 12, px: kit.PAD }, [
+        field("target", "SSH destination", "Alias or user@hostname"),
+        field("port", "Port", "Use SSH config"),
+        field("socket", "Rex socket", "Detect automatically"),
+        kit.field("Connect on startup", kit.segmented(["Yes", "No"], h.startup ? "Yes" : "No", v => { h.startup = v === "Yes"; }), { px: 0 }),
+        note("Use an SSH key or agent. Sign in once in a terminal to verify the host key. Rex must be installed on the host."),
+        hostError && note(hostError, "danger"),
+        ui.row({ w: "full", justify: "end", gap: 8 }, [
+          kit.button("Cancel", cancel), kit.button("Save", submit, { key: "save-host", tone: "primary" }),
+        ]),
+      ]),
+    ])];
+  }
+  function row(h) {
+    const target = h.target;
+    const c = live.find(x => x.target === target);
+    const remove = removing === target;
+    return ui.col({ key: target, w: "full", gap: 6, py: 8, px: kit.PAD }, [
+      ui.row({ w: "full", align: "center", gap: 6 }, [
+        kit.icon("hard-drive", { color: c && c.connected ? "success" : "muted" }),
+        kit.body(target + (h.port ? ":" + h.port : ""), { grow: 1, minW: 0, truncate: true, weight: "medium", help: target }),
+        !remove && kit.button(c ? "Disconnect" : "Connect", () => app.connection(target, !c), { key: "connect-" + target }),
+        !remove && kit.iconButton("pencil-simple", () => { cancel(); editing = { ...h, original: target }; }, { key: "edit-" + target, help: "Edit host" }),
+        !remove && kit.iconButton("trash", () => { removing = target; }, { key: "remove-" + target, help: "Remove host" }),
+      ]),
+      remove ? note("Disconnect and remove this host? Remote workspaces and agents will keep running.") :
+        note((!c ? "Disconnected" : c.connected ? "Connected" : "Connecting…") + (h.startup ? " · Connects on startup" : " · Manual connection")),
+      !remove && c && c.status && note(c.status, "warning"),
+      remove && ui.row({ gap: 8 }, [
+        kit.button("Cancel", cancel), kit.button("Remove", () => save(hosts.filter(x => x.target !== target)), { key: "confirm-remove", tone: "danger" }),
+      ]),
+    ]);
+  }
+  return [block("SSH hosts", [
+    ...hosts.map(row),
+    ui.col({ w: "full", gap: 12, px: kit.PAD, pt: 8, align: "start" }, [
+      !hosts.length && note("Connect to another machine to see its workspaces alongside your local ones."),
+      hostError && note(hostError, "danger"),
+      kit.button("Add host", () => { cancel(); editing = { target: "", port: "", socket: "", startup: true }; }, { key: "add-host", tone: "primary" }),
+    ]),
+  ])];
 }
 
 function panesPage(s) {
@@ -229,6 +307,7 @@ module.exports = {
     const rows = pickingFont ? fontPage(s, page)
       : page === "keys" ? keysPage(keys)
       : page === "chat" ? chatPage(s)
+      : page === "hosts" ? hostsPage(s)
       : page === "panes" ? panesPage(s)
       : appearancePage(s);
     return ui.col({ w: "full", h: "full", align: "center" }, [

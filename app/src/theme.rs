@@ -177,6 +177,9 @@ pub struct Settings {
     pub zoom: u16,
     /// Closing a pane asks first (its program ends).
     pub confirm_close: bool,
+    pub hosts: Vec<crate::ssh::Host>,
+    // Preserve a malformed hand edit when another setting is saved.
+    pub invalid_hosts: Option<(&'static str, serde_json::Value)>,
     /// The `keys` section as written (`Null` when absent): rebound shortcuts (`keymap.rs`).
     /// Kept as it is, unreadable entries too, so saving the settings never loses one.
     pub keys: serde_json::Value,
@@ -201,6 +204,8 @@ impl Default for Settings {
             font_size: 14.,
             zoom: 100,
             confirm_close: true,
+            hosts: vec![],
+            invalid_hosts: None,
             keys: serde_json::Value::Null,
             model_cycle: vec![],
             tree_summary: "ask".into(),
@@ -224,6 +229,11 @@ impl Settings {
             return LAST.lock().unwrap().clone().unwrap_or(d);
         };
         let s = |k: &str, d: &str| j[k].as_str().filter(|v| !v.is_empty()).unwrap_or(d).to_owned();
+        let (hosts, invalid_hosts) = match j.get("hosts").map(crate::ssh::hosts) {
+            Some(Ok(hosts)) => (hosts, None),
+            Some(Err(why)) => (vec![], Some((why, j["hosts"].clone()))),
+            None => (vec![], None),
+        };
         let read = Settings {
             mode: s("mode", &d.mode),
             theme_dark: s("theme_dark", &d.theme_dark),
@@ -233,6 +243,8 @@ impl Settings {
             font_size: j["font_size"].as_f64().map(|v| (v as f32).clamp(9., 24.)).unwrap_or(d.font_size),
             zoom: j["zoom"].as_i64().map(|n| n.clamp(75, 200) as u16).unwrap_or(d.zoom),
             confirm_close: j["confirm_close"].as_bool().unwrap_or(d.confirm_close),
+            hosts,
+            invalid_hosts,
             keys: j["keys"].clone(),
             model_cycle: serde_json::from_value(j["model_cycle"].clone()).unwrap_or_default(),
             tree_summary: j["tree_summary"].as_str().filter(|t| TREE_SUMMARY.contains(t)).unwrap_or(&d.tree_summary).to_owned(),
@@ -252,6 +264,11 @@ impl Settings {
             "zoom": self.zoom,
             "confirm_close": self.confirm_close,
         });
+        if let Some((_, raw)) = &self.invalid_hosts {
+            json["hosts"] = raw.clone();
+        } else if !self.hosts.is_empty() {
+            json["hosts"] = serde_json::json!(self.hosts);
+        }
         if !self.model_cycle.is_empty() {
             json["model_cycle"] = serde_json::json!(self.model_cycle);
         }

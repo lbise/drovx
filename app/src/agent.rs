@@ -1,7 +1,9 @@
 //! Agent panes: a pane whose Rex block runs drovx's agent host (`agent-host/`), shown as the
 //! chat instead of a terminal (ADR 0004).
 //!
-//! drovx finds an agent pane by its socket: the host serves the conversation over AHP on
+//! On SSH hosts Rex's block label identifies the pane and drovx forwards its socket to
+//! a private directory. IDs for drafts and chats are scoped to that host.
+//! Locally drovx finds an agent pane by its socket: the host serves the conversation over AHP on
 //! `<state>/drovx/agents/<block>.sock`, named by the block's ID (the same rule as the host's).
 //! Every agent pane of every workspace gets a [`Conversation`] (main.rs), which keeps an AHP
 //! client connected: it initializes, subscribes to the chat the host names, applies the actions
@@ -660,13 +662,9 @@ impl Conversation {
         Ok(())
     }
 
-    /// Connects to the agent host in `block` and keeps connected until [`Conversation::close`];
+    /// Connects to the agent host at `socket` and keeps connected until [`Conversation::close`];
     /// `wake` tells the UI thread of news.
-    pub fn open(block: &str, wake: impl Fn() + Send + 'static) -> Arc<Conversation> {
-        Conversation::connect(block, socket_for(block), wake)
-    }
-
-    fn connect(id: &str, socket: PathBuf, wake: impl Fn() + Send + 'static) -> Arc<Conversation> {
+    pub fn connect(id: &str, socket: PathBuf, wake: impl Fn() + Send + 'static) -> Arc<Conversation> {
         let conv = Arc::new(Conversation::new(id, false));
         CONVERSATIONS.lock().unwrap().insert(id.to_owned(), conv.clone());
         let c = conv.clone();
@@ -715,7 +713,7 @@ impl Conversation {
     /// (`install.rs`), and why the host could not be installed.
     pub fn describe(&self) -> Value {
         let mut d = self.view.lock().unwrap().describe(&self.id);
-        if !self.recorded {
+        if !self.recorded && !self.id.starts_with("ssh:") {
             let offer = crate::install::current_offer().map(|o| json!({ "line": o.line, "file": o.file }));
             d["setup"] = json!({ "trust": offer, "problem": crate::install::problem() });
         }
@@ -1035,11 +1033,17 @@ impl Conversation {
         while !self.closed.load(Ordering::SeqCst) {
             match UnixStream::connect(socket) {
                 Ok(stream) => {
-                    tries = 0;
                     self.session(stream, wake);
                     let mut v = self.view.lock().unwrap();
+                    // An SSH forward accepts locally even when the remote socket is gone.
+                    tries = if v.connected { 0 } else { tries.saturating_add(1) };
                     v.connected = false;
-                    v.status = "Lost the agent host; reconnecting…".into();
+                    if tries >= 10 && self.id.starts_with("ssh:") {
+                        v.ended = true;
+                        v.status = "The remote agent host is not answering. Check the SSH connection or start the agent again.".into();
+                    } else {
+                        v.status = "Lost the agent host; reconnecting…".into();
+                    }
                     // A prompt in flight may be lost with the connection: the replay shows it
                     // if the host took it. A listing asked for is lost with it.
                     v.pending = None;
@@ -1055,13 +1059,19 @@ impl Conversation {
                     self.changed(wake);
                 }
                 Err(e) => {
-                    tries += 1;
+                    tries = tries.saturating_add(1);
                     // After a second (the time Rex takes to bring a pane's program back), say why.
                     if tries == 10 {
                         let mut v = self.view.lock().unwrap();
                         // Locally, a socket nobody listens on means its host is gone for good.
-                        v.ended = matches!(e.kind(), std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound);
-                        v.status = if v.ended { ENDED.into() } else { format!("Cannot reach the agent host: {e}") };
+                        v.ended = !self.id.starts_with("ssh:") && matches!(e.kind(), std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound);
+                        v.status = if self.id.starts_with("ssh:") {
+                            "Waiting for the SSH connection…".into()
+                        } else if v.ended {
+                            ENDED.into()
+                        } else {
+                            format!("Cannot reach the agent host: {e}")
+                        };
                         drop(v);
                         self.changed(wake);
                     }
@@ -1094,7 +1104,14 @@ impl Conversation {
             };
             let _ = tx.send(first);
         }
-        *self.out.lock().unwrap() = Some(tx.clone());
+        {
+            let mut out = self.out.lock().unwrap();
+            if self.closed.load(Ordering::SeqCst) {
+                return;
+            }
+            // close() drops the only sender so the writer also wakes a blocked reader.
+            *out = Some(tx);
+        }
         let mut reader = BufReader::new(stream);
         let mut buf = Vec::new();
         while reader.read_until(b'\n', &mut buf).map(|n| n > 0).unwrap_or(false) {
@@ -1103,7 +1120,9 @@ impl Conversation {
             }
             if let Ok(msg) = serde_json::from_slice::<Value>(&buf) {
                 let mut v = self.view.lock().unwrap();
-                if let Next::Subscribe(chat) = v.take(&msg, &self.client_id) {
+                if let Next::Subscribe(chat) = v.take(&msg, &self.client_id)
+                    && let Some(tx) = self.out.lock().unwrap().as_ref()
+                {
                     let _ = tx.send(request(2, "subscribe", json!({ "channel": chat })));
                 }
                 self.remember(&v);

@@ -1,0 +1,92 @@
+//! One Rex client per connected machine. Only the foreground one takes input or sizes panes.
+use crate::{
+    State,
+    rex::client::Client,
+    ssh::{Host, Tunnel},
+};
+
+impl State {
+    pub fn activate(&mut self, target: &str) -> bool {
+        if self.rex.target() == target {
+            return true;
+        }
+        let Some(next) = self.background.remove(target) else { return false };
+        let old = self.rex.switch_to(next);
+        self.background.insert(old.target().to_owned(), old);
+        true
+    }
+
+    pub fn connect_host(&mut self, host: Host) {
+        let Some(wake) = self.waker.clone() else { return };
+        if self.rex.target() == host.target || self.background.contains_key(&host.target) {
+            return;
+        }
+        let target = host.target.clone();
+        let mut client = Client::new();
+        client.remote = match Tunnel::open(host, wake.clone()) {
+            Ok(tunnel) => Some(tunnel),
+            Err(e) => {
+                eprintln!("drovx: {target}: cannot create SSH socket directory: {e}");
+                return;
+            }
+        };
+        client.restyle(self.settings.font_size, self.theme());
+        client.confirm_close = self.settings.confirm_close;
+        client.connect(wake);
+        self.background.insert(target, client);
+        self.rex.invalidate();
+    }
+
+    pub fn connection(&mut self, target: &str, connect: bool) {
+        if target.is_empty() || self.only.is_some() {
+            return;
+        }
+        if connect {
+            if let Some(h) = self.settings.hosts.iter().find(|h| h.target == target) {
+                self.connect_host(h.clone());
+            }
+        } else {
+            if self.rex.target() == target {
+                self.activate("");
+            }
+            self.background.remove(target);
+            // This is a detach, not a pane close: keep drafts and conversation IDs.
+            self.agents.retain(|_, p| {
+                if p.target == target {
+                    p.conversation.close();
+                    return false;
+                }
+                true
+            });
+        }
+        self.rex.invalidate();
+    }
+
+    pub fn configure_hosts(&mut self, next: &[Host]) {
+        for old in self.settings.hosts.clone() {
+            let new = next.iter().find(|h| h.target == old.target);
+            if new.is_none_or(|h| h.port != old.port || h.socket != old.socket) {
+                let connected = self.rex.target() == old.target || self.background.contains_key(&old.target);
+                self.connection(&old.target, false);
+                if connected && let Some(h) = new {
+                    self.connect_host(h.clone());
+                }
+            }
+        }
+        for h in next {
+            if h.startup && !self.settings.hosts.iter().any(|old| old.target == h.target && old.startup) {
+                self.connect_host(h.clone());
+            }
+        }
+    }
+
+    pub fn snapshot(&self) -> String {
+        let mut snapshot = self.rex.snapshot(|id| self.agents.get(id).map(|p| p.conversation.title()));
+        let groups: Vec<_> = std::iter::once("")
+            .chain(self.settings.hosts.iter().map(|h| h.target.as_str()))
+            .filter_map(|target| if target == self.rex.target() { Some(self.rex.group()) } else { self.background.get(target).map(Client::group) })
+            .collect();
+        snapshot["hosts"] = groups.into();
+        snapshot.to_string()
+    }
+}

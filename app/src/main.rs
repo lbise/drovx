@@ -12,6 +12,7 @@ mod agent;
 mod ask;
 mod frame;
 mod host;
+mod hosts;
 mod icons;
 mod install;
 mod keymap;
@@ -19,6 +20,7 @@ mod nodes;
 mod rex;
 mod settings;
 mod shard;
+mod ssh;
 mod theme;
 mod work;
 
@@ -58,6 +60,8 @@ pub struct State {
     kit: std::rc::Rc<str>,
     /// The Rex client: workspaces and their panes (not connected in `drovx check`).
     pub rex: rex::client::Client,
+    /// Connected clients other than the one on screen, by SSH target ("" is local).
+    background: BTreeMap<String, rex::client::Client>,
     /// The shortcuts, from the settings' `keys` section.
     pub keymap: keymap::Keymap,
     symbols_loaded: bool,
@@ -75,6 +79,8 @@ pub struct State {
 
 /// An agent pane: its conversation with the agent host, and the chat (a built-in shard).
 pub struct AgentPane {
+    target: String,
+    block: String,
     pub conversation: Arc<agent::Conversation>,
     pub shard: Shard,
 }
@@ -268,6 +274,8 @@ pub enum Request {
     Close,
     /// Something of the Rex client's: show or make a workspace or tab.
     Rex(rex::client::Action),
+    Connection(String, bool),
+    Workspace(String, rex::client::Action),
     /// Put this text on the clipboard.
     Copy(String),
     PickImages(String),
@@ -337,6 +345,7 @@ fn init() -> State {
         rex_seen: String::new(),
         kit: read_kit().into(),
         rex: rex::client::Client::new(),
+        background: BTreeMap::new(),
         keymap,
         symbols_loaded: false,
         inputs: Default::default(),
@@ -405,7 +414,12 @@ pub fn apply(s: &mut State, settings: Settings, themes: BTreeMap<String, Theme>,
     let looks = Looks::pick(&settings, &themes);
     let restyle = looks != s.looks || settings.font_size != s.settings.font_size;
     let rekey = settings.keys != s.settings.keys;
-    s.rex.confirm_close = settings.confirm_close;
+    if settings.hosts != s.settings.hosts && s.only.is_none() {
+        s.configure_hosts(&settings.hosts);
+    }
+    for c in s.background.values_mut().chain([&mut s.rex]) {
+        c.confirm_close = settings.confirm_close;
+    }
     s.settings = settings;
     if rekey {
         s.keymap = keymap::Keymap::build(&s.settings.keys);
@@ -472,7 +486,9 @@ fn refresh(s: &mut State, names: &[&str]) {
 }
 
 fn restyle_all(s: &mut State) {
-    s.rex.restyle(s.settings.font_size, s.looks.for_dark(s.dark));
+    for c in s.background.values_mut().chain([&mut s.rex]) {
+        c.restyle(s.settings.font_size, s.looks.for_dark(s.dark));
+    }
     let (looks, settings, dark, kit, waker) = (s.looks.clone(), s.settings.clone(), s.dark, s.kit.clone(), s.waker.clone());
     for sh in s.all_shards() {
         sh.restyle(&looks, &settings, dark, &kit, waker.as_ref());
@@ -519,6 +535,9 @@ fn setup(s: &mut State, waker: Waker) {
         return;
     }
     s.rex.connect(waker.clone());
+    for host in s.settings.hosts.clone().into_iter().filter(|h| h.startup) {
+        s.connect_host(host);
+    }
     // The agent host on this machine, and the offer of Rex's trust rule for it.
     let wake = waker.clone();
     install::setup(move || {
@@ -572,6 +591,12 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             Request::Apply => apply(s, Settings::read(), theme::all(), tx),
             Request::Close => s.rex.close_settings(),
             Request::Rex(action) => s.rex.act(action),
+            Request::Connection(target, connect) => s.connection(&target, connect),
+            Request::Workspace(target, action) => {
+                if s.activate(&target) {
+                    s.rex.act(action);
+                }
+            }
             Request::Copy(text) => tx.copy(&text),
             Request::PickImages(id) => {
                 let options = rune::FileDialogOptions { title: "Attach images".into(), ..Default::default() }
@@ -599,16 +624,19 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         keymap::record(None);
         refresh_settings(s);
     }
-    let rex_changed = s.rex.poll(tx) | sync_agents(s, tx);
+    let mut rex_changed = s.rex.poll(tx);
+    for c in s.background.values_mut() {
+        rex_changed |= c.poll(tx);
+    }
+    rex_changed |= sync_agents(s, tx);
     changed |= rex_changed;
     // The workspace list and tab bar redraw when what they show changed, not for terminal output.
     if rex_changed {
-        let agents = &s.agents;
-        let now = s.rex.snapshot(|block| agents.get(block).map(|p| p.conversation.title()));
+        let now = s.snapshot();
         if now != s.rex_seen {
             *rex::client::SNAPSHOT.lock().unwrap() = now.clone();
             s.rex_seen = now;
-            refresh(s, &["workspaces", "tabs"]);
+            refresh(s, &["workspaces", "tabs", "settings"]);
         }
     }
     let new_fonts = NEW_FONTS.lock().unwrap().take();
@@ -676,28 +704,46 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
 /// agent pane's composer takes the keys.
 fn sync_agents(s: &mut State, tx: &mut Tx) -> bool {
     let mut changed = false;
-    let (blocks, complete) = s.rex.blocks();
-    s.agents.retain(|block, p| {
-        let keep = !complete || blocks.contains(block);
-        if !keep {
-            p.conversation.close();
-            agent::forget(block);
-            changed = true;
+    let mut new = Vec::new();
+    for client in s.background.values_mut().chain([&mut s.rex]) {
+        let (blocks, complete) = client.blocks();
+        let target = client.target().to_owned();
+        if complete {
+            s.agents.retain(|id, p| {
+                if p.target != target || blocks.contains(&p.block) {
+                    return true;
+                }
+                p.conversation.close();
+                agent::forget(id);
+                changed = true;
+                false
+            });
         }
-        keep
-    });
-    if complete && s.agents_swept.elapsed() > std::time::Duration::from_secs(10) {
-        s.agents_swept = std::time::Instant::now();
-        agent::sweep(&agent::agents_dir(), &blocks);
+        if client.remote.is_none() && complete && s.agents_swept.elapsed() > std::time::Duration::from_secs(10) {
+            s.agents_swept = std::time::Instant::now();
+            agent::sweep(&agent::agents_dir(), &blocks);
+        }
+        for block in blocks {
+            let id = client.agent_id(&block);
+            if s.agents.contains_key(&id) {
+                continue;
+            }
+            let socket = match &client.remote {
+                Some(remote) => remote.socket(&block),
+                None => Some(agent::socket_for(&block)).filter(|path| path.exists()),
+            };
+            if let Some(socket) = socket {
+                new.push((target.clone(), block, id, socket));
+            }
+        }
     }
-    let new: Vec<String> = blocks.iter().filter(|b| !s.agents.contains_key(*b) && agent::socket_for(b).exists()).cloned().collect();
-    for block in new {
+    for (target, block, id, socket) in new {
         let Some(waker) = s.waker.clone() else { break };
-        let conversation = agent::Conversation::open(&block, move || waker());
+        let conversation = agent::Conversation::connect(&id, socket, move || waker());
         let dir = shard::dir(&s.root, shard::CHAT);
-        let sh = Shard::open_for(shard::CHAT, Some(&block), &dir, &s.log_dir, &s.looks, &s.settings, s.dark, &s.kit);
+        let sh = Shard::open_for(shard::CHAT, Some(&id), &dir, &s.log_dir, &s.looks, &s.settings, s.dark, &s.kit);
         sh.script.set_waker(s.waker.clone().expect("checked above"));
-        s.agents.insert(block, AgentPane { conversation, shard: sh });
+        s.agents.insert(id, AgentPane { target, block, conversation, shard: sh });
         changed = true;
     }
     // Off screen, a chat keeps its news for when it is shown.
@@ -709,7 +755,7 @@ fn sync_agents(s: &mut State, tx: &mut Tx) -> bool {
         }
     }
     // The focused pane is an agent pane and no text field has the keys: its composer takes them.
-    if let Some(block) = s.rex.focused().filter(|b| s.agents.contains_key(b))
+    if let Some(block) = s.rex.focused().map(|b| s.rex.agent_id(&b)).filter(|b| s.agents.contains_key(b))
         && s.input_focus.is_none() && s.rex.confirm.is_none()
     {
         tx.focus_when_shown(agent::composer_key(&block), false);

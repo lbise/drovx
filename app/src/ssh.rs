@@ -1,0 +1,245 @@
+//! Saved OpenSSH destinations. Authentication, keys and jump hosts belong in ~/.ssh/config.
+use crate::install::{self, Machine};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Host {
+    pub target: String,
+    #[serde(default)]
+    pub port: String,
+    #[serde(default)]
+    pub socket: String,
+    #[serde(default)]
+    pub startup: bool,
+}
+
+pub fn hosts(value: &serde_json::Value) -> Result<Vec<Host>, &'static str> {
+    let hosts = Vec::<Host>::deserialize(value).map_err(|_| "Expected a list of SSH hosts.")?;
+    for (i, h) in hosts.iter().enumerate() {
+        if h.target.is_empty()
+            || h.target.starts_with('-')
+            || h.target.len() > 160
+            || !h.target.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_@".contains(&b))
+            || h.target.split('@').any(str::is_empty)
+            || h.target.matches('@').count() > 1
+        {
+            return Err("Enter an SSH alias, hostname or user@hostname, without options.");
+        }
+        if !h.port.is_empty() && (!h.port.bytes().all(|b| b.is_ascii_digit()) || !h.port.parse::<u16>().is_ok_and(|p| p > 0)) {
+            return Err("Use a port from 1 to 65535, or leave it blank.");
+        }
+        if !h.socket.is_empty() && !socket_path(&h.socket) {
+            return Err("Use an absolute Rex socket path without : or %, or leave it blank.");
+        }
+        if hosts[..i].iter().any(|other| other.target == h.target) {
+            return Err("That host is already saved. Use a different SSH alias.");
+        }
+    }
+    Ok(hosts)
+}
+
+fn socket_path(path: &str) -> bool {
+    path.starts_with('/') && !path.contains([':', '%']) && !path.chars().any(char::is_control)
+}
+
+/// The UI only deals in stable local paths. One worker owns the SSH connection, restores
+/// its forwards after a drop, and installs the carried host on demand, never on the UI thread.
+pub struct Tunnel {
+    pub host: Host,
+    dir: PathBuf,
+    requests: Sender<Request>,
+    pub updates: Receiver<Update>,
+    agents: HashSet<String>,
+    pub status: String,
+}
+
+enum Request {
+    Agents(HashSet<String>),
+    Install,
+}
+
+pub enum Update {
+    Status(String),
+    Installed(Result<String, String>),
+}
+
+impl Tunnel {
+    pub fn open(host: Host, wake: rune::Waker) -> Result<Self, String> {
+        // Short paths (sockaddr_un), private even when several windows use the same alias.
+        let tmp =
+            tempfile::Builder::new().prefix("drovx-").permissions(std::fs::Permissions::from_mode(0o700)).tempdir_in("/tmp").map_err(|e| e.to_string())?;
+        let dir = tmp.path().to_owned();
+        let (requests, rx) = mpsc::channel();
+        let (tx, updates) = mpsc::channel();
+        let config = host.clone();
+        std::thread::spawn(move || {
+            let send = |update| {
+                let _ = tx.send(update);
+                wake();
+            };
+            let mut agents = HashSet::new();
+            let remote = Remote(tmp.path());
+            loop {
+                match remote.session(&config, &rx, &mut agents, &send) {
+                    Ok(()) => break,
+                    Err(e) => send(Update::Status(format!("{e} Retrying…"))),
+                }
+                loop {
+                    match rx.recv_timeout(Duration::from_secs(3)) {
+                        Ok(Request::Agents(next)) => agents = next,
+                        Ok(Request::Install) => send(Update::Installed(Err("SSH disconnected. Try New agent again.".into()))),
+                        Err(RecvTimeoutError::Disconnected) => return,
+                        Err(RecvTimeoutError::Timeout) => break,
+                    }
+                }
+            }
+        });
+        Ok(Self { host, dir, requests, updates, agents: HashSet::new(), status: "Connecting over SSH…".into() })
+    }
+
+    pub fn endpoint(&self) -> String {
+        format!("unix://{}/rex", self.dir.display())
+    }
+
+    pub fn socket(&self, block: &str) -> Option<PathBuf> {
+        self.agents.contains(block).then(|| self.dir.join(format!("agent-{}", block.trim_start_matches("block:"))))
+    }
+
+    pub fn forward(&mut self, mut agents: HashSet<String>) {
+        // Never let server-supplied block IDs name paths outside our socket directory.
+        agents.retain(|b| {
+            let id = b.trim_start_matches("block:");
+            !id.is_empty() && id.len() <= 64 && id.bytes().all(|v| v.is_ascii_alphanumeric() || v == b'-' || v == b'_')
+        });
+        if agents != self.agents {
+            self.agents = agents;
+            let _ = self.requests.send(Request::Agents(self.agents.clone()));
+        }
+    }
+
+    pub fn install(&self) {
+        let _ = self.requests.send(Request::Install);
+    }
+}
+
+struct Master(Child);
+
+impl Drop for Master {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+struct Remote<'a>(&'a Path);
+
+impl Machine for Remote<'_> {
+    fn sh(&self, script: &str, args: &[&str], input: Option<&[u8]>) -> Result<String, String> {
+        // ssh joins arguments into a single shell command. Quote every word, including
+        // absolute paths returned by the other machine.
+        let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+        let mut command = format!("sh -c {} sh", quote(script));
+        for arg in args {
+            command.push(' ');
+            command.push_str(&quote(arg));
+        }
+        install::run(self.slave().args(["drovx", &command]), input)
+    }
+}
+
+impl Remote<'_> {
+    fn slave(&self) -> Command {
+        let mut cmd = Command::new("ssh");
+        // Never fall back to a fresh connection if our private master has gone away.
+        cmd.args(["-F", "/dev/null", "-oProxyCommand=false", "-S"]).arg(self.0.join("control"));
+        cmd
+    }
+
+    fn forward(&self, name: &str, remote: &str, add: bool) -> Result<(), String> {
+        let local = self.0.join(name);
+        if add {
+            let _ = std::fs::remove_file(&local);
+        }
+        let spec = format!("{}:{remote}", local.display());
+        install::run(self.slave().args(["-O", if add { "forward" } else { "cancel" }, "-L", &spec, "drovx"]), None)?;
+        Ok(())
+    }
+
+    fn session(&self, host: &Host, rx: &Receiver<Request>, agents: &mut HashSet<String>, send: &impl Fn(Update)) -> Result<(), String> {
+        let control = self.0.join("control");
+        let _ = std::fs::remove_file(&control);
+        let mut cmd = Command::new("ssh");
+        cmd.args(["-T", "-M", "-S"]).arg(&control).args([
+            "-oBatchMode=yes",
+            "-oControlPersist=no",
+            "-oConnectTimeout=10",
+            "-oServerAliveInterval=5",
+            "-oServerAliveCountMax=2",
+            "-oClearAllForwardings=yes",
+            "-oForwardAgent=no",
+        ]);
+        if !host.port.is_empty() {
+            cmd.args(["-p", &host.port]);
+        }
+        // EOF when drovx exits also ends the master, even on a process::exit.
+        let log = self.0.join("ssh.log");
+        let err = std::fs::File::create(&log).map_err(|e| e.to_string())?;
+        let mut master = Master(
+            cmd.args(["--", &host.target, "exec sh -c 'read line'"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(err)
+                .spawn()
+                .map_err(|e| format!("Cannot run ssh: {e}"))?,
+        );
+        let start = Instant::now();
+        while !control.exists() {
+            if master.0.try_wait().map_err(|e| e.to_string())?.is_some() {
+                return Err(std::fs::read_to_string(log).unwrap_or_default().trim().to_owned());
+            }
+            if start.elapsed() > Duration::from_secs(15) {
+                return Err("SSH timed out.".into());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let rex = if host.socket.is_empty() {
+            let info = self.sh(r#"PATH="$PATH:$HOME/.local/bin" rex whoami --json"#, &[], None)?;
+            let json: serde_json::Value = serde_json::from_str(&info).map_err(|e| format!("rex whoami: {e}"))?;
+            json["endpoint"].as_str().and_then(|e| e.strip_prefix("unix://")).filter(|p| socket_path(p)).ok_or("Rex did not report a Unix socket.")?.to_owned()
+        } else {
+            host.socket.clone()
+        };
+        let base = self.sh(r#"printf '%s' "${XDG_STATE_HOME:-$HOME/.local/state}/drovx/agents""#, &[], None)?;
+        if !socket_path(&base) {
+            return Err("Invalid remote agent directory.".into());
+        }
+        self.forward("rex", &rex, true)?;
+        send(Update::Status(String::new()));
+        let mut forwarded = HashSet::new();
+        loop {
+            if forwarded != *agents {
+                for block in forwarded.symmetric_difference(agents) {
+                    let id = block.trim_start_matches("block:");
+                    self.forward(&format!("agent-{id}"), &format!("{base}/{id}.sock"), agents.contains(block))?;
+                }
+                forwarded.clone_from(agents);
+            }
+            match rx.recv_timeout(Duration::from_millis(500)) {
+                Ok(Request::Agents(next)) => *agents = next,
+                Ok(Request::Install) => send(Update::Installed(install::install(self, &install::carried()))),
+                Err(RecvTimeoutError::Disconnected) => return Ok(()),
+                Err(RecvTimeoutError::Timeout) => {
+                    if master.0.try_wait().map_err(|e| e.to_string())?.is_some() {
+                        return Err("SSH disconnected.".into());
+                    }
+                }
+            }
+        }
+    }
+}
