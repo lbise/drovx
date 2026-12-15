@@ -1955,8 +1955,12 @@ fn initialize_names_the_host_its_version_and_drovxs_protocol() {
 
 /// The host on Pi's default command (`pi --mode rpc`) with a `PATH` of `dir/bin` and the system's
 /// own folders: there, `pi` is the fake agent playing `script` and saying it is Pi `version`;
-/// without a version, there is no `pi`.
+/// without a version, there is no `pi`. Leo's login shell has no PATH to offer.
 fn host_with_pi(dir: &Path, script: Value, version: Option<&str>, extra: &[&str]) -> Host {
+    host_with_pi_and_shell(dir, script, version, extra, "/nonexistent/shell")
+}
+
+fn host_with_pi_and_shell(dir: &Path, script: Value, version: Option<&str>, extra: &[&str], shell: &str) -> Host {
     let owns_dir = !dir.exists();
     std::fs::create_dir_all(dir.join("bin")).unwrap();
     std::fs::write(dir.join("script.json"), script.to_string()).unwrap();
@@ -1965,7 +1969,7 @@ fn host_with_pi(dir: &Path, script: Value, version: Option<&str>, extra: &[&str]
     }
     let path = format!("{}:/usr/local/bin:/usr/bin:/bin", dir.join("bin").display());
     let args: Vec<String> = extra.iter().map(|s| s.to_string()).collect();
-    launch(dir.to_path_buf(), owns_dir, &args, &[("PATH", path.as_str())])
+    launch(dir.to_path_buf(), owns_dir, &args, &[("PATH", path.as_str()), ("SHELL", shell)])
 }
 
 /// Puts the fake agent as Pi `version` in `dir/bin`, playing `dir/script.json`.
@@ -2012,6 +2016,27 @@ fn pi_not_installed_says_how_to_install_it() {
     let why = a["message"].as_str().unwrap();
     assert!(why.contains("Pi is not installed"), "{why}");
     assert!(why.contains("pi.dev/install.sh"), "what to do: {why}");
+}
+
+#[test]
+fn pi_only_on_the_login_shells_path_runs_with_that_path() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp("shell-pi");
+    std::fs::create_dir_all(dir.join("profile")).unwrap();
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
+    install_pi(&dir, "1.9.1");
+    std::fs::rename(dir.join("bin/pi"), dir.join("profile/pi")).unwrap();
+    // A shell that greets, as interactive ones may, then says its PATH.
+    let shell = dir.join("shell");
+    let body = format!("#!/bin/sh\necho hello\nPATH={}:/usr/bin:/bin\neval \"$4\"\n", dir.join("profile").display());
+    std::fs::write(&shell, body).unwrap();
+    std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let h = host_with_pi_and_shell(&dir, json!({ "reply": REPLY }), None, &[], shell.to_str().unwrap());
+    let mut c = open_when(&h, "shell-pi", |a| a["state"] != "starting");
+    assert_eq!(agent_report(&c)["state"], "running", "{}", agent_report(&c));
+    c.prompt("t1", "hello");
+    c.until("turn end", |e| kind(e) == "chat/turnComplete");
+    assert_eq!(answer(c.chat(), 0), REPLY.concat());
 }
 
 #[test]

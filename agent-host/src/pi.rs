@@ -427,8 +427,8 @@ pub const MIN_PI: (u64, u64, u64) = (1, 1, 0);
 
 /// Checks that Pi is installed (`pi` on the PATH) and no older than [`MIN_PI`]; Err says what to
 /// do. A Pi whose version cannot be read is given its chance.
-fn check_pi(cwd: &std::path::Path) -> Result<(), String> {
-    let out = match Command::new("pi").arg("--version").current_dir(cwd).stdin(Stdio::null()).output() {
+fn check_pi(cwd: &std::path::Path, path: &std::ffi::OsStr) -> Result<(), String> {
+    let out = match Command::new("pi").arg("--version").env("PATH", path).current_dir(cwd).stdin(Stdio::null()).output() {
         Ok(out) => out,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Err("Pi is not installed on this machine: `pi` is not on the PATH. Install it (curl -fsSL https://pi.dev/install.sh | sh), then start the agent again.".into());
@@ -445,6 +445,66 @@ fn check_pi(cwd: &std::path::Path) -> Result<(), String> {
         return Err(format!("Pi {}.{}.{} is older than {}.{}.{}, the oldest drovx's agent host works with. Update it (pi update), then start the agent again.", v.0, v.1, v.2, m.0, m.1, m.2));
     }
     Ok(())
+}
+
+/// The PATH to run `program` with: the host's own, unless `program` is not on it but is on the
+/// PATH of Leo's login shell (the host started by a Rex server that systemd runs has systemd's
+/// PATH, without what his shell profile adds, like `~/.pi/agent/bin`); then that PATH, followed
+/// by the host's own folders it lacks.
+fn path_for(program: &str) -> std::ffi::OsString {
+    let own = std::env::var_os("PATH").unwrap_or_default();
+    if program.contains('/') || on_path(program, &own) {
+        return own;
+    }
+    let Some(shell) = shell_path() else { return own };
+    if !on_path(program, &shell) {
+        return own;
+    }
+    log(&format!("`{program}` is not on the host's PATH: using the login shell's"));
+    let mut dirs: Vec<_> = std::env::split_paths(&shell).collect();
+    for d in std::env::split_paths(&own) {
+        if !dirs.contains(&d) {
+            dirs.push(d);
+        }
+    }
+    std::env::join_paths(dirs).unwrap_or(own)
+}
+
+fn on_path(program: &str, path: &std::ffi::OsStr) -> bool {
+    std::env::split_paths(path).any(|d| d.join(program).is_file())
+}
+
+/// The PATH of Leo's login shell (`$SHELL -l -i`, which reads his profile and rc files), if it
+/// says within a few seconds. Asked once.
+fn shell_path() -> Option<std::ffi::OsString> {
+    static PATH: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| {
+        const MARK: &str = ":drovx-path:";
+        let shell = std::env::var_os("SHELL").filter(|s| !s.is_empty()).unwrap_or("/bin/sh".into());
+        let mut child = Command::new(shell)
+            .args(["-l", "-i", "-c", &format!("printf '\\n{MARK}%s\\n' \"$PATH\"")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        // An interactive shell may print other things (a title, a greeting): the PATH is the marked line.
+        let stdout = std::io::BufReader::new(child.stdout.take()?);
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let line = std::io::BufRead::lines(stdout).map_while(Result::ok).find_map(|l| l.strip_prefix(MARK).map(str::to_string));
+            let _ = tx.send(line);
+        });
+        let path = rx.recv_timeout(std::time::Duration::from_secs(5));
+        let _ = child.kill();
+        let _ = child.wait();
+        let Ok(path) = path else {
+            log("the login shell did not say its PATH within 5 s");
+            return None;
+        };
+        path.map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).map(Into::into)
+    })
+    .clone()
 }
 
 /// `1.9.1` (or `v1.9.1`, `1.9.1-beta`) as numbers.
@@ -467,10 +527,11 @@ pub fn start(shared: &Shared, launch: Launch) {
         h.hub.agent("failed", &why);
     };
     // Pi's own command: Pi must be there, and recent enough.
-    if pi && let Err(why) = check_pi(&cwd) {
+    let path = path_for(&argv[0]);
+    if pi && let Err(why) = check_pi(&cwd, &path) {
         return failed(why);
     }
-    let child = Command::new(&argv[0]).args(&argv[1..]).current_dir(&cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
+    let child = Command::new(&argv[0]).args(&argv[1..]).env("PATH", &path).current_dir(&cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
     let mut child = match child {
         Ok(c) => c,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return failed(format!("`{}` is not installed on this machine (not found on PATH)", argv[0])),
