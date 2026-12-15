@@ -5,10 +5,33 @@ const kit = require("@drovx/kit");
 const app = require("@drovx/app");
 
 const S = kit.size;
-const COLUMN = S.md * 30;
+const WIDTH = S.md * 48;
 
-// The page shown: the settings, a font picker ("ui" or "mono"), or the shortcuts ("keys").
-let page = null;
+// The two font pickers ("ui" and "mono") belong to Appearance.
+let page = "appearance";
+
+function menu(keys, pickingFont) {
+  const active = pickingFont ? "appearance" : page;
+  function entry(id, label, icon) {
+    const picked = active === id;
+    const warning = id === "keys" && keys.problems.length > 0;
+    const select = () => {
+      if (page === "keys") app.recordKey(null);
+      page = id;
+    };
+    return ui.row({ key: `section-${id}`, h: kit.ROW, grow: 1, minW: 0, gap: 6, center: true, radius: 6,
+      fill: picked ? "surface" : "canvas", hover: picked ? "surface" : "hover", cursor: "pointer", onPress: select }, [
+      kit.icon(warning ? "warning" : icon, { color: warning ? "warning" : picked ? "accent" : "muted", weight: picked ? "fill" : "regular" }),
+      kit.body(label, { weight: picked ? "semibold" : "regular", color: picked ? "text" : "muted", truncate: true, shrink: true }),
+    ]);
+  }
+  // Wrap in pairs so a narrow pane gets two balanced rows.
+  const pair = { w: "full", maxW: (WIDTH - 2 * kit.PAD - 4) / 2, gap: 4 };
+  return ui.row({ w: "full", maxW: WIDTH, px: kit.PAD, py: 8, wrap: true, justify: "center", gap: 4 }, [
+    ui.row(pair, [entry("appearance", "Appearance", "palette"), entry("chat", "Chat", "chat-circle")]),
+    ui.row(pair, [entry("panes", "Panes", "columns"), entry("keys", "Keybindings", "keyboard")]),
+  ]);
+}
 
 /** A titled block of rows. */
 function block(name, rows) {
@@ -61,15 +84,13 @@ function zoomControl(value) {
   ]);
 }
 
-/** General settings and themes sit side by side when there is room. */
-function settingsPage(s) {
+function appearancePage(s) {
   const themes = app.themes();
   const notes = [];
   if (!s.fontsFound.ui) notes.push(`${s.uiFont} is not installed: Inter stands in.`);
   if (!s.fontsFound.mono) notes.push(`${s.monoFont} is not installed: the system monospace stands in.`);
-  const column = { w: "full", maxW: COLUMN, shrink: true, minW: 0 };
-  const general = ui.col(column, [
-    block("Appearance", [
+  return [
+    block("Display", [
       kit.field("Interface zoom", zoomControl(s.zoom)),
       kit.field("Text size", kit.stepper(s.fontSize, (fontSize) => app.set({ fontSize }), { min: 10, max: 20 })),
       kit.field("Mode", kit.segmented(
@@ -81,28 +102,32 @@ function settingsPage(s) {
       fontRow("Code", s.monoFont, s.fontsFound.mono, "mono"),
       notes.length > 0 && ui.text(notes.join("\n"), { size: S.xs, color: "dim", w: "full", px: kit.PAD, pt: 6 }),
     ]),
-    block("Panes", [
-      kit.field("On close", kit.segmented(
-        [{ value: "ask", label: "Ask first" }, { value: "now", label: "Close now" }],
-        s.confirmClose ? "ask" : "now", (v) => app.set({ confirmClose: v === "ask" }))),
-    ]),
-    block("Chat", [
-      ui.text("When /tree leaves a branch of the conversation", { size: S.md, color: "muted", w: "full", px: kit.PAD, pb: 4, wrap: true }),
-      ...TREE_SUMMARY.map(([value, words]) => {
-        const on = (s.treeSummary || "ask") === value;
-        return kit.item({ key: `tree-${value}`, picked: on, onPress: () => app.set({ treeSummary: value }) }, [
-          ui.text(words, { size: S.md, weight: on ? "semibold" : "regular", color: on ? "text" : "muted", grow: 1, minW: 0, truncate: true }),
-          on && kit.icon("check", { color: "accent", weight: "bold" }),
-        ]);
-      }),
-    ]),
-    block("Keys", [keysRow(app.keys())]),
-  ]);
-  const colours = ui.col(column, [
     block("Dark theme", themeList(themes, true, s.themeDark)),
     block("Light theme", themeList(themes, false, s.themeLight)),
+  ];
+}
+
+function choice(key, words, picked, onPress) {
+  return kit.item({ key, picked, onPress, help: words }, [
+    kit.body(words, { weight: picked ? "semibold" : "regular", color: picked ? "text" : "muted", grow: 1, minW: 0, truncate: true }),
+    picked && kit.icon("check", { color: "accent", weight: "bold" }),
   ]);
-  return [ui.row({ w: "full", wrap: true, align: "start", justify: "center", gap: kit.PAD }, [general, colours])];
+}
+
+function panesPage(s) {
+  return [block("Closing a pane", [
+    kit.body("Closing a pane ends the program running in it.", { color: "muted", w: "full", px: kit.PAD, pb: 8, wrap: true }),
+    choice("ask", "Ask for confirmation", s.confirmClose, () => app.set({ confirmClose: true })),
+    choice("now", "Close immediately", !s.confirmClose, () => app.set({ confirmClose: false })),
+  ])];
+}
+
+function chatPage(s) {
+  return [block("Conversation branches", [
+    kit.body("When you switch branches with /tree, summarize the branch you leave?", { color: "muted", w: "full", px: kit.PAD, pb: 8, wrap: true }),
+    ...TREE_SUMMARY.map(([value, words]) =>
+      choice(`tree-${value}`, words, s.treeSummary === value, () => app.set({ treeSummary: value }))),
+  ])];
 }
 
 /** What /tree does with the branch it leaves: ask each time, or the answer remembered. */
@@ -112,20 +137,6 @@ const TREE_SUMMARY = [
   ["summarize", "Summarize it"],
   ["instructions", "Summarize it, saying what to keep"],
 ];
-
-/** The way into the shortcuts page: how many are changed, and whether settings.json has problems. */
-function keysRow(k) {
-  const changed = k.actions.filter((a) => a.custom).length;
-  return ui.col({ w: "full" }, [
-    kit.item({ key: "keys", onPress: () => { page = "keys"; } }, [
-      ui.text("Shortcuts", { size: S.md, color: "muted", grow: 1, minW: 0 }),
-      k.problems.length > 0 && ui.box({ w: 6, h: 6, radius: 3, fill: "warning", help: "Some keys in settings.json cannot be used" }, []),
-      changed > 0 && kit.meta(`${changed} changed`),
-      kit.icon("caret-right", { size: S.sm, color: "dim" }),
-    ]),
-    problemList(k.problems),
-  ]);
-}
 
 /** What in settings.json's keys cannot be used, as the keymap reports it. */
 function problemList(problems) {
@@ -170,8 +181,8 @@ function actionRow(a, k) {
 }
 
 /** Every shortcut by group; changes are saved to settings.json's "keys" and apply at once. */
-function keysPage() {
-  const k = app.keys();
+function keysPage(k) {
+  const changed = k.actions.filter((a) => a.custom).length;
   const groups = [];
   for (const a of k.actions) {
     let g = groups.find((x) => x.name === a.group);
@@ -180,8 +191,9 @@ function keysPage() {
   }
   return [
     problemList(k.problems),
-    ui.col({ w: "full", px: kit.PAD, pt: 10, help: k.path }, [
-      ui.text(`Press a shortcut to give it a new key. "Leader X" means the leader${k.leader ? ` (${k.leader})` : ""}, then X.\nSaved in settings.json, under "keys".`, { size: S.xs, color: "dim", w: "full", wrap: true }),
+    ui.col({ w: "full", px: kit.PAD, pt: 16, gap: 4, help: k.path }, [
+      kit.body("Select an action, then press its new shortcut.", { w: "full", wrap: true }),
+      kit.meta(`${changed ? `${changed} changed. ` : ""}Saved in settings.json under "keys".${k.leader ? ` For Leader X, press ${k.leader}, then X.` : ""}`, { w: "full", wrap: true, noWrap: false }),
     ]),
     ...groups.map((g) => block(g.name, g.actions.map((a) => actionRow(a, k)))),
   ];
@@ -209,20 +221,25 @@ function fontPage(s, which) {
 module.exports = {
   // Everything else shown is read from the app.
   saveHotState() { return { page }; },
-  loadHotState(saved) { page = (saved && saved.page) || null; },
+  loadHotState(saved) { page = (saved && saved.page) || "appearance"; },
   render() {
     const s = app.settings();
-    const title = page === "ui" ? "Interface font" : page === "mono" ? "Code font" : "Shortcuts";
-    const back = () => { if (page === "keys") app.recordKey(null); page = null; };
-    const width = page ? S.md * 48 : COLUMN * 2 + kit.PAD;
+    const keys = app.keys();
+    const pickingFont = page === "ui" || page === "mono";
+    const rows = pickingFont ? fontPage(s, page)
+      : page === "keys" ? keysPage(keys)
+      : page === "chat" ? chatPage(s)
+      : page === "panes" ? panesPage(s)
+      : appearancePage(s);
     return ui.col({ w: "full", h: "full", align: "center" }, [
-      page && ui.row({ w: "full", maxW: width, h: kit.ROW + 12, px: kit.PAD - 6, gap: 4, align: "center" }, [
-        kit.iconButton("caret-left", back, { help: "Back to settings", key: "back" }),
-        ui.text(title, { key: "title", size: S.md, weight: "semibold", grow: 1 }),
+      menu(keys, pickingFont),
+      kit.rule(),
+      pickingFont && ui.row({ w: "full", maxW: WIDTH, h: kit.ROW + 12, px: kit.PAD - 6, gap: 4, align: "center" }, [
+        kit.iconButton("caret-left", () => { page = "appearance"; }, { help: "Back to Appearance", key: "back" }),
+        kit.title(page === "ui" ? "Interface font" : "Code font"),
       ]),
-      page && kit.rule(),
-      ui.col({ key: page || "settings", w: "full", grow: 1, minH: 0, scrollY: true, align: "center", pb: 20 }, [
-        ui.col({ w: "full", maxW: width }, page === "keys" ? keysPage() : page ? fontPage(s, page) : settingsPage(s)),
+      ui.col({ key: page, w: "full", grow: 1, minH: 0, scrollY: true, align: "center", pb: 20 }, [
+        ui.col({ w: "full", maxW: WIDTH }, rows),
       ]),
     ]);
   },
