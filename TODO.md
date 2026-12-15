@@ -6,3 +6,7 @@
 - Clean-up header pane labels (icon + app only?)
 - Handle agent login
 - Improve host add (had an issue with ssh if the certificate was not accepted)
+- Add default model setting
+- Copy button error messages
+- Handle automatic update of drovx
+- Keybinds to switch workspaces

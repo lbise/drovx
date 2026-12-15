@@ -1,0 +1,51 @@
+# Develop on leo-srv, preview locally
+
+Keep the working checkout at `~/gitrepo/drovx` on `leo-srv`. Use the **installed** drovx on either computer to open the server's `drovx` workspace. Start an agent there with Ctrl+Space, A. Close the client to leave it working; closing the pane ends the agent. Conversations live on the server, but unsent drafts and settings stay on each client. Don't resume a live hosted conversation in a second Pi process.
+
+## Local preview
+
+On each Linux client, install the normal local drovx build prerequisites, OpenSSH, `rsync` and `flock` (util-linux). The server needs `rsync` too. From a copy of this repo, install just the launcher:
+
+```sh
+install -Dm755 scripts/drovx-dev ~/.local/bin/drovx-dev
+```
+
+No client checkout is needed after that. From a **local** terminal:
+
+```sh
+drovx-dev                # pull working files, build and launch via run.sh
+drovx-dev --sync         # just refresh the files, e.g. while editing a built-in JS shard
+drovx-dev --version      # build and check the CLI without opening a window
+```
+
+The launcher runs code from the server as your local user. Only use a trusted checkout. It pulls uncommitted and new build inputs, not Git history or server build artifacts. Wait for edits to finish before syncing. It never pushes changes back. `~/.cache/drovx-preview/src` is **disposable**: a sync deletes files removed upstream. Cargo reuses `~/.cache/drovx-preview/target`. Re-run `drovx-dev` for Rust changes.
+
+The preview has separate settings, drafts and a local agent-host installation under `~/.local/state/drovx-preview`. It still sees local Rex panes. Keep the working server in the installed client: starting a remote agent from the preview can replace the server's shared agent-host executable for future launches.
+
+## Connect from another network
+
+1. On the server, `sudo tailscale up` and complete sign-in if needed. Get its address with `tailscale ip -4`. Join the same tailnet on each client. On Arch: `sudo pacman -S tailscale rsync`, `sudo systemctl enable --now tailscaled`, then `sudo tailscale up`. Allow your devices to SSH to the server within the tailnet; no public listener or router port forwarding is needed.
+2. Use regular OpenSSH over the tailnet. Put this **before** any existing `Host` rule that maps `leo-srv` to a LAN-only `.local` address in `~/.ssh/config`. Substitute the actual Tailscale IP or full MagicDNS name:
+
+   ```sshconfig
+   Host leo-srv
+       HostName <server-tailscale-address>
+       User leo
+   ```
+
+3. Run `ssh leo-srv` once, verifying the server's host key. Check `ssh -o BatchMode=yes leo-srv hostname` works without a prompt. In **Settings → Hosts**, edit the LAN entry to `leo-srv` rather than connecting twice. Leave port and Rex socket blank and enable **Connect on startup**. Send or save any drafts before changing aliases; their keys include the host name. For a different alias, set `DROVX_DEV_HOST` to match.
+4. Try from a phone hotspot with home Wi-Fi off. On the phone itself, Tailscale plus an SSH client gives you `rex ls` and `rex block ls -s drovx` on the server. Hosted agent panes show status, not interactive chat, over a terminal.
+
+## Server recovery
+
+Rex keeps work running through client disconnects. A reboot is different: it stops running processes. To recover **saved conversations** after a restart, use a Rex version with `resume_rules` in `rex config check --json` (tested with 1.0.2-preview.1). On Ubuntu with the Superlogical preview repository configured, first check `apt-cache policy rex` for the correct package. Schedule `sudo apt install --only-upgrade rex` when no important jobs are running; upgrading can interrupt sessions.
+
+On the server, verify `loginctl show-user "$USER" -p Linger` says `yes` and `systemctl --user is-enabled rex.socket` says `enabled`. If needed use `loginctl enable-linger` and `systemctl --user enable rex.socket`. Don't start a second socket over a manually running Rex. After a planned reboot, connecting activates Rex. Check `rex whoami --json` for the **running** version and `pi --version` in a Rex terminal.
+
+After starting an agent from the installed client, verify `~/.local/share/drovx/drovx-agent-host --version` on the server. If you trust that executable to run automatically on restored panes, add this rule **once** to the server's `init.lua` named by `rex config check --json` (adjust the absolute path for another user):
+
+```lua
+rex.set("resume.trust.drovx_agent", { command = { "/home/leo/.local/share/drovx/drovx-agent-host", "--session", rex.match.uuid } })
+```
+
+Run `rex config check` and only if successful `rex config reload`. A conversation needs at least one saved turn. Test with a disposable conversation before relying on recovery. Back up the server checkout and Pi histories separately; the preview cache is not a backup.

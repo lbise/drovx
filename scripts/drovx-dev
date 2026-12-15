@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Pull the server's working files into a disposable local build, never a Git checkout.
+set -euo pipefail
+
+host=${DROVX_DEV_HOST:-leo-srv}
+cache=${HOME:?}/.cache/drovx-preview
+src=$cache/src
+if [[ ! $host =~ ^[[:alnum:]_][[:alnum:]_.@-]*$ ]]; then
+    echo 'DROVX_DEV_HOST must be an SSH alias or user@host.' >&2
+    exit 2
+fi
+
+# Only use --delete in a mirror we created, never through a symlink or in a checkout.
+mkdir -p "$HOME/.cache"
+if mkdir -m 700 "$cache" 2>/dev/null; then
+    touch "$cache/.preview"
+fi
+if [[ -L $cache || ! -f $cache/.preview || -L $src || -e $src/.git ]]; then
+    echo "Refusing to overwrite $src: not a disposable preview." >&2
+    exit 1
+fi
+
+# Check content, not server timestamps: switching to older sources must rebuild too.
+# Keep directories in place so a running preview can watch built-in shards.
+echo "Syncing $host:gitrepo/drovx → $src"
+flock "$cache/.preview" rsync -rlpzc --safe-links --delete-delay \
+    -e 'ssh -o BatchMode=yes -o ConnectTimeout=10' \
+    --exclude='.git' --exclude='target/' --exclude='.env*' \
+    --include='/Cargo.toml' --include='/Cargo.lock' --include='/run.sh' \
+    --include='/app/' --include='/agent-host/' --include='/skills/' --include='/spike/' \
+    --exclude='/*' -- "$host:gitrepo/drovx/" "$src/"
+
+if [[ ${1:-} == --sync ]]; then
+    exit 0
+fi
+# Keep the local agent-host install separate too. Rex itself is still shared.
+export DROVX_HOME="$HOME/.local/state/drovx-preview"
+export XDG_DATA_HOME="$DROVX_HOME/data"
+export CARGO_TARGET_DIR="$cache/target"
+exec "$src/run.sh" "$@"
