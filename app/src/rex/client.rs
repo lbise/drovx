@@ -36,14 +36,21 @@ const SIDEBAR_W: f32 = 220.;
 /// Space between a pane's edge and its grid.
 const PAD: f32 = 8.;
 
-/// Settings is one local tab at the end of the strip, not a Rex window or a running shell.
+/// Local tabs follow the window across servers; never send their IDs to Rex.
 const SETTINGS_ID: &str = "drovx:settings";
+const USAGE_ID: &str = "drovx:usage";
+const LOCAL: [(&str, &str, &str); 2] = [(SETTINGS_ID, "Settings", "gear-six"), (USAGE_ID, "Usage", "gauge")];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SettingsTab {
-    Closed,
-    Background,
-    Active,
+#[derive(Default)]
+struct LocalTabs {
+    open: Vec<&'static str>,
+    active: Option<&'static str>,
+}
+
+impl LocalTabs {
+    fn tabs(&self) -> impl Iterator<Item = (&'static str, &'static str, &'static str)> {
+        self.open.iter().filter_map(|id| LOCAL.iter().find(|t| t.0 == *id).copied())
+    }
 }
 
 /// A divider being dragged: the split it divides, and its ratio when the drag began and now.
@@ -102,7 +109,7 @@ pub struct Client {
     /// Closing a pane asks first (the settings' `confirm_close`).
     pub confirm_close: bool,
     navigation: u64,
-    settings: SettingsTab,
+    local: LocalTabs,
     /// The window has the system's focus: the tab on screen is seen (Done reads Idle).
     window_focused: bool,
     /// Each tab's agent status, by tab, as of the last poll.
@@ -152,7 +159,7 @@ impl Client {
             confirm: None,
             confirm_close: true,
             navigation: 0,
-            settings: SettingsTab::Closed,
+            local: LocalTabs::default(),
             window_focused: false,
             statuses: Default::default(),
             seen: Seen::default(),
@@ -172,14 +179,14 @@ impl Client {
         }
     }
 
-    /// Settings and window focus follow the window; all Rex state stays with its server.
+    /// Local tabs and window focus follow the window; all Rex state stays with its server.
     pub fn switch_to(&mut self, mut next: Client) -> Client {
         self.drag = None;
         self.confirm = None;
         self.background = true;
         next.background = false;
         next.area = self.area;
-        std::mem::swap(&mut self.settings, &mut next.settings);
+        std::mem::swap(&mut self.local, &mut next.local);
         std::mem::swap(&mut self.window_focused, &mut next.window_focused);
         self.send(HostCommand::Visibility(false));
         next.send(HostCommand::Visibility(true));
@@ -327,40 +334,49 @@ impl Client {
     }
 
     pub fn settings_active(&self) -> bool {
-        self.settings == SettingsTab::Active
+        self.local.active == Some(SETTINGS_ID)
     }
 
-    fn set_settings(&mut self, tab: SettingsTab) {
-        if self.settings != tab {
-            self.settings = tab;
-            self.invalidate();
+    pub fn local_active(&self) -> bool {
+        self.local.active.is_some()
+    }
+
+    fn show_local(&mut self, id: &'static str) {
+        if !self.local.open.contains(&id) {
+            self.local.open.push(id);
         }
+        self.local.active = Some(id);
+        self.invalidate();
     }
 
     pub fn toggle_settings(&mut self) {
         if self.settings_active() {
             self.close_settings();
         } else {
-            self.set_settings(SettingsTab::Active);
+            self.show_local(SETTINGS_ID);
         }
     }
 
     pub fn close_settings(&mut self) {
-        self.set_settings(SettingsTab::Closed);
+        self.close_local(SETTINGS_ID);
+    }
+
+    fn close_local(&mut self, id: &str) {
+        self.local.open.retain(|t| *t != id);
+        if self.local.active == Some(id) {
+            self.local.active = None;
+        }
+        self.invalidate();
     }
 
     fn show_rex(&mut self) {
-        if self.settings_active() {
-            self.set_settings(SettingsTab::Background);
+        if self.local.active.take().is_some() {
+            self.invalidate();
         }
     }
 
     fn current_tab(&self) -> Option<&str> {
-        if self.settings_active() {
-            Some(SETTINGS_ID)
-        } else {
-            self.model.window()?.window_id.as_deref()
-        }
+        self.local.active.or_else(|| self.model.window()?.window_id.as_deref())
     }
 
     /// Reads each tab's agent status from what its panes' programs report to Rex (the most
@@ -380,7 +396,7 @@ impl Client {
                 Some((w.window_id.clone()?, records.map(|r| r.state).max().unwrap_or_default()))
             })
             .collect();
-        let on_screen = m.window().filter(|_| self.window_focused && !self.settings_active()).and_then(|w| w.window_id.as_deref());
+        let on_screen = m.window().filter(|_| self.window_focused && !self.local_active()).and_then(|w| w.window_id.as_deref());
         self.statuses = self.seen.update(&tabs, on_screen);
     }
 
@@ -392,7 +408,7 @@ impl Client {
     /// Takes size ownership of the panes on screen, once each, as rex-rune does: only the owner
     /// sizes a block, so the grid fits this window.
     fn claim_visible(&mut self) {
-        if self.settings_active() {
+        if self.local_active() {
             return;
         }
         let Some(session) = self.model.selected.clone() else { return };
@@ -423,11 +439,11 @@ impl Client {
 
     /// The blocks of the tab on screen.
     pub fn shown(&self) -> HashSet<String> {
-        self.model.window().filter(|_| !self.settings_active()).into_iter().flat_map(|w| &w.layers).flat_map(|l| &l.blocks).filter_map(|b| b.block_id.as_ref().map(|id| self.agent_id(id))).collect()
+        self.model.window().filter(|_| !self.local_active()).into_iter().flat_map(|w| &w.layers).flat_map(|l| &l.blocks).filter_map(|b| b.block_id.as_ref().map(|id| self.agent_id(id))).collect()
     }
 
     pub fn focused(&self) -> Option<String> {
-        self.model.focused().filter(|_| !self.settings_active()).map(str::to_owned)
+        self.model.focused().filter(|_| !self.local_active()).map(str::to_owned)
     }
 
     /// A request about the workspace on screen.
@@ -551,12 +567,12 @@ impl Client {
     /// The workspace's tabs, in the order the top bar shows them.
     fn tab_ids(&self) -> Vec<String> {
         let windows = self.model.view().into_iter().flat_map(|v| &v.windows).filter_map(|w| w.window_id.clone());
-        windows.chain((self.settings != SettingsTab::Closed).then(|| SETTINGS_ID.to_owned())).collect()
+        windows.chain(self.local.open.iter().map(|id| id.to_string())).collect()
     }
 
     fn show_tab(&mut self, id: String) {
-        if id == SETTINGS_ID {
-            self.set_settings(SettingsTab::Active);
+        if let Some(&(local, _, _)) = LOCAL.iter().find(|t| t.0 == id) {
+            self.show_local(local);
         } else if let Some(session) = self.model.selected.clone() {
             self.show(session, Some(id));
         }
@@ -580,8 +596,8 @@ impl Client {
     /// Closes the pane of `block` (the focused one when `None`), after asking when the settings
     /// say so: its program ends.
     pub fn close_pane(&mut self, block: Option<String>) {
-        if block.is_none() && self.settings_active() {
-            return self.close_settings();
+        if block.is_none() && let Some(id) = self.local.active {
+            return self.close_local(id);
         }
         let (Some(session), Some(block)) = (self.model.selected.clone(), block.or_else(|| self.focused())) else { return };
         let command = close(HumanClose::Pane, json!({"session_id": session, "block_id": block}));
@@ -594,8 +610,8 @@ impl Client {
 
     /// Closes tab `window` with every pane in it, after asking when the settings say so.
     pub fn close_tab(&mut self, window: String) {
-        if window == SETTINGS_ID {
-            return self.close_settings();
+        if LOCAL.iter().any(|t| t.0 == window) {
+            return self.close_local(&window);
         }
         let Some(session) = self.model.selected.clone() else { return };
         let command = close(HumanClose::Tab, json!({"session_id": session, "window_id": window}));
@@ -666,8 +682,8 @@ impl Client {
                 Some(json!({ "id": id, "label": label, "icon": icon, "title": title, "picked": current == Some(id.as_str()), "status": self.status_of(&id).name() }))
             })
             .collect();
-        if self.settings != SettingsTab::Closed {
-            tabs.push(json!({ "id": SETTINGS_ID, "label": "Settings", "icon": "gear-six", "picked": self.settings_active(), "status": "idle", "local": true }));
+        for (id, label, icon) in self.local.tabs() {
+            tabs.push(json!({ "id": id, "label": label, "icon": icon, "picked": current == Some(id), "status": "idle", "local": true }));
         }
         let mut snapshot = self.group();
         snapshot["tabs"] = Value::Array(tabs);
@@ -699,6 +715,8 @@ impl Client {
         match action {
             A::Leader => return false,
             A::Settings => self.toggle_settings(),
+            A::Usage if self.local.active == Some(USAGE_ID) => self.close_local(USAGE_ID),
+            A::Usage => self.show_local(USAGE_ID),
             A::NewAgent => self.new_agent(),
             A::SplitAgentRight => self.split(true, true),
             A::SplitAgentDown => self.split(false, true),
@@ -739,7 +757,7 @@ impl Client {
     }
 
     fn focus(&self, direction: &str) {
-        if !self.settings_active() {
+        if !self.local_active() {
             self.request("session.focus_direction", json!({"direction": direction}));
         }
     }
@@ -834,7 +852,7 @@ fn body(s: &State, weight: f32) -> TextStyle {
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let c = &s.rex;
     // Keep the zoom control reachable even when zoomed in on a narrow window.
-    let min_width = if c.settings_active() { 300. } else { 0. };
+    let min_width = if c.local_active() { 300. } else { 0. };
     let mut main = col().grow(1.).min_w(min_width).h_full().min_h(0.).child(panes(s, cx));
     if s.leader && c.confirm.is_none() {
         main = main.child(leader_bar(s));
@@ -948,8 +966,8 @@ pub fn tabs(s: &State, cx: &mut Cx<State>) -> El {
                 let label = w.label.clone().filter(|l| !l.is_empty()).unwrap_or_else(|| format!("Tab {}", i + 1));
                 Some((label, current == Some(id.as_str()), Action::ShowTab(id)))
             });
-            let settings = (s.rex.settings != SettingsTab::Closed).then(|| ("Settings".into(), s.rex.settings_active(), Action::ShowTab(SETTINGS_ID.into())));
-            fallback(s, "Tabs", other, list.chain(settings).collect()).row()
+            let local = s.rex.local.tabs().map(|(id, label, _)| (label.into(), current == Some(id), Action::ShowTab(id.into())));
+            fallback(s, "Tabs", other, list.chain(local).collect()).row()
         }
     })
 }
@@ -1009,6 +1027,12 @@ fn panes(s: &State, cx: &mut Cx<State>) -> El {
     let area = el().key("rex-area").grow(1.).w_full().min_h(0.).fill(t.c("canvas")).clip_soft(0.).on_layout(|s: &mut State, r| s.rex.area = r);
     if c.settings_active() {
         return area.child(crate::settings::pane(s, cx));
+    }
+    if c.local.active == Some(USAGE_ID) {
+        return area.child(match s.builtin("usage") {
+            Some(sh) if sh.failure().is_none() => col().w_full().h_full().child(sh.script.view(cx)),
+            other => empty(s, "Usage could not load", &other.and_then(|sh| sh.failure()).unwrap_or_default()),
+        });
     }
     let Some(window) = c.model.window() else {
         let new = match s.keymap.label(keymap::Action::NewWorkspace) {
@@ -1335,7 +1359,13 @@ mod tests {
         assert!(c.settings_active());
         c.step_tab(false);
         assert!(!c.settings_active());
-        c.go_tab(2);
+        c.show_tab(USAGE_ID.into());
+        assert_eq!(c.tab_ids(), ["one", SETTINGS_ID, USAGE_ID]);
+        assert_eq!(c.focused(), None);
+        assert!(c.shown().is_empty());
+        assert_eq!(c.snapshot(|_| None)["tabs"][2]["picked"], true);
+        c.close_tab(SETTINGS_ID.into());
+        assert_eq!(c.current_tab(), Some(USAGE_ID));
         c.close_pane(None);
         assert_eq!(c.tab_ids(), ["one"]);
         assert!(c.confirm.is_none());

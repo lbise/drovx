@@ -23,6 +23,8 @@
 //!   (Escape stops; `recordKey(null)` too); `unbindKey(name)`, `resetKey(name)` (back to its defaults): each saved
 //!   to `settings.json`'s `keys` and applied
 //! - `close()`: closes the Settings tab
+//! - `usage()`: local subscription snapshot ({ providers }, null while starting); `refreshUsage(id?)`
+//!   asks for a fresh reading from one provider or all of them
 //! - `rex()` → `{ connected, status, workspaces: [{ id, label, picked, status }], tabs: [{ id, label, icon, title?, picked, status }] }`:
 //!   the Rex client's workspaces and the tabs of the one on screen (a tab's label is its name, else
 //!   its focused pane's program or Agent; title is the agent's conversation title); each one's
@@ -255,12 +257,17 @@ fn install_app(host: &mut Host<'_>) -> JsResult<()> {
     let new_workspace = ctx.new_local_fn("newWorkspace", move |ctx, args| workspace(ctx.as_str(args.get(0)), Action::NewWorkspace));
     let new_tab = ctx.new_local_fn("newTab", move |_, _| ask(Action::NewTab));
     let close_tab = ctx.new_local_fn("closeTab", move |ctx, args| ask(Action::CloseTab(id(ctx, args.get(0), "closeTab")?)));
-    let module = ctx.new_object(16);
+    let usage = ctx.new_local_fn("usage", move |ctx, _| json(ctx, crate::usage::SNAPSHOT.lock().unwrap().clone()));
+    let refresh_usage = ctx.new_local_fn("refreshUsage", |ctx, args| {
+        crate::usage::refresh(ctx.as_str(args.get(0)));
+        Ok(Val::UNDEFINED)
+    });
+    let module = ctx.new_object(24);
     for (name, f) in [
         ("settings", settings), ("themes", themes), ("fonts", fonts), ("set", set), ("close", close), ("copy", copy), ("scrollToBottom", scroll_to_bottom), ("scrollCenter", scroll_center), ("rex", rex),
         ("keys", keys), ("recordKey", record_key), ("unbindKey", unbind_key), ("resetKey", reset_key),
         ("connection", connection), ("showWorkspace", show_workspace), ("showTab", show_tab), ("newWorkspace", new_workspace), ("newTab", new_tab), ("closeWorkspace", close_workspace),
-        ("closeTab", close_tab),
+        ("closeTab", close_tab), ("usage", usage), ("refreshUsage", refresh_usage),
     ] {
         ctx.obj_set_str(module, name, f);
     }

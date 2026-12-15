@@ -36,6 +36,7 @@ pub enum Action {
     /// Not an action: the key that starts a leader sequence.
     Leader,
     Settings,
+    Usage,
     NewWorkspace,
     NewTab,
     NextTab,
@@ -91,6 +92,7 @@ const CHAT: &str = "Chat";
 pub const ACTIONS: &[Spec] = &[
     Spec { action: Action::Leader, name: "leader", label: "Leader: press it, then a key", group: APP, defaults: &["ctrl+space"] },
     Spec { action: Action::Settings, name: "app.settings", label: "Open or close the settings", group: APP, defaults: &["ctrl+,"] },
+    Spec { action: Action::Usage, name: "app.usage", label: "Open or close usage", group: APP, defaults: &["leader+u"] },
     Spec { action: Action::NewWorkspace, name: "workspace.new", label: "New workspace", group: TABS, defaults: &["leader+shift+n"] },
     Spec { action: Action::NewTab, name: "tab.new", label: "New tab", group: TABS, defaults: &["leader+c"] },
     Spec { action: Action::NextTab, name: "tab.next", label: "Next tab", group: TABS, defaults: &["leader+n"] },

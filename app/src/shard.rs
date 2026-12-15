@@ -288,6 +288,7 @@ pub fn hex_warnings(dir: &Path) -> Vec<String> {
 /// The built-in shards, which drovx's own UI is made of, and their files. A folder of the same
 /// name in the shards folder replaces one.
 pub const BUILTIN: &[(&str, &[(&str, &str)])] = &[
+    ("usage", &[("init.js", include_str!("../shards/usage/init.js")), ("shard.json", include_str!("../shards/usage/shard.json"))]),
     ("settings", &[("init.js", include_str!("../shards/settings/init.js")), ("shard.json", include_str!("../shards/settings/shard.json"))]),
     ("workspaces", &[("init.js", include_str!("../shards/workspaces/init.js")), ("shard.json", include_str!("../shards/workspaces/shard.json"))]),
     ("tabs", &[("init.js", include_str!("../shards/tabs/init.js")), ("shard.json", include_str!("../shards/tabs/shard.json"))]),

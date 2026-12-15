@@ -22,6 +22,7 @@ mod settings;
 mod shard;
 mod ssh;
 mod theme;
+mod usage;
 mod work;
 
 use std::cell::Cell;
@@ -272,6 +273,7 @@ pub enum Request {
     Apply,
     /// Close the settings tab.
     Close,
+    UsageChanged,
     /// Something of the Rex client's: show or make a workspace or tab.
     Rex(rex::client::Action),
     Connection(String, bool),
@@ -534,6 +536,7 @@ fn setup(s: &mut State, waker: Waker) {
     if s.only.is_some() {
         return;
     }
+    usage::start();
     s.rex.connect(waker.clone());
     for host in s.settings.hosts.clone().into_iter().filter(|h| h.startup) {
         s.connect_host(host);
@@ -590,6 +593,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         match r {
             Request::Apply => apply(s, Settings::read(), theme::all(), tx),
             Request::Close => s.rex.close_settings(),
+            Request::UsageChanged => refresh(s, &["workspaces", "usage"]),
             Request::Rex(action) => s.rex.act(action),
             Request::Connection(target, connect) => s.connection(&target, connect),
             Request::Workspace(target, action) => {
@@ -850,14 +854,14 @@ fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     // Tab shortcuts (including rebound next/previous) work from the chat composer too.
-    use keymap::Action::{GoTab, NextTab, PreviousTab, Settings};
-    if let Some(action @ (GoTab(_) | NextTab | PreviousTab | Settings)) = s.keymap.action(&input) {
+    use keymap::Action::{GoTab, NextTab, PreviousTab, Settings, Usage};
+    if let Some(action @ (GoTab(_) | NextTab | PreviousTab | Settings | Usage)) = s.keymap.action(&input) {
         return s.rex.key(ev, Some(action), tx);
     }
     false
 }
 
-/// Keys nothing in the window took: the keymap's direct actions; Escape closes the settings; the
+/// Keys nothing in the window took: the keymap's direct actions; Escape closes a local tab; the
 /// rest goes to the focused pane.
 fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.rex.confirm.is_some() {
@@ -866,8 +870,8 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let input = keymap::Input { event: ev, code: tx.physical_key(), base: tx.key_base() };
     match s.keymap.action(&input) {
         Some(action) => s.rex.key(ev, Some(action), tx),
-        None if ev.key == rune::Key::Escape && s.rex.settings_active() => {
-            s.rex.close_settings();
+        None if ev.key == rune::Key::Escape && s.rex.local_active() => {
+            s.rex.close_pane(None);
             true
         }
         None => s.rex.key(ev, None, tx),
@@ -916,11 +920,14 @@ struct Check {
     tree: Option<PathBuf>,
     /// The built-in workspace list and tab bar: the `rex()` snapshot to show.
     rex: Option<PathBuf>,
+    /// Local subscriptions for the Usage tab and workspace footer. No network in checks.
+    usage: Option<PathBuf>,
 }
 
 const CHECK_USAGE: &str = "usage: drovx check <shard> [--mock KEY=ANSWER]... [--mode dark|light] [--out x.png] [--wait seconds] [--size WxH] [--script in.json] [--tree out.json]
        drovx check chat --recording conversation.jsonl [...]
        drovx check workspaces|tabs --rex snapshot.json [...]
+       drovx check usage|workspaces --usage snapshot.json [...]
 Renders the shard headless (no window) to a PNG, prints its JavaScript time and log; exits 1 on
 errors or warnings (hard-coded colours and sizes among them). A built-in shard (settings) works too.
   --wait             the shard's own time before the snapshot, in seconds (default 3); commands it
@@ -938,12 +945,13 @@ errors or warnings (hard-coded colours and sizes among them). A built-in shard (
                      (prompts, cancels) is printed in the log as `chat sends: ...`
   --rex              what @drovx/app's rex() gives the shard (JSON: { connected, status,
                      workspaces: [{ id, label, picked, status }], tabs: [...] }), for the
-                     workspace list and the tab bar; else no workspaces";
+                     workspace list and the tab bar; else no workspaces
+  --usage            local provider snapshot (JSON) for usage or workspaces; checks never fetch";
 
 fn parse_check(args: &[String]) -> Result<Check, String> {
     let name = args.first().filter(|n| !n.starts_with('-')).ok_or(CHECK_USAGE)?;
     let width = Manifest::read(&shard::dir(&shards_root(), name)).width.unwrap_or(520.);
-    let mut check = Check { name: name.clone(), out: PathBuf::new(), wait: "3".into(), size: format!("{}x800", width as u32), mocks: Vec::new(), mode: None, recording: None, script: None, tree: None, rex: None };
+    let mut check = Check { name: name.clone(), out: PathBuf::new(), wait: "3".into(), size: format!("{}x800", width as u32), mocks: Vec::new(), mode: None, recording: None, script: None, tree: None, rex: None, usage: None };
     let mut rest = args[1..].iter();
     while let Some(flag) = rest.next() {
         let value = rest.next().ok_or(format!("{flag} needs a value\n{CHECK_USAGE}"))?.clone();
@@ -956,6 +964,7 @@ fn parse_check(args: &[String]) -> Result<Check, String> {
             "--script" => check.script = Some(PathBuf::from(value)),
             "--tree" => check.tree = Some(PathBuf::from(value)),
             "--rex" => check.rex = Some(PathBuf::from(value)),
+            "--usage" if matches!(name.as_str(), "workspaces" | "usage") => check.usage = Some(PathBuf::from(value)),
             "--mode" if value == "dark" || value == "light" => check.mode = Some(value),
             "--mode" => return Err(format!("--mode takes dark or light, got {value:?}")),
             "--mock" => {
@@ -990,7 +999,7 @@ fn check_outer(mut c: Check) -> ! {
         args.push("--mode".into());
         args.push(mode.clone());
     }
-    for (flag, path) in [("--recording", &c.recording), ("--script", &c.script), ("--tree", &c.tree), ("--rex", &c.rex)] {
+    for (flag, path) in [("--recording", &c.recording), ("--script", &c.script), ("--tree", &c.tree), ("--rex", &c.rex), ("--usage", &c.usage)] {
         if let Some(path) = path {
             args.push(flag.into());
             args.push(path.display().to_string());
@@ -1154,9 +1163,11 @@ fn main() {
                     std::process::exit(2);
                 }
             }
-            if let Some(path) = &c.rex {
+            for (kind, path) in [("rex", &c.rex), ("usage", &c.usage)] {
+                let Some(path) = path else { continue };
                 let snapshot = std::fs::read_to_string(path).map_err(|e| e.to_string()).and_then(|t| serde_json::from_str::<serde_json::Value>(&t).map_err(|e| e.to_string()));
                 match snapshot {
+                    Ok(v) if kind == "usage" => *usage::SNAPSHOT.lock().unwrap() = v,
                     Ok(v) => *rex::client::SNAPSHOT.lock().unwrap() = v.to_string(),
                     Err(e) => {
                         eprintln!("cannot read {}: {e}", path.display());

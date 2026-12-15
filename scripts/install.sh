@@ -21,4 +21,18 @@ for bin in drovx drovx-agent-host; do
 done
 ln -sfn "$dest/drovx" "$HOME/.local/bin/drovx"
 
+# An app launcher entry (walker, wofi, ...), on the link so it follows the current build.
+apps="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+mkdir -p "$apps"
+cat > "$apps/drovx.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=drovx
+Comment=Agent-written UI
+Exec=$HOME/.local/bin/drovx
+Icon=applications-development
+Terminal=false
+Categories=Development;
+EOF
+
 echo "installed $("$HOME/.local/bin/drovx" --version) in $dest"

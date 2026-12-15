@@ -1,5 +1,5 @@
 // The workspace's tabs, in the window's top bar beside the settings button: a built-in shard.
-// Tabs are the workspace's Rex windows and, when open, Settings; the app reads them for us (@drovx/app's
+// Tabs are the workspace's Rex windows and, when open, local tabs; the app reads them for us (@drovx/app's
 // rex()) and redraws this shard when they change. The tab on screen fills the window; Ctrl+1 to
 // 9 go to the tab of that number, and a tab's × closes it with every pane in it. Each tab is
 // marked with the most urgent agent status in it (t.status: needs, error, working, done, idle).
@@ -21,7 +21,7 @@ function tab(t, i) {
     kit.icon(t.icon || "terminal", { key: "app", color: t.picked ? "text" : "muted" }),
     ui.text(t.label, { size: kit.size.md, weight: t.picked ? "semibold" : "regular", color: t.picked ? "text" : "muted", truncate: true, grow: 1, minW: 0 }),
     kit.agentMark(t.status, (word) => `${word}: the most urgent agent in this tab`),
-    kit.iconButton("x", () => app.closeTab(t.id), { key: "close", size: kit.CONTROL - 6, help: t.local ? "Close Settings" : "Close the tab and every pane in it" }),
+    kit.iconButton("x", () => app.closeTab(t.id), { key: "close", size: kit.CONTROL - 6, help: t.local ? "Close " + t.label : "Close the tab and every pane in it" }),
     // The accent band along the picked tab's bottom edge.
     ui.box(Object.assign({ key: "band", pin: { left: 8, right: 8, bottom: 0 }, h: 2, radius: 1 }, t.picked && { fill: "accent" }), []),
   ]);
@@ -35,6 +35,7 @@ module.exports = {
       ...rex.tabs.map(tab),
       workspace && kit.iconButton("plus", () => app.newTab(), { key: "new", help: withKey("New tab", "tab.new") }),
       ui.box({ grow: 1 }, []),
+      kit.iconButton("gauge", () => app.showTab("drovx:usage"), { key: "usage", help: withKey("Usage", "app.usage"), active: rex.tabs.some(t => t.id === "drovx:usage" && t.picked) }),
     ]);
   },
 };

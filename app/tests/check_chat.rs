@@ -572,8 +572,8 @@ fn each_reply_names_its_model_provider_and_thinking_level_and_what_it_used_and_c
     let _ = std::fs::remove_file(&rec);
     in_order(&tree, &[
         "2 turns", "Fix the failing parser test",
-        "Claude Sonnet 4", "anthropic", "high", "$0.084",
-        "12.4k in · 1.8k out", "38.2k cached",
+        "Claude Sonnet 4", "anthropic", "high",
+        "12.4k in · 1.8k out · 38.2k cached", "$0.084",
         "Now run the benchmarks",
         "Claude Sonnet 4", "anthropic", "medium", "stopped", "$0.031",
         "composer:check", "Session", "$0.115",

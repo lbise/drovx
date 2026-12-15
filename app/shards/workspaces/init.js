@@ -33,6 +33,44 @@ function group(host) {
   ]);
 }
 
+// Keep the limits outside the scrolling workspace list. A missing reading isn't zero.
+function usage() {
+  const data = app.usage();
+  if (!data || (!data.providers.length && !data.error)) return null;
+  const open = () => app.showTab("drovx:usage");
+  const large = kit.size.xs >= 14;
+  const line = large ? ui.col : ui.row;
+  return ui.col({ key: "usage", w: "full", maxH: large ? 330 : 220, shrink: true, minH: 0 }, [
+    kit.rule(),
+    ui.row({ w: "full", h: kit.ROW, px: kit.PAD, align: "center", hover: "hover", cursor: "pointer", onPress: open, help: withKey("Open usage", "app.usage") }, [
+      kit.label("Usage", { grow: 1 }), kit.icon("caret-right", { size: kit.size.xs }),
+    ]),
+    ui.col({ w: "full", minH: 0, shrink: true, scrollY: true, pb: 8 }, [
+      data.error && kit.meta("Cannot read Pi logins", { px: kit.PAD, color: "warning", help: data.error }),
+      ...data.providers.map(p => {
+        const windows = p.windows.filter(w => w.percent != null);
+        const info = p.error || p.note || (p.loading ? "Loading…" : "No limits");
+        return line({ key: p.id, w: "full", gap: 6, px: kit.PAD, py: 4, hover: "hover", cursor: "pointer", onPress: open, help: p.error || "Open usage" }, [
+          kit.meta(p.name, { color: p.error ? "warning" : "text", w: large ? "full" : kit.size.xs * 5.2, truncate: true, weight: "medium" }),
+          windows.length ? ui.col(large ? { w: "full", gap: 4 } : { grow: 1, minW: 0, gap: 4 }, windows.map(w => {
+            const label = { "5 hours": "5h", Weekly: "7d", Monthly: "1mo", "Local cap": "Cap" }[w.label] || w.label;
+            const pct = w.percent;
+            const tone = p.error ? "muted" : pct >= 95 ? "danger" : pct >= 80 ? "warning" : "blue";
+            const help = (p.error ? "Last known · " : "") + w.label + " · " + Number(pct.toFixed(2)) + "% used" + (w.reset ? " · Resets " + new Date(w.reset).toString() : "");
+            return ui.row({ w: "full", key: w.label, gap: 4, align: "center", help }, [
+              kit.meta(label, { w: kit.size.xs * 2.6, truncate: true }),
+              ui.box({ grow: 1, minW: 0, h: 4, fill: "border", radius: 2 }, [
+                pct > 0 && ui.box({ w: Math.min(pct, 100) + "%", h: "full", fill: tone, radius: 2 }, []),
+              ]),
+              kit.meta((p.error ? "~" : "") + Math.round(pct) + "%", { w: kit.size.xs * 3.2, textAlign: "end", truncate: true, help, color: pct >= 80 ? tone : "text" }),
+            ]);
+          })) : kit.meta(info, { grow: 1, minW: 0, truncate: true, help: info }),
+        ]);
+      }),
+    ]),
+  ]);
+}
+
 module.exports = {
   render() {
     const rex = app.rex();
@@ -44,6 +82,7 @@ module.exports = {
       ]),
       ui.col({ key: "list", w: "full", grow: 1, minH: 0, scrollY: true }, grouped ? rex.hosts.map(group) : rex.workspaces.map(w => row(w))),
       !grouped && rex.status && ui.box({ key: "status", w: "full", px: kit.PAD, py: 10 }, [kit.meta(rex.status, { color: "warning", noWrap: false })]),
+      usage(),
     ]);
   },
 };

@@ -1277,7 +1277,6 @@ function replyStrip(st, t, o) {
       kit.body(now.name || "Agent", { key: "name", weight: "semibold", truncate: true, shrink: true, minW: 0, help: u && u.model ? u.model : now.name }),
       !small && meta,
       ui.spacer(),
-      u && u.cost != null && kit.meta(dollars(u.cost), { key: "cost", mono: true, color: "text", help: o.live ? "Turn cost so far" : "Turn cost" }),
       o.ms != null && o.ms >= 1000 && (o.live || !t.work || editorWidth < kit.size.md * 29) && kit.meta(seconds(o.ms), { key: "took" }),
       o.answer && copyButton(`a:${t.id}`, "Copy the answer (Markdown)", o.answer),
     ]),
@@ -1285,16 +1284,17 @@ function replyStrip(st, t, o) {
   ]);
 }
 
-function usageLine(t) {
+// What the turn used and cost. `spaced` after a filled section (the work trace), which it must not touch.
+function usageLine(t, live, spaced) {
   const u = t.usage;
   if (!u) return null;
   const cached = (u.cacheRead || 0) + (u.cacheWrite || 0);
   const help = [`${count(u.input || 0)} input tokens`, u.cacheRead ? `${count(u.cacheRead)} read from the cache` : null,
     u.cacheWrite ? `${count(u.cacheWrite)} written to it` : null, `${count(u.output || 0)} output`].filter(Boolean).join(", ");
-  return ui.row({ key: "usage", w: "full", px: 16, pb: 12, gap: 8, align: "center", wrap: true, help }, [
+  return ui.row({ key: "usage", w: "full", px: 16, pt: spaced ? 10 : 0, pb: 12, gap: 8, align: "center", wrap: true, help }, [
     kit.icon("chart-bar", { size: kit.size.sm }),
-    kit.meta(`${tokens(u.input || 0)} in · ${tokens(u.output || 0)} out`),
-    cached > 0 && kit.meta(`· ${tokens(cached)} cached`, { key: "cached" }),
+    kit.meta([`${tokens(u.input || 0)} in`, `${tokens(u.output || 0)} out`, cached > 0 && `${tokens(cached)} cached`].filter(Boolean).join(" · ")),
+    u.cost != null && kit.meta(dollars(u.cost), { key: "cost", color: "text", help: live ? "Turn cost so far" : "Turn cost" }),
     ui.spacer(),
     t.at != null && t.duration != null && kit.meta(clock(t.at + t.duration), { key: "finished" }),
   ]);
@@ -1309,16 +1309,18 @@ function replyBox(st, t) {
   const failed = t.state === "error" || t.parts.some((p) => p.kind === "error");
   const answer = answerText(t);
   const sections = [];
-  if (w && w.steps.length) sections.push(workTrace(t));
+  const trace = w && w.steps.length ? workTrace(t) : null;
+  if (trace) sections.push(trace);
   for (const a of t.asks || []) sections.push(askLine(a));
   if (parts.length) sections.push(ui.col({ key: "answer", w: "full", px: 16, py: 14, gap: 10, enter: "fade" }, parts));
   if (!running) sections.push(filesChanged(t));
   const body = sections.filter(Boolean);
-  return ui.col({ key: `r:${st.id}:${t.id}`, w: "full", fill: "card", border: "border", borderWidth: 1, radius: 12, clip: 12, layout: true, enter: "fade slide-up" }, [
+  // Inset by the border width: a filled section (the work trace) would paint over the border.
+  return ui.col({ key: `r:${st.id}:${t.id}`, w: "full", px: 1, py: 1, fill: "card", border: "border", borderWidth: 1, radius: 12, clip: 12, layout: true, enter: "fade slide-up" }, [
     replyStrip(st, t, { live, ms, failed, answer }),
     // A hairline between each part of the box.
     ...body.flatMap((b, i) => [ui.box({ key: `rule-${i}`, w: "full", h: 1, fill: "border" }, []), b]),
-    usageLine(t),
+    usageLine(t, live, trace != null && body[body.length - 1] === trace),
   ]);
 }
 // A compaction where it happened in the conversation: a quiet divider saying it runs, what it
