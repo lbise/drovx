@@ -48,6 +48,15 @@ pub struct DividerDrag {
 pub struct Confirm {
     pub question: String,
     command: HostCommand,
+    /// The connection it was asked on, when it must not outlive a reconnect.
+    epoch: Option<u64>,
+}
+
+/// A close Leo asked for, done at once: Rex ends the programs now. rex-rune's own
+/// `HostCommand::Close` asks Rex to hold them a minute for an undo that drovx does not offer,
+/// so a closed pane's program (a terminal-browser, say) went on running unseen.
+fn close(kind: HumanClose, payload: Value) -> HostCommand {
+    HostCommand::Request { method: kind.method().into(), payload }
 }
 
 pub struct Client {
@@ -358,7 +367,7 @@ impl Client {
         let layout = self.agent_layout(conversation.as_deref(), cwd.as_deref());
         let split = json!({"session_id": session, "anchor_id": block, "direction": "horizontal", "side": "after", "layout": layout, "focus": true});
         self.send(HostCommand::Request { method: "session.new_split".into(), payload: split });
-        self.send(HostCommand::Close { kind: HumanClose::Pane, payload: json!({"session_id": session, "block_id": block}), epoch: None });
+        self.send(close(HumanClose::Pane, json!({"session_id": session, "block_id": block})));
     }
 
     /// Splits the focused pane with a terminal, or an agent: `right` beside it, else below it.
@@ -399,9 +408,9 @@ impl Client {
     /// say so: its program ends.
     pub fn close_pane(&mut self, block: Option<String>) {
         let (Some(session), Some(block)) = (self.model.selected.clone(), block.or_else(|| self.focused())) else { return };
-        let command = HostCommand::Close { kind: HumanClose::Pane, payload: json!({"session_id": session, "block_id": block}), epoch: None };
+        let command = close(HumanClose::Pane, json!({"session_id": session, "block_id": block}));
         if self.confirm_close {
-            self.confirm = Some(Confirm { question: "Close this pane? Its program ends.".into(), command });
+            self.confirm = Some(Confirm { question: "Close this pane? Its program ends.".into(), command, epoch: None });
         } else {
             self.send(command);
         }
@@ -410,9 +419,9 @@ impl Client {
     /// Closes tab `window` with every pane in it, after asking when the settings say so.
     pub fn close_tab(&mut self, window: String) {
         let Some(session) = self.model.selected.clone() else { return };
-        let command = HostCommand::Close { kind: HumanClose::Tab, payload: json!({"session_id": session, "window_id": window}), epoch: None };
+        let command = close(HumanClose::Tab, json!({"session_id": session, "window_id": window}));
         if self.confirm_close {
-            self.confirm = Some(Confirm { question: "Close this tab? Every program in it ends.".into(), command });
+            self.confirm = Some(Confirm { question: "Close this tab? Every program in it ends.".into(), command, epoch: None });
         } else {
             self.send(command);
         }
@@ -423,7 +432,9 @@ impl Client {
     pub fn answer(&mut self, key: &Key) {
         match key {
             Key::Enter => {
-                if let Some(c) = self.confirm.take() {
+                if let Some(c) = self.confirm.take()
+                    && c.epoch.is_none_or(|e| e == self.model.connection_epoch)
+                {
                     self.send(c.command);
                 }
             }
@@ -436,7 +447,8 @@ impl Client {
         let label = self.model.sessions.iter().find(|s| s.session_id == session).map(|s| s.label.clone()).unwrap_or_default();
         self.confirm = Some(Confirm {
             question: format!("Close the workspace {label}? Every program in it ends."),
-            command: HostCommand::Close { kind: HumanClose::Session, payload: json!({"session_id": session}), epoch: Some(self.model.connection_epoch) },
+            command: close(HumanClose::Session, json!({"session_id": session})),
+            epoch: Some(self.model.connection_epoch),
         });
     }
 
