@@ -37,7 +37,10 @@ fn kind(tool: &str) -> Kind {
 }
 
 pub fn child_step(tool: &str, label: Option<&Value>, state: &str) -> Value {
-    json!({ "kind": "tool", "group": kind_name(kind(tool)), "tool": tool, "label": label.and_then(Value::as_str).unwrap_or(tool), "state": state })
+    let label = label.and_then(Value::as_str).unwrap_or(tool);
+    let target = label.strip_prefix(tool).and_then(|s| s.strip_prefix(' '));
+    json!({ "kind": "tool", "group": kind_name(kind(tool)), "tool": tool, "label": label, "state": state,
+        "target": target, "input": target.unwrap_or(label) })
 }
 
 pub fn child_messages(child: &Value) -> Value {
@@ -52,7 +55,9 @@ pub fn child_messages(child: &Value) -> Value {
             }
             Some("tool") => {
                 let state = results.remove(&row["id"]).unwrap_or(if live { "running" } else { "cancelled" });
-                messages.push(child_step(row["tool"].as_str().unwrap_or("tool"), Some(&row["label"]), state));
+                let mut step = child_step(row["tool"].as_str().unwrap_or("tool"), Some(&row["label"]), state);
+                step["id"] = row["id"].clone();
+                messages.push(step);
             }
             _ => messages.push(row.clone()),
         }

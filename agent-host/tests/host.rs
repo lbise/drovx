@@ -442,6 +442,43 @@ fn child_history_is_read_only_and_belongs_to_this_parent_task_and_run() {
 }
 
 #[test]
+fn a_background_completion_starts_the_parents_reply_live_and_on_resume() {
+    let completion = json!({"role":"custom","customType":"delegate-completion","content":"<task>private envelope</task>",
+        "details":{"taskId":"child","status":"completed","title":"Summarize repo layout","output":"Two crates: app and agent-host."}});
+    let check = |chat: &ChatState| {
+        assert_eq!(chat.turns.len(), 2, "the reply to the completion is its own turn");
+        assert_eq!(answer(chat, 0), "I started the subagent.");
+        assert_eq!(answer(chat, 1), "Here is the overview.");
+        let message = json!(chat.turns[1].message);
+        assert_eq!(message["origin"]["kind"], "systemNotification");
+        assert_eq!(message["text"], "Subagent completed: Summarize repo layout");
+        assert!(!message.to_string().contains("private envelope"));
+        assert_eq!(message["_meta"]["drovx/report"], "Two crates: app and agent-host.");
+    };
+    let h = host(json!({"reply":["I started the subagent."],"completion":completion}), None, &[]);
+    let mut c = Client::connect(&h.socket, "live");
+    c.open();
+    c.prompt("t1", "inspect");
+    c.until("first answer", |e| kind(e) == "chat/turnComplete");
+    c.until("reply to completion", |e| kind(e) == "chat/turnComplete");
+    check(c.chat());
+    let mut back = Client::connect(&h.socket, "back");
+    back.open();
+    check(back.chat());
+
+    let h = host(json!({"history":[
+        {"role":"user","content":"inspect"},
+        {"role":"assistant","content":[{"type":"text","text":"I started the subagent."}]},
+        completion,
+        {"role":"assistant","content":[{"type":"text","text":"Here is the overview."}]}
+    ]}), None, &["--session", SESSION]);
+    let mut c = Client::connect(&h.socket, "resume");
+    c.open();
+    c.wait("history", |c| c.chat().turns.len() == 2);
+    check(c.chat());
+}
+
+#[test]
 fn resuming_a_parent_restores_outcomes_not_background_liveness() {
     let result = |call: &str, task: &str| json!({"role":"toolResult", "toolName":"delegate","toolCallId":call,
         "details":{"background":true,"title":"Inspect","taskId":task,"status":"running","thinking":"low","model":"p/small"}});
@@ -449,7 +486,7 @@ fn resuming_a_parent_restores_outcomes_not_background_liveness() {
         {"role":"user","content":"inspect"},
         {"role":"assistant","content":[{"type":"toolCall","id":"a","name":"delegate"},{"type":"toolCall","id":"b","name":"delegate"}]},
         result("a","child"), result("b","lost"),
-        {"role":"custom","customType":"delegate-completion","details":{"taskId":"child","status":"completed"}}
+        {"role":"custom","customType":"delegate-completion","timestamp":123456789,"details":{"taskId":"child","status":"completed"}}
     ]}), None, &["--session", SESSION]);
     let mut c = Client::connect(&h.socket, "resume");
     c.open();
@@ -458,7 +495,9 @@ fn resuming_a_parent_restores_outcomes_not_background_liveness() {
     back.open();
     let tasks = &back.chat().meta.as_ref().unwrap()["drovx/subagents"];
     assert_eq!(tasks["a"]["task"]["status"], "completed");
+    assert_eq!(tasks["a"]["task"]["endedAt"], 123456789);
     assert_eq!(tasks["b"]["task"]["status"], "interrupted");
+    assert!(tasks["b"]["task"]["endedAt"].is_null());
 }
 
 /// cargo test -p drovx-agent-host --test host real_pi_subagents -- --ignored
@@ -487,6 +526,9 @@ fn real_pi_subagents() {
         }
     }
     assert_eq!(reading, done);
+    c.until("the parent's reply to the slow child", |e| kind(e) == "chat/turnComplete");
+    assert_eq!(c.chat().turns.last().unwrap().message.origin.kind, ahp_types::state::MessageKind::SystemNotification);
+    assert_eq!(answer(c.chat(), c.chat().turns.len() - 1), "Acknowledged");
     let mut back = Client::connect(&h.socket, "back");
     back.open();
     let tasks = back.chat().meta.as_ref().unwrap()["drovx/subagents"].as_object().unwrap();

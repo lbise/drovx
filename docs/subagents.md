@@ -1,8 +1,10 @@
 # Viewing Pi subagents
 
-Click the running count under the chat header or press **Alt+S** (`chat.subagents`). With several children, use ↑/↓ and Enter. **Esc** or **Back to parent** returns to the draft. A delegate step opens that particular run, even after it finishes. With no children running, Alt+S opens the earlier runs.
+Click the running count under the chat header or press **Alt+S** (`chat.subagents`). With several children, use ↑/↓ and Enter. **Esc** or **Back to parent** returns to the draft. Each task has its own row below the parent’s reply, separate from the tool timeline. It shows the outcome and finish time when known. Click it to open that run, even after it finishes. The child uses the regular reply and timeline views, including the expandable step log. With no children running, Alt+S opens the earlier runs.
 
-This is a read-only view. Pi’s delegate extension cannot address input to an exact live run. Neither `/tasks` (which switches sessions) nor `delegate(task_id)` (which continues a finished task) is steering. The viewer does not send either command.
+A background completion starts a new turn in the parent chat, including when the parent was idle. **Show report** reveals the child’s report above the parent’s response. This notification isn’t a user prompt: it doesn’t consume a queued message or appear in recall or fork choices.
+
+The child chat is a read-only view. Pi’s delegate extension cannot address input to an exact live run. Neither `/tasks` (which switches sessions) nor `delegate(task_id)` (which continues a finished task) is steering. The viewer does not send either command.
 
 ## Agent machine
 
@@ -22,4 +24,4 @@ With `pi` on PATH and `~/.pi/agent/extensions/delegate/index.ts` installed:
 cargo test -p drovx-agent-host --test host real_pi_subagents -- --ignored
 ```
 
-This starts real Pi RPC with a temporary agent directory and Pi’s offline faux provider. It runs two background calls and one foreground call with the same title, checks their file reads, and reconnects to verify the three saved transcripts.
+This starts real Pi RPC with a temporary agent directory and Pi’s offline faux provider. It runs two background calls and one foreground call with the same title, checks their file reads, checks the parent’s reply after the slow child finishes, and reconnects to verify the three saved transcripts.

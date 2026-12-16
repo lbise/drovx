@@ -276,7 +276,7 @@ fn subagents_open_read_only_by_call_and_return_to_the_parent_draft() {
     let ended = host_action(202, json!({"type":"drovx/subagent","task":task("second","completed"),"append":[]}));
     let one = recording("one-child", "work.jsonl", None, &[first,second,ended]);
     let (stdout, tree) = play("child-view", &one, &[typed("parent draft"),alt("s")]);
-    for label in ["Back to parent","Read-only","Looking for boundary cases","src/parser.rs"] {
+    for label in ["Back to parent","Read-only","Looking for boundary cases","src/parser.rs","step:child:first:0/c"] {
         assert!(tree.contains(label), "{label}");
     }
     assert!(sends(&stdout).is_empty(), "{stdout}");
@@ -287,6 +287,35 @@ fn subagents_open_read_only_by_call_and_return_to_the_parent_draft() {
 }
 
 #[test]
+fn subagent_has_its_own_row_and_the_parent_replies_to_a_notification_not_to_you() {
+    let rec = recording("returned", "work.jsonl", Some("chat/turnStarted"), &[
+        host_action(3, json!({"type":"chat/toolCallStart","turnId":"t1","toolCallId":"origin","toolName":"delegate","displayName":"delegate"})),
+        host_action(4, json!({"type":"chat/toolCallReady","turnId":"t1","toolCallId":"origin","confirmed":"not-needed","invocationMessage":"delegate Inspect"})),
+        host_action(5, json!({"type":"chat/toolCallComplete","turnId":"t1","toolCallId":"origin","result":{"success":true,"pastTenseMessage":"delegate Inspect"}})),
+        host_action(6, json!({"type":"chat/turnComplete","turnId":"t1","duration":1200})),
+        host_action(7, json!({"type":"drovx/subagent","task":{"id":"origin","title":"Inspect repo","status":"completed","model":"sample/fast","thinking":"low"},
+            "append":[{"role":"tool","tool":"read","id":"c","label":"read src/parser.rs"},{"role":"result","id":"c"},{"role":"assistant","text":"Child report"}]})),
+        host_action(8, json!({"type":"chat/turnStarted","turnId":"follow","startedAt":"2026-12-10T10:01:00Z",
+            "message":{"text":"Subagent completed: Inspect repo","origin":{"kind":"systemNotification"},"_meta":{"drovx/report":"Two crates found."}}})),
+        host_action(9, json!({"type":"chat/responsePart","turnId":"follow","part":{"kind":"markdown","id":"summary","content":"Here is the overview."}})),
+        host_action(10, json!({"type":"chat/turnComplete","turnId":"follow","duration":700})),
+    ]);
+    let (_, tree) = play("returned", &rec, &[]);
+    assert!(!tree.contains("trace:t1/origin"), "delegations never compete for space on the tool rail");
+    for label in ["step:t1/origin","Inspect repo","Completed","sample/fast","Subagent completed: Inspect repo","Here is the overview."] {
+        assert!(tree.contains(label), "{label}");
+    }
+    assert!(!tree.contains("fork:follow") && !tree.contains("reuse:follow"));
+    assert!(!tree.contains("Two crates found."));
+    let (out, expanded) = play("report-inline", &rec, &[(json!({"type":"click","key":"report:follow"}),0.4)]);
+    assert!(expanded.contains("Two crates found.") && expanded.contains("Here is the overview."));
+    assert!(sends(&out).is_empty());
+    let (out, child) = play("report", &rec, &[(json!({"type":"click","key":"step:t1/origin"}),0.4)]);
+    assert!(child.contains("trace:child:origin:0/c") && child.contains("Child report"));
+    assert!(sends(&out).is_empty());
+}
+
+#[test]
 fn finished_subagent_opens_from_the_originating_step_without_sending_or_stopping() {
     let call = host_action(201, json!({"type":"chat/toolCallStart","turnId":"t1","toolCallId":"origin","toolName":"delegate","displayName":"delegate"}));
     let task = host_action(202, json!({"type":"drovx/subagent","task":{"id":"origin","title":"Inspect","status":"failed"},
@@ -294,7 +323,7 @@ fn finished_subagent_opens_from_the_originating_step_without_sending_or_stopping
     let rec = working("child-origin", &[call,task]);
     let click = |key: &str| (json!({"type":"click","key":key}), 0.4);
     let (stdout, tree) = play("failed-child", &rec, &[typed("keep"),click("step:t1/origin"),key("Enter")]);
-    assert!(tree.contains("Saved before failure") && tree.contains("failed"), "{stdout}");
+    assert!(tree.contains("Saved before failure") && tree.contains("Failed"), "{stdout}");
     assert!(!tree.contains("subagent running"));
     assert!(sends(&stdout).is_empty(), "{stdout}");
     let (stdout, tree) = play("back-from-failure", &rec, &[typed("keep"),alt("s"),key("Escape")]);

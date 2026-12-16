@@ -84,6 +84,7 @@ let refused = null;
 let picker = null;
 // The compactions opened to their summary.
 let openCompactions = {};
+let openReports = {};
 // The open traces (filter and page, or a selected station),
 // the steps open (`turn/step`), and the changed files open to their diff (`turn:path`).
 let openWork = {};
@@ -858,7 +859,7 @@ function childTitle(t) {
 function childActivity(s, key) {
   const live = s.state === "running";
   return ui.row({ key, w: "full", minH: kit.CONTROL, gap: 8, align: "center" }, [
-    live ? spinner(kit.size.sm, "accent") : kit.icon(ICONS[s.group] || "wrench", { size: kit.size.sm }),
+    kit.icon(ICONS[s.group] || "wrench", { size: kit.size.sm }),
     kit.meta(verb(s), { color: live ? "accent" : "muted" }),
     s.label !== s.tool && stepTarget(s),
     ...stepFacts(s),
@@ -885,7 +886,7 @@ function childBar(st, K) {
         hover: "hover", cursor: "pointer", onPress: () => viewChild(id) }, [
         ui.row({ w: "full", gap: 8, align: "center" }, [
           kit.body(childTitle(t), { weight: "medium", truncate: true, grow: 1, minW: 0, help: t.title }),
-          kit.meta(t.status),
+          childStatus(t),
           choosing.at === i && kit.icon("caret-right", { size: kit.size.sm, color: "accent" }),
         ]),
         model && kit.meta(model, { w: "full", truncate: true, help: model }),
@@ -896,11 +897,114 @@ function childBar(st, K) {
   ]);
 }
 
-function childChat(st, t) {
-  const rows = chat.subagent(t.id) || [];
-  const live = activeChild(t);
+const childStates = {
+  queued: ["Queued", "muted", "clock"],
+  running: ["Running", "accent", "circle-notch"],
+  completed: ["Completed", "success", "check-circle"],
+  failed: ["Failed", "danger", "x-circle"],
+  aborted: ["Stopped", "warning", "stop-circle"],
+  interrupted: ["Interrupted", "warning", "warning-circle"],
+  disconnected: ["Disconnected", "muted", "plug"],
+};
+
+function childStatus(t) {
+  const [label, color, icon] = childStates[t.status] || [t.status, "muted", "circle"];
+  return ui.row({ key: "outcome", gap: 5, align: "center" }, [
+    t.status === "running" ? spinner(kit.size.sm, color) : kit.icon(icon, { size: kit.size.sm, color }),
+    kit.meta(label, { color, weight: "medium" }),
+  ]);
+}
+
+// A delegation has its own lifetime. Keep it outside the tool rail even after
+// the parent folds its work, and keep its outcome next to the original task.
+function delegation(turn, t) {
   const model = childModel(t);
-  const current = t.activity && !rows.some((m) => m.state === "running" && m.tool === t.currentTool);
+  const time = t.endedAt != null ? clock(t.endedAt) : null;
+  return ui.row({ key: `step:${turn.id}/${t.id}`, w: "full", px: 16, py: 12, gap: 10, align: "center",
+    fill: "canvas", hover: "hover", cursor: "pointer", help: `Open subagent: ${t.title}`, onPress: () => viewChild(t.id) }, [
+    kit.icon("tree-structure", { size: kit.size.lg, color: "violet" }),
+    ui.col({ grow: 1, minW: 0, gap: 4 }, [
+      kit.body(t.title || "Subagent", { w: "full", maxLines: 2, weight: "semibold" }),
+      ui.row({ w: "full", gap: 8, align: "center" }, [
+        kit.meta(`Subagent ${t.number}`, { color: "violet", weight: "medium" }),
+        model && kit.meta(model, { truncate: true, grow: 1, minW: 0, help: model }),
+      ]),
+      t.activity && childActivity(t.activity, "activity"),
+    ]),
+    ui.col({ align: "end", gap: 4 }, [
+      childStatus(t),
+      time && kit.meta(time, { help: new Date(t.endedAt).toString() }),
+    ]),
+    kit.icon("caret-right", { size: kit.size.sm }),
+  ]);
+}
+
+function completionLine(t) {
+  const { text, report, status } = t.notification;
+  const [, color, icon] = childStates[status] || ["", "muted", "tree-structure"];
+  const key = `${t.id}:${t.at}`;
+  const open = report && openReports[key];
+  const narrow = editorWidth < kit.size.md * 31;
+  const action = open ? "Hide report" : "Show report";
+  return ui.col({ key: "completion", w: "full", gap: 8 }, [
+    ui.row({ key: `report:${t.id}`, w: "full", gap: 8, px: 6, py: 4, radius: 6, align: "center",
+      ...(report && { hover: "hover", cursor: "pointer", help: action, onPress: () => { openReports[key] = !open; } }) }, [
+      kit.icon(icon, { size: kit.size.md, color }),
+      (narrow ? ui.col : ui.row)({ grow: 1, minW: 0, gap: 6, align: narrow ? "start" : "center" }, [
+        kit.body(text, { weight: "medium", ...(narrow ? { w: "full" } : { grow: 1, minW: 0 }), maxLines: 2, help: text }),
+        ui.row({ gap: 8, align: "center" }, [
+          t.at != null && kit.meta(clock(t.at)),
+          report && kit.meta(action, { color: "accent" }),
+          report && kit.icon(open ? "caret-up" : "caret-down", { size: kit.size.sm, color: "accent" }),
+        ]),
+      ]),
+    ]),
+    open && ui.col({ key: "report", w: "full", px: 16, py: 12, radius: 8, fill: "surface" }, [
+      ui.markdown(report),
+      ui.row({ w: "full", justify: "end" }, [copyButton(`report:${t.id}`, "Copy report", report)]),
+    ]),
+  ]);
+}
+
+// Reconstruct the same turn shape as the parent: prose before a tool is a
+// text step; prose after the last tool is the answer. No parent step lookups.
+function childTurns(task) {
+  const turns = [];
+  const [provider, ...path] = (task.model || "").split("/");
+  const model = { name: path.join("/") || provider || "Subagent", provider: path.length ? provider : null };
+  let turn;
+  function start(user) {
+    turn = { id: `child:${task.id}:${turns.length}`, child: task, model, state: "complete", user, parts: [], work: { steps: [] } };
+    turns.push(turn);
+  }
+  function tool(s) {
+    for (const p of turn.parts) {
+      turn.work.steps.push({ ...p, kind: "text", group: "text", label: oneLine(p.text), state: "done" });
+    }
+    turn.parts = [];
+    turn.work.steps.push(s);
+  }
+  for (const [i, m] of (chat.subagent(task.id) || []).entries()) {
+    if (m.role === "user") start(m.text);
+    else {
+      if (!turn) start(null);
+      if (m.kind === "tool") tool(m);
+      else if (m.text) turn.parts.push({ kind: "markdown", id: `text:${i}`, text: m.text });
+    }
+  }
+  if (!turn) start(null);
+  if (activeChild(task)) {
+    turn.state = "running";
+    if (task.activity && !turn.work.steps.some((s) => s.state === "running" && s.tool === task.currentTool)) {
+      tool({ ...task.activity, id: "current" });
+    }
+  }
+  return turns;
+}
+
+function childChat(st, t) {
+  const turns = childTurns(t);
+  const live = activeChild(t);
   return ui.col({ key: "child-chat", pin: { top: 0, left: 0, right: 0, bottom: 0 }, w: "full", h: "full", fill: "canvas", onPress: () => {} }, [
     ui.col({ key: "child-header", w: "full", fill: "chrome", px: kit.PAD, py: 8, gap: 6 }, [
       ui.row({ w: "full", gap: 8, align: "center" }, [
@@ -913,20 +1017,19 @@ function childChat(st, t) {
         kit.meta("Esc"),
       ]),
       ui.row({ w: "full", gap: 8, align: "center" }, [
-        kit.body(`Subagent ${childTitle(t)}`, { weight: "semibold", grow: 1, minW: 0, truncate: true, help: t.title }),
-        live && spinner(kit.size.sm, "accent"),
-        kit.meta(t.status, { color: t.status === "failed" ? "danger" : "text" }),
+        kit.body(`Subagent ${t.number} · ${t.title}`, { weight: "semibold", grow: 1, minW: 0, truncate: true, help: t.title }),
+        childStatus(t),
+        t.endedAt != null && kit.meta(clock(t.endedAt)),
       ]),
-      model && kit.meta(model, { w: "full", truncate: true, help: model }),
     ]),
     kit.rule(),
     ui.col({ key: `child-log:${t.id}`, grow: 1, minH: 0, w: "full", scrollY: true, stickBottom: true, align: "center" }, [
-      ui.col({ w: "full", maxW: COLUMN, pad: kit.PAD, gap: 12 }, [
-        ...rows.map((m, i) => m.role === "user" ? ui.col({ key: `message:${i}`, w: "full", fill: "surface", pad: 12, gap: 6, radius: 12 }, [
-          kit.meta("Parent", { color: "accent", weight: "medium" }), ui.message(m.text),
-        ]) : m.kind === "tool" ? childActivity(m, `message:${i}`) : ui.markdown(m.text, { key: `message:${i}` })),
-        current ? childActivity(t.activity, "current") : !rows.length && kit.meta(live ? "Waiting for the first message…" : "No messages were saved."),
-      ]),
+      ui.col({ w: "full", maxW: COLUMN, pad: kit.PAD, gap: 20 }, turns.map((turn) =>
+        ui.col({ key: turn.id, w: "full", gap: 14 }, [
+          turn.user && userBox(st, turn),
+          replyBox(st, turn),
+          !turn.parts.length && !turn.work.steps.length && kit.meta(live ? "Waiting for the first message…" : "No messages were saved."),
+        ]))),
     ]),
     kit.rule(),
     kit.meta("Read-only · Pi can’t steer a running subagent.", { w: "full", px: kit.PAD, py: 12 }),
@@ -1054,7 +1157,7 @@ function reuse(st, t) {
 }
 
 function userBox(st, t) {
-  const fork = t.state !== "sending" && t.state !== "running";
+  const fork = !t.child && t.state !== "sending" && t.state !== "running";
   const call = skillCall(t.user);
   const focused = focusTurn === t.id;
   return ui.col({
@@ -1062,15 +1165,15 @@ function userBox(st, t) {
     border: focused ? "accent" : "border", borderWidth: 1, enter: "fade slide-up",
   }, [
     ui.row({ key: "head", w: "full", h: kit.size.md + 12, gap: 8, align: "center" }, [
-      kit.icon("user", { size: kit.size.md, color: "accent" }),
-      kit.body("You", { color: "accent", weight: "semibold" }),
+      kit.icon(t.child ? "robot" : "user", { size: kit.size.md, color: "accent" }),
+      kit.body(t.child ? "Parent" : "You", { color: "accent", weight: "semibold" }),
       t.at != null && kit.meta(clock(t.at), { key: "at", color: "dim", truncate: true, shrink: true, minW: 0, help: new Date(t.at).toString() }),
       call.skill && kit.chip(`skill:${call.skill}`, "neutral", { key: "skill" }),
       t.state === "sending" && kit.meta("sending…", { key: "sending", color: "dim" }),
       ui.spacer(),
       ui.row({ key: "actions", gap: 4 }, [
-        t.user && copyButton(`u:${t.id}`, "Copy your message", t.user),
-        !st.ask && t.state !== "sending" && kit.iconButton("arrow-bend-up-left", () => reuse(st, t), { key: `reuse:${t.id}`, size: kit.size.md + 10, help: "Add this message to the draft" }),
+        t.user && copyButton(`u:${t.id}`, t.child ? "Copy the task" : "Copy your message", t.user),
+        !t.child && !st.ask && t.state !== "sending" && kit.iconButton("arrow-bend-up-left", () => reuse(st, t), { key: `reuse:${t.id}`, size: kit.size.md + 10, help: "Add this message to the draft" }),
         fork && kit.iconButton("git-fork", () => forkFrom(t), { key: `fork:${t.id}`, size: kit.size.md + 10, help: "Fork: a new conversation from this message, its text back in the composer" }),
       ]),
     ]),
@@ -1150,7 +1253,7 @@ function codeBlock(key, text, color, copyKey, copyHelp, source) {
 // What an open step shows: thinking or text as Markdown; a tool call's input, its pictures, its
 // diff (an edit) and its output.
 function stepBody(t, s, indent) {
-  const d = chat.step(t.id, s.id);
+  const d = t.child ? s : chat.step(t.id, s.id);
   if (!d) return null;
   const k = `${t.id}/${s.id}`;
   const parts = [];
@@ -1192,13 +1295,6 @@ function liveTail(t, s, indent) {
 // One step on the timeline: a node on the line (its icon, a spinner while it runs), what it did
 // and to what, its facts. It opens to its body.
 function step(t, s, first, last) {
-  if (s.child) return ui.row({ key: `step:${t.id}/${s.id}`, w: "full", gap: 8, px: 6, align: "center", minH: kit.CONTROL, radius: 6,
-    hover: "hover", cursor: "pointer", help: "View subagent", onPress: () => viewChild(s.id) }, [
-    kit.icon("tree-structure", { size: kit.size.sm }),
-    kit.meta(childTitle(s.child), { color: "text", grow: 1, minW: 0, truncate: true }),
-    kit.meta(s.child.status),
-    kit.icon("caret-right", { size: kit.size.sm }),
-  ]);
   const key = `${t.id}/${s.id}`;
   const open = !!openSteps[key];
   const failed = failedStep(s);
@@ -1220,7 +1316,7 @@ function step(t, s, first, last) {
       stepTarget(s),
       ...stepFacts(s),
     ]),
-    live ? liveTail(t, s, indent) : null,
+    live && !t.child ? liveTail(t, s, indent) : null,
     open && stepBody(t, s, indent),
   ]);
 }
@@ -1237,8 +1333,7 @@ function logControl(key, words, active, run, tone) {
   ]);
 }
 
-function stepLog(t, state) {
-  const steps = t.work.steps;
+function stepLog(t, steps, state) {
   const counts = { all: steps.length, failed: 0 };
   for (const s of steps) {
     counts[s.group] = (counts[s.group] || 0) + 1;
@@ -1278,8 +1373,7 @@ function stationLabel(s) {
   return ({ read: "Read", edit: "Edit", search: "Search", command: "Run", thinking: "Thought", text: "Wrote" })[s.group] || s.tool || "Tool";
 }
 
-function workTrace(t) {
-  const steps = t.work.steps;
+function workTrace(t, steps) {
   const live = t.state === "running";
   const state = openWork[t.id];
   const expanded = state && !state.detail;
@@ -1299,7 +1393,7 @@ function workTrace(t) {
   ]);
   if (live) return ui.col({ key: "live", w: "full", px: 8, py: 6, fill: "canvas", layout: true }, [
     (hidden > 0 || expanded) && history,
-    expanded ? stepLog(t, state) : shown.map((s, i) => step(t, s, i === 0, i === shown.length - 1)),
+    expanded ? stepLog(t, steps, state) : shown.map((s, i) => step(t, s, i === 0, i === shown.length - 1)),
   ]);
 
   const detail = state && steps.find((s) => s.id === state.detail);
@@ -1313,12 +1407,12 @@ function workTrace(t) {
     rail.push(layout({
       key: `trace:${t.id}/${s.id}`, gap: narrow ? 3 : 6, align: "center", px: 3, py: 4, radius: 6, minW: 0, shrink: true,
       fill: selected ? "raised" : null, hover: "surface", cursor: "pointer", help: s.target || s.label,
-      onPress: () => { if (s.child) return viewChild(s.id); openWork[t.id] = selected ? null : { detail: s.id }; },
+      onPress: () => { openWork[t.id] = selected ? null : { detail: s.id }; },
     }, [
       ui.box({ w: 22, h: 22, radius: 11, center: true, fill: `${tone}-bg` }, [
         kit.icon(failed ? "x" : s.state === "cancelled" ? "stop" : ICONS[s.group] || "wrench", { size: kit.size.sm, color: tone }),
       ]),
-      kit.meta(s.child ? `${childTitle(s.child)} · ${s.child.status}` : stationLabel(s), { weight: "medium", color: failed ? "warning" : "text", truncate: true, minW: 0, shrink: true }),
+      kit.meta(stationLabel(s), { weight: "medium", color: failed ? "warning" : "text", truncate: true, minW: 0, shrink: true }),
     ]));
   }
   if (t.work.duration != null && editorWidth >= kit.size.md * 29) {
@@ -1326,7 +1420,7 @@ function workTrace(t) {
   }
   return ui.col({ key: "trace", w: "full", fill: "canvas", enter: "fade", layout: true }, [
     ui.row({ key: "rail", w: "full", px: narrow ? 6 : 14, py: 7, gap: narrow ? 2 : 6, align: "center" }, rail),
-    expanded && stepLog(t, state),
+    expanded && stepLog(t, steps, state),
     detail && stepBody(t, detail, 12),
   ]);
 }
@@ -1403,8 +1497,8 @@ const answerText = (t) => t.parts.filter((p) => p.kind !== "error").map((p) => p
 // Use only the turn's recorded identity for history. Changing the composer must not relabel old replies.
 function replyStrip(st, t, o) {
   const u = t.usage;
-  const now = u || (o.live && st.model) || {};
-  const thinking = u ? u.thinking : o.live ? st.thinking : null;
+  const now = t.model || u || (o.live && st.model) || {};
+  const thinking = t.child ? t.child.thinking : u ? u.thinking : o.live ? st.thinking : null;
   const state = t.state === "sending" ? ["sending", "neutral"] : t.state === "cancelled" ? ["stopped", "warning"] : o.failed ? ["failed", "danger"] : null;
   const small = editorWidth < kit.size.md * 32;
   const meta = ui.row({ key: "identity", gap: 7, minW: 0, shrink: true, align: "center" }, [
@@ -1451,21 +1545,25 @@ function replyBox(st, t) {
   const failed = t.state === "error" || t.parts.some((p) => p.kind === "error");
   const answer = answerText(t);
   const sections = [];
-  for (const s of w?.steps || []) {
-    if (s.tool === "delegate") s.child = st.children.get(s.id);
-  }
-  const trace = w && w.steps.length ? workTrace(t) : null;
+  const children = [];
+  const steps = (w?.steps || []).filter((s) => {
+    const child = !t.child && s.tool === "delegate" && st.children.get(s.id);
+    if (child) children.push(child);
+    return !child;
+  });
+  const trace = steps.length ? workTrace(t, steps) : null;
   if (trace) sections.push(trace);
   for (const a of t.asks || []) sections.push(askLine(a));
   if (parts.length) sections.push(ui.col({ key: "answer", w: "full", px: 16, py: 14, gap: 10, enter: "fade" }, parts));
   if (!running) sections.push(filesChanged(t));
+  for (const child of children) sections.push(delegation(t, child));
   const body = sections.filter(Boolean);
   // Inset by the border width: a filled section (the work trace) would paint over the border.
   return ui.col({ key: `r:${st.id}:${t.id}`, w: "full", px: 1, py: 1, fill: "card", border: "border", borderWidth: 1, radius: 12, clip: 12, layout: true, enter: "fade slide-up" }, [
     replyStrip(st, t, { live, ms, failed, answer }),
     // A hairline between each part of the box.
     ...body.flatMap((b, i) => [ui.box({ key: `rule-${i}`, w: "full", h: 1, fill: "border" }, []), b]),
-    usageLine(t, live, trace != null && body[body.length - 1] === trace),
+    usageLine(t, live, children.length > 0 || (trace != null && body[body.length - 1] === trace)),
   ]);
 }
 // A compaction where it happened in the conversation: a quiet divider saying it runs, what it
@@ -1517,7 +1615,7 @@ function jumpToLatest(st) {
 
 // Alt+Up and Alt+Down: Leo's messages, one after the other; past the last one, the end.
 function goToMessage(st, by) {
-  const ids = st.turns.map((t) => t.id);
+  const ids = st.turns.filter((t) => !t.notification).map((t) => t.id);
   if (!ids.length) return;
   const at = focusTurn == null ? ids.length : ids.indexOf(focusTurn);
   const next = Math.max(0, Math.min(ids.length, (at < 0 ? ids.length : at) + by));
@@ -1552,7 +1650,10 @@ function transcript(st) {
       ui.col({ w: "full", maxW: COLUMN, px: kit.PAD, py: 16, gap: 20 }, [
         ...compactions.filter((c) => !c.turns).map(compactionLine),
         ...st.turns.flatMap((t, i) => [
-          ui.col({ key: t.id, w: "full", gap: 14, layout: true }, [userBox(st, t), replyBox(st, t)]),
+          ui.col({ key: t.id, w: "full", gap: 14, layout: true }, [
+            t.notification ? completionLine(t) : userBox(st, t),
+            (!t.notification || t.state === "running" || t.parts.length || t.work) && replyBox(st, t),
+          ]),
           ...compactions.filter((c) => c.turns === i + 1).map(compactionLine),
         ]),
         // Any after the turns shown (a turn still on its way).
@@ -1761,7 +1862,7 @@ module.exports = {
     return ui.col({ w: "full", h: "full", align: "center", fill: "canvas" }, [header(st), transcript(st), composer(st), viewing && childChat(st, st.children.get(viewing))]);
   },
   saveHotState() {
-    return { draft, lastSent, editorHeight, viewing, choosing, openWork, openSteps, openCompactions, openFiles, atBottom };
+    return { draft, lastSent, editorHeight, viewing, choosing, openWork, openSteps, openCompactions, openReports, openFiles, atBottom };
   },
   loadHotState(s) {
     if (!s) return;
@@ -1773,6 +1874,7 @@ module.exports = {
     if (s.openWork) openWork = s.openWork;
     if (s.openSteps) openSteps = s.openSteps;
     if (s.openCompactions) openCompactions = s.openCompactions;
+    if (s.openReports) openReports = s.openReports;
     if (s.openFiles) openFiles = s.openFiles;
     if (typeof s.atBottom === "boolean") atBottom = s.atBottom;
   },

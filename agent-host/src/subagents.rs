@@ -103,13 +103,15 @@ fn saved(messages: &[Value]) -> Vec<Value> {
             let mut row = json!({
                 "id":m["toolCallId"], "title":details["title"], "model":details["model"], "thinking":details["thinking"],
                 "startedAt":m["timestamp"], "taskId":id, "sessionPath":details["sessionPath"],
-                "status":details["status"], "until":m["timestamp"],
+                "status":details["status"], "endedAt":m["timestamp"],
             });
             if details["background"] == true || matches!(details["status"].as_str(), Some("queued" | "running")) {
                 row["status"] = "interrupted".into();
+                // No verified end: cap history at the last known event without inventing a finish time.
+                row["endedAt"] = Value::Null;
                 if let Some(end) = endings.remove(id) {
                     row["status"] = end["details"]["status"].clone();
-                    row["until"] = end["timestamp"].clone();
+                    row["endedAt"] = end["timestamp"].clone();
                 }
             }
             tasks.push(row);
@@ -148,12 +150,14 @@ impl Children {
                 "id":id, "title":row["title"], "status":row["status"], "startedAt":row["startedAt"],
                 "model":row["model"], "thinking":row["thinking"],
                 "currentTool":row["currentTool"].as_str().filter(|_| live),
+                "endedAt": (!live).then(|| row.get("endedAt").cloned().unwrap_or_else(|| jiff::Timestamp::now().as_millisecond().into())),
             });
             let mut child = self.live.remove(id).unwrap_or_default();
             if child.file.is_none() {
                 child.file = parent.and_then(|p| history(p, row));
             }
-            let append = child.file.as_mut().map(|f| messages(f, cwd, row["until"].as_i64())).unwrap_or_default();
+            let until = row.get("endedAt").and_then(|end| end.as_i64().or_else(|| row["startedAt"].as_i64()));
+            let append = child.file.as_mut().map(|f| messages(f, cwd, until)).unwrap_or_default();
             if child.task != task || !append.is_empty() {
                 updates.push(update(&task, append));
             }
@@ -169,6 +173,7 @@ impl Children {
             if !present {
                 self.finished.insert(id.clone());
                 child.task["status"] = "interrupted".into();
+                child.task["endedAt"] = jiff::Timestamp::now().as_millisecond().into();
                 child.task["currentTool"] = Value::Null;
                 updates.push(update(&child.task, vec![]));
             }

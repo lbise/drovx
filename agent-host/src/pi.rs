@@ -385,6 +385,23 @@ pub fn act(v: Value) -> StateAction {
     serde_json::from_value(v).unwrap_or_else(|e| StateAction::Unknown(json!({ "type": "drovx/invalid", "error": e.to_string() })))
 }
 
+// A delegate completion can wake an idle parent, or arrive between two
+// assistant messages. Its envelope is for the model, not a user prompt.
+fn starts_turn(m: &Value) -> bool {
+    m["role"] == "user" || (m["role"] == "custom" && m["customType"] == "delegate-completion")
+}
+
+fn turn_message(m: &Value) -> Value {
+    if m["role"] == "user" {
+        return user_message(&m["content"]);
+    }
+    let details = &m["details"];
+    let status = details["status"].as_str().unwrap_or("finished");
+    let title = details["title"].as_str().unwrap_or("Untitled task");
+    json!({ "text": format!("Subagent {status}: {title}"), "origin": { "kind": "systemNotification" },
+        "_meta": { "drovx/subagentStatus": status, "drovx/report": details["output"].as_str() } })
+}
+
 // AHP carries screenshots with the message itself, so replay and snapshots need no side channel.
 fn user_message(content: &Value) -> Value {
     let mut message = json!({ "text": text_of(content), "origin": { "kind": "user" } });
@@ -782,8 +799,11 @@ impl Agent {
                 let Some(at) = turns.iter().position(|t| t.id == turn) else {
                     return refuse(hub, action, origin, &format!("No message {turn} in this conversation"));
                 };
+                if turns[at].message.origin.kind != ahp_types::state::MessageKind::User {
+                    return refuse(hub, action, origin, "Only a user message can be forked");
+                }
                 let text = turns[at].message.text.clone();
-                let later = turns[at + 1..].iter().filter(|t| t.message.text == text).count();
+                let later = turns[at + 1..].iter().filter(|t| t.message.origin.kind == ahp_types::state::MessageKind::User && t.message.text == text).count();
                 (OpKind::ForkFrom { text, later }, json!({ "type": "get_fork_messages" }))
             }
             "drovx/compactConversation" => {
@@ -1042,12 +1062,11 @@ impl Agent {
         }
     }
 
-    /// A user message started (`content`, as the agent has it) with no turn running, or mid-run (a
-    /// message Pi delivered): a new turn, from the pending message it is when it is one.
-    fn begin(&mut self, hub: &mut crate::hub::Hub, content: &Value) {
+    /// Pi delivered a message. Only user messages can take a pending prompt.
+    fn begin(&mut self, hub: &mut crate::hub::Hub, message: &Value) {
         let turn = format!("turn-{}", hub.seq() + 1);
-        let mut started = json!({ "type": "chat/turnStarted", "turnId": turn, "startedAt": crate::hub::now(), "message": user_message(content) });
-        if let Some(i) = self.next_pending(|p| p.sent) {
+        let mut started = json!({ "type": "chat/turnStarted", "turnId": turn, "startedAt": crate::hub::now(), "message": turn_message(message) });
+        if message["role"] == "user" && let Some(i) = self.next_pending(|p| p.sent) {
             let p = self.pending.remove(i);
             started["message"] = json!(p.message);
             started["queuedMessageId"] = p.id.into();
@@ -1330,8 +1349,8 @@ impl Agent {
                 self.publish_compactions(hub);
                 self.flush(hub);
             }
-            "message_start" if v["message"]["role"] == "user" => {
-                let content = &v["message"]["content"];
+            "message_start" if starts_turn(&v["message"]) => {
+                let message = &v["message"];
                 match self.run.as_mut() {
                     Some(run) if run.cancelled => {}
                     // The turn's own message: the agent takes pending messages from now on.
@@ -1344,10 +1363,10 @@ impl Agent {
                         let (turn, duration) = (run.turn.clone(), run.started.elapsed().as_millis() as i64);
                         self.end_dialogs(hub);
                         hub.emit(&chat, act(json!({ "type": "chat/turnComplete", "turnId": turn, "duration": duration })), None);
-                        self.begin(hub, content);
+                        self.begin(hub, message);
                     }
                     // A turn the agent started itself (an extension's prompt, a message it queued).
-                    None => self.begin(hub, content),
+                    None => self.begin(hub, message),
                 }
             }
             "message_start" if v["message"]["role"] == "assistant" => {
@@ -1492,11 +1511,11 @@ impl Agent {
 
 impl Agent {
     /// A resumed conversation's saved messages (Pi's `get_messages`) as finished turns: each user
-    /// message starts one; the assistant's text, thinking and tool calls (with their results)
+    /// message or delegate completion starts one; the assistant's text, thinking and tool calls (with their results)
     /// are its parts; its last answer's stop reason ends it. The status counts only later turns.
     fn history(&mut self, hub: &mut crate::hub::Hub, messages: &[Value]) {
         let chat = hub.chat_uri.clone();
-        hub.loaded = hub.chat.turns.len() + messages.iter().filter(|m| m["role"] == "user").count();
+        hub.loaded = hub.chat.turns.len() + messages.iter().filter(|m| starts_turn(m)).count();
         let at = |m: &Value| m["timestamp"].as_i64().unwrap_or(0);
         // The turn being rebuilt: its ID, when it started and last changed, and its last answer;
         // what its answers used.
@@ -1520,11 +1539,11 @@ impl Agent {
         };
         for (n, m) in messages.iter().enumerate() {
             match m["role"].as_str().unwrap_or("") {
-                "user" => {
+                _ if starts_turn(m) => {
                     end(hub, turn.take(), &mut usage);
                     let id = format!("past-{n}");
                     let started = jiff::Timestamp::from_millisecond(at(m)).map(|t| t.to_string()).unwrap_or_else(|_| crate::hub::now());
-                    let message = user_message(&m["content"]);
+                    let message = turn_message(m);
                     hub.emit(&chat, act(json!({ "type": "chat/turnStarted", "turnId": id, "startedAt": started, "message": message })), None);
                     turn = Some((id, at(m), at(m), Value::Null));
                 }

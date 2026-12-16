@@ -436,11 +436,19 @@ impl View {
             if let Some(a) = chat.meta.as_ref().and_then(|m| m.get(AGENT_META)) {
                 agent = a.clone();
             }
+            // A parent can reply to a completion without a prompt from the user.
+            let notification = |m: &ahp_types::state::Message| {
+                (m.origin.kind == ahp_types::state::MessageKind::SystemNotification).then(|| json!({
+                    "text":m.text, "status":m.meta.as_ref().and_then(|meta| meta.get("drovx/subagentStatus")),
+                    "report":m.meta.as_ref().and_then(|meta| meta.get("drovx/report")),
+                }))
+            };
             for t in &chat.turns {
                 let state = serde_json::to_value(t.state).unwrap_or(Value::Null);
                 let at = ms(t.started_at.as_deref());
                 let (work, parts) = crate::work::turn(&t.response_parts, false, t.duration, at, cwd);
-                turns.push(json!({ "id": t.id, "user": t.message.text, "images": self.images.refs(&t.id, t.message.attachments.as_deref().unwrap_or_default()), "at": at, "duration": t.duration, "work": work, "parts": parts, "state": state, "asks": asks(&t.response_parts), "usage": self.usage(t.usage.as_ref()) }));
+                let notice = notification(&t.message);
+                turns.push(json!({ "id": t.id, "user": notice.is_none().then_some(&t.message.text), "notification": notice, "images": self.images.refs(&t.id, t.message.attachments.as_deref().unwrap_or_default()), "at": at, "duration": t.duration, "work": work, "parts": parts, "state": state, "asks": asks(&t.response_parts), "usage": self.usage(t.usage.as_ref()) }));
             }
             if let Some(t) = &chat.active_turn {
                 working = true;
@@ -448,7 +456,8 @@ impl View {
                 let (work, parts) = crate::work::turn(&t.response_parts, true, None, at, cwd);
                 // The question open now is the card over the composer, not part of the turn yet.
                 let past: Vec<Value> = asks(&t.response_parts).into_iter().filter(|a| a["state"] != "open").collect();
-                turns.push(json!({ "id": t.id, "user": t.message.text, "images": self.images.refs(&t.id, t.message.attachments.as_deref().unwrap_or_default()), "at": at, "work": work, "parts": parts, "state": "running", "asks": past, "usage": self.usage(t.usage.as_ref()) }));
+                let notice = notification(&t.message);
+                turns.push(json!({ "id": t.id, "user": notice.is_none().then_some(&t.message.text), "notification": notice, "images": self.images.refs(&t.id, t.message.attachments.as_deref().unwrap_or_default()), "at": at, "work": work, "parts": parts, "state": "running", "asks": past, "usage": self.usage(t.usage.as_ref()) }));
                 ask = t.response_parts.iter().find_map(|p| match p {
                     ResponsePart::InputRequest(r) if r.response.is_none() && self.answered.as_deref() != Some(r.request.id.as_str()) => Some(crate::ask::describe(r)),
                     _ => None,

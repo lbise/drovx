@@ -400,6 +400,15 @@ def run(text):
     for tasks in script.get("tasks", []):
         out({"type": "extension_ui_request", "method": "setStatus", "statusKey": "drovx-tasks",
              "statusText": json.dumps({"parent": conversation["id"], "tasks": tasks})})
+    if completion := script.get("completion"):
+        out({"type": "agent_start"})
+        out({"type": "turn_start"})
+        out({"type": "message_start", "message": completion})
+        out({"type": "message_end", "message": completion})
+        final, _ = message({"text": ["Here is the overview."]}, True)
+        out({"type": "turn_end", "message": final, "toolResults": []})
+        out({"type": "agent_end", "messages": [final], "willRetry": False})
+        out({"type": "agent_settled", "aborted": False})
 
 
 ALL_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
