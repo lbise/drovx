@@ -1,6 +1,6 @@
 ---
 name: plan-batch
-description: Propose parallel starts and a rolling queue of engineering tickets, or check whether specific tickets can run together. Read-only, operator invoked.
+description: Propose parallel tickets for currently free slots, or check whether specific tickets can run together. Read-only, operator invoked.
 disable-model-invocation: true
 ---
 
@@ -26,9 +26,9 @@ If any baseline requirement fails or cannot be verified, **stop**. Return only *
 
 ## Plan for parallel work
 
-Read the live queue, checkout, active work and reviews. Explicit IDs restrict both starts and replacements; still check dependencies and conflicts outside the set. Respect the operator's goal and lower worker limit. Exclude closed, unready, claimed, in-review and explicitly blocked tickets. Hold uncertain cases for clarification.
+Read the live queue, checkout, active work and reviews. Count active tickets, not processes: each occupies a slot through review, approval and integration. Deduplicate across the tracker, worktrees and local state. Respect the operator's scope and lower limit. Explicit IDs restrict starts; still check dependencies and conflicts outside the set. Exclude closed, unready, claimed, in-review and explicitly blocked tickets. Hold uncertain cases for clarification.
 
-Read candidate details, comments, relevant code and tests in priority order. Fill free implementation slots by default. For each apparent conflict, identify the smallest step that must wait:
+Read candidate details, comments, relevant code and tests in priority order. Fill free slots by default. Stop investigating candidates once those slots are filled. Don't rank replacements or predict the next opening. For each apparent conflict, identify the smallest step that must wait:
 
 - **Shared files:** assign ownership by behavior, function and test case. Editing different parts of one file or adding independent tests is not a reason to wait.
 - **Shared decision:** name the interface to agree on, who owns it and when to coordinate. Allow independent investigation and tests now. If two changes would redesign the same behavior, sequence only those edits.
@@ -38,11 +38,6 @@ Read candidate details, comments, relevant code and tests in priority order. Fil
 
 Check selected tickets' start requirements with read-only probes. If setup is missing, stop before proposing workers and give the fix and recheck. Don't substitute lower priorities to avoid setup. Mark later external verification pending, not passed.
 
-## Return a short rolling plan
+## Return a short plan
 
-Lead with base revision, scope, queue counts and available capacity per resource. Then:
-
-- **Start now:** one line per free slot with ticket, priority, role by risk, ownership, checks and pending external verification.
-- **Next free slot:** rank up to one replacement per implementation slot, with any start conditions. Refill as work moves to review; don't wait for the whole group to merge. Before any start, recheck preflight, base, ownership, blockers, active conflicts and resource limits. A plan is not a reservation.
-- **Coordination:** name the shared decisions and the phases that must run in order, including independent review and approval. No blanket merge order for independent changes.
-- **Blocked / deferred:** explain every idle slot, serialized step, higher-priority skip and rejected explicit ID with a concrete dependency or limit and what clears it. An empty queue is valid.
+Lead with preflight, base revision, eligible count and free capacity. One line per start: ticket, priority, role and ownership. Mention only coordination, scarce resources, external verification and decisions that matter now. Explain idle slots, serialized steps, higher-priority skips and rejected explicit IDs. Keep detailed checks for assignment briefs or a request for detail. No replacement queue or blanket merge order. A plan is not a reservation.
