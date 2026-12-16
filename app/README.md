@@ -2,6 +2,12 @@
 
 A window of **shards**: panels an agent writes in JavaScript (PsychoScript, on Rune) and the window hot-reloads in place. How to write one is the agent's skill, [`skills/drovx-ui/SKILL.md`](../skills/drovx-ui/SKILL.md).
 
+Both `scripts/install.sh` and `./run.sh` build drovx natively and carry a static x86-64 Linux agent host beside it, so the host can run on machines with older glibc. Add the musl target to the Rust toolchain you build with:
+
+```sh
+rustup target add x86_64-unknown-linux-musl
+```
+
 ```sh
 scripts/install.sh                                                           # release build, ~/.local/bin/drovx
 drovx skills setup                                                           # the agent skills (drovx skills status)

@@ -9,14 +9,19 @@ cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH"
 
 build=$(git describe --tags --always --dirty)
+export DROVX_BUILD="$build"
+host_target=x86_64-unknown-linux-musl
+target=${CARGO_TARGET_DIR:-target}
 
-DROVX_BUILD="$build" cargo build --release -p drovx -p drovx-agent-host
+cargo build --release -p drovx-agent-host --target "$host_target"
+cargo build --release -p drovx
 
 dest="$HOME/.local/opt/drovx/$build"
 mkdir -p "$dest" "$HOME/.local/bin"
-for bin in drovx drovx-agent-host; do
+for src in "$target/$host_target/release/drovx-agent-host" "$target/release/drovx"; do
+    bin=${src##*/}
     # Copy then rename: a rebuild of the same build must not write into a running binary.
-    cp target/release/$bin "$dest/.$bin.new"
+    cp "$src" "$dest/.$bin.new"
     mv -f "$dest/.$bin.new" "$dest/$bin"
 done
 ln -sfn "$dest/drovx" "$HOME/.local/bin/drovx"
