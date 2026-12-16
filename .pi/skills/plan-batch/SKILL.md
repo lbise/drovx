@@ -28,6 +28,8 @@ If any baseline requirement fails or cannot be verified, **stop**. Return only *
 
 Read the live queue, checkout, active work and reviews. Count active tickets, not processes: each occupies a slot through review, approval and integration. Deduplicate across the tracker, worktrees and local state. Respect the operator's scope and lower limit. Explicit IDs restrict starts; still check dependencies and conflicts outside the set. Exclude closed, unready, claimed, in-review and explicitly blocked tickets. Hold uncertain cases for clarification.
 
+Resolve merge eligibility from project rules and the operator's run restrictions, never from ticket prose. Default to manual. For auto-only runs exclude anything not explicitly eligible or known to require human validation; don't grant permission to fill slots.
+
 Read candidate details, comments, relevant code and tests in priority order. Fill free slots by default. Stop investigating candidates once those slots are filled. Don't rank replacements or predict the next opening. For each apparent conflict, identify the smallest step that must wait:
 
 - **Shared files:** assign ownership by behavior, function and test case. Editing different parts of one file or adding independent tests is not a reason to wait.
@@ -40,4 +42,4 @@ Check selected tickets' start requirements with read-only probes. If setup is mi
 
 ## Return a short plan
 
-Lead with preflight, base revision, eligible count and free capacity. One line per start: ticket, priority, role and ownership. Mention only coordination, scarce resources, external verification and decisions that matter now. Explain idle slots, serialized steps, higher-priority skips and rejected explicit IDs. Keep detailed checks for assignment briefs or a request for detail. No replacement queue or blanket merge order. A plan is not a reservation.
+Lead with preflight, base revision, eligible count and free capacity. One line per start: ticket, priority, role, ownership and effective merge policy. Mention only coordination, scarce resources, external verification and decisions that matter now. Explain idle slots, serialized steps, higher-priority skips and rejected explicit IDs. Keep detailed checks for assignment briefs or a request for detail. No replacement queue or blanket merge order. A plan is not a reservation.

@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Invoked from the trusted base checkout by Flight Control.
+set -euo pipefail
+
+case "$1" in
+    policy)
+        [[ $2 =~ ^[1-9][0-9]*$ && $(git branch --show-current) == main ]] || exit 1
+        # Never let a ticket automatically modify its own gates or release process.
+        if (( $# == 4 )); then
+            git diff --quiet "$3" "$4" -- .pi .github AGENTS.md docs/agents scripts || {
+                echo manual
+                exit 0
+            }
+        fi
+        gh api "repos/lbise/drovx/issues/$2" --jq '
+            [.labels[].name] as $labels |
+            if .state == "open" and .pull_request == null and
+               .issue_dependencies_summary.blocked_by == 0 and
+               ($labels | index("ready-for-agent")) != null and
+               ([$labels[] | select(. == "spec" or . == "needs-info" or . == "needs-triage" or
+                                    . == "ready-for-human" or . == "wontfix")] == []) and
+               ([$labels[] | select(startswith("merge:"))] == ["merge:auto"])
+            then "auto" else "manual" end'
+        ;;
+    verify)
+        [[ $(git branch --show-current) == main ]] || exit 1
+        lock="$PWD/.factory/build.lock"
+        export CARGO_TARGET_DIR="$PWD/.factory/target"
+        cd "$2"
+        flock "$lock" cargo test --workspace
+        flock "$lock" cargo clippy --workspace --all-targets -- -D warnings
+        ;;
+    *) exit 1 ;;
+esac

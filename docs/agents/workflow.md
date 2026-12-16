@@ -1,9 +1,18 @@
 # Factory in drovx
 
-- `/skill:plan-batch` proposes work for free slots only. `/skill:factory` or `/skill:factory status` reports local state. Neither starts agents.
+- `/skill:factory` starts **one batch: 3 Pilot slots, 3 ticket starts total**, highest priority first, respecting each ticket's merge policy. Use `ctl init 3 3 'highest priority first' ticket` for a new default run. Start fewer if fewer are eligible. No replacements or automatic next batch.
+- Repeating the command during a run continues that run, not a new batch. If interrupted, confirm recovery with `/skill:factory resume`. For read-only use `/skill:factory status` (local state) or `/skill:plan-batch` (proposed assignments).
 - `/skill:factory run 2 slots, P1 only` authorizes one batch of two. `/skill:factory run 2 slots, 5 tickets total, P1 only` allows Flight Control to refill one slot after each accepted merge, up to five starts. Include ticket IDs to restrict scope.
 - `/skill:factory resume` reconciles a saved run. Use one saved Pi session in the main checkout. Keep it open: switching sessions, reloading or exiting interrupts background tasks. State is local, not a daemon.
 - Use a capable model for Control. The Pi delegate extension loads `.pi/agents/` in trusted projects and asks before first use. Profiles inherit the parent model unless configured in Pi settings, e.g. `delegate.agents.pilot-standard.model` = an approved `provider/model`. Check `/agents` for effective mappings. Worktrees aren't a sandbox; only run trusted code and agents.
+
+## Merge policy
+
+Default runs respect the ticket's [merge label](triage-labels.md). `/skill:factory run 2 slots, manual merges only` requires Leo's approval for all changes. `/skill:factory run 2 slots, auto-merge eligible tickets only` filters the queue; an escalation still waits for Leo and holds its slot.
+
+Automatic integration needs an explicit `merge:auto` label at reservation and through integration, an independent review pass, all acceptance criteria verified automatically, no outstanding manual checks and no scope expansion. Changes to UX, architecture, trust or authentication, persistent formats, protocols, hardware-dependent behavior, or factory and release rules always require Leo. Report a downgrade and its reason, never promote a running ticket. A new commit invalidates a review or approval.
+
+The repo supplies an executable `scripts/factory-integration` to Control. From the main checkout, `policy ID [BASE TIP]` prints `auto` only for an eligible issue; missing or conflicting permission means manual. With a diff it also requires manual approval for changes under `.pi/`, `.github/`, `docs/agents/`, `scripts/` or to `AGENTS.md`. `verify ABSOLUTE_CANDIDATE` must exit zero on the exact combined checkout before **either** path can land. The hook runs workspace tests and Clippy under the shared build lock. Other projects can replace these two operations without changing the skill.
 
 ## Required preflight — before the queue
 
@@ -40,4 +49,4 @@ python3 .pi/skills/factory/control.py status
 - One heavy Cargo build at a time, including tests and Clippy. Control supplies every Pilot the same absolute lock path in the main checkout: run `flock "<main>/.factory/build.lock" cargo …` inside the assigned worktree. Use the same lock for integration checks. Other Pilots can continue editing and investigating. Worktrees don't isolate Rex, agent sockets or the installed host. Keep tests on disposable state; don't run the installer against the user's home.
 - A shared source file or test suite isn't exclusive. Assign distinct functions and test cases. If changes converge on the same Rune behavior or protocol decision, agree on that change before both workers edit it.
 - Map acceptance criteria to checks: e.g. `cargo test -p drovx --test check_chat` or `--test check_settings` for headless UI, `cargo test -p drovx-agent-host --test host` for fake Pi. Record any remaining real SSH, desktop, WSLg, GPU or other machine checks separately. A headless test does not prove desktop behavior.
-- Before delivery: independent review against the ticket, integrate one change at a time with Leo's approval, and recheck the combined result (`cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`). Report skipped checks and missing evidence; don't close on partial verification. Follow `AGENTS.md` for compatibility, commits and releases. Only Leo pushes.
+- Integrate one reviewed change at a time into local `main` under the merge policy above. Report skipped checks and missing evidence; don't close on partial verification. Follow `AGENTS.md` for compatibility, commits and releases. Only Leo pushes.

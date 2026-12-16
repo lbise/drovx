@@ -19,7 +19,7 @@ The five default labels: needs-triage, needs-info, ready-for-agent, ready-for-hu
 
 ### Factory
 
-Only the operator starts `/skill:factory` (Flight Control) or `/skill:plan-batch` (read-only). Control alone schedules work. Each Pilot implements one ticket in its assigned worktree. Pilots and reviewers never delegate, change the queue, merge, push or release. See `docs/agents/workflow.md` for project rules. Never commit local `.factory/` state.
+Only the operator starts `/skill:factory` (Flight Control) or `/skill:plan-batch` (read-only). Control alone schedules work. Local merges require Leo's approval unless explicitly opted into `merge:auto` and all workflow gates pass. Each Pilot implements one ticket in its assigned worktree. Pilots and reviewers never delegate, change the queue, merge, push or release. See `docs/agents/workflow.md` for project rules. Never commit local `.factory/` state.
 
 ### Domain docs
 
