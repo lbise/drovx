@@ -255,6 +255,53 @@ fn the_send_button_sends_the_draft_and_steers_while_working() {
     assert_eq!(sent[0]["message"]["text"], "use tabs");
 }
 
+#[test]
+fn subagents_open_read_only_by_call_and_return_to_the_parent_draft() {
+    let task = |id: &str, status: &str| json!({"id":id,"title":"Inspect parser","status":status,"model":"sample/small","thinking":"low","startedAt":10});
+    let first = host_action(200, json!({"type":"drovx/subagent","task":task("first","running"),"append":[
+        {"role":"user","text":"Check the parser"},{"role":"assistant","text":"Looking for boundary cases"},
+        {"role":"tool","tool":"read","id":"c","label":"read src/parser.rs"}
+    ]}));
+    let second = host_action(201, json!({"type":"drovx/subagent","task":task("second","running"),"append":[{"role":"assistant","text":"Checking a sibling"}]}));
+    let both = recording("two-children", "work.jsonl", None, &[first.clone(),second.clone()]);
+    let (_, tree) = play("two-children", &both, &[]);
+    assert!(tree.contains("2 subagents running"));
+    let (_, tree) = play("child-list", &both, &[alt("s")]);
+    for label in ["Inspect parser","sample/small","low"] {
+        assert!(tree.contains(label), "{label}");
+    }
+    let (stdout, tree) = play("child-two", &both, &[alt("s"),key("ArrowDown"),key("Enter"),typed("ignored"),key("Enter")]);
+    assert!(tree.contains("Checking a sibling") && !tree.contains("Looking for boundary cases"));
+    assert!(sends(&stdout).is_empty(), "{stdout}");
+    let ended = host_action(202, json!({"type":"drovx/subagent","task":task("second","completed"),"append":[]}));
+    let one = recording("one-child", "work.jsonl", None, &[first,second,ended]);
+    let (stdout, tree) = play("child-view", &one, &[typed("parent draft"),alt("s")]);
+    for label in ["Back to parent","Read-only","Looking for boundary cases","src/parser.rs"] {
+        assert!(tree.contains(label), "{label}");
+    }
+    assert!(sends(&stdout).is_empty(), "{stdout}");
+    let (stdout, tree) = play("parent-again", &one, &[typed("parent draft"),alt("s"),typed("ignored"),key("Enter"),key("Escape"),typed(" intact"),key("Enter")]);
+    assert!(tree.contains("1 subagent running") && !tree.contains("Looking for boundary cases"));
+    assert_eq!(actions(&stdout).len(), 1, "{stdout}");
+    assert_eq!(actions(&stdout)[0]["message"]["text"], "parent draft intact");
+}
+
+#[test]
+fn finished_subagent_opens_from_the_originating_step_without_sending_or_stopping() {
+    let call = host_action(201, json!({"type":"chat/toolCallStart","turnId":"t1","toolCallId":"origin","toolName":"delegate","displayName":"delegate"}));
+    let task = host_action(202, json!({"type":"drovx/subagent","task":{"id":"origin","title":"Inspect","status":"failed"},
+        "append":[{"role":"assistant","text":"Saved before failure"}]}));
+    let rec = working("child-origin", &[call,task]);
+    let click = |key: &str| (json!({"type":"click","key":key}), 0.4);
+    let (stdout, tree) = play("failed-child", &rec, &[typed("keep"),click("step:t1/origin"),key("Enter")]);
+    assert!(tree.contains("Saved before failure") && tree.contains("failed"), "{stdout}");
+    assert!(!tree.contains("subagent running"));
+    assert!(sends(&stdout).is_empty(), "{stdout}");
+    let (stdout, tree) = play("back-from-failure", &rec, &[typed("keep"),alt("s"),key("Escape")]);
+    assert!(!tree.contains("Saved before failure"));
+    assert!(sends(&stdout).is_empty(), "{stdout}");
+}
+
 /// A Rune input script: a click on the composer, then each of `steps` (an event, and the seconds
 /// to wait after it). Returns its file and when it ends.
 fn keys_script(name: &str, steps: &[(Value, f64)]) -> (PathBuf, f64) {

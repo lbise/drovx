@@ -83,6 +83,17 @@ fn apply_drovx(chat: &mut ChatState, raw: &Value) {
         CONTEXT => {
             chat.meta.get_or_insert_with(Default::default).insert(CONTEXT.into(), raw["usage"].clone());
         }
+        "drovx/subagent" => {
+            let Some(id) = raw["task"]["id"].as_str() else { return };
+            let tasks = chat.meta.get_or_insert_with(Default::default).entry("drovx/subagents").or_insert_with(|| json!({}));
+            let child = &mut tasks[id];
+            child["task"] = raw["task"].clone();
+            if let (Some(messages), Some(rows)) = (child["messages"].as_array_mut(), raw["append"].as_array()) {
+                messages.extend_from_slice(rows);
+            } else {
+                child["messages"] = raw["append"].clone();
+            }
+        }
         COMPACTIONS => {
             chat.meta.get_or_insert_with(Default::default).insert(COMPACTIONS.into(), raw["compactions"].clone());
         }
@@ -97,6 +108,7 @@ fn apply_drovx(chat: &mut ChatState, raw: &Value) {
             if let Some(meta) = chat.meta.as_mut() {
                 meta.remove(COMPACTIONS);
                 meta.remove(CONTEXT);
+                meta.remove("drovx/subagents");
             }
         }
         _ => {}
@@ -458,6 +470,18 @@ impl View {
             .then(|| json!({ "loading": self.tree_listing.is_some(), "error": self.tree_error, "items": self.tree.clone().unwrap_or_default() }));
         let moving = self.moving.map(|summarizing| json!({ "summarizing": summarizing }));
         let compactions = self.chat.as_ref().and_then(|c| c.meta.as_ref()?.get(COMPACTIONS).cloned()).unwrap_or_else(|| json!([]));
+        let mut subagents = vec![];
+        if let Some(tasks) = self.chat.as_ref().and_then(|c| c.meta.as_ref()?.get("drovx/subagents")?.as_object()) {
+            for child in tasks.values() {
+                let mut task = child["task"].clone();
+                if let Some(tool) = task["currentTool"].as_str() {
+                    let label = child["messages"].as_array().and_then(|rows| rows.iter().rev().find(|r| r["tool"] == tool));
+                    task["activity"] = crate::work::child_step(tool, label.map(|r| &r["label"]), "running");
+                }
+                subagents.push(task);
+            }
+            subagents.sort_by_key(|t| t["startedAt"].as_i64());
+        }
         let usage = self.chat.as_ref().and_then(|c| c.meta.as_ref()?.get(CONTEXT));
         let context_window = usage.and_then(|u| u["contextWindow"].as_i64()).or_else(|| self.current_model()?.max_context_window);
         let model = self.current_model().map(|m| json!({ "id": m.id, "name": m.name, "provider": m.vendor }));
@@ -469,7 +493,7 @@ impl View {
         json!({
             "id": id, "title": title, "cwd": cwd, "connected": self.connected, "ended": self.ended, "status": self.status, "startAgain": self.can_start_again(),
             "loaded": self.chat.is_some(), "agent": agent, "agentStatus": agent_status, "notice": self.notice,
-            "working": working, "turns": turns, "pending": pending,
+            "working": working, "turns": turns, "pending": pending, "subagents": subagents,
             "completions": completions, "draft": self.draft, "images": self.images.refs("", &self.images.draft), "conversations": conversations, "compactions": compactions,
             "tree": tree, "moving": moving,
             "contextWindow": context_window, "contextTokens": usage.and_then(|u| u["tokens"].as_u64()),
@@ -723,6 +747,13 @@ impl Conversation {
     /// The conversation's title (empty until it has one): the top bar shows it on hover.
     pub fn title(&self) -> String {
         self.view.lock().unwrap().chat.as_ref().map(|c| c.title.clone()).unwrap_or_default()
+    }
+
+    /// Only project the child being viewed. This never sends a request to the agent.
+    pub fn subagent(&self, id: &str) -> Value {
+        let view = self.view.lock().unwrap();
+        let Some(child) = view.chat.as_ref().and_then(|c| c.meta.as_ref()?.get("drovx/subagents")?.get(id)) else { return Value::Null };
+        crate::work::child_messages(child)
     }
 
     pub fn step(&self, turn: &str, step: &str) -> Value {

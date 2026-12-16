@@ -414,7 +414,7 @@ fn prompt_record(id: &str, message: &ahp_types::state::Message) -> Value {
 }
 
 /// The text of a Pi message's `content`: a string, or text blocks.
-fn text_of(content: &Value) -> String {
+pub(crate) fn text_of(content: &Value) -> String {
     match content {
         Value::String(s) => s.clone(),
         Value::Array(blocks) => blocks.iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n"),
@@ -552,13 +552,13 @@ pub fn start(shared: &Shared, launch: Launch) {
         h.agent.running = true;
         h.agent.down = None;
         h.hub.agent("running", "");
+        h.agent.send(json!({ "id": CONFIG_STATE, "type": "get_state" }));
         if let Some(id) = h.agent.launch.session.clone() {
             log(&format!("resuming conversation {id}"));
             h.agent.send(json!({ "id": "drovx-history", "type": "get_messages" }));
         }
         // Its models, the one it is on and its thinking levels.
         h.agent.send(json!({ "id": "drovx-models", "type": "get_available_models" }));
-        h.agent.send(json!({ "id": CONFIG_STATE, "type": "get_state" }));
         h.agent.send(json!({ "id": "drovx-levels", "type": "get_available_thinking_levels" }));
     }
     // Questions whose dialogs the agent stops waiting for (a timeout) are withdrawn.
@@ -578,6 +578,7 @@ pub fn start(shared: &Shared, launch: Launch) {
     let reader = shared.clone();
     std::thread::spawn(move || {
         // Records split on LF only (Pi's framing: U+2028 inside a string is not a break).
+        let mut children = crate::subagents::Children::default();
         let mut r = BufReader::new(stdout);
         let mut buf = Vec::new();
         while r.read_until(b'\n', &mut buf).map(|n| n > 0).unwrap_or(false) {
@@ -585,10 +586,27 @@ pub fn start(shared: &Shared, launch: Launch) {
             let line = line.trim_end_matches(['\n', '\r']);
             if let Ok(v) = serde_json::from_str::<Value>(line) {
                 let mut h = reader.lock().unwrap();
+                if v["statusKey"] == "drovx-tasks" || v["command"] == "get_messages" {
+                    // Read saved child messages off the host lock, in Pi's event order.
+                    let id = h.agent.session_id.clone();
+                    let file = h.agent.session_file.clone();
+                    drop(h);
+                    let updates = children.record(&v, id.as_deref(), file.as_deref(), &cwd);
+                    h = reader.lock().unwrap();
+                    let chat = h.hub.chat_uri.clone();
+                    for action in updates {
+                        h.hub.emit(&chat, action, None);
+                    }
+                }
                 let crate::Host { hub, agent } = &mut *h;
                 agent.record(hub, &v);
             }
             buf.clear();
+        }
+        let mut h = reader.lock().unwrap();
+        let chat = h.hub.chat_uri.clone();
+        for action in children.report(&[], None, &cwd) {
+            h.hub.emit(&chat, action, None);
         }
     });
     let stderr = child.stderr.take().expect("piped");
@@ -870,11 +888,12 @@ impl Agent {
             changed["text"] = text.into();
         }
         hub.emit(&chat, StateAction::Unknown(changed), None);
+        self.session_id = None;
         self.compactions.clear();
         hub.loaded = 0;
         // Its saved turns, model and thinking level; a resumed one is saved: Rex may bring it back.
-        self.send(json!({ "id": "drovx-history", "type": "get_messages" }));
         self.send(json!({ "id": if reason == "resume" { "drovx-state" } else { CONFIG_STATE }, "type": "get_state" }));
+        self.send(json!({ "id": "drovx-history", "type": "get_messages" }));
         self.levels.clear();
         self.send(json!({ "id": "drovx-levels", "type": "get_available_thinking_levels" }));
     }
@@ -1457,6 +1476,7 @@ impl Agent {
                 }
                 self.flush(hub);
             }
+            "extension_ui_request" if v["statusKey"] == "drovx-tasks" => {}
             // The bridge's word on a jump in the tree, before its prompt's answer.
             "extension_ui_request" if v["method"] == "setStatus" && v["statusKey"] == TREE_COMMAND => {
                 self.jumped = v["statusText"].as_str().and_then(|s| serde_json::from_str(s).ok());

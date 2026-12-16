@@ -67,6 +67,7 @@ pub enum Action {
     ChatCycleModel,
     ChatThinking,
     ChatConversations,
+    ChatSubagents,
     ChatPrevious,
     ChatNext,
     ChatLatest,
@@ -130,6 +131,7 @@ pub const ACTIONS: &[Spec] = &[
     Spec { action: Action::ChatModel, name: "chat.model", label: "Pick the model", group: CHAT, defaults: &["ctrl+l"] },
     Spec { action: Action::ChatCycleModel, name: "chat.cycle_model", label: "Next model in the cycle", group: CHAT, defaults: &["ctrl+p"] },
     Spec { action: Action::ChatThinking, name: "chat.thinking", label: "Next thinking level", group: CHAT, defaults: &["shift+tab"] },
+    Spec { action: Action::ChatSubagents, name: "chat.subagents", label: "View subagents", group: CHAT, defaults: &["alt+s"] },
     Spec { action: Action::ChatConversations, name: "chat.conversations", label: "Conversation menu: new, resume, fork, compact", group: CHAT, defaults: &["ctrl+shift+m"] },
     Spec { action: Action::ChatPrevious, name: "chat.previous_message", label: "Go to your previous message", group: CHAT, defaults: &["alt+up"] },
     Spec { action: Action::ChatNext, name: "chat.next_message", label: "Go to your next message", group: CHAT, defaults: &["alt+down"] },
@@ -137,7 +139,7 @@ pub const ACTIONS: &[Spec] = &[
 ];
 
 /// The chat's actions, by the names `@drovx/chat`'s `keys()` gives them.
-const CHAT_ACTIONS: [(Action, &str); 11] = [
+const CHAT_ACTIONS: [(Action, &str); 12] = [
     (Action::ChatSend, "send"),
     (Action::ChatFollowUp, "followUp"),
     (Action::ChatStop, "stop"),
@@ -146,6 +148,7 @@ const CHAT_ACTIONS: [(Action, &str); 11] = [
     (Action::ChatCycleModel, "cycleModel"),
     (Action::ChatThinking, "thinking"),
     (Action::ChatConversations, "conversations"),
+    (Action::ChatSubagents, "subagents"),
     (Action::ChatPrevious, "previous"),
     (Action::ChatNext, "next"),
     (Action::ChatLatest, "latest"),

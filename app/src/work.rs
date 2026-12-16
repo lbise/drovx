@@ -36,6 +36,31 @@ fn kind(tool: &str) -> Kind {
     }
 }
 
+pub fn child_step(tool: &str, label: Option<&Value>, state: &str) -> Value {
+    json!({ "kind": "tool", "group": kind_name(kind(tool)), "tool": tool, "label": label.and_then(Value::as_str).unwrap_or(tool), "state": state })
+}
+
+pub fn child_messages(child: &Value) -> Value {
+    let Some(rows) = child["messages"].as_array() else { return json!([]) };
+    let mut results = std::collections::HashMap::new();
+    let live = child["task"]["status"] == "running";
+    let mut messages = vec![];
+    for row in rows.iter().rev() {
+        match row["role"].as_str() {
+            Some("result") => {
+                results.insert(&row["id"], if row["failed"] == true { "failed" } else { "done" });
+            }
+            Some("tool") => {
+                let state = results.remove(&row["id"]).unwrap_or(if live { "running" } else { "cancelled" });
+                messages.push(child_step(row["tool"].as_str().unwrap_or("tool"), Some(&row["label"]), state));
+            }
+            _ => messages.push(row.clone()),
+        }
+    }
+    messages.reverse();
+    Value::Array(messages)
+}
+
 fn kind_name(k: Kind) -> &'static str {
     match k {
         Kind::Read => "read",

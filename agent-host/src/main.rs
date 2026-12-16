@@ -37,6 +37,7 @@ mod hub;
 mod pi;
 mod sessions;
 mod steps;
+mod subagents;
 mod term;
 mod tree;
 

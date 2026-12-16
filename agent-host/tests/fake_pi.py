@@ -397,6 +397,9 @@ def run(text):
     running.clear()
     out({"type": "agent_end", "messages": [final], "willRetry": False})
     out({"type": "agent_settled", "aborted": aborted})
+    for tasks in script.get("tasks", []):
+        out({"type": "extension_ui_request", "method": "setStatus", "statusKey": "drovx-tasks",
+             "statusText": json.dumps({"parent": conversation["id"], "tasks": tasks})})
 
 
 ALL_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]

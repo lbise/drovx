@@ -1,6 +1,6 @@
 // drovx's bridge into Pi, loaded with `pi --mode rpc -e <this file>` by drovx's agent host
-// (pi.rs). It gives the host what Pi's RPC mode lacks: a jump in the conversation's tree (the
-// TUI's /tree), which only an extension can make (`ctx.navigateTree`).
+// (pi.rs). It forwards delegate:tasks snapshots over RPC's setStatus, and implements a jump
+// in the conversation's tree (the TUI's /tree) through ctx.navigateTree.
 //
 // `/drovx-tree {"entryId": ID, "summarize": BOOL, "instructions": TEXT}` (the host sends it as a
 // `prompt`; it never reaches the model) moves the conversation to entry ID as Pi's /tree does: a
@@ -17,6 +17,16 @@ function textOf(content) {
 }
 
 export default function (pi) {
+  // The delegate extension's snapshots are independent of the parent turn.
+  let parent;
+  pi.on("session_start", (_, ctx) => { parent = ctx; });
+  pi.on("session_shutdown", () => { parent = undefined; });
+  pi.events.on("delegate:tasks", (tasks) => {
+    if (parent && Array.isArray(tasks)) {
+      parent.ui.setStatus("drovx-tasks", JSON.stringify({ parent: parent.sessionManager.getSessionId(), tasks }));
+    }
+  });
+
   pi.registerCommand("drovx-tree", {
     description: "drovx: go to a point of the conversation's tree (drovx's chat runs it)",
     handler: async (args, ctx) => {

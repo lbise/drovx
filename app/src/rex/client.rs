@@ -770,7 +770,7 @@ impl Client {
             A::SplitAgentDown => self.split(false, true),
             A::GoTab(n) => self.go_tab(n),
             // The composer's (`Keymap::action` never gives them): the key is the pane's.
-            A::ChatSend | A::ChatFollowUp | A::ChatStop | A::ChatRecall | A::ChatModel | A::ChatCycleModel | A::ChatThinking | A::ChatConversations | A::ChatPrevious | A::ChatNext | A::ChatLatest => return self.type_key(ev, tx),
+            A::ChatSend | A::ChatFollowUp | A::ChatStop | A::ChatRecall | A::ChatModel | A::ChatCycleModel | A::ChatThinking | A::ChatConversations | A::ChatSubagents | A::ChatPrevious | A::ChatNext | A::ChatLatest => return self.type_key(ev, tx),
             A::NewWorkspace => self.new_workspace(),
             A::RenameWorkspace => {
                 if let Some(id) = self.model.selected.clone() {

@@ -357,6 +357,149 @@ fn answer(chat: &ChatState, turn: usize) -> String {
     chat.turns[turn].response_parts.iter().filter_map(|p| if let ResponsePart::Markdown(m) = p { Some(m.content.as_str()) } else { None }).collect()
 }
 
+#[test]
+fn subagents_outlive_the_parent_turn_and_reconcile_on_reconnect() {
+    let a = json!({"id":"call-a","title":"Inspect","status":"running","model":"p/small","thinking":"low","taskId":"a","currentTool":"read","agent":"private"});
+    let b = json!({"id":"call-b","title":"Inspect","status":"running","taskId":"b"});
+    let mut done = a.clone();
+    done["status"] = "completed".into();
+    let mut failed = b.clone();
+    failed["status"] = "failed".into();
+    let h = host(json!({"tasks":[[a,b],[done,b],[b],[failed],[]]}), None, &[]);
+    let mut c = Client::connect(&h.socket, "parent");
+    c.open();
+    c.prompt("t1", "delegate");
+    c.until("idle", |e| kind(e) == "chat/turnComplete");
+    let mut updates = Vec::new();
+    for _ in 0..4 {
+        let env = c.until("child", |e| kind(e) == "drovx/subagent");
+        updates.push(serde_json::to_value(env.action).unwrap()["task"].clone());
+    }
+    assert_eq!(updates.iter().map(|t| (t["id"].as_str().unwrap(), t["status"].as_str().unwrap())).collect::<Vec<_>>(),
+        [("call-a","running"),("call-b","running"),("call-a","completed"),("call-b","failed")]);
+    assert_eq!(updates[0]["thinking"], "low");
+    assert_eq!(updates[0]["model"], "p/small");
+    assert_eq!(updates[0]["currentTool"], "read");
+    assert!(!updates[0].to_string().contains("private"));
+    assert!(updates[1]["thinking"].is_null());
+    let mut back = Client::connect(&h.socket, "back");
+    back.open();
+    let tasks = &back.chat().meta.as_ref().unwrap()["drovx/subagents"];
+    assert_eq!(tasks["call-a"]["task"]["status"], "completed");
+    assert_eq!(tasks["call-b"]["task"]["status"], "failed");
+    converse(&mut back, 2, json!({ "type": "drovx/newConversation" }));
+    let mut fresh = Client::connect(&h.socket, "fresh");
+    fresh.open();
+    assert!(!fresh.chat().meta.as_ref().unwrap().contains_key("drovx/subagents"));
+}
+
+#[test]
+fn child_history_is_read_only_and_belongs_to_this_parent_task_and_run() {
+    let task = json!({"id":"first","taskId":"child","sessionPath":"{cwd}/child.jsonl","title":"Read","status":"running"});
+    let mut other = task.clone();
+    other["id"] = "other".into();
+    other["sessionPath"] = "{cwd}/other.jsonl".into();
+    let mut wrong = task.clone();
+    wrong["id"] = "wrong".into();
+    wrong["taskId"] = "someone-else".into();
+    let mut resumed = task.clone();
+    resumed["id"] = "second".into();
+    resumed["status"] = "aborted".into();
+    let h = host(json!({"sessionDir":"{cwd}","sessionId":"parent","tasks":[[task,other,wrong],[],[resumed],[resumed],[]]}), None, &[]);
+    let parent = h.dir.join("2026-12-12T10-00-00-000Z_parent.jsonl");
+    for (file, owner) in [("child", parent), ("other", h.dir.join("other-parent.jsonl"))] {
+        let rows = [
+            json!({"type":"session","id":"child","parentSession":owner}),
+            json!({"type":"custom","customType":"pi-delegate"}),
+            json!({"type":"message","message":{"role":"user","content":"Look here"}}),
+            json!({"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"Checking"},
+                {"type":"toolCall","id":"c","name":"read","arguments":{"path":"src/a.rs","private":"hidden"}}]}}),
+            json!({"type":"message","message":{"role":"toolResult","toolCallId":"c","content":"hidden"}}),
+            json!({"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"All clear"}]}}),
+        ];
+        std::fs::write(h.dir.join(format!("{file}.jsonl")), rows.map(|r| format!("{r}\n")).concat()).unwrap();
+    }
+    let mut c = Client::connect(&h.socket, "test");
+    c.open();
+    c.prompt("t1", "inspect");
+    c.until("resumed task", |e| matches!(&e.action, StateAction::Unknown(a) if a["task"]["id"] == "second"));
+    let mut back = Client::connect(&h.socket, "back");
+    back.open();
+    let tasks = &back.chat().meta.as_ref().unwrap()["drovx/subagents"];
+    assert_eq!(tasks["first"]["task"]["status"], "interrupted");
+    assert_eq!(tasks["second"]["task"]["status"], "aborted");
+    let rows = &tasks["first"]["messages"];
+    assert_eq!(tasks["second"]["messages"], *rows, "a repeated final snapshot does not append the file twice");
+    assert_eq!(rows[0]["text"], "Look here");
+    assert_eq!(rows[1]["text"], "Checking");
+    assert_eq!(rows[2]["label"], "read src/a.rs");
+    assert_eq!(rows[4]["text"], "All clear");
+    assert!(!tasks.to_string().contains("hidden"));
+    assert!(!tasks.to_string().contains(".jsonl"));
+    for id in ["other","wrong"] {
+        assert!(!tasks[id].to_string().contains("Look here"));
+    }
+}
+
+#[test]
+fn resuming_a_parent_restores_outcomes_not_background_liveness() {
+    let result = |call: &str, task: &str| json!({"role":"toolResult", "toolName":"delegate","toolCallId":call,
+        "details":{"background":true,"title":"Inspect","taskId":task,"status":"running","thinking":"low","model":"p/small"}});
+    let h = host(json!({"history":[
+        {"role":"user","content":"inspect"},
+        {"role":"assistant","content":[{"type":"toolCall","id":"a","name":"delegate"},{"type":"toolCall","id":"b","name":"delegate"}]},
+        result("a","child"), result("b","lost"),
+        {"role":"custom","customType":"delegate-completion","details":{"taskId":"child","status":"completed"}}
+    ]}), None, &["--session", SESSION]);
+    let mut c = Client::connect(&h.socket, "resume");
+    c.open();
+    c.wait("history", |c| !c.chat().turns.is_empty());
+    let mut back = Client::connect(&h.socket, "again");
+    back.open();
+    let tasks = &back.chat().meta.as_ref().unwrap()["drovx/subagents"];
+    assert_eq!(tasks["a"]["task"]["status"], "completed");
+    assert_eq!(tasks["b"]["task"]["status"], "interrupted");
+}
+
+/// cargo test -p drovx-agent-host --test host real_pi_subagents -- --ignored
+#[test]
+#[ignore = "needs Pi and its delegate extension"]
+fn real_pi_subagents() {
+    let dir = std::env::temp_dir().join(format!("drovx-pi-smoke-{}", std::process::id()));
+    let delegate = PathBuf::from(std::env::var_os("HOME").unwrap()).join(".pi/agent/extensions/delegate/index.ts");
+    let agent = ["pi", "--mode", "rpc", "--no-extensions", "-e", concat!(env!("CARGO_MANIFEST_DIR"), "/tests/subagent-smoke.js"),
+        "-e", delegate.to_str().unwrap(), "-e", concat!(env!("CARGO_MANIFEST_DIR"), "/src/bridge.js"), "--model", "faux/m"];
+    let h = host_in(&dir, json!({}), Some(&agent), &[], &[("PI_OFFLINE", "1"), ("PI_CODING_AGENT_DIR", dir.to_str().unwrap())]);
+    let mut c = Client::connect(&h.socket, "smoke");
+    c.open();
+    c.prompt("t1", "run smoke test");
+    let mut done = std::collections::HashSet::new();
+    let mut reading = std::collections::HashSet::new();
+    while done.len() < 3 {
+        let env = c.until("progress", |e| kind(e) == "drovx/subagent");
+        let StateAction::Unknown(a) = env.action else { unreachable!() };
+        let t = &a["task"];
+        if t["currentTool"] == "read" {
+            reading.insert(t["id"].clone());
+        }
+        if t["status"] == "completed" {
+            done.insert(t["id"].clone());
+        }
+    }
+    assert_eq!(reading, done);
+    let mut back = Client::connect(&h.socket, "back");
+    back.open();
+    let tasks = back.chat().meta.as_ref().unwrap()["drovx/subagents"].as_object().unwrap();
+    assert_eq!(tasks.len(), 3);
+    for child in tasks.values() {
+        assert_eq!(child["task"]["model"], "faux/m");
+        let rows = child["messages"].as_array().unwrap();
+        assert_eq!(rows[1]["text"], "Looking now");
+        assert_eq!(rows[2]["label"], "read script.json");
+        assert_eq!(rows.last().unwrap()["text"], "Read it");
+    }
+}
+
 const REPLY: &[&str] = &["Hello ", "**world**", "!\n\n", "```rust\nfn main() {}\n```\n"];
 
 #[test]

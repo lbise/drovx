@@ -48,6 +48,7 @@ pub fn invocation(name: &str, args: &Value, cwd: &Path) -> String {
             }
         }),
         "edit" | "write" => path(),
+        "delegate" => arg(args, "title").map(|title| one_line(title, 80)),
         "bash" => arg(args, "command").map(|c| one_line(c, 120)),
         "grep" | "find" => arg(args, "pattern").map(|pattern| match path() {
             Some(p) => format!("{} in {p}", one_line(pattern, 80)),

@@ -386,7 +386,8 @@ fn json_of(d: &Data) -> serde_json::Value {
 ///   back after a restart), and why drovx could not install its agent host;
 ///   `trustRule(yes)` → null, or why it could not be added: yes adds `line` and has Rex read its
 ///   configuration again, no is remembered
-/// - `keys()` → `{ send, followUp, stop, recall, model, cycleModel, thinking, conversations }`, each `{ keys: [chord], label: "Alt+Enter" | null }`:
+/// - `state().subagents` lists delegated runs by tool call ID. `subagent(id)` reads only that run's messages and steps.
+/// - `keys()` → `{ send, followUp, stop, recall, model, cycleModel, thinking, conversations, subagents }`, each `{ keys: [chord], label: "Alt+Enter" | null }`:
 ///   the composer's keys as the keymap has them (`chat.*` in `settings.json`'s `keys`)
 fn install_chat(host: &mut Host<'_>, id: &str) -> JsResult<()> {
     let ctx = host.ctx();
@@ -395,6 +396,12 @@ fn install_chat(host: &mut Host<'_>, id: &str) -> JsResult<()> {
     let missing = |id: &str| format!("no conversation {id}");
     let state = ctx.new_local_fn("state", move |ctx, _| {
         let value = crate::agent::get(&a).map(|c| c.describe()).unwrap_or_else(|| serde_json::json!({ "id": a, "loaded": false, "connected": false, "status": missing(&a), "turns": [] }));
+        ctx.parse_json(&value.to_string())
+    });
+    let parent = id.to_owned();
+    let subagent = ctx.new_local_fn("subagent", move |ctx, args| {
+        let id = ctx.as_str(args.get(0)).unwrap_or_default();
+        let value = crate::agent::get(&parent).map(|c| c.subagent(&id)).unwrap_or(serde_json::Value::Null);
         ctx.parse_json(&value.to_string())
     });
     let step = ctx.new_local_fn("step", move |ctx, args| {
@@ -548,8 +555,9 @@ fn install_chat(host: &mut Host<'_>, id: &str) -> JsResult<()> {
         let r = crate::agent::get(&reuse).ok_or_else(|| missing(&reuse)).and_then(|c| c.reuse_images(&turn));
         answer(ctx, r)
     });
-    let module = ctx.new_object(28);
+    let module = ctx.new_object(29);
     for (name, f) in [
+        ("subagent", subagent),
         ("startAgain", start_again), ("trustRule", trust_rule),
         ("pickImages", pick_images), ("removeImage", remove_image), ("copyImage", copy_image), ("reuseImages", reuse_images),
         ("state", state), ("step", step), ("send", send), ("cancel", cancel),

@@ -816,6 +816,123 @@ function worked(st) {
   }, 0);
 }
 
+// A child is a read-only layer over this chat, never a conversation change.
+// Keep the parent's scroller and focused field mounted, but take its keys.
+let viewing = null;
+let choosing = null;
+const activeChild = (t) => t.status === "running" || t.status === "queued";
+const childModel = (t) => [t.model, t.thinking].filter(Boolean).join(" · ");
+
+function viewChild(id) {
+  choosing = null;
+  viewing = id;
+}
+
+function showChildren(st) {
+  const live = st.subagents.filter(activeChild);
+  const rows = live.length ? live : st.subagents;
+  if (rows.length === 1) return viewChild(rows[0].id);
+  // Don't move the selection when a sibling finishes.
+  choosing = { ids: rows.map((t) => t.id), at: 0 };
+}
+
+function childKey(e, st, K) {
+  if (e.chord === "escape") return viewChild(null);
+  if (K.subagents.keys.includes(e.chord)) {
+    if (choosing || viewing) return viewChild(null);
+    return showChildren(st);
+  }
+  if (!choosing) return;
+  const { ids, at } = choosing;
+  if (e.chord === "enter" || e.chord === "tab") return viewChild(ids[at]);
+  if (e.chord === "up" || e.chord === "down") {
+    choosing.at = (at + (e.chord === "up" ? ids.length - 1 : 1)) % ids.length;
+    app.scrollCenter(`child:${st.id}:${ids[choosing.at]}`);
+  }
+}
+
+function childTitle(t) {
+  return `${t.number}. ${t.title || "Subagent"}`;
+}
+
+function childActivity(s, key) {
+  const live = s.state === "running";
+  return ui.row({ key, w: "full", minH: kit.CONTROL, gap: 8, align: "center" }, [
+    live ? spinner(kit.size.sm, "accent") : kit.icon(ICONS[s.group] || "wrench", { size: kit.size.sm }),
+    kit.meta(verb(s), { color: live ? "accent" : "muted" }),
+    s.label !== s.tool && stepTarget(s),
+    ...stepFacts(s),
+  ]);
+}
+
+function childBar(st, K) {
+  const live = st.subagents.filter(activeChild);
+  if (!live.length && !choosing) return null;
+  const label = live.length ? `${live.length} subagent${live.length === 1 ? "" : "s"} running` : "Subagents";
+  return ui.col({ key: "subagents", w: "full" }, [
+    ui.row({ key: "show-children", w: "full", px: kit.PAD, gap: 8, h: kit.ROW, align: "center", hover: "hover", cursor: "pointer",
+      help: withKey("View subagents", K.subagents), onPress: () => choosing ? viewChild(null) : showChildren(st) }, [
+      kit.icon("tree-structure", { size: kit.size.md, color: "accent" }),
+      kit.meta(label, { color: "text", weight: "medium" }),
+      kit.meta(live.length === 1 ? live[0].title : "", { grow: 1, minW: 0, truncate: true }),
+      kit.meta(choosing ? "Esc" : K.subagents.label || ""),
+      kit.icon(choosing ? "caret-up" : live.length === 1 ? "caret-right" : "caret-down", { size: kit.size.sm }),
+    ]),
+    choosing && ui.col({ key: "children", w: "full", maxH: 240, scrollY: true }, choosing.ids.map((id, i) => {
+      const t = st.children.get(id);
+      const model = childModel(t);
+      return ui.col({ key: `child:${st.id}:${id}`, w: "full", px: kit.PAD, py: 6, gap: 4, fill: choosing.at === i ? "selected" : null,
+        hover: "hover", cursor: "pointer", onPress: () => viewChild(id) }, [
+        ui.row({ w: "full", gap: 8, align: "center" }, [
+          kit.body(childTitle(t), { weight: "medium", truncate: true, grow: 1, minW: 0, help: t.title }),
+          kit.meta(t.status),
+          choosing.at === i && kit.icon("caret-right", { size: kit.size.sm, color: "accent" }),
+        ]),
+        model && kit.meta(model, { w: "full", truncate: true, help: model }),
+        t.activity && childActivity(t.activity, "activity"),
+      ]);
+    })),
+    kit.rule(),
+  ]);
+}
+
+function childChat(st, t) {
+  const rows = chat.subagent(t.id) || [];
+  const live = activeChild(t);
+  const model = childModel(t);
+  const current = t.activity && !rows.some((m) => m.state === "running" && m.tool === t.currentTool);
+  return ui.col({ key: "child-chat", pin: { top: 0, left: 0, right: 0, bottom: 0 }, w: "full", h: "full", fill: "canvas", onPress: () => {} }, [
+    ui.col({ key: "child-header", w: "full", fill: "chrome", px: kit.PAD, py: 8, gap: 6 }, [
+      ui.row({ w: "full", gap: 8, align: "center" }, [
+        ui.row({ key: "back-parent", gap: 6, align: "center", h: kit.CONTROL, px: 6, radius: 6, hover: "hover", cursor: "pointer",
+          help: "Back to parent (Esc)", onPress: () => viewChild(null) }, [
+          kit.icon("arrow-left", { size: kit.size.sm, color: "accent" }),
+          kit.meta("Back to parent", { color: "accent", weight: "medium" }),
+        ]),
+        kit.meta(st.title || "Agent", { truncate: true, grow: 1, minW: 0 }),
+        kit.meta("Esc"),
+      ]),
+      ui.row({ w: "full", gap: 8, align: "center" }, [
+        kit.body(`Subagent ${childTitle(t)}`, { weight: "semibold", grow: 1, minW: 0, truncate: true, help: t.title }),
+        live && spinner(kit.size.sm, "accent"),
+        kit.meta(t.status, { color: t.status === "failed" ? "danger" : "text" }),
+      ]),
+      model && kit.meta(model, { w: "full", truncate: true, help: model }),
+    ]),
+    kit.rule(),
+    ui.col({ key: `child-log:${t.id}`, grow: 1, minH: 0, w: "full", scrollY: true, stickBottom: true, align: "center" }, [
+      ui.col({ w: "full", maxW: COLUMN, pad: kit.PAD, gap: 12 }, [
+        ...rows.map((m, i) => m.role === "user" ? ui.col({ key: `message:${i}`, w: "full", fill: "surface", pad: 12, gap: 6, radius: 12 }, [
+          kit.meta("Parent", { color: "accent", weight: "medium" }), ui.message(m.text),
+        ]) : m.kind === "tool" ? childActivity(m, `message:${i}`) : ui.markdown(m.text, { key: `message:${i}` })),
+        current ? childActivity(t.activity, "current") : !rows.length && kit.meta(live ? "Waiting for the first message…" : "No messages were saved."),
+      ]),
+    ]),
+    kit.rule(),
+    kit.meta("Read-only · Pi can’t steer a running subagent.", { w: "full", px: kit.PAD, py: 12 }),
+  ]);
+}
+
 function header(st) {
   const K = chat.keys();
   const status = STATUS[st.agentStatus] || STATUS.idle;
@@ -837,6 +954,7 @@ function header(st) {
       kit.iconButton("chats", () => openPicker("menu"), { key: "conversations", help: withKey("New, resume, fork, compact or go back in the conversation", K.conversations) }),
     ]),
     kit.rule(),
+    childBar(st, K),
   ]);
 }
 
@@ -1074,6 +1192,13 @@ function liveTail(t, s, indent) {
 // One step on the timeline: a node on the line (its icon, a spinner while it runs), what it did
 // and to what, its facts. It opens to its body.
 function step(t, s, first, last) {
+  if (s.child) return ui.row({ key: `step:${t.id}/${s.id}`, w: "full", gap: 8, px: 6, align: "center", minH: kit.CONTROL, radius: 6,
+    hover: "hover", cursor: "pointer", help: "View subagent", onPress: () => viewChild(s.id) }, [
+    kit.icon("tree-structure", { size: kit.size.sm }),
+    kit.meta(childTitle(s.child), { color: "text", grow: 1, minW: 0, truncate: true }),
+    kit.meta(s.child.status),
+    kit.icon("caret-right", { size: kit.size.sm }),
+  ]);
   const key = `${t.id}/${s.id}`;
   const open = !!openSteps[key];
   const failed = failedStep(s);
@@ -1188,12 +1313,12 @@ function workTrace(t) {
     rail.push(layout({
       key: `trace:${t.id}/${s.id}`, gap: narrow ? 3 : 6, align: "center", px: 3, py: 4, radius: 6, minW: 0, shrink: true,
       fill: selected ? "raised" : null, hover: "surface", cursor: "pointer", help: s.target || s.label,
-      onPress: () => { openWork[t.id] = selected ? null : { detail: s.id }; },
+      onPress: () => { if (s.child) return viewChild(s.id); openWork[t.id] = selected ? null : { detail: s.id }; },
     }, [
       ui.box({ w: 22, h: 22, radius: 11, center: true, fill: `${tone}-bg` }, [
         kit.icon(failed ? "x" : s.state === "cancelled" ? "stop" : ICONS[s.group] || "wrench", { size: kit.size.sm, color: tone }),
       ]),
-      kit.meta(stationLabel(s), { weight: "medium", color: failed ? "warning" : "text", truncate: true, minW: 0, shrink: true }),
+      kit.meta(s.child ? `${childTitle(s.child)} · ${s.child.status}` : stationLabel(s), { weight: "medium", color: failed ? "warning" : "text", truncate: true, minW: 0, shrink: true }),
     ]));
   }
   if (t.work.duration != null && editorWidth >= kit.size.md * 29) {
@@ -1326,6 +1451,9 @@ function replyBox(st, t) {
   const failed = t.state === "error" || t.parts.some((p) => p.kind === "error");
   const answer = answerText(t);
   const sections = [];
+  for (const s of w?.steps || []) {
+    if (s.tool === "delegate") s.child = st.children.get(s.id);
+  }
   const trace = w && w.steps.length ? workTrace(t) : null;
   if (trace) sections.push(trace);
   for (const a of t.asks || []) sections.push(askLine(a));
@@ -1562,6 +1690,9 @@ function composer(st) {
   // Plain Enter sends when it is the send key; else it breaks the line.
   const enterSends = K.send.keys.includes("enter");
   const resizable = !ask && !picker;
+  const browsing = viewing || choosing;
+  const shortcuts = st.subagents.length ? K.subagents.keys : [];
+  const keys = browsing ? MENU_KEYS : ask ? askKeys(ask) : composerKeys(st, items, K);
   const height = resizable && editorHeight ? { h: editorHeight + 8 } : { maxH: 240 };
   // Keyed, so the field keeps its place (and the focus) as the lines above it come and go.
   return ui.col({ key: "composer", w: "full", maxW: COLUMN, minH: 0, shrink: true, px: kit.PAD, pt: 8, pb: 12, gap: 6 }, [
@@ -1584,14 +1715,15 @@ function composer(st) {
       ui.box({ key: "editor", w: "full", px: 12, pt: resizable ? 0 : 10, pb: 8, minH: kit.CONTROL, shrink: true, scrollY: true, ...height }, [
         ui.input({
           key: `composer:${st.id}`,
-          acceptImages: resizable,
+          acceptImages: resizable && !browsing,
           onHeight: (e) => { textHeight = e.height; editorWidth = e.width; },
           value: ask ? asking.replies[asking.at].words : picker ? picker.filter : draft,
           label: ask ? "Your answer to the agent's question" : picker ? LABELS[picker.kind] : "Message to the agent",
           placeholder: ask ? askPlaceholder(ask) : picker ? LABELS[picker.kind] : st.working ? "Steer or queue a follow-up" : "Ask the agent",
-          keys: ask ? askKeys(ask) : composerKeys(st, items, K),
-          onKey: (e) => (ask ? onAskKey(e, ask) : onKey(e, st, items, K)),
+          keys: [...keys, ...shortcuts],
+          onKey: (e) => browsing || shortcuts.includes(e.chord) ? childKey(e, st, K) : ask ? onAskKey(e, ask) : onKey(e, st, items, K),
           onChange: (e) => {
+            if (browsing) return;
             // A question without words of Leo's own keeps the field empty.
             if (ask) {
               if (ask.questions[asking.at].freeform) asking.replies[asking.at].words = e.value;
@@ -1612,21 +1744,32 @@ function composer(st) {
 module.exports = {
   render() {
     const st = chat.state();
+    st.subagents ||= [];
+    if (!st.connected) {
+      for (const t of st.subagents.filter(activeChild)) {
+        t.status = st.ended ? "interrupted" : "disconnected";
+        t.activity = null;
+      }
+    }
+    st.children = new Map(st.subagents.map((t, i) => [t.id, { ...t, number: i + 1 }]));
+    if ((viewing && !st.children.has(viewing)) || choosing?.ids.some((id) => !st.children.has(id))) viewChild(null);
     if (draft === null) draft = st.draft || "";
     if (st.working && !ticking) {
       ticking = true;
       setTimeout(tick, 1000);
     }
-    return ui.col({ w: "full", h: "full", align: "center", fill: "canvas" }, [header(st), transcript(st), composer(st)]);
+    return ui.col({ w: "full", h: "full", align: "center", fill: "canvas" }, [header(st), transcript(st), composer(st), viewing && childChat(st, st.children.get(viewing))]);
   },
   saveHotState() {
-    return { draft, lastSent, editorHeight, openWork, openSteps, openCompactions, openFiles, atBottom };
+    return { draft, lastSent, editorHeight, viewing, choosing, openWork, openSteps, openCompactions, openFiles, atBottom };
   },
   loadHotState(s) {
     if (!s) return;
     if (typeof s.draft === "string") draft = s.draft;
     if (typeof s.lastSent === "string") lastSent = s.lastSent;
     if (typeof s.editorHeight === "number") editorHeight = s.editorHeight;
+    viewing = s.viewing || null;
+    choosing = s.choosing || null;
     if (s.openWork) openWork = s.openWork;
     if (s.openSteps) openSteps = s.openSteps;
     if (s.openCompactions) openCompactions = s.openCompactions;

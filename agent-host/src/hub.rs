@@ -11,7 +11,8 @@
 //! is on, once saved, and its folder (`_meta["drovx/conversation"]`); `drovx/compactions` lists the conversation's
 //! compactions (`_meta["drovx/compactions"]`, `pi.rs`); `drovx/conversationChanged` says the chat
 //! now shows another conversation (new, resumed or forked, or the same one after a jump in its tree): its turns, pending messages and
-//! compactions go, and the new conversation's turns follow. A finished tool call's `_meta` may
+//! compactions and delegated runs go, and the new conversation's turns follow. `drovx/subagent`
+//! updates one run and appends new messages (`_meta["drovx/subagents"]`). A finished tool call's `_meta` may
 //! carry `drovx/diff` (an edit's unified patch) and `drovx/durationMs` (`steps.rs`).
 
 use std::collections::{HashSet, VecDeque};
@@ -53,6 +54,17 @@ pub fn apply_drovx(chat: &mut ChatState, raw: &Value) {
         CONTEXT => {
             chat.meta.get_or_insert_with(Default::default).insert(CONTEXT.into(), raw["usage"].clone());
         }
+        "drovx/subagent" => {
+            let Some(id) = raw["task"]["id"].as_str() else { return };
+            let tasks = chat.meta.get_or_insert_with(Default::default).entry("drovx/subagents").or_insert_with(|| json!({}));
+            let child = &mut tasks[id];
+            child["task"] = raw["task"].clone();
+            if let (Some(messages), Some(rows)) = (child["messages"].as_array_mut(), raw["append"].as_array()) {
+                messages.extend_from_slice(rows);
+            } else {
+                child["messages"] = raw["append"].clone();
+            }
+        }
         COMPACTIONS => {
             chat.meta.get_or_insert_with(Default::default).insert(COMPACTIONS.into(), raw["compactions"].clone());
         }
@@ -67,6 +79,7 @@ pub fn apply_drovx(chat: &mut ChatState, raw: &Value) {
             if let Some(meta) = chat.meta.as_mut() {
                 meta.remove(COMPACTIONS);
                 meta.remove(CONTEXT);
+                meta.remove("drovx/subagents");
             }
         }
         _ => {}
