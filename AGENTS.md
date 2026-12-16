@@ -17,6 +17,10 @@ GitHub Issues on lbise/drovx, through the `gh` CLI. See `docs/agents/issue-track
 
 The five default labels: needs-triage, needs-info, ready-for-agent, ready-for-human, wontfix. See `docs/agents/triage-labels.md`.
 
+### Batch planning
+
+Factory commands are operator-only. Do not invoke them automatically. `/skill:plan-batch` proposes work without dispatching it. See `docs/agents/workflow.md` for priorities, capacity and verification. Workers stay on their assigned ticket: no dispatch, merge, push or release.
+
 ### Domain docs
 
 Single-context: `CONTEXT.md` and `docs/adr/` at the repo root. See `docs/agents/domain.md`.
