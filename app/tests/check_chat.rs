@@ -38,6 +38,7 @@ fn check_in(dir: &Path, recording: &Path, extra: &[&str]) -> (i32, String, Strin
         .args(["--size", "560x900", "--mode", "dark", "--fps", fps])
         .args(extra)
         // A home of its own: the user's settings and shards play no part.
+        .env_remove("DROVX_HOME")
         .env("HOME", dir)
         .env("XDG_STATE_HOME", dir.join("state"))
         .env("DROVX_SHARDS", dir.join("shards"))
