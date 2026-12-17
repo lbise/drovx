@@ -33,7 +33,8 @@ fn check_in(dir: &Path, recording: &Path, extra: &[&str]) -> (i32, String, Strin
         .arg(&png)
         .arg("--tree")
         .arg(&tree)
-        .args(["--size", "560x900", "--mode", "dark"])
+        // 20 fps keeps the scripts' tenth-second timestamps on frame boundaries.
+        .args(["--size", "560x900", "--mode", "dark", "--fps", "20"])
         .args(extra)
         // A home of its own: the user's settings and shards play no part.
         .env("HOME", dir)
@@ -131,7 +132,8 @@ fn clicks(keys: &[&str]) -> PathBuf {
 /// The work recording (`work.jsonl`, from `fixtures/record_work.py`), after clicking `keys`.
 fn work(name: &str, keys: &[&str]) -> (String, String) {
     let script = clicks(keys);
-    let (code, stdout, tree) = check_on(&fixture("work.jsonl"), name, &["--size", "640x2000", "--script", script.to_str().unwrap()]);
+    // Opening successive steps depends on the animated layout between clicks.
+    let (code, stdout, tree) = check_on(&fixture("work.jsonl"), name, &["--size", "640x2000", "--fps", "60", "--script", script.to_str().unwrap()]);
     let _ = std::fs::remove_file(&script);
     assert_eq!(code, 0, "{stdout}");
     (stdout, tree)
@@ -319,7 +321,12 @@ fn working(name: &str, extra: &[Value]) -> PathBuf {
 fn play(name: &str, recording: &Path, steps: &[(Value, f64)]) -> (String, String) {
     let (script, end) = keys_script(name, steps);
     let wait = format!("{}", end + 1.0);
-    let (code, stdout, tree) = check_on(recording, name, &["--script", script.to_str().unwrap(), "--wait", &wait]);
+    let mut args = vec!["--script", script.to_str().unwrap(), "--wait", &wait];
+    // Rune samples drags per frame. Keep all the intermediate pointer movements.
+    if steps.iter().any(|(event, _)| event["type"] == "drag") {
+        args.extend(["--fps", "60"]);
+    }
+    let (code, stdout, tree) = check_on(recording, name, &args);
     let _ = std::fs::remove_file(&script);
     assert_eq!(code, 0, "{stdout}");
     (stdout, tree)
