@@ -1039,6 +1039,39 @@ fn a_chat_error_explains_expired_anthropic_login_and_keeps_the_full_error() {
 }
 
 #[test]
+fn reload_runs_in_the_chat_and_says_how_it_went() {
+    let rec = fixture("conversation.jsonl");
+    let (stdout, tree) = play("reload", &rec, &[typed("/reload"), key("Enter")]);
+    assert_eq!(actions(&stdout), [json!({ "type": "drovx/reloadAgent" })], "never a prompt: {stdout}");
+    assert!(tree.contains("Reloading extensions, skills and prompt templates"), "on its way until the host says: {tree}");
+    assert_eq!(composer_text(&tree), "");
+    // While the agent works: refused here, with why.
+    let rec = working("reload-working", &[]);
+    let (stdout, tree) = play("reload-working", &rec, &[typed("/reload"), key("Enter")]);
+    let _ = std::fs::remove_file(&rec);
+    assert!(actions(&stdout).is_empty(), "{stdout}");
+    assert!(tree.contains("The agent is working; stop it or wait for it to finish"), "{tree}");
+    // The host's answer (as the recording's client: drovx-recording-check): reloaded, or why not.
+    let answer = |why: Option<&str>| {
+        let mut a = idle_action(900, json!({ "type": "drovx/reloadAgent" }));
+        a["params"]["origin"] = json!({ "clientId": "drovx-recording-check", "clientSeq": 1 });
+        if let Some(why) = why {
+            a["params"]["rejectionReason"] = json!(why);
+        }
+        a
+    };
+    let rec = recording("reloaded", "conversation.jsonl", None, &[answer(None)]);
+    let (_, tree) = play("reloaded", &rec, &[]);
+    let _ = std::fs::remove_file(&rec);
+    assert!(tree.contains("Reloaded extensions, skills and prompt templates"), "{tree}");
+    let rec = recording("reload-failed", "conversation.jsonl", None, &[answer(Some("The agent could not reload: Wait for compaction to finish before reloading."))]);
+    let (_, tree) = play("reload-failed", &rec, &[]);
+    let _ = std::fs::remove_file(&rec);
+    in_order(&tree, &["The agent could not reload: Wait for compaction to finish before reloading.", "copy:error:notice"]);
+    assert!(!tree.contains("Reloaded extensions"), "{tree}");
+}
+
+#[test]
 fn refused_actions_and_errors_show_in_the_chat() {
     // While the agent works: refused here, with why.
     let rec = working("refuse-working", &[]);

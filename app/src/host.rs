@@ -388,6 +388,10 @@ fn json_of(d: &Data) -> serde_json::Value {
 ///   just before that message, in the same conversation, `summarize`: with a summary of the
 ///   branch left (`instructions` may be empty); `state()`'s `moving` (`{ summarizing }` or null)
 ///   says it is on its way. The host then replaces the turns as for a fork, or refuses with why
+/// - `reload()` → null, or why not (the agent works): the agent reloads its extensions, skills,
+///   prompt templates and settings in the same conversation (Pi's /reload); `state()`'s `reload`
+///   is `"running"`, then `"done"` once it has (until the chat sends something else), or null and
+///   the host's refusal in `notice`
 /// - `state()`'s `startAgain`: the agent can start again (it exited or could not start, or its
 ///   host is gone or speaks another protocol); `startAgain()` → null, or why not: the host starts
 ///   its agent again, else a new agent pane takes this one's place, on the same conversation
@@ -505,6 +509,11 @@ fn install_chat(host: &mut Host<'_>, id: &str) -> JsResult<()> {
         let r = crate::agent::get(&q).ok_or_else(|| missing(&q)).and_then(|c| c.compact(&instructions));
         answer(ctx, r)
     });
+    let rl = id.to_owned();
+    let reload = ctx.new_local_fn("reload", move |ctx, _| {
+        let r = crate::agent::get(&rl).ok_or_else(|| missing(&rl)).and_then(|c| c.reload());
+        answer(ctx, r)
+    });
     let (r, t) = (id.to_owned(), id.to_owned());
     let answer_ask = ctx.new_local_fn("answer", move |ctx, args| {
         let request = ctx.as_str(args.get(0)).unwrap_or_default();
@@ -574,7 +583,7 @@ fn install_chat(host: &mut Host<'_>, id: &str) -> JsResult<()> {
         ("steer", steer), ("followUp", follow_up), ("complete", complete), ("setDraft", set_draft), ("keys", keys),
         ("models", models), ("setModel", set_model), ("setThinking", set_thinking), ("cycleThinking", cycle_thinking),
         ("listConversations", list_conversations), ("newConversation", new_conversation), ("resume", resume), ("fork", fork), ("compact", compact),
-        ("listTree", list_tree), ("goTo", go_to),
+        ("listTree", list_tree), ("goTo", go_to), ("reload", reload),
         ("answer", answer_ask), ("dismiss", dismiss),
     ] {
         ctx.obj_set_str(module, name, f);

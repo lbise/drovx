@@ -53,6 +53,12 @@
 //!   how it went in a status (`setStatus`) before the prompt's answer. Published, the chat then
 //!   reloads as for a fork (`drovx/conversationChanged`, reason `tree`, with the message's text),
 //!   else refused with why. A branch's summary shows as a compaction does (`kind: "branch"`).
+//! - `drovx/reloadAgent` (the chat's `/reload`, which RPC lacks too): the bridge's other command,
+//!   sent the same way once `get_commands` lists it, has Pi reload its settings, extensions,
+//!   skills, prompt templates and context files in the same conversation. The reloaded bridge
+//!   says it is back in a status; a reload that fails is Pi's `extension_error` for the command.
+//!   Published once reloaded (the models, model and thinking level then asked again), else
+//!   refused with why; refused at once while the agent works, as a conversation action is.
 //! - Compaction (asked for, or Pi's own when the context fills up): `compaction_start` and
 //!   `compaction_end` are the chat's compactions (`drovx/compactions`: where in the conversation,
 //!   running, done with the tokens before and after and the summary, failed with why, or
@@ -109,6 +115,12 @@ const BRIDGE: &str = include_str!("bridge.js");
 /// The bridge's command: a jump in the conversation's tree, and the status it reports with.
 const TREE_COMMAND: &str = "drovx-tree";
 
+/// The bridge's command that reloads Pi's resources, and the status the reloaded bridge reports with.
+const RELOAD_COMMAND: &str = "drovx-reload";
+
+/// The bridge's own commands: the host sends them, Leo never sees them.
+const BRIDGE_COMMANDS: &[&str] = &[TREE_COMMAND, RELOAD_COMMAND];
+
 /// Writes the bridge extension into `dir` (once per content: hosts of other builds keep theirs)
 /// and returns its path.
 pub fn bridge(dir: &std::path::Path) -> Option<PathBuf> {
@@ -123,7 +135,7 @@ pub fn bridge(dir: &std::path::Path) -> Option<PathBuf> {
     match written {
         Ok(()) => Some(path),
         Err(e) => {
-            log(&format!("error: cannot write drovx's Pi extension to {}: {e} (/tree will not work)", path.display()));
+            log(&format!("error: cannot write drovx's Pi extension to {}: {e} (/tree and /reload will not work)", path.display()));
             None
         }
     }
@@ -198,8 +210,9 @@ pub struct Agent {
     /// `drovx/conversationTree` requests waiting for the agent's tree: (request ID, where the
     /// answer goes, the JSON-RPC ID).
     treeing: Vec<(String, Out<String>, Value)>,
-    /// What the bridge said of the last jump in the tree (its status), until its prompt is answered.
-    jumped: Option<Value>,
+    /// What the bridge said of its last command (its status, or Pi's `extension_error` for it),
+    /// until the command's prompt is answered.
+    said: Option<Value>,
 }
 
 /// drovx's own `/` commands, which the chat runs itself: (name, description).
@@ -210,6 +223,7 @@ pub const BUILTINS: &[(&str, &str)] = &[
     ("compact", "Compact the conversation; what follows says what the summary should keep"),
     ("tree", "Go back to one of your messages, on any branch of this conversation"),
     ("model", "Pick the model the agent answers with"),
+    ("reload", "Reload the agent's extensions, skills, prompt templates and settings"),
 ];
 
 /// Whether `text` is one of drovx's own `/` commands (a drovx too old to run it sent it as a
@@ -241,6 +255,9 @@ enum OpKind {
     /// Checking the bridge is loaded (`get_commands`), then the jump: the bridge's command.
     TreeFrom(String),
     Tree,
+    /// Checking the bridge is loaded (`get_commands`), then the reload.
+    ReloadFrom,
+    Reload,
 }
 
 /// The ID of the `get_state` asked for the model and thinking level only.
@@ -760,6 +777,9 @@ impl Agent {
         if self.compacting || self.ops.iter().any(|o| matches!(o.kind, OpKind::Compact)) {
             return Some("The agent is compacting the conversation; wait for it to finish".into());
         }
+        if self.ops.iter().any(|o| matches!(o.kind, OpKind::ReloadFrom | OpKind::Reload)) {
+            return Some("The agent is reloading its extensions, skills and prompt templates; wait for it to finish".into());
+        }
         if !self.ops.is_empty() {
             return Some("The agent is changing conversations; wait for it to finish".into());
         }
@@ -823,6 +843,7 @@ impl Agent {
                 }
                 (OpKind::TreeFrom(format!("/{TREE_COMMAND} {args}")), json!({ "type": "get_commands" }))
             }
+            "drovx/reloadAgent" => (OpKind::ReloadFrom, json!({ "type": "get_commands" })),
             _ => return refuse(hub, action, origin, "drovx's agent host does not take this action yet"),
         };
         self.op(kind, record, action, origin);
@@ -883,11 +904,37 @@ impl Agent {
                     hub.reject(&chat, op.action, op.origin, why);
                     return self.flush(hub);
                 }
-                self.jumped = None;
+                self.said = None;
                 return self.op(OpKind::Tree, json!({ "type": "prompt", "message": prompt }), op.action, op.origin);
             }
+            OpKind::ReloadFrom => {
+                let commands = v["data"]["commands"].as_array().into_iter().flatten();
+                if !commands.into_iter().any(|c| c["name"] == RELOAD_COMMAND) {
+                    let why = "The agent cannot reload: drovx's extension for Pi did not load (see the agent pane's log)";
+                    hub.reject(&chat, op.action, op.origin, why);
+                    return self.flush(hub);
+                }
+                self.said = None;
+                return self.op(OpKind::Reload, json!({ "type": "prompt", "message": format!("/{RELOAD_COMMAND}") }), op.action, op.origin);
+            }
+            OpKind::Reload => {
+                let said = self.said.take().unwrap_or_else(|| json!({ "error": "The agent did not say it reloaded" }));
+                if said["reloaded"] != true {
+                    let why = said["error"].as_str().unwrap_or("The agent did not say it reloaded");
+                    log(&format!("error: reload failed: {why}"));
+                    hub.reject(&chat, op.action, op.origin, &format!("The agent could not reload: {why}"));
+                    return self.flush(hub);
+                }
+                log("reloaded extensions, skills and prompt templates");
+                hub.emit(&chat, op.action, op.origin);
+                // Extensions may bring models of their own, or settings another model or level.
+                self.send(json!({ "id": "drovx-models", "type": "get_available_models" }));
+                self.send(json!({ "id": "drovx-levels", "type": "get_available_thinking_levels" }));
+                self.send(json!({ "id": CONFIG_STATE, "type": "get_state" }));
+                return self.flush(hub);
+            }
             OpKind::Tree => {
-                let said = self.jumped.take().unwrap_or_else(|| json!({ "error": "The agent did not say where it went" }));
+                let said = self.said.take().unwrap_or_else(|| json!({ "error": "The agent did not say where it went" }));
                 let why = said["error"].as_str().or(said["cancelled"].as_bool().filter(|c| *c).map(|_| "An extension of the agent cancelled it"));
                 if let Some(why) = why {
                     log(&format!("error: tree jump refused: {why}"));
@@ -1095,7 +1142,7 @@ impl Agent {
         }
         let builtins = BUILTINS.iter().map(|(name, description)| json!({ "name": name, "description": description, "source": "drovx" }));
         let items: Vec<Value> = builtins
-            .chain(v["data"]["commands"].as_array().into_iter().flatten().filter(|c| c["name"] != TREE_COMMAND).cloned())
+            .chain(v["data"]["commands"].as_array().into_iter().flatten().filter(|c| !c["name"].as_str().is_some_and(|n| BRIDGE_COMMANDS.contains(&n))).cloned())
             .filter_map(|cmd| {
                 let name = format!("/{}", cmd["name"].as_str()?);
                 name.starts_with(&c.prefix).then(|| {
@@ -1497,8 +1544,12 @@ impl Agent {
             }
             "extension_ui_request" if v["statusKey"] == "drovx-tasks" => {}
             // The bridge's word on a jump in the tree, before its prompt's answer.
-            "extension_ui_request" if v["method"] == "setStatus" && v["statusKey"] == TREE_COMMAND => {
-                self.jumped = v["statusText"].as_str().and_then(|s| serde_json::from_str(s).ok());
+            "extension_ui_request" if v["method"] == "setStatus" && v["statusKey"].as_str().is_some_and(|k| BRIDGE_COMMANDS.contains(&k)) => {
+                self.said = v["statusText"].as_str().and_then(|s| serde_json::from_str(s).ok());
+            }
+            // A bridge command that threw (a reload that failed), before its prompt's answer.
+            "extension_error" if v["extensionPath"] == format!("command:{RELOAD_COMMAND}") => {
+                self.said = Some(json!({ "error": v["error"].as_str().unwrap_or("the reload failed") }));
             }
             "extension_ui_request" => {
                 let stdin = &self.stdin;

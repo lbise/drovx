@@ -18,8 +18,8 @@
 //! `_meta["drovx/asks"]`)
 //! from clients, and drovx's own conversation actions (`drovx/newConversation`,
 //! `drovx/resumeConversation`, `drovx/forkConversation`, `drovx/compactConversation`,
-//! `drovx/treeConversation`, `pi.rs`)
-//! and `drovx/restartAgent` (the agent exited, crashed or could not start: start it again, on
+//! `drovx/treeConversation`, `pi.rs`), `drovx/reloadAgent` (Pi reloads its extensions, skills and
+//! prompt templates, `pi.rs`) and `drovx/restartAgent` (the agent exited, crashed or could not start: start it again, on
 //! the conversation it was on once saved);
 //! other actions are refused with a reason. The root channel lists the agent's models. The
 //! `completions` command completes `/` commands (`completionTriggerCharacters`); `listSessions`
@@ -418,7 +418,7 @@ fn dispatch(h: &mut Host, client_id: &str, params: &Value) {
                 agent.restart(hub);
             }
         },
-        StateAction::Unknown(raw) if raw["type"].as_str().is_some_and(|t| t.starts_with("drovx/") && t.ends_with("Conversation")) => {
+        StateAction::Unknown(raw) if raw["type"].as_str().is_some_and(|t| (t.starts_with("drovx/") && t.ends_with("Conversation")) || t == "drovx/reloadAgent") => {
             let raw = raw.clone();
             h.agent.converse(&mut h.hub, action, origin, &raw);
         }

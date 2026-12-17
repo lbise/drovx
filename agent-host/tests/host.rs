@@ -761,7 +761,7 @@ fn slash_completes_the_agents_commands_skills_and_prompts_with_descriptions() {
     };
     let all = complete("/");
     let names: Vec<&str> = all.iter().map(|i| i["insertText"].as_str().unwrap()).collect();
-    assert_eq!(names, ["/new ", "/resume ", "/fork ", "/compact ", "/tree ", "/model ", "/skill:tdd ", "/fix-tests ", "/skill:research "], "drovx's own first");
+    assert_eq!(names, ["/new ", "/resume ", "/fork ", "/compact ", "/tree ", "/model ", "/reload ", "/skill:tdd ", "/fix-tests ", "/skill:research "], "drovx's own first");
     let skills = complete("/skill:");
     assert_eq!(skills.len(), 2);
     let tdd = &skills[0];
@@ -1759,6 +1759,77 @@ fn going_back_in_the_tree_is_refused_with_why() {
     assert!(echo.rejection_reason.is_none(), "{echo:?}");
 }
 
+/// The `/` completions' labels for `text`.
+fn completions(c: &mut Client, text: &str) -> Vec<String> {
+    let chat = c.chat_uri.clone();
+    let r = c.request("completions", json!({ "channel": chat, "kind": "userMessage", "text": text, "offset": text.len() }));
+    r["items"].as_array().unwrap().iter().map(|i| i["attachment"]["label"].as_str().unwrap().to_owned()).collect()
+}
+
+#[test]
+fn reload_refreshes_the_agents_commands_in_the_same_conversation() {
+    let skill = |name: &str| json!({ "name": format!("skill:{name}"), "description": name, "source": "skill" });
+    let script = json!({ "reply": ["Sure."], "commands": [skill("tdd"), skill("old")], "reloadCommands": [skill("tdd"), skill("fresh")] });
+    let (h, mut c) = run(script, "reload");
+    c.until("turn end", |e| kind(e) == "chat/turnComplete");
+    assert_eq!(completions(&mut c, "/skill:"), ["/skill:tdd", "/skill:old"]);
+    let before = agent_commands(&h).len();
+
+    let echo = converse(&mut c, 2, json!({ "type": "drovx/reloadAgent" }));
+    assert!(echo.rejection_reason.is_none(), "{echo:?}");
+    assert_eq!(agent_prompts(&h).iter().filter(|(m, _)| m == "/drovx-reload").count(), 1, "the bridge's command");
+    // New commands show at once, removed ones go; the conversation stays as it was.
+    assert_eq!(completions(&mut c, "/skill:"), ["/skill:tdd", "/skill:fresh"]);
+    assert!(!completions(&mut c, "/").iter().any(|l| l == "/drovx-reload"), "the bridge's command is the host's own");
+    assert_eq!(messages(&c), ["go"], "no turn for the reload");
+    assert!(!c.seen.iter().any(|e| kind(e) == "drovx/conversationChanged"), "same conversation");
+    let after: Vec<String> = agent_commands(&h)[before..].iter().map(|c| c["type"].as_str().unwrap_or("").to_owned()).collect();
+    assert!(after.iter().any(|t| t == "get_available_models") && after.iter().any(|t| t == "get_state"), "models, model and level asked again: {after:?}");
+
+    // The bridge works on: /tree, then a turn.
+    let (_, ids) = tree(&mut c);
+    let echo = converse(&mut c, 3, json!({ "type": "drovx/treeConversation", "entryId": ids["go"] }));
+    assert!(echo.rejection_reason.is_none(), "{echo:?}");
+    changed(&mut c);
+    c.prompt("t4", "again");
+    c.until("turn end", |e| matches!(&e.action, StateAction::ChatTurnComplete(a) if a.turn_id == "t4"));
+}
+
+#[test]
+fn a_reload_that_fails_or_cannot_run_is_refused_with_why() {
+    let (_h, mut c) = run(json!({ "reply": ["Sure."], "reloadError": "Wait for compaction to finish before reloading." }), "reload-error");
+    c.until("turn end", |e| kind(e) == "chat/turnComplete");
+    let refused = converse(&mut c, 2, json!({ "type": "drovx/reloadAgent" }));
+    assert_eq!(refused.rejection_reason.as_deref(), Some("The agent could not reload: Wait for compaction to finish before reloading."));
+    c.prompt("t3", "still here");
+    c.until("turn end", |e| matches!(&e.action, StateAction::ChatTurnComplete(a) if a.turn_id == "t3"));
+
+    let (_h, mut c) = run(json!({ "reply": ["Sure."], "reloadSilent": true }), "reload-silent");
+    c.until("turn end", |e| kind(e) == "chat/turnComplete");
+    let refused = converse(&mut c, 2, json!({ "type": "drovx/reloadAgent" }));
+    assert!(refused.rejection_reason.unwrap().contains("did not say it reloaded"));
+
+    let (h, mut c) = run(json!({ "reply": ["Sure."], "noBridge": true }), "reload-no-bridge");
+    c.until("turn end", |e| kind(e) == "chat/turnComplete");
+    let refused = converse(&mut c, 2, json!({ "type": "drovx/reloadAgent" }));
+    assert!(refused.rejection_reason.unwrap().contains("extension for Pi did not load"));
+    assert!(!agent_prompts(&h).iter().any(|(m, _)| m == "/drovx-reload"), "never sent to a Pi that would hand it to the model");
+
+    // Not while the agent works, and no turn starts while it reloads.
+    let (h, mut c) = run(json!({ "reply": ["a", "b", "c", "d"], "delay": 0.3, "reloadDelay": 0.3 }), "reload-busy");
+    c.until("first delta", |e| kind(e) == "chat/delta");
+    let refused = converse(&mut c, 2, json!({ "type": "drovx/reloadAgent" }));
+    assert!(refused.rejection_reason.unwrap().contains("The agent is working"));
+    assert!(!agent_prompts(&h).iter().any(|(m, _)| m == "/drovx-reload"));
+    c.until("turn end", |e| kind(e) == "chat/turnComplete");
+    c.dispatch(3, json!({ "type": "drovx/reloadAgent" }));
+    c.prompt("t4", "meanwhile");
+    let refused = c.until("refusal", |e| e.rejection_reason.is_some());
+    assert!(refused.rejection_reason.unwrap().contains("reloading"));
+    let echo = c.until("done", |e| e.origin.as_ref().is_some_and(|o| o.client_seq == 3));
+    assert!(echo.rejection_reason.is_none(), "{echo:?}");
+}
+
 #[test]
 fn conversation_actions_are_refused_while_the_agent_works() {
     let (h, mut c) = with_conversations(json!({ "reply": ["a", "b", "c", "d", "e", "f"], "delay": 0.3 }), "busy");
@@ -1793,7 +1864,7 @@ fn slash_lists_drovxs_conversation_commands() {
     let chat = c.chat_uri.clone();
     let items = c.request("completions", json!({ "channel": chat, "kind": "userMessage", "text": "/", "offset": 1 }))["items"].as_array().unwrap().clone();
     let drovx: Vec<&str> = items.iter().filter(|i| i["attachment"]["_meta"]["drovx/source"] == "drovx").map(|i| i["attachment"]["label"].as_str().unwrap()).collect();
-    assert_eq!(drovx, ["/new", "/resume", "/fork", "/compact", "/tree", "/model"]);
+    assert_eq!(drovx, ["/new", "/resume", "/fork", "/compact", "/tree", "/model", "/reload"]);
     assert!(items.iter().all(|i| !i["attachment"]["_meta"]["drovx/description"].as_str().unwrap_or("").is_empty()), "each says what it does");
     assert!(!items.iter().any(|i| i["attachment"]["label"] == "/drovx-tree"), "drovx's bridge command is the host's own");
     // A drovx too old to run /tree itself sends it as a message: it never reaches the agent.

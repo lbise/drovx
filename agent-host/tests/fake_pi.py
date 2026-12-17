@@ -55,7 +55,10 @@ not): `/drovx-tree {"entryId", "summarize", "instructions"}` as a `prompt` moves
 navigateTree does (a user message: to its parent; with `summarize`, a `branchSummary` entry there
 whose summary names the instructions), reports as the bridge does (a `setStatus` of `drovx-tree`:
 the message's text, or `treeError`'s error, or cancelled with `cancelTree`) after `treeDelay`
-seconds, then answers `handled`.
+seconds, then answers `handled`. `/drovx-reload` (also listed) reloads after `reloadDelay`
+seconds: `get_commands` then lists `reloadCommands` (when given) in place of `commands`, and the
+reloaded bridge reports a `setStatus` of `drovx-reload`; with `reloadError`, Pi's
+`extension_error` for the command instead (`reloadSilent`: neither). Then it answers `handled`.
 
 Dialogs (Pi's RPC extension UI, rpc-extension-ui.md): a tool with `"dialogs": [DIALOG, ...]` asks
 each in turn (`extension_ui_request`, DIALOG its fields: `method`, `title`, `options`, `message`,
@@ -468,6 +471,16 @@ for line in sys.stdin:
         out({"type": "extension_ui_request", "id": f"ui-{next(dialog_ids)}", "method": "setStatus", "statusKey": "drovx-tree", "statusText": json.dumps(said)})
         reply["data"] = {"disposition": "handled"}
         out(reply)
+    elif kind == "prompt" and command.get("message", "") == "/drovx-reload" and not script.get("noBridge"):
+        time.sleep(script.get("reloadDelay", 0.0))
+        if script.get("reloadError"):
+            out({"type": "extension_error", "extensionPath": "command:drovx-reload", "event": "command", "error": script["reloadError"]})
+        elif not script.get("reloadSilent"):
+            if "reloadCommands" in script:
+                script["commands"] = script["reloadCommands"]
+            out({"type": "extension_ui_request", "id": f"ui-{next(dialog_ids)}", "method": "setStatus", "statusKey": "drovx-reload", "statusText": json.dumps({"reloaded": True})})
+        reply["data"] = {"disposition": "handled"}
+        out(reply)
     elif kind == "prompt":
         prompts += 1
         if prompts == script.get("crashOn") and not os.path.exists("crashed"):
@@ -487,7 +500,8 @@ for line in sys.stdin:
         queue_update()
         out(reply)
     elif kind == "get_commands":
-        bridge = [] if script.get("noBridge") else [{"name": "drovx-tree", "description": "drovx: go to a point of the conversation's tree", "source": "extension"}]
+        bridge = [] if script.get("noBridge") else [{"name": "drovx-tree", "description": "drovx: go to a point of the conversation's tree", "source": "extension"},
+                                                   {"name": "drovx-reload", "description": "drovx: reload Pi's resources", "source": "extension"}]
         reply["data"] = {"commands": script.get("commands", DEFAULT_COMMANDS) + bridge}
         out(reply)
     elif kind == "abort":

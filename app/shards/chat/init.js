@@ -39,6 +39,11 @@
 // anyway). While the agent goes back (and summarizes), a line over the composer says so. A
 // branch's summary shows where it was made, as a compaction does.
 //
+// `/reload` has the agent reload its extensions, skills, prompt templates and settings, as Pi's
+// own /reload does, in the same conversation (its model and thinking level stay). A line over the
+// composer says it is reloading, then that it reloaded (until the next message), else why not.
+// While the agent works it is refused, with why.
+//
 // Two messages per turn. Three recent steps stream live; at rest the trace opens to the
 // selected step or a filterable, paged history. A reply owns its model, provider, effort,
 // cost and token counts. Images can be pasted, dropped or picked in the composer, removed
@@ -360,6 +365,11 @@ function compact(instructions) {
   refused = chat.compact(instructions || "");
 }
 
+function reload() {
+  picker = null;
+  refused = chat.reload();
+}
+
 // ---- The tree ----------------------------------------------------------------------------------
 
 // Goes back to tree row `t` (`{ entryId, text }`): asks what to do with the branch it leaves,
@@ -524,6 +534,7 @@ const BUILTINS = {
   compact: (arg) => compact(arg),
   // `/tree`: Leo's messages on every branch; `/tree TEXT`: those TEXT matches.
   tree: (arg) => openPicker("tree", arg),
+  reload: () => reload(),
   // `/model`: the picker; `/model NAME`: the one model NAME is (or matches), else the picker on it.
   model(arg) {
     if (!arg) return openPicker("model");
@@ -1823,6 +1834,14 @@ function composer(st) {
     st.moving && ui.row({ key: "moving", w: "full", gap: 6, align: "center" }, [
       spinner(kit.size.sm, "accent"),
       kit.meta(st.moving.summarizing ? "Summarizing the branch you leave, then going back…" : "Going back…"),
+    ]),
+    st.reload === "running" && ui.row({ key: "reload", w: "full", gap: 6, align: "center" }, [
+      spinner(kit.size.sm, "accent"),
+      kit.meta("Reloading extensions, skills and prompt templates…"),
+    ]),
+    st.reload === "done" && !notice && ui.row({ key: "reload", w: "full", gap: 6, align: "center" }, [
+      kit.icon("check-circle", { size: kit.size.sm, color: "success" }),
+      kit.meta("Reloaded extensions, skills and prompt templates"),
     ]),
     notice && errorMessage("notice", notice, "warning"),
     !viewing && copyFailure(),

@@ -9,6 +9,12 @@
 // goes to the host as the status `drovx-tree` (an `extension_ui_request` setStatus) before the
 // prompt's response: `{"text": TEXT}` once there, `{"cancelled": true}` when an extension
 // cancelled it, or `{"error": WHY}`.
+//
+// `/drovx-reload` (sent the same way) does what the TUI's /reload does: Pi reloads its settings,
+// extensions, skills, prompt templates and context files, in the same conversation. The reload
+// is the handler's last step (Pi's ctx is stale after it). The reloaded bridge says it is back
+// with the status `drovx-reload` (`{"reloaded": true}`) as its session starts again; a reload
+// that fails throws, which Pi reports as an `extension_error` of `command:drovx-reload`.
 
 function textOf(content) {
   if (typeof content === "string") return content;
@@ -19,7 +25,10 @@ function textOf(content) {
 export default function (pi) {
   // The delegate extension's snapshots are independent of the parent turn.
   let parent;
-  pi.on("session_start", (_, ctx) => { parent = ctx; });
+  pi.on("session_start", (event, ctx) => {
+    parent = ctx;
+    if (event.reason === "reload") ctx.ui.setStatus("drovx-reload", JSON.stringify({ reloaded: true }));
+  });
   pi.on("session_shutdown", () => { parent = undefined; });
   pi.events.on("delegate:tasks", (tasks) => {
     if (parent && Array.isArray(tasks)) {
@@ -44,6 +53,13 @@ export default function (pi) {
         report = { error: e && e.message ? e.message : String(e) };
       }
       ctx.ui.setStatus("drovx-tree", JSON.stringify(report));
+    },
+  });
+
+  pi.registerCommand("drovx-reload", {
+    description: "drovx: reload Pi's extensions, skills and prompt templates (drovx's chat runs it)",
+    handler: async (_args, ctx) => {
+      await ctx.reload();
     },
   });
 }

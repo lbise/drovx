@@ -22,7 +22,10 @@
 //! conversations. `/tree`: the host's `drovx/conversationTree` request lists Leo's messages on every
 //! branch of the conversation, and `drovx/treeConversation` goes back to one of them in the same
 //! conversation (with a summary of the branch left, if asked), its turns then replaced as for a
-//! fork; while it goes, `state()`'s `moving` says so. The agent's questions (AHP input requests: Pi's dialogs and `ask_user`) are
+//! fork; while it goes, `state()`'s `moving` says so. `/reload`: `drovx/reloadAgent` has the agent
+//! reload its extensions, skills, prompt templates and settings in the same conversation;
+//! `state()`'s `reload` says it runs, then that it is done (or the refusal is the notice).
+//! A host too old to take it refuses it as unknown: the notice then says what to do. The agent's questions (AHP input requests: Pi's dialogs and `ask_user`) are
 //! `state()`'s `ask` while one is open, answered with `chat/inputCompleted` (accepted with the
 //! answers, or declined: dismissed), and each turn's `asks` once answered (`ask.rs`); the agent
 //! status is then Needs you. drovx says it answers them (`initialize`'s and `reconnect`'s
@@ -118,6 +121,15 @@ fn apply_drovx(chat: &mut ChatState, raw: &Value) {
 /// Why the conversation cannot change while the agent works.
 const WORKING: &str = "The agent is working; stop it or wait for it to finish";
 
+/// The action that has the agent reload its resources (agent-host's `pi.rs`).
+const RELOAD: &str = "drovx/reloadAgent";
+const RELOADING: &str = "The agent is reloading its extensions, skills and prompt templates; wait for it to finish";
+
+/// What a host refuses an action it does not know with (agent-host's `main.rs`), and what the
+/// chat says instead when the action was a reload.
+const OLD_HOST: &str = "drovx's agent host does not take this action yet";
+const OLD_HOST_RELOAD: &str = "This agent pane's host comes from an older drovx and cannot reload the agent: open a new agent pane (and /resume this conversation there) to reload";
+
 /// The chat's config keys for its model and thinking level (agent-host's `pi.rs`).
 const MODEL: &str = "model";
 const THINKING: &str = "thinkingLevel";
@@ -203,6 +215,9 @@ pub struct View {
     /// The chat asked to go back in the tree and the host has not said yet: whether it summarizes
     /// the branch left.
     moving: Option<bool>,
+    /// The chat asked the agent to reload (`/reload`): `false` until the host says, `true` once
+    /// it reloaded (until the chat sends something else).
+    reload: Option<bool>,
     /// The composer's unsent text.
     pub draft: String,
     images: images::Images,
@@ -252,6 +267,13 @@ pub enum Next {
 }
 
 impl View {
+    /// Clears the line over the composer (what the host last refused, or that the agent reloaded):
+    /// the chat sent something new.
+    fn quiet(&mut self) {
+        self.notice = None;
+        self.reload = self.reload.filter(|done| !done);
+    }
+
     /// One message from the host: a response (initialize, subscribe, reconnect) or an action.
     /// `me` is this client's ID (its own refused actions show their reason).
     pub fn take(&mut self, msg: &Value, me: &str) -> Next {
@@ -376,9 +398,15 @@ impl View {
         if mine && matches!(&env.action, StateAction::Unknown(raw) if raw["type"] == "drovx/treeConversation") {
             self.moving = None;
         }
+        let reload = matches!(&env.action, StateAction::Unknown(raw) if raw["type"] == RELOAD);
+        if mine && reload {
+            self.reload = env.rejection_reason.is_none().then_some(true);
+            // The agent's commands, skills and prompt templates may have changed.
+            self.completions = None;
+        }
         if let Some(why) = &env.rejection_reason {
             if mine {
-                self.notice = Some(why.clone());
+                self.notice = Some(if reload && why == OLD_HOST { OLD_HOST_RELOAD.into() } else { why.clone() });
                 let message = match &env.action {
                     StateAction::ChatTurnStarted(a) => Some(&a.message),
                     StateAction::ChatPendingMessageSet(a) => Some(&a.message),
@@ -403,10 +431,13 @@ impl View {
         if env.channel != self.chat_uri {
             return;
         }
-        let Some(chat) = &mut self.chat else { return };
-        if mine && pending_turn(&env.action).is_some() {
-            self.notice = None;
+        if self.chat.is_none() {
+            return;
         }
+        if mine && pending_turn(&env.action).is_some() {
+            self.quiet();
+        }
+        let Some(chat) = &mut self.chat else { return };
         let _ = ahp::reducers::apply_action_to_chat(chat, &env.action);
         if let StateAction::Unknown(raw) = &env.action {
             apply_drovx(chat, raw);
@@ -478,6 +509,7 @@ impl View {
         let tree = (self.tree.is_some() || self.tree_listing.is_some() || self.tree_error.is_some())
             .then(|| json!({ "loading": self.tree_listing.is_some(), "error": self.tree_error, "items": self.tree.clone().unwrap_or_default() }));
         let moving = self.moving.map(|summarizing| json!({ "summarizing": summarizing }));
+        let reload = self.reload.map(|done| if done { "done" } else { "running" });
         let compactions = self.chat.as_ref().and_then(|c| c.meta.as_ref()?.get(COMPACTIONS).cloned()).unwrap_or_else(|| json!([]));
         let mut subagents = vec![];
         if let Some(tasks) = self.chat.as_ref().and_then(|c| c.meta.as_ref()?.get("drovx/subagents")?.as_object()) {
@@ -504,7 +536,7 @@ impl View {
             "loaded": self.chat.is_some(), "agent": agent, "agentStatus": agent_status, "notice": self.notice,
             "working": working, "turns": turns, "pending": pending, "subagents": subagents,
             "completions": completions, "draft": self.draft, "images": self.images.refs("", &self.images.draft), "conversations": conversations, "compactions": compactions,
-            "tree": tree, "moving": moving,
+            "tree": tree, "moving": moving, "reload": reload,
             "contextWindow": context_window, "contextTokens": usage.and_then(|u| u["tokens"].as_u64()),
             "model": model, "thinking": self.selected(THINKING), "thinkingLevels": self.thinking_levels(), "ask": ask,
         })
@@ -782,7 +814,7 @@ impl Conversation {
         self.dispatch(&v.chat_uri, n, action)?;
         v.images.sending = std::mem::take(&mut v.images.draft);
         v.pending = Some((turn, text.to_owned()));
-        v.notice = None;
+        v.quiet();
         drop(v);
         self.news.store(true, Ordering::SeqCst);
         Ok(())
@@ -798,7 +830,7 @@ impl Conversation {
         let action = json!({ "type": "chat/pendingMessageSet", "kind": kind, "id": id, "message": v.message(text)? });
         self.dispatch(&v.chat_uri, n, action)?;
         v.images.draft.clear();
-        v.notice = None;
+        v.quiet();
         Ok(())
     }
 
@@ -924,7 +956,8 @@ impl Conversation {
         Ok(())
     }
 
-    /// Sends a conversation action (new, resume, fork, compact, tree); refused while the agent works.
+    /// Sends a conversation action (new, resume, fork, compact, tree, reload); refused while the
+    /// agent works.
     fn converse(&self, action: Value) -> Result<(), String> {
         let mut v = self.view.lock().unwrap();
         let queued = v.chat.as_ref().is_some_and(|c| c.queued_messages.as_ref().is_some_and(|q| !q.is_empty()) || c.steering_message.is_some());
@@ -934,9 +967,17 @@ impl Conversation {
         if v.moving.is_some() {
             return Err("The agent is going back in the conversation; wait for it to finish".into());
         }
+        if v.reload == Some(false) {
+            return Err(RELOADING.into());
+        }
+        let reload = action["type"] == RELOAD;
         let n = self.client_seq.fetch_add(1, Ordering::SeqCst) + 1;
         self.dispatch(&v.chat_uri, n, action)?;
-        v.notice = None;
+        v.quiet();
+        // Before the host can answer (the lock is held).
+        if reload {
+            v.reload = Some(false);
+        }
         Ok(())
     }
 
@@ -964,13 +1005,22 @@ impl Conversation {
         self.converse(action)
     }
 
+    /// Has the agent reload its extensions, skills, prompt templates and settings (Pi's /reload),
+    /// in the same conversation: `state()`'s `reload` is `running`, then `done`, or the host
+    /// refuses with why (`notice`).
+    pub fn reload(&self) -> Result<(), String> {
+        self.converse(json!({ "type": RELOAD }))?;
+        self.news.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
     /// Sets the chat's config value `key` (the model or the thinking level): the host applies it
     /// once the agent has, or refuses it with why (the chat's notice).
     fn configure(&self, key: &str, value: &str) -> Result<(), String> {
         let mut v = self.view.lock().unwrap();
         let n = self.client_seq.fetch_add(1, Ordering::SeqCst) + 1;
         self.dispatch(&v.chat_uri, n, json!({ "type": "chat/configChanged", "config": { key: value } }))?;
-        v.notice = None;
+        v.quiet();
         Ok(())
     }
 
@@ -1017,7 +1067,7 @@ impl Conversation {
         let n = self.client_seq.fetch_add(1, Ordering::SeqCst) + 1;
         self.dispatch(&v.chat_uri, n, json!({ "type": "chat/inputCompleted", "requestId": request, "response": "accept", "answers": answers }))?;
         v.answered = Some(request.to_owned());
-        v.notice = None;
+        v.quiet();
         drop(v);
         self.news.store(true, Ordering::SeqCst);
         Ok(())
@@ -1030,7 +1080,7 @@ impl Conversation {
         let n = self.client_seq.fetch_add(1, Ordering::SeqCst) + 1;
         self.dispatch(&v.chat_uri, n, json!({ "type": "chat/inputCompleted", "requestId": request, "response": "decline" }))?;
         v.answered = Some(request.to_owned());
-        v.notice = None;
+        v.quiet();
         drop(v);
         self.news.store(true, Ordering::SeqCst);
         Ok(())
@@ -1093,6 +1143,7 @@ impl Conversation {
                     v.tree_listing = None;
                     // The host may have gone back meanwhile: the replay or snapshot shows it.
                     v.moving = None;
+                    v.reload = None;
                     // So is an answer in flight: the question shows again until the host says.
                     v.answered = None;
                     drop(v);
@@ -1816,6 +1867,47 @@ mod tests {
         assert_eq!((d["moving"].clone(), d["notice"].clone()), (Value::Null, json!("No model available for summarization")));
         act(&mut v, 5, json!({ "type": "drovx/conversationChanged", "reason": "tree", "text": "go" }));
         assert!(v.describe("x")["tree"].is_null(), "listed again when asked");
+    }
+
+    #[test]
+    fn reload_waits_for_the_host_and_says_how_it_went() {
+        let conv = Conversation::recorded("test-reload", &snapshot().to_string().replace("ahp-chat:/x", "ahp-chat:/reload")).unwrap();
+        conv.reload().unwrap();
+        assert_eq!(conv.describe()["reload"], "running");
+        assert_eq!(conv.reload().unwrap_err(), RELOADING, "one at a time");
+        assert!(conv.compact("").unwrap_err().contains("reloading"));
+        let log = crate::shard::CHECK_LOG.lock().unwrap();
+        let sent: Vec<Value> = log.iter().filter_map(|l| l.split_once("chat sends: ")).map(|(_, m)| serde_json::from_str::<Value>(m).unwrap())
+            .filter(|m| m["params"]["channel"] == "ahp-chat:/reload").map(|m| m["params"]["action"].clone()).collect();
+        drop(log);
+        assert_eq!(sent, [json!({ "type": "drovx/reloadAgent" })]);
+        conv.close();
+        let working = [snapshot(), action(4, started("t1", "hi"), Some("other"))].map(|l| l.to_string()).join("\n");
+        let conv = Conversation::recorded("test-reload-working", &working).unwrap();
+        assert_eq!(conv.reload().unwrap_err(), WORKING);
+        assert!(conv.describe()["reload"].is_null());
+        conv.close();
+
+        // Published: done (and the completions asked again) until the chat sends something else.
+        let mut v = View::default();
+        v.take(&snapshot(), "me");
+        v.reload = Some(false);
+        v.completions = Some(("/sk".into(), vec![]));
+        v.take(&action(4, json!({ "type": RELOAD }), Some("me")), "me");
+        let d = v.describe("x");
+        assert_eq!((d["reload"].clone(), d["completions"].clone()), (json!("done"), Value::Null));
+        v.take(&action(5, started("t2", "next"), Some("me")), "me");
+        assert!(v.describe("x")["reload"].is_null());
+
+        // Refused: why, the host's own words, or what to do when the host is too old to reload.
+        for (why, notice) in [("The agent could not reload: boom", "The agent could not reload: boom"), (OLD_HOST, OLD_HOST_RELOAD)] {
+            v.reload = Some(false);
+            let mut refused = action(6, json!({ "type": RELOAD }), Some("me"));
+            refused["params"]["rejectionReason"] = json!(why);
+            v.take(&refused, "me");
+            let d = v.describe("x");
+            assert_eq!((d["reload"].clone(), d["notice"].clone()), (Value::Null, json!(notice)));
+        }
     }
 
     #[test]
