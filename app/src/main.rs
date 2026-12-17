@@ -965,9 +965,18 @@ errors or warnings (hard-coded colours and sizes among them). A built-in shard (
 
 fn parse_check(args: &[String]) -> Result<Check, String> {
     let name = args.first().filter(|n| !n.starts_with('-')).ok_or(CHECK_USAGE)?;
-    let width = Manifest::read(&shard::dir(&shards_root(), name)).width.unwrap_or(520.);
-    let mut check = Check { name: name.clone(), out: PathBuf::new(), wait: "3".into(), fps: None, size: format!("{}x800", width as u32), mocks: Vec::new(), mode: None, recording: None, script: None, tree: None, rex: None, usage: None };
-    let mut rest = args[1..].iter();
+    let dir = shard::dir(&shards_root(), name);
+    let width = Manifest::read(&dir).width.unwrap_or(520.) as u32;
+    let check = parse_check_options(name, width, &args[1..])?;
+    if !dir.join("init.js").is_file() {
+        return Err(format!("no shard {name}: {} has no init.js", dir.display()));
+    }
+    Ok(check)
+}
+
+fn parse_check_options(name: &str, width: u32, args: &[String]) -> Result<Check, String> {
+    let mut check = Check { name: name.into(), out: PathBuf::new(), wait: "3".into(), fps: None, size: format!("{width}x800"), mocks: Vec::new(), mode: None, recording: None, script: None, tree: None, rex: None, usage: None };
+    let mut rest = args.iter();
     while let Some(flag) = rest.next() {
         let value = rest.next().ok_or(format!("{flag} needs a value\n{CHECK_USAGE}"))?.clone();
         match flag.as_str() {
@@ -983,7 +992,7 @@ fn parse_check(args: &[String]) -> Result<Check, String> {
             "--script" => check.script = Some(PathBuf::from(value)),
             "--tree" => check.tree = Some(PathBuf::from(value)),
             "--rex" => check.rex = Some(PathBuf::from(value)),
-            "--usage" if matches!(name.as_str(), "workspaces" | "usage") => check.usage = Some(PathBuf::from(value)),
+            "--usage" if matches!(name, "workspaces" | "usage") => check.usage = Some(PathBuf::from(value)),
             "--mode" if value == "dark" || value == "light" => check.mode = Some(value),
             "--mode" => return Err(format!("--mode takes dark or light, got {value:?}")),
             "--mock" => {
@@ -993,27 +1002,23 @@ fn parse_check(args: &[String]) -> Result<Check, String> {
             _ => return Err(format!("unknown flag {flag}\n{CHECK_USAGE}")),
         }
     }
-    if check.rex.is_some() && !matches!(name.as_str(), "workspaces" | "tabs") {
+    if check.rex.is_some() && !matches!(name, "workspaces" | "tabs") {
         return Err("--rex is for the workspaces and tabs shards (drovx check workspaces|tabs --rex snapshot.json)".into());
-    }
-    let dir = shard::dir(&shards_root(), name);
-    if !dir.join("init.js").is_file() {
-        return Err(format!("no shard {name}: {} has no init.js", dir.display()));
     }
     Ok(check)
 }
 
 #[test]
 fn check_fps_is_optional_and_bounded() {
-    let parse = |args: &[&str]| parse_check(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
-    assert_eq!(parse(&["chat"]).unwrap().fps, None);
-    for fps in [1, 20, 60] {
-        assert_eq!(parse(&["chat", "--fps", &fps.to_string()]).unwrap().fps, Some(fps));
+    let parse = |args: &[String]| parse_check_options("chat", 520, args);
+    assert_eq!(parse(&[]).unwrap().fps, None);
+    for fps in [1, 20, 30, 60] {
+        assert_eq!(parse(&["--fps".into(), fps.to_string()]).unwrap().fps, Some(fps));
     }
     for invalid in ["0", "-1", "1.5", "61", "fast"] {
-        assert!(parse(&["chat", "--fps", invalid]).is_err());
+        assert!(parse(&["--fps".into(), invalid.into()]).is_err());
     }
-    assert!(parse(&["chat", "--fps"]).is_err());
+    assert!(parse(&["--fps".into()]).is_err());
 }
 
 /// `drovx check`, the outer process: picks a fresh PNG name (so no viewer shows a stale one), runs
