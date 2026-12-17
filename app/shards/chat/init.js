@@ -743,13 +743,31 @@ function agentState(st) {
 }
 
 // What drovx sets up on the machine: the offer of Rex's trust rule for the agent host (asked
-// once: yes adds the line, no is remembered), and why the host could not be installed.
+// once: yes adds the line, no is remembered), why the host could not be installed, and the
+// offer to set up the agent skills (no is remembered for those changes).
 function setupCard(st) {
   const s = st.setup || {};
   const trust = s.trust;
-  if (!trust && !s.problem) return null;
+  const skills = s.skills;
+  if (!trust && !s.problem && !skills) return null;
   return ui.col({ key: "setup", w: "full", gap: 6 }, [
     s.problem && errorMessage("problem", s.problem, "warning"),
+    skills && kit.card({ key: "skills", fill: "popover", gap: 8 }, [
+      ui.row({ key: "head", w: "full", gap: 6, align: "center" }, [
+        kit.icon("puzzle-piece", { size: kit.size.sm, color: "accent" }),
+        ui.text("Set up the agent skills on this machine?", { size: kit.size.md, weight: "semibold", color: "text", grow: 1, minW: 0, wrap: true }),
+      ]),
+      ui.text("Agents here learn to build drovx panels, show web pages and drive Rex from skills in ~/.agents/skills. drovx would:",
+        { key: "what", size: kit.size.sm, color: "muted", w: "full", wrap: true }),
+      ui.col({ key: "changes", w: "full", gap: 2 }, skills.changes.map((c, i) =>
+        ui.text("• " + c, { key: `c${i}`, size: kit.size.sm, color: "text", w: "full", wrap: true, selectable: true }))),
+      skills.problem && errorMessage("skills-problem", skills.problem, "warning"),
+      ui.text("Settings → Skills shows them for each machine.", { key: "where", size: kit.size.xs, color: "dim", w: "full" }),
+      ui.row({ key: "actions", w: "full", gap: 8, justify: "end" }, [
+        kit.button("No, thanks", () => chat.skillsSetup(false), { key: "skills-no", disabled: skills.busy }),
+        kit.button("Set up", () => chat.skillsSetup(true), { key: "skills-yes", tone: "primary", busy: skills.busy && "Setting up…" }),
+      ]),
+    ]),
     trust && kit.card({ key: "trust", fill: "popover", gap: 8 }, [
       ui.row({ key: "head", w: "full", gap: 6, align: "center" }, [
         kit.icon("arrow-clockwise", { size: kit.size.sm, color: "accent" }),

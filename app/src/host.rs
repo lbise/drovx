@@ -23,6 +23,9 @@
 //!   (Escape stops; `recordKey(null)` too); `unbindKey(name)`, `resetKey(name)` (back to its defaults): each saved
 //!   to `settings.json`'s `keys` and applied
 //! - `close()`: closes the Settings tab
+//! - `skills(target, op)` → Promise of `{ home, items: [{ skill, path, state, note }], changes: [words],
+//!   failed: [words], dryRun }`: the agent skills on a machine (`skills.rs`; target `""` is this
+//!   machine, else a connected SSH host's); op `status`, `preview` (setup's dry run) or `setup`
 //! - `usage()`: local subscription snapshot ({ providers }, null while starting); `refreshUsage(id?)`
 //!   asks for a fresh reading from one provider or all of them
 //! - `rex()` → `{ connected, status, workspaces: [{ id, label, picked, status }], tabs: [{ id, label, icon, title?, picked, status }] }`:
@@ -114,6 +117,17 @@ fn install_app(host: &mut Host<'_>) -> JsResult<()> {
         match args.first().and_then(|v| ctx.as_str(*v)) {
             Some(text) => crate::request(crate::Request::Copy(text, done)),
             None => done.reject("copy(text) takes a string"),
+        }
+        Ok(())
+    })?;
+    let skills = host.async_function("skills", |ctx, args, done| {
+        let target = args.first().and_then(|v| ctx.as_str(*v)).unwrap_or_default();
+        match args.get(1).and_then(|v| ctx.as_str(*v)).as_deref().and_then(crate::skills::Op::named) {
+            Some(op) => {
+                PENDING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                crate::request(crate::Request::Skills(target, op, done));
+            }
+            None => done.reject("skills(target, op): op is status, preview or setup"),
         }
         Ok(())
     })?;
@@ -275,7 +289,7 @@ fn install_app(host: &mut Host<'_>) -> JsResult<()> {
     });
     let module = ctx.new_object(24);
     for (name, f) in [
-        ("settings", settings), ("themes", themes), ("fonts", fonts), ("set", set), ("close", close), ("copy", copy), ("scrollToBottom", scroll_to_bottom), ("scrollCenter", scroll_center), ("rex", rex),
+        ("settings", settings), ("skills", skills), ("themes", themes), ("fonts", fonts), ("set", set), ("close", close), ("copy", copy), ("scrollToBottom", scroll_to_bottom), ("scrollCenter", scroll_center), ("rex", rex),
         ("keys", keys), ("recordKey", record_key), ("unbindKey", unbind_key), ("resetKey", reset_key),
         ("connection", connection), ("showWorkspace", show_workspace), ("showTab", show_tab), ("newWorkspace", new_workspace), ("newTab", new_tab), ("renameWorkspace", rename_workspace), ("closeWorkspace", close_workspace),
         ("closeTab", close_tab), ("shard", shard), ("usage", usage), ("refreshUsage", refresh_usage),
@@ -319,6 +333,27 @@ pub fn font_text_node(default_size: f32) -> rune_psychoscript::HostNode {
 }
 
 /// A shard's value as JSON.
+/// Settles a `skills(...)` Promise with the report, or why there is none.
+pub fn settle_skills(done: Completer, r: Result<crate::skills::Report, String>) {
+    match r.and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string())) {
+        Ok(v) => done.complete(data_of(&v)),
+        Err(e) => done.reject(e),
+    }
+    PENDING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn data_of(v: &serde_json::Value) -> Data {
+    use serde_json::Value as J;
+    match v {
+        J::Null => Data::Nil,
+        J::Bool(b) => Data::Bool(*b),
+        J::Number(n) => n.as_i64().map_or_else(|| Data::Number(n.as_f64().unwrap_or(0.)), Data::Integer),
+        J::String(s) => Data::String(s.clone()),
+        J::Array(items) => Data::List(items.iter().map(data_of).collect()),
+        J::Object(fields) => Data::Map(fields.iter().map(|(k, v)| (k.clone(), data_of(v))).collect()),
+    }
+}
+
 fn json_of(d: &Data) -> serde_json::Value {
     use serde_json::Value as J;
     match d {
@@ -399,7 +434,9 @@ fn json_of(d: &Data) -> serde_json::Value {
 ///   the offer to add Rex's trust rule for the agent host to `file` (Rex then brings agent panes
 ///   back after a restart), and why drovx could not install its agent host;
 ///   `trustRule(yes)` → null, or why it could not be added: yes adds `line` and has Rex read its
-///   configuration again, no is remembered
+///   configuration again, no is remembered. `setup.skills`: `{ changes: [words], busy, problem }`
+///   or null, the offer to set up this machine's agent skills (`skills.rs`); `skillsSetup(yes)`:
+///   yes runs setup (`busy` until done), no is remembered for these changes
 /// - `state().subagents` lists delegated runs by tool call ID. `subagent(id)` reads only that run's messages and steps.
 /// - `keys()` → `{ send, followUp, stop, recall, model, cycleModel, thinking, conversations, subagents }`, each `{ keys: [chord], label: "Alt+Enter" | null }`:
 ///   the composer's keys as the keymap has them (`chat.*` in `settings.json`'s `keys`)
@@ -544,6 +581,11 @@ fn install_chat(host: &mut Host<'_>, id: &str) -> JsResult<()> {
         let r = crate::agent::get(&u).ok_or_else(|| missing(&u)).and_then(|c| c.start_again());
         answer(ctx, r)
     });
+    let skills_setup = ctx.new_local_fn("skillsSetup", move |ctx, args| {
+        crate::skills::answer(matches!(Data::from_val(ctx, args.get(0)), Data::Bool(true)));
+        crate::agent::touch_all();
+        Ok(Val::UNDEFINED)
+    });
     let trust_rule = ctx.new_local_fn("trustRule", move |ctx, args| {
         let yes = matches!(Data::from_val(ctx, args.get(0)), Data::Bool(true));
         let r = crate::install::answer(yes);
@@ -577,7 +619,7 @@ fn install_chat(host: &mut Host<'_>, id: &str) -> JsResult<()> {
     let module = ctx.new_object(29);
     for (name, f) in [
         ("subagent", subagent),
-        ("startAgain", start_again), ("trustRule", trust_rule),
+        ("startAgain", start_again), ("trustRule", trust_rule), ("skillsSetup", skills_setup),
         ("pickImages", pick_images), ("removeImage", remove_image), ("copyImage", copy_image), ("reuseImages", reuse_images),
         ("state", state), ("step", step), ("send", send), ("cancel", cancel),
         ("steer", steer), ("followUp", follow_up), ("complete", complete), ("setDraft", set_draft), ("keys", keys),

@@ -775,12 +775,13 @@ impl Conversation {
     }
 
     /// The chat as the shard reads it, with the machine's setup: the offer of Rex's trust rule
-    /// (`install.rs`), and why the host could not be installed.
+    /// (`install.rs`), why the host could not be installed, and the offer to set up the agent
+    /// skills (`skills.rs`).
     pub fn describe(&self) -> Value {
         let mut d = self.view.lock().unwrap().describe(&self.id);
         if !self.recorded && !self.id.starts_with("ssh:") {
             let offer = crate::install::current_offer().map(|o| json!({ "line": o.line, "file": o.file }));
-            d["setup"] = json!({ "trust": offer, "problem": crate::install::problem() });
+            d["setup"] = json!({ "trust": offer, "problem": crate::install::problem(), "skills": crate::skills::current_offer() });
         }
         d
     }

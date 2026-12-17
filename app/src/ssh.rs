@@ -62,6 +62,7 @@ pub struct Tunnel {
 enum Request {
     Agents(HashSet<String>),
     Install,
+    Skills(crate::skills::Op, rune_psychoscript::Completer),
 }
 
 pub enum Update {
@@ -94,6 +95,7 @@ impl Tunnel {
                     match rx.recv_timeout(Duration::from_secs(3)) {
                         Ok(Request::Agents(next)) => agents = next,
                         Ok(Request::Install) => send(Update::Installed(Err("SSH disconnected. Try New agent again.".into()))),
+                        Ok(Request::Skills(_, done)) => crate::host::settle_skills(done, Err("SSH disconnected. Try again once it reconnects.".into())),
                         Err(RecvTimeoutError::Disconnected) => return,
                         Err(RecvTimeoutError::Timeout) => break,
                     }
@@ -125,6 +127,13 @@ impl Tunnel {
 
     pub fn install(&self) {
         let _ = self.requests.send(Request::Install);
+    }
+
+    /// Looks at or sets up the host's agent skills (`skills.rs`), on the SSH worker.
+    pub fn skills(&self, op: crate::skills::Op, done: rune_psychoscript::Completer) {
+        if let Err(mpsc::SendError(Request::Skills(_, done))) = self.requests.send(Request::Skills(op, done)) {
+            crate::host::settle_skills(done, Err("SSH is not running.".into()));
+        }
     }
 }
 
@@ -233,6 +242,7 @@ impl Remote<'_> {
             match rx.recv_timeout(Duration::from_millis(500)) {
                 Ok(Request::Agents(next)) => *agents = next,
                 Ok(Request::Install) => send(Update::Installed(install::install(self, &install::carried()))),
+                Ok(Request::Skills(op, done)) => crate::host::settle_skills(done, crate::skills::run(self, op)),
                 Err(RecvTimeoutError::Disconnected) => return Ok(()),
                 Err(RecvTimeoutError::Timeout) => {
                     if master.0.try_wait().map_err(|e| e.to_string())?.is_some() {

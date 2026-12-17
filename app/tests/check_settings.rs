@@ -4,6 +4,11 @@ use std::{fs, process::Command};
 use serde_json::Value;
 
 fn check(name: &str, clicks: &[&str]) -> (Value, Value) {
+    check_in(name, clicks, |_, _| {})
+}
+
+/// `check`, with `prepare(dir, command)` before it runs: a home of the test's own, say.
+fn check_in(name: &str, clicks: &[&str], prepare: impl FnOnce(&std::path::Path, &mut Command)) -> (Value, Value) {
     let dir = std::env::temp_dir().join(format!("drovx-check-{name}-{}", std::process::id()));
     fs::create_dir_all(dir.join("config")).unwrap();
     let settings = dir.join("config/settings.json");
@@ -18,7 +23,9 @@ fn check(name: &str, clicks: &[&str]) -> (Value, Value) {
     }).collect();
     fs::write(&script, serde_json::to_vec(&events).unwrap()).unwrap();
     let tree = dir.join("tree.json");
-    let out = Command::new(env!("CARGO_BIN_EXE_drovx"))
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_drovx"));
+    prepare(&dir, &mut cmd);
+    let out = cmd
         .env("DROVX_HOME", &dir)
         .env("DROVX_SHARDS", dir.join("shards"))
         .args(["check", "settings", "--size", "630x540", "--wait", "8", "--script"])
@@ -73,4 +80,23 @@ fn zoom_applies_immediately_and_is_saved_as_a_percentage() {
     assert_eq!(saved["font_size"].as_f64(), Some(15.0));
     assert!((drawn["viewport"][0].as_f64().unwrap() - 600.0).abs() < 0.1);
     assert!(drawn["elements"].as_array().unwrap().iter().any(|e| e["text"] == "105%"));
+}
+
+#[test]
+fn skills_are_looked_at_and_set_up_after_a_preview_in_a_home_of_the_tests_own() {
+    let (_, drawn) = check_in("skills", &["section-skills", "skills-preview-", "skills-apply-"], |dir, cmd| {
+        // Only the shell's tools on the PATH: never this machine's rex or terminal-browser.
+        let bin = dir.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        for tool in ["sh", "cat", "cmp", "head", "readlink", "mkdir", "ln", "rm", "mv"] {
+            let found = ["/usr/bin", "/bin"].iter().map(|d| std::path::Path::new(d).join(tool)).find(|p| p.exists()).unwrap();
+            std::os::unix::fs::symlink(found, bin.join(tool)).unwrap();
+        }
+        fs::create_dir_all(dir.join("home")).unwrap();
+        cmd.env("HOME", dir.join("home")).env("XDG_DATA_HOME", dir.join("data")).env("PATH", &bin);
+    });
+    let texts: Vec<&str> = drawn["elements"].as_array().unwrap().iter().filter_map(|e| e["text"].as_str()).collect();
+    assert!(!texts.contains(&"Missing") && texts.contains(&"Current"), "drovx-ui written: {texts:?}");
+    assert!(texts.iter().any(|t| t.contains("terminal-browser.sh/install")), "{texts:?}");
+    assert!(texts.contains(&"Rex is not installed"), "{texts:?}");
 }

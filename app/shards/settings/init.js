@@ -28,7 +28,8 @@ function menu(keys, pickingFont) {
 
   return ui.row({ w: "full", maxW: WIDTH, px: kit.PAD, py: 8, wrap: true, justify: "center", gap: 4 }, [
     entry("appearance", "Appearance", "palette"), entry("chat", "Chat", "chat-circle"),
-    entry("panes", "Panes", "columns"), entry("hosts", "Hosts", "hard-drives"), entry("keys", "Keybindings", "keyboard"),
+    entry("panes", "Panes", "columns"), entry("hosts", "Hosts", "hard-drives"), entry("skills", "Skills", "puzzle-piece"),
+    entry("keys", "Keybindings", "keyboard"),
   ]);
 }
 
@@ -192,6 +193,77 @@ function hostsPage({ hosts, hostError: invalid, path }) {
   ])];
 }
 
+// Skills: the agent skills on each machine (`skills.rs`), looked at only once this section is
+// open. Set up shows setup's dry run first, and changes nothing until it is confirmed.
+// By machine ("" is this one): { report, error, busy: "status" | "preview" | "setup", preview }.
+let skills = {};
+
+function askSkills(target, op) {
+  const m = skills[target] || (skills[target] = {});
+  if (m.busy) return;
+  m.busy = op;
+  m.error = "";
+  app.skills(target, op).then((r) => {
+    if (op === "preview") m.preview = r;
+    else { m.preview = null; m.report = r; }
+    if (op === "setup" && r.failed.length) m.error = r.failed.join("\n");
+  }, (e) => { m.error = String((e && e.message) || e); }).then(() => { m.busy = null; });
+}
+
+const SKILL_TONE = { current: "success", missing: "warning", outdated: "warning", conflict: "danger", "not-applicable": "neutral" };
+const SKILL_WORDS = { current: "Current", missing: "Missing", outdated: "Outdated", conflict: "Conflict", "not-applicable": "Not applicable" };
+
+function skillsMachine(target, name, connected) {
+  const note = (words, color, key) => kit.meta(words, { key, w: "full", wrap: true, noWrap: false, color: color || "muted", selectable: true });
+  if (!connected) return block(name, [ui.col({ w: "full", px: kit.PAD }, [note("Connect to this host to see its skills.")])]);
+  const m = skills[target];
+  if (!m) askSkills(target, "status");
+  const r = m && m.report;
+  const short = (p) => r && r.home && p.startsWith(r.home + "/") ? "~" + p.slice(r.home.length) : p;
+  const rows = r ? r.items.map((i, n) => ui.col({ key: `${target}-${n}`, w: "full", px: kit.PAD, py: 6, gap: 2 }, [
+    ui.row({ w: "full", gap: 8, align: "center" }, [
+      kit.body(i.skill, { weight: "medium", noWrap: true }),
+      kit.meta(short(i.path), { grow: 1, minW: 0, truncate: true, help: i.path }),
+      kit.chip(SKILL_WORDS[i.state] || i.state, SKILL_TONE[i.state]),
+    ]),
+    i.note ? note(i.note, "dim") : null,
+  ])) : [!(m && m.error) && ui.col({ w: "full", px: kit.PAD }, [note("Looking…")])];
+  const busy = m && m.busy;
+  const p = m && m.preview;
+  const actions = p
+    ? ui.col({ key: "preview", w: "full", gap: 8, px: kit.PAD, pt: 8 }, [
+      p.changes.length
+        ? kit.body("Set up would:", { weight: "medium" })
+        : note("Nothing to set up. A conflict is left alone; drovx skills setup --force replaces it."),
+      ...p.changes.map((c, n) => note("• " + c, "text", `change-${n}`)),
+      ui.row({ w: "full", justify: "end", gap: 8 }, [
+        kit.button(p.changes.length ? "Cancel" : "Close", () => { m.preview = null; }, { key: `skills-cancel-${target}`, disabled: !!busy }),
+        p.changes.length > 0 && kit.button("Set up", () => askSkills(target, "setup"),
+          { key: `skills-apply-${target}`, tone: "primary", busy: busy === "setup" && "Setting up…" }),
+      ]),
+    ])
+    : ui.row({ key: "actions", w: "full", gap: 8, px: kit.PAD, pt: 8, justify: "end" }, [
+      kit.button("Check again", () => askSkills(target, "status"), { key: `skills-check-${target}`, busy: busy === "status" && "Checking…" }),
+      kit.button("Set up…", () => askSkills(target, "preview"), { key: `skills-preview-${target}`, tone: "primary", busy: busy === "preview" && "Looking…", disabled: !r }),
+    ]);
+  return block(name, [...rows, m && m.error && ui.col({ w: "full", px: kit.PAD, pt: 6 }, [note(m.error, "danger")]), actions]);
+}
+
+function skillsPage({ hosts }) {
+  const live = app.rex().hosts || [];
+  return [
+    ui.col({ w: "full", px: kit.PAD, pt: 16, gap: 4 }, [
+      kit.body("What an agent in drovx reads to build panels (drovx-ui), show web pages (terminal-browser) and drive Rex, in each machine's ~/.agents/skills.", { w: "full", wrap: true }),
+      kit.meta("A drovx-ui drovx did not write is left alone. terminal-browser is set up only where it is installed.", { w: "full", wrap: true, noWrap: false }),
+    ]),
+    skillsMachine("", "This machine", true),
+    ...hosts.map((h) => {
+      const c = live.find((x) => x.target === h.target);
+      return skillsMachine(h.target, h.target, !!(c && c.connected));
+    }),
+  ];
+}
+
 function panesPage(s) {
   return [block("Closing a pane", [
     kit.body("Closing a pane ends the program running in it.", { color: "muted", w: "full", px: kit.PAD, pb: 8, wrap: true }),
@@ -308,6 +380,7 @@ module.exports = {
       : page === "keys" ? keysPage(keys)
       : page === "chat" ? chatPage(s)
       : page === "hosts" ? hostsPage(s)
+      : page === "skills" ? skillsPage(s)
       : page === "panes" ? panesPage(s)
       : appearancePage(s);
     return ui.col({ w: "full", h: "full", align: "center" }, [
