@@ -37,6 +37,7 @@ pub enum Action {
     Leader,
     Settings,
     Usage,
+    Shard(ShardAction),
     NewWorkspace,
     RenameWorkspace,
     NewTab,
@@ -73,6 +74,9 @@ pub enum Action {
     ChatLatest,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ShardAction { Pick, Pin, ToTab, Toggle, Switch, Close }
+
 /// An action as the keymap knows it: its name in `settings.json`, what it does, where the
 /// Settings tab lists it, and its default keys.
 pub struct Spec {
@@ -95,6 +99,12 @@ pub const ACTIONS: &[Spec] = &[
     Spec { action: Action::Leader, name: "leader", label: "Leader: press it, then a key", group: APP, defaults: &["ctrl+space"] },
     Spec { action: Action::Settings, name: "app.settings", label: "Open or close the settings", group: APP, defaults: &["ctrl+,"] },
     Spec { action: Action::Usage, name: "app.usage", label: "Open or close usage", group: APP, defaults: &["leader+u"] },
+    Spec { action: Action::Shard(ShardAction::Pick), name: "shard.pick", label: "Open shard picker", group: APP, defaults: &["leader+o"] },
+    Spec { action: Action::Shard(ShardAction::Pin), name: "shard.pin", label: "Pin shard to sidebar", group: APP, defaults: &["leader+i"] },
+    Spec { action: Action::Shard(ShardAction::ToTab), name: "shard.move_to_tab", label: "Move pin to a tab", group: APP, defaults: &["leader+t"] },
+    Spec { action: Action::Shard(ShardAction::Toggle), name: "shard.sidebar", label: "Toggle shard sidebar", group: APP, defaults: &["leader+b"] },
+    Spec { action: Action::Shard(ShardAction::Switch), name: "shard.switch", label: "Switch pinned shard", group: APP, defaults: &["leader+w"] },
+    Spec { action: Action::Shard(ShardAction::Close), name: "shard.close", label: "Close shard", group: APP, defaults: &["leader+shift+x"] },
     Spec { action: Action::NewWorkspace, name: "workspace.new", label: "New workspace", group: TABS, defaults: &["leader+shift+n"] },
     Spec { action: Action::RenameWorkspace, name: "workspace.rename", label: "Rename workspace", group: TABS, defaults: &["leader+r"] },
     Spec { action: Action::NewTab, name: "tab.new", label: "New tab", group: TABS, defaults: &["leader+c"] },
@@ -314,9 +324,10 @@ impl Keymap {
 
     /// What the leader leads to, for the bar shown while it waits: each action on it, in
     /// [`ACTIONS`] order, with its keys after the leader (`X`) and its label.
-    pub fn leader_menu(&self) -> Vec<(Vec<String>, &'static str)> {
+    pub fn leader_menu(&self, available: impl Fn(Action) -> bool) -> Vec<(Vec<String>, &'static str)> {
         ACTIONS
             .iter()
+            .filter(|spec| available(spec.action))
             .map(|spec| (self.bindings.iter().filter(|(b, a)| b.leader && *a == spec.action).map(|(b, _)| chord_caps(&b.chord)).collect::<Vec<_>>(), spec.label))
             .filter(|(keys, _)| !keys.is_empty())
             .collect()
@@ -716,6 +727,7 @@ mod tests {
         assert_eq!(action_of(&map, &leader()), None, "the leader is not a window action");
         let cases = [
             (plain("x"), Action::ClosePane),
+            (press(Key::Text("X".into()), Mods { shift: true, ..Mods::default() }), Action::Shard(ShardAction::Close)),
             (plain("v"), Action::SplitRight),
             (plain("s"), Action::SplitDown),
             (plain("a"), Action::NewAgent),
@@ -737,9 +749,7 @@ mod tests {
             assert_eq!(after_leader(&map, &ev), Some(want), "{ev:?}");
             assert_eq!(action_of(&map, &ev), None, "{ev:?} alone goes to the pane");
         }
-        // Shift+X is not X.
-        assert_eq!(after_leader(&map, &press(Key::Text("X".into()), Mods { shift: true, ..Mods::default() })), None);
-        let menu = map.leader_menu();
+        let menu = map.leader_menu(|_| true);
         assert!(menu.contains(&(vec!["X".into()], "Close the pane")), "{menu:?}");
         assert!(menu.contains(&(vec!["H".into(), "Left".into()], "Focus the pane on the left")), "{menu:?}");
         assert_eq!(map.label(Action::ClosePane).as_deref(), Some("Leader X"));

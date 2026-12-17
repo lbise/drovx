@@ -27,14 +27,29 @@ function tab(t, i) {
   ]);
 }
 
+function shardButton(action, icon, label, active) {
+  return kit.iconButton(icon, () => app.shard(action), { key: action, help: withKey(label, action), active });
+}
+
 module.exports = {
   render() {
     const rex = app.rex();
     const workspace = rex.workspaces.some((w) => w.picked);
     return ui.row({ grow: 1, minW: 0, h: "full", gap: 1, align: "center" }, [
-      ...rex.tabs.map(tab),
-      workspace && kit.iconButton("plus", () => app.newTab(), { key: "new", help: withKey("New tab", "tab.new") }),
-      ui.box({ grow: 1 }, []),
+      ui.row({ key: "strip", grow: 1, minW: 0, h: "full", align: "center", scrollX: true, gap: 1 }, [
+        ...rex.tabs.map(tab),
+        workspace && kit.iconButton("plus", () => app.newTab(), { key: "new", help: withKey("New tab", "tab.new") }),
+      ]),
+      rex.tabs.some(t => t.picked && t.pinnable) && shardButton("shard.pin", "push-pin", "Pin to sidebar"),
+      rex.sidebarVisible && shardButton("shard.move_to_tab", "push-pin-slash", "Move to tab"),
+      rex.sidebar && ui.row({ key: "shard.switch", maxW: 144, h: kit.CONTROL, radius: 6, px: 6, gap: 4, align: "center",
+        cursor: "pointer", hover: "raised", help: withKey("Switch pinned shard: " + rex.sidebar, "shard.switch"),
+        onPress: () => app.shard("shard.switch") }, [
+        kit.body(rex.sidebar, { color: rex.sidebarVisible ? "text" : "muted", truncate: true, minW: 0, shrink: true }),
+        kit.icon("caret-down"),
+      ]),
+      rex.sidebar && shardButton("shard.sidebar", "sidebar-simple", rex.sidebarVisible ? "Hide sidebar" : "Show sidebar", rex.sidebarVisible),
+      shardButton("shard.pick", "squares-four", "Open shard picker"),
       kit.iconButton("gauge", () => app.showTab("drovx:usage"), { key: "usage", help: withKey("Usage", "app.usage"), active: rex.tabs.some(t => t.id === "drovx:usage" && t.picked) }),
     ]);
   },

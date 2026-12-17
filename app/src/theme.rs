@@ -177,6 +177,7 @@ pub struct Settings {
     pub zoom: u16,
     /// Closing a pane asks first (its program ends).
     pub confirm_close: bool,
+    pub shards: crate::rex::client::Arrangement,
     pub hosts: Vec<crate::ssh::Host>,
     // Preserve a malformed hand edit when another setting is saved.
     pub invalid_hosts: Option<(&'static str, serde_json::Value)>,
@@ -204,6 +205,7 @@ impl Default for Settings {
             font_size: 14.,
             zoom: 100,
             confirm_close: true,
+            shards: Default::default(),
             hosts: vec![],
             invalid_hosts: None,
             keys: serde_json::Value::Null,
@@ -245,6 +247,7 @@ impl Settings {
             confirm_close: j["confirm_close"].as_bool().unwrap_or(d.confirm_close),
             hosts,
             invalid_hosts,
+            shards: serde_json::from_value(j["shards"].clone()).unwrap_or_default(),
             keys: j["keys"].clone(),
             model_cycle: serde_json::from_value(j["model_cycle"].clone()).unwrap_or_default(),
             tree_summary: j["tree_summary"].as_str().filter(|t| TREE_SUMMARY.contains(t)).unwrap_or(&d.tree_summary).to_owned(),
@@ -264,6 +267,9 @@ impl Settings {
             "zoom": self.zoom,
             "confirm_close": self.confirm_close,
         });
+        if self.shards != Default::default() {
+            json["shards"] = serde_json::json!(self.shards);
+        }
         if let Some((_, raw)) = &self.invalid_hosts {
             json["hosts"] = raw.clone();
         } else if !self.hosts.is_empty() {
@@ -281,6 +287,21 @@ impl Settings {
         }
         std::fs::create_dir_all(crate::config_dir())?;
         std::fs::write(Settings::path(), serde_json::to_string_pretty(&json).unwrap_or_default() + "\n")
+    }
+
+    /// Discovery runs without a user action. Never replace unrelated or half-written settings.
+    pub fn save_shards(&self) -> std::io::Result<()> {
+        let mut json = match std::fs::read_to_string(Self::path()) {
+            Ok(text) => serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&text)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
+            Err(e) => return Err(e),
+        };
+        if let Some(saved) = json.get("shards") {
+            serde_json::from_value::<crate::rex::client::Arrangement>(saved.clone())?;
+        }
+        json.insert("shards".into(), serde_json::json!(self.shards));
+        std::fs::create_dir_all(crate::config_dir())?;
+        std::fs::write(Self::path(), serde_json::to_string_pretty(&json)? + "\n")
     }
 
     pub fn scheme(&self) -> rune::ColorScheme {

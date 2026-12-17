@@ -1,0 +1,276 @@
+//! The window's shard tabs, with a private settings file and no Rex server.
+use super::*;
+use rune::{Key, Mods, Runtime};
+use serde_json::json;
+
+fn isolated() -> bool {
+    if std::env::var_os("DROVX_SHARD_TEST").is_some() {
+        return true;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+        .env("DROVX_SHARD_TEST", "1").env("DROVX_HOME", home.path())
+        .env_remove("DROVX_SHARDS").env_remove("DROVX_OPEN_SETTINGS")
+        .status().unwrap();
+    assert!(status.success());
+    false
+}
+
+fn install(name: &str, manifest: serde_json::Value) {
+    let dir = shards_root().join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("init.js"), "module.exports = { render() { return require('@rune/ui').text('Hello'); } };").unwrap();
+    std::fs::write(dir.join("shard.json"), manifest.to_string()).unwrap();
+}
+
+#[test]
+fn discovery_opens_background_tabs_and_remembers_choices_across_restarts() {
+    if !isolated() { return; }
+    install("build", json!({"width": 480, "order": 1}));
+    install("prs", json!({"initialPlacement": "sidebar"}));
+    let mut s = init();
+    let tabs = &s.rex.snapshot(|_| None)["tabs"];
+    assert_eq!(tabs.as_array().unwrap().len(), 1);
+    assert_eq!(tabs[0]["label"], "build");
+    assert_eq!(tabs[0]["picked"], false);
+    assert!(!s.rex.local_active());
+    drop(s);
+
+    install("build", json!({"initialPlacement": "sidebar"}));
+    install("prs", json!({}));
+    s = init();
+    assert_eq!(s.rex.snapshot(|_| None)["tabs"], *tabs);
+}
+
+#[test]
+fn tab_only_overrules_both_requested_and_saved_pins() {
+    if !isolated() { return; }
+    install("build", json!({"placements":["tab"], "initialPlacement":"sidebar"}));
+    install("prs", json!({"initialPlacement":"sidebar"}));
+    install("wide", json!({"initialPlacement":"sidebar"}));
+    drop(init());
+    install("wide", json!({"placements":["tab"]}));
+    let s = init();
+    let snap = s.rex.snapshot(|_| None);
+    assert_eq!(snap["tabs"].as_array().unwrap().len(), 2);
+    assert_eq!(snap["sidebar"], "prs");
+    for tab in snap["tabs"].as_array().unwrap() {
+        assert_eq!(tab["pinnable"], false);
+    }
+}
+
+fn window() -> Runtime<State> {
+    let size = (1280., 700.);
+    let spec = AppSpec {
+        poll: Some(poll), on_key: Some(on_key),
+        ..AppSpec::new("Test", size, init, view)
+    };
+    let mut rt = rune::App::new(spec).on_key_capture(on_key_capture).headless_runtime(size, rune::Env::new(true, 1.));
+    settle(&mut rt);
+    rt
+}
+
+fn settle(rt: &mut Runtime<State>) {
+    for _ in 0..12 { rt.frame(0.05); }
+}
+
+fn press(rt: &mut Runtime<State>, key: Key) {
+    rt.key(KeyEvent { key, mods: Mods::default() });
+    settle(rt);
+}
+
+fn leader(rt: &mut Runtime<State>, key: &str) {
+    rt.key(KeyEvent { key: Key::Command(' '), mods: Mods { ctrl: true, ..Mods::default() } });
+    press(rt, Key::Text(key.into()));
+}
+
+#[test]
+fn moves_close_and_reopen_go_through_the_window_not_rex() {
+    if !isolated() { return; }
+    install("build", json!({"placements":["tab"]}));
+    install("prs", json!({}));
+    let mut rt = window();
+    leader(&mut rt, "o");
+    press(&mut rt, Key::Down);
+    press(&mut rt, Key::Enter);
+    let snap = |rt: &Runtime<State>| rt.state.rex.snapshot(|_| None);
+    assert_eq!(snap(&rt)["tabs"][1]["picked"], true);
+    leader(&mut rt, "i");
+    assert_eq!(snap(&rt)["sidebar"], "prs");
+    assert_eq!(snap(&rt)["sidebarVisible"], true);
+    assert_eq!(snap(&rt)["tabs"].as_array().unwrap().len(), 1);
+    leader(&mut rt, "b");
+    leader(&mut rt, "o");
+    press(&mut rt, Key::Enter);
+    leader(&mut rt, "i");
+    assert_eq!(snap(&rt)["tabs"][0]["picked"], true, "tab-only ignores Pin");
+    leader(&mut rt, "x");
+    drop(rt);
+
+    install("another", json!({"initialPlacement":"sidebar"}));
+    let mut rt = window();
+    assert_eq!(snap(&rt)["tabs"], json!([]));
+    assert_eq!(snap(&rt)["sidebar"], "prs");
+    assert_eq!(snap(&rt)["sidebarVisible"], false);
+    leader(&mut rt, "o");
+    press(&mut rt, Key::Down);
+    press(&mut rt, Key::Enter);
+    assert_eq!(snap(&rt)["tabs"][0]["label"], "build");
+    leader(&mut rt, "w");
+    press(&mut rt, Key::Enter);
+    assert_eq!(snap(&rt)["sidebarVisible"], true);
+    leader(&mut rt, "t");
+    assert_eq!(snap(&rt)["tabs"][1]["picked"], true);
+    assert_eq!(snap(&rt)["sidebar"], "another");
+}
+
+#[test]
+fn pin_switch_hide_and_return_keep_the_live_view_and_scroll_position() {
+    if !isolated() { return; }
+    install("prs", json!({"width":420}));
+    install("tickets", json!({"initialPlacement":"sidebar"}));
+    let path = shards_root().join("prs/init.js");
+    let source = r#"
+        const ui = require("@rune/ui");
+        let filtered = false;
+        module.exports = {
+          saveHotState() { return {filtered}; },
+          loadHotState(state) { filtered = state.filtered; },
+          render() {
+            return ui.col({ w:"full", h:"full" }, [
+                ui.text("Filter", {key:"filter", onPress:() => {filtered = true;}}),
+                ui.col({key:"report", w:"full", grow:1, minH:0, scrollY:true}, [
+                    ui.box({h:360}, []),
+                    ui.text("Mine", {key:filtered ? "mine" : "all"}),
+                    ui.box({h:1000}, [])
+                ])
+            ]);
+        }};
+    "#;
+    std::fs::write(&path, source).unwrap();
+    let mut rt = window();
+    let width = |rt: &Runtime<State>, key: &str| rt.presented(key).unwrap_or_else(|| panic!("missing {key}")).0[2].round();
+    let split = width(&rt, "rex-area");
+    leader(&mut rt, "o");
+    press(&mut rt, Key::Enter);
+    let full = width(&rt, "report");
+    assert!(full > split && full > 800., "full {full}, split {split}");
+    rt.click("filter");
+    settle(&mut rt);
+    let y = |rt: &Runtime<State>| rt.find("mine").unwrap().1.round();
+    let top = y(&rt);
+    rt.wheel(1000., 250., -160.);
+    settle(&mut rt);
+    let scrolled = y(&rt);
+    assert!(scrolled < top);
+    leader(&mut rt, "i");
+    assert_eq!(width(&rt, "report"), 420.);
+    let reload = |rt: &mut Runtime<State>, key: &str| {
+        std::fs::write(&path, source.replace("\"filter\"", &format!("\"{key}\""))).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while rt.find(key).is_none() {
+            assert!(std::time::Instant::now() < deadline, "no hot reload");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            settle(rt);
+        }
+    };
+    reload(&mut rt, "reloaded-pin");
+    assert_eq!(y(&rt), scrolled);
+    leader(&mut rt, "w");
+    press(&mut rt, Key::Down);
+    press(&mut rt, Key::Enter);
+    assert_eq!(rt.state.rex.snapshot(|_| None)["sidebar"], "tickets");
+    leader(&mut rt, "o");
+    press(&mut rt, Key::Enter);
+    leader(&mut rt, "b");
+    assert_eq!(width(&rt, "rex-area"), full);
+    leader(&mut rt, "b");
+    assert_eq!(y(&rt), scrolled);
+    leader(&mut rt, "t");
+    assert_eq!(width(&rt, "report"), full);
+    reload(&mut rt, "reloaded-tab");
+    assert_eq!(y(&rt), scrolled);
+}
+
+#[test]
+fn tab_bar_offers_only_valid_moves_and_keeps_controls_reachable() {
+    if !isolated() { return; }
+    install("build", json!({"placements":["tab"]}));
+    install("prs", json!({}));
+    install("tickets", json!({"initialPlacement":"sidebar"}));
+    let mut rt = window();
+    let click = |rt: &mut Runtime<State>, key| { rt.click(key); settle(rt); };
+    click(&mut rt, "drovx:shard:build");
+    assert!(rt.find("shard.pin").is_none());
+    click(&mut rt, "drovx:shard:prs");
+    click(&mut rt, "shard.pin");
+    click(&mut rt, "shard.switch");
+    click(&mut rt, "pick:tickets");
+    assert_eq!(rt.state.rex.snapshot(|_| None)["sidebar"], "tickets");
+    click(&mut rt, "shard.sidebar");
+    assert_eq!(rt.state.rex.snapshot(|_| None)["sidebarVisible"], false);
+    click(&mut rt, "shard.sidebar");
+    click(&mut rt, "shard.move_to_tab");
+    assert_eq!(rt.state.rex.snapshot(|_| None)["tabs"][1]["picked"], true);
+}
+
+#[test]
+fn the_picker_reveals_an_offscreen_tab_and_escape_cancels() {
+    if !isolated() { return; }
+    for i in 0..18 {
+        install(&format!("report-{i:02}"), json!({}));
+    }
+    let mut rt = window();
+    leader(&mut rt, "o");
+    press(&mut rt, Key::End);
+    press(&mut rt, Key::Enter);
+    let (x, _) = rt.find("drovx:shard:report-17").unwrap();
+    let [start, _, width, _] = rt.presented("strip").unwrap().0;
+    assert!((start..start + width).contains(&x), "tab at {x}, strip {start} + {width}");
+    leader(&mut rt, "o");
+    press(&mut rt, Key::Home);
+    press(&mut rt, Key::Escape);
+    assert!(rt.find("shard-picker").is_none());
+    assert_eq!(rt.state.rex.snapshot(|_| None)["tabs"][17]["picked"], true);
+}
+
+#[test]
+fn discovery_keeps_the_focused_pane_and_a_workspace_change_restores_the_sidebar() {
+    if !isolated() { return; }
+    install("prs", json!({"initialPlacement":"sidebar"}));
+    let mut rt = window();
+    rt.update(|s, _| {
+        s.rex.model.selected = Some("dev".into());
+        s.rex.model.views.insert("dev".into(), serde_json::from_value(json!({
+            "revision": 1,
+            "windows": [{"window_id":"terminal", "focused_block_id":"shell",
+                "layers":[{"kind":"tiled","layout":{"block_id":"shell"},"blocks":[{"block_id":"shell"}]}]}]
+        })).unwrap());
+    });
+    settle(&mut rt);
+    let width = |rt: &Runtime<State>| rt.presented("rex-area").unwrap().0[2].round();
+    let before = width(&rt);
+    install("build", json!({"placements":["tab"], "width":1200}));
+    rt.update(|s, _| s.discover_shards(shard::scan(&s.root)));
+    settle(&mut rt);
+    assert_eq!(rt.state.rex.focused().as_deref(), Some("shell"));
+    assert_eq!(before, width(&rt));
+    leader(&mut rt, "u");
+    assert_eq!(rt.state.rex.focused(), None);
+    assert!(width(&rt) > before);
+    rt.update(|s, _| s.rex.show("other".into(), None));
+    settle(&mut rt);
+    assert_eq!(width(&rt), before);
+    assert_eq!(rt.state.rex.snapshot(|_| None)["sidebar"], "prs");
+}
+
+#[test]
+fn automatic_discovery_does_not_overwrite_a_broken_settings_edit() {
+    if !isolated() { return; }
+    install("build", json!({}));
+    let original = r#"{"shards":{"placements":{"report":"closed"},"hidden":"typo"}}"#;
+    std::fs::write(Settings::path(), original).unwrap();
+    drop(init());
+    assert_eq!(std::fs::read_to_string(Settings::path()).unwrap(), original);
+}

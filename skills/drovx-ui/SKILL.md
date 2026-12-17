@@ -26,11 +26,18 @@ Every panel must look like part of the same app, in every theme, dark and light.
 ~/.local/state/drovx/logs/<name>.log    a shard's live log: console.log, errors, reload failures
 ```
 
-`shard.json`: `width` in points (without it, panels share the free width), `order` (panels sort by it, then by name), `commands`: what `run` may start, each entry the start of a command line. Use exact entries, `["python3", "fetch.py"]` (only that script); a bare `"python3"` would allow any Python code. Anything else is refused.
+**Placement in `shard.json`** (both fields optional and independent):
+
+- `"placements": ["tab", "sidebar"]` is the default. Use `"placements": ["tab"]` for a wide report that cannot fit beside the panes. Tab-only overrides even a saved pin. All shards support tabs.
+- `"initialPlacement": "tab"` (default) opens a background tab on first discovery. Use `"initialPlacement": "sidebar"` to request a pin. It won't replace a selected pin or reopen a hidden sidebar. Write `shard.json` **before** creating `init.js`: later changes to the initial placement never override Leo's choice, including closed.
+- `width` is the preferred sidebar width in points (default 480, capped at half the work area); tabs get the whole work area. `order` sorts shards, then by folder name. Neither implies a pin. Check both sizes for a shard that supports both.
+- Leader O opens the shard picker, including closed shards. Leader I pins a tab; Leader W switches pins; Leader B toggles the sidebar; Leader T moves a pin to a tab. The same live view moves. The arrangement is shared across workspaces and saved in `settings.json`.
+
+`commands`: what `run` may start, each entry the start of a command line. Use exact entries, `["python3", "fetch.py"]` (only that script); a bare `"python3"` would allow any Python code. Anything else is refused.
 
 ## The loop
 
-1. Write or edit the files. A new folder with an `init.js` appears in the window on its own (within a second).
+1. Write or edit the files. A new folder with an `init.js` appears in the shard picker on its own (within a second).
 2. Run `drovx check <name>`. It renders the shard headless, waits for its commands to finish (up to 30 s), writes a PNG (a new file each run: read the path it prints), and prints the shard's JavaScript time and its log. Exit code 1 means errors or warnings, including hard-coded colours and text sizes: fix them.
 3. **Look at the PNG** (read it as an image) and judge it as a designer would: alignment, spacing, hierarchy, truncation, empty space, and any character drawn as an empty box. Fix and check again.
 4. Check every state with `--mock` (below), and the light theme with `--mode light`, without editing the shard to provoke them.

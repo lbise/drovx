@@ -15,10 +15,12 @@ use crate::theme::{Looks, Settings};
 /// `shard.json`. Every field is optional.
 #[derive(Default, Clone)]
 pub struct Manifest {
-    /// Panel width in points; without it the panel shares the free width.
+    /// Preferred sidebar (and headless check) width in points.
     pub width: Option<f32>,
     /// Panels are ordered by `order`, then by folder name.
     pub order: i64,
+    pub initial_pin: bool,
+    pub tab_only: bool,
     /// What `run` may start: each entry is a command line's start, `"python3"` (any python3
     /// command) or `["python3", "fetch.py"]` (only that script).
     pub commands: Vec<Vec<String>>,
@@ -31,6 +33,8 @@ impl Manifest {
         Manifest {
             width: json["width"].as_f64().map(|w| w as f32),
             order: json["order"].as_i64().unwrap_or(0),
+            initial_pin: json["initialPlacement"] == "sidebar",
+            tab_only: json["placements"].as_array().is_some_and(|places| !places.iter().any(|p| p == "sidebar")),
             commands: json["commands"]
                 .as_array()
                 .map(|a| {

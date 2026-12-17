@@ -1,0 +1,261 @@
+//! Window-local tabs and the one right sidebar. Only the foreground client carries them.
+use std::collections::BTreeMap;
+
+use rune::{Cursor, El, col, el, row, text};
+use serde::{Deserialize, Serialize};
+
+use super::{Client, Dialog, LOCAL, State, body, small};
+use crate::keymap::ShardAction;
+use crate::shard::Manifest;
+
+pub(super) const PREFIX: &str = "drovx:shard:";
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Place { Tab, Sidebar, Closed }
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Arrangement {
+    placements: BTreeMap<String, Place>,
+    pub(super) selected: Option<String>,
+    hidden: bool,
+}
+
+struct Installed {
+    name: String,
+    id: String,
+    manifest: Manifest,
+}
+
+#[derive(Default)]
+pub(super) struct LocalTabs {
+    pub(super) builtins: Vec<&'static str>,
+    pub(super) active: Option<String>,
+    installed: Vec<Installed>,
+    pub(super) layout: Arrangement,
+}
+
+impl LocalTabs {
+    /// ID, label, icon and whether the tab can move to the sidebar.
+    pub(super) fn tabs(&self) -> impl Iterator<Item = (&str, &str, &str, bool)> {
+        let builtins = self.builtins.iter().filter_map(|id| LOCAL.iter().find(|t| t.0 == *id));
+        builtins.map(|&(id, label, icon)| (id, label, icon, false))
+            .chain(self.at(Place::Tab).map(|sh| (sh.id.as_str(), sh.name.as_str(), "squares-four", !sh.manifest.tab_only)))
+    }
+
+    fn at(&self, place: Place) -> impl Iterator<Item = &Installed> {
+        self.installed.iter().filter(move |sh| self.layout.placements[&sh.name] == place)
+    }
+
+    fn select_pin(&mut self) {
+        if !self.at(Place::Sidebar).any(|sh| Some(&sh.name) == self.layout.selected.as_ref()) {
+            let first = self.at(Place::Sidebar).next().map(|sh| sh.name.clone());
+            self.layout.selected = first;
+        }
+    }
+}
+
+impl State {
+    pub fn discover_shards(&mut self, names: Vec<String>) {
+        let local = &mut self.rex.local;
+        local.layout = self.settings.shards.clone();
+        local.installed = names.into_iter().map(|name| {
+            let manifest = Manifest::read(&self.root.join(&name));
+            let place = local.layout.placements.entry(name.clone()).or_insert(if manifest.initial_pin { Place::Sidebar } else { Place::Tab });
+            if manifest.tab_only && *place == Place::Sidebar {
+                *place = Place::Tab;
+            }
+            Installed { id: format!("{PREFIX}{name}"), name, manifest }
+        }).collect();
+        local.installed.sort_by(|a, b| (a.manifest.order, &a.name).cmp(&(b.manifest.order, &b.name)));
+        local.select_pin();
+        if !local.tabs().any(|t| Some(t.0) == local.active.as_deref()) {
+            local.active = None;
+        }
+        self.reconcile_shards();
+        self.rex.invalidate();
+    }
+
+    /// After a user action, before the file watcher can read the old settings back.
+    pub fn flush_shards(&mut self) -> bool {
+        if self.settings.shards == self.rex.local.layout {
+            return false;
+        }
+        self.reconcile_shards();
+        true
+    }
+
+    /// Only close or uninstall drops a VM. Moving a shard never opens another.
+    fn reconcile_shards(&mut self) {
+        let local = &self.rex.local;
+        if self.settings.shards != local.layout {
+            self.settings.shards = local.layout.clone();
+            if let Err(e) = self.settings.save_shards() {
+                eprintln!("drovx: cannot save shard placement: {e}");
+            }
+        }
+        let open = |name: &str| local.layout.placements.get(name) != Some(&Place::Closed);
+        self.shards.retain(|sh| open(&sh.name) && local.installed.iter().any(|i| i.name == sh.name));
+        for i in local.installed.iter().filter(|i| open(&i.name)) {
+            if let Some(sh) = self.shards.iter_mut().find(|sh| sh.name == i.name) {
+                sh.manifest = i.manifest.clone();
+            } else {
+                let sh = crate::Shard::open(&i.name, &self.root.join(&i.name), &self.log_dir, &self.looks, &self.settings, self.dark, &self.kit);
+                if let Some(w) = &self.waker {
+                    sh.script.set_waker(w.clone());
+                }
+                self.shards.push(sh);
+            }
+        }
+    }
+}
+
+impl LocalTabs {
+    pub(super) fn active_shard(&self) -> Option<&str> {
+        self.active.as_deref()?.strip_prefix(PREFIX)
+    }
+
+    pub(super) fn visible_pin(&self) -> Option<&str> {
+        if self.active.is_none() && !self.layout.hidden {
+            self.layout.selected.as_deref()
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn close_shard(&mut self, id: &str) {
+        if let Some(name) = id.strip_prefix(PREFIX)
+            && let Some(place @ Place::Tab) = self.layout.placements.get_mut(name) {
+            *place = Place::Closed;
+        }
+    }
+}
+
+impl Client {
+    pub(super) fn shard_available(&self, action: ShardAction) -> bool {
+        let l = &self.local;
+        match action {
+            ShardAction::Pick => true,
+            ShardAction::Pin => l.tabs().any(|(id, _, _, pin)| pin && Some(id) == l.active.as_deref()),
+            ShardAction::ToTab => l.visible_pin().is_some(),
+            ShardAction::Toggle | ShardAction::Switch => l.layout.selected.is_some(),
+            ShardAction::Close => l.active_shard().or_else(|| l.visible_pin()).is_some(),
+        }
+    }
+
+    pub(super) fn shard_action(&mut self, action: ShardAction) {
+        if !self.shard_available(action) {
+            return;
+        }
+        let l = &mut self.local;
+        match action {
+            ShardAction::Pick | ShardAction::Switch => {
+                self.dialog = Some(Dialog::Shards { pins: action == ShardAction::Switch });
+            }
+            ShardAction::Pin => {
+                let name = l.active_shard().unwrap().to_owned();
+                l.layout.placements.insert(name.clone(), Place::Sidebar);
+                l.layout.selected = Some(name);
+                l.layout.hidden = false;
+                l.active = None;
+            }
+            ShardAction::Toggle => {
+                l.layout.hidden = l.visible_pin().is_some();
+                l.active = None;
+            }
+            ShardAction::ToTab | ShardAction::Close => {
+                let name = l.active_shard().or_else(|| l.visible_pin()).unwrap().to_owned();
+                let tab = action == ShardAction::ToTab;
+                l.layout.placements.insert(name.clone(), if tab { Place::Tab } else { Place::Closed });
+                l.active = tab.then(|| format!("{PREFIX}{name}"));
+                l.select_pin();
+            }
+        }
+        self.invalidate();
+    }
+
+    fn pick_shard(&mut self, name: &str) {
+        self.dialog = None;
+        let l = &mut self.local;
+        let Some(sh) = l.installed.iter().find(|sh| sh.name == name) else { return };
+        if l.layout.placements[name] == Place::Sidebar {
+            l.active = None;
+            l.layout.selected = Some(name.into());
+            l.layout.hidden = false;
+        } else {
+            l.layout.placements.insert(name.into(), Place::Tab);
+            l.active = Some(sh.id.clone());
+        }
+        self.invalidate();
+    }
+}
+
+/// Rune forgets a scroll viewport on unmount. Keep the same keyed child in both
+/// placements, parking previously shown views at their last size outside flex layout.
+pub(super) fn views(mut area: El, s: &State, cx: &mut rune::Cx<State>) -> El {
+    let l = &s.rex.local;
+    for sh in &s.shards {
+        let key = format!("view:{}", sh.name);
+        let pinned = l.visible_pin() == Some(&sh.name);
+        let mut panel = col().key(key.clone()).motion(super::STILL).min_h(0.).min_w(0.).clip_soft(0.);
+        panel = if l.active_shard() == Some(&sh.name) {
+            panel.grow(1.).h_full()
+        } else if pinned {
+            panel.w_frac(0.5).max_w(sh.manifest.width.unwrap_or(480.).max(240.)).h_full()
+        } else if let Some([w, h]) = cx.layout_size(&key) {
+            panel.absolute(0., 0.).size(w, h).opacity(0.).inert().a11y_hidden()
+        } else {
+            continue;
+        };
+        panel = panel.child(sh.script.view(cx));
+        if pinned {
+            panel = panel.child(el().pin(Some(0.), Some(0.), None, Some(0.)).w(1.).fill(s.theme().c("border")));
+        }
+        area = area.child(panel);
+    }
+    area
+}
+
+pub(super) fn picker(s: &State, pins: bool) -> El {
+    let t = s.theme();
+    let l = &s.rex.local;
+    let title = if pins { "Pinned shards" } else { "Shards" };
+    let mut list = col().w_full().min_h(0.).shrink().scroll(Default::default()).role("listbox").focus_group();
+    let current = if pins { l.layout.selected.as_deref() } else { l.active_shard() };
+    let mut count = 0;
+    for sh in &l.installed {
+        let place = l.layout.placements[&sh.name];
+        if pins && place != Place::Sidebar { continue; }
+        let status = match place {
+            Place::Tab => "Tab",
+            Place::Sidebar => "Pinned",
+            Place::Closed => "Closed",
+        };
+        let name = sh.name.clone();
+        let mut item = row().key(format!("pick:{name}")).w_full().px(10.).py(8.).gap(12.).items_center().radius(4.)
+            .role("option").label(format!("{name}, {status}")).focusable(true).press_on_return()
+            .hover(t.c("hover")).focus_within_ring(1., -1., t.c("accent")).cursor(Cursor::Pointer)
+            .child(text(name.clone()).font(body(s, 500.)).color(t.c("text")).grow(1.).min_w(0.).truncate())
+            .child(text(status).font(small(s)).color(t.c("muted")))
+            .on_press(move |s: &mut State| s.rex.pick_shard(&name));
+        if current.map_or(count == 0, |n| n == sh.name) {
+            item = item.autofocus();
+        }
+        list = list.child(item);
+        count += 1;
+    }
+    if count == 0 {
+        list = list.child(text("No shards installed").font(body(s, 400.)).color(t.c("muted")).padding(10.));
+    }
+    let dialog = col().key("shard-picker").role("dialog").label(title)
+        .modal(true, |s: &mut State| s.rex.dialog = None)
+        .w_full().max_w(400.).max_h(420.).shrink().min_h(0.).padding(8.).gap(6.)
+        .radius(6.).fill(t.c("card")).border(1., t.c("border"))
+        .child(row().w_full().px(10.).py(6.).items_center()
+            .child(text(title).font(body(s, 600.)).color(t.c("text")).grow(1.))
+            .child(text("Esc to cancel").font(small(s)).color(t.c("muted"))))
+        .child(list);
+    el().pin(Some(0.), Some(0.), Some(0.), Some(0.)).padding(16.).center()
+        .fill(rune::Color::BLACK.alpha(0.48)).child(dialog)
+}

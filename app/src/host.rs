@@ -30,6 +30,7 @@
 //!   its focused pane's program or Agent; title is the agent's conversation title); each one's
 //!   `status` is its most urgent agent status (`needs`, `error`, `working`, `done`, `idle`); the
 //!   shard redraws when it changes. `drovx check --rex snapshot.json` shows a snapshot of its own
+//! - `shard(action)`: a named shard action from the keymap (e.g. `shard.pin`)
 //! - `showWorkspace(id)`, `showTab(id)`, `newWorkspace()`, `newTab()`, `renameWorkspace(id)` (opens the name field), `closeWorkspace(id)`
 //!   (asks first), `closeTab(id)` (every pane in it; asks first when the settings say so)
 
@@ -259,6 +260,13 @@ fn install_app(host: &mut Host<'_>) -> JsResult<()> {
     let close_workspace = ctx.new_local_fn("closeWorkspace", move |ctx, args| ask(Action::CloseWorkspace(id(ctx, args.get(0), "closeWorkspace")?)));
     let new_workspace = ctx.new_local_fn("newWorkspace", move |ctx, args| workspace(ctx.as_str(args.get(0)), Action::NewWorkspace));
     let new_tab = ctx.new_local_fn("newTab", move |_, _| ask(Action::NewTab));
+    let shard = ctx.new_local_fn("shard", move |ctx, args| {
+        let name = id(ctx, args.get(0), "shard")?;
+        let Some(crate::keymap::Action::Shard(action)) = crate::keymap::Action::named(&name) else {
+            return Err(ctx.error("shard(action) takes a shard action"));
+        };
+        ask(Action::Shard(action))
+    });
     let close_tab = ctx.new_local_fn("closeTab", move |ctx, args| ask(Action::CloseTab(id(ctx, args.get(0), "closeTab")?)));
     let usage = ctx.new_local_fn("usage", move |ctx, _| json(ctx, crate::usage::SNAPSHOT.lock().unwrap().clone()));
     let refresh_usage = ctx.new_local_fn("refreshUsage", |ctx, args| {
@@ -270,7 +278,7 @@ fn install_app(host: &mut Host<'_>) -> JsResult<()> {
         ("settings", settings), ("themes", themes), ("fonts", fonts), ("set", set), ("close", close), ("copy", copy), ("scrollToBottom", scroll_to_bottom), ("scrollCenter", scroll_center), ("rex", rex),
         ("keys", keys), ("recordKey", record_key), ("unbindKey", unbind_key), ("resetKey", reset_key),
         ("connection", connection), ("showWorkspace", show_workspace), ("showTab", show_tab), ("newWorkspace", new_workspace), ("newTab", new_tab), ("renameWorkspace", rename_workspace), ("closeWorkspace", close_workspace),
-        ("closeTab", close_tab), ("usage", usage), ("refreshUsage", refresh_usage),
+        ("closeTab", close_tab), ("shard", shard), ("usage", usage), ("refreshUsage", refresh_usage),
     ] {
         ctx.obj_set_str(module, name, f);
     }

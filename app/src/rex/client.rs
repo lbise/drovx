@@ -19,6 +19,10 @@ use rex_rune::terminal_theme::TerminalTheme;
 use rune::{Cursor, Cx, El, KeyEvent, Mods, Phase, PointerButton, TextEdit, TextStyle, Tx, Waker, col, el, row, text};
 use serde_json::{Value, json};
 
+mod shards;
+pub use shards::Arrangement;
+use shards::LocalTabs;
+
 use super::keys;
 use super::status::{self, Seen, Status};
 use super::term::{self, CursorLook, GridLook, Metrics, MouseGesture, Term, TermColors};
@@ -41,18 +45,6 @@ const SETTINGS_ID: &str = "drovx:settings";
 const USAGE_ID: &str = "drovx:usage";
 const LOCAL: [(&str, &str, &str); 2] = [(SETTINGS_ID, "Settings", "gear-six"), (USAGE_ID, "Usage", "gauge")];
 
-#[derive(Default)]
-struct LocalTabs {
-    open: Vec<&'static str>,
-    active: Option<&'static str>,
-}
-
-impl LocalTabs {
-    fn tabs(&self) -> impl Iterator<Item = (&'static str, &'static str, &'static str)> {
-        self.open.iter().filter_map(|id| LOCAL.iter().find(|t| t.0 == *id).copied())
-    }
-}
-
 /// A divider being dragged: the split it divides, and its ratio when the drag began and now.
 pub struct DividerDrag {
     session: String,
@@ -62,6 +54,7 @@ pub struct DividerDrag {
 }
 
 pub enum Dialog {
+    Shards { pins: bool },
     Close {
         question: String,
         consequence: &'static str,
@@ -294,7 +287,7 @@ impl Client {
         if !self.news.swap(false, Ordering::SeqCst) {
             return changed;
         }
-        let Some(host) = &self.host else { return changed };
+        let Some(host) = &self.host else { return true };
         let Ok(model) = host.model.lock().map(|m| m.clone()) else { return false };
         for (block, connection) in &model.terminals {
             let fresh = self.terms.get(block).is_none_or(|t| !Arc::ptr_eq(&t.connection.model, &connection.model));
@@ -358,7 +351,7 @@ impl Client {
     }
 
     pub fn settings_active(&self) -> bool {
-        self.local.active == Some(SETTINGS_ID)
+        self.local.active.as_deref() == Some(SETTINGS_ID)
     }
 
     pub fn local_active(&self) -> bool {
@@ -366,10 +359,10 @@ impl Client {
     }
 
     fn show_local(&mut self, id: &'static str) {
-        if !self.local.open.contains(&id) {
-            self.local.open.push(id);
+        if !self.local.builtins.contains(&id) {
+            self.local.builtins.push(id);
         }
-        self.local.active = Some(id);
+        self.local.active = Some(id.into());
         self.invalidate();
     }
 
@@ -386,8 +379,9 @@ impl Client {
     }
 
     fn close_local(&mut self, id: &str) {
-        self.local.open.retain(|t| *t != id);
-        if self.local.active == Some(id) {
+        self.local.close_shard(id);
+        self.local.builtins.retain(|t| *t != id);
+        if self.local.active.as_deref() == Some(id) {
             self.local.active = None;
         }
         self.invalidate();
@@ -399,8 +393,8 @@ impl Client {
         }
     }
 
-    fn current_tab(&self) -> Option<&str> {
-        self.local.active.or_else(|| self.model.window()?.window_id.as_deref())
+    pub fn current_tab(&self) -> Option<&str> {
+        self.local.active.as_deref().or_else(|| self.model.window()?.window_id.as_deref())
     }
 
     /// Reads each tab's agent status from what its panes' programs report to Rex (the most
@@ -591,11 +585,16 @@ impl Client {
     /// The workspace's tabs, in the order the top bar shows them.
     fn tab_ids(&self) -> Vec<String> {
         let windows = self.model.view().into_iter().flat_map(|v| &v.windows).filter_map(|w| w.window_id.clone());
-        windows.chain(self.local.open.iter().map(|id| id.to_string())).collect()
+        windows.chain(self.local.tabs().map(|(id, ..)| id.to_owned())).collect()
     }
 
     fn show_tab(&mut self, id: String) {
-        if let Some(&(local, _, _)) = LOCAL.iter().find(|t| t.0 == id) {
+        if id.starts_with(shards::PREFIX) {
+            if self.local.tabs().any(|t| t.0 == id) {
+                self.local.active = Some(id);
+                self.invalidate();
+            }
+        } else if let Some(&(local, _, _)) = LOCAL.iter().find(|t| t.0 == id) {
             self.show_local(local);
         } else if let Some(session) = self.model.selected.clone() {
             self.show(session, Some(id));
@@ -620,8 +619,8 @@ impl Client {
     /// Closes the pane of `block` (the focused one when `None`), after asking when the settings
     /// say so: its program ends.
     pub fn close_pane(&mut self, block: Option<String>) {
-        if block.is_none() && let Some(id) = self.local.active {
-            return self.close_local(id);
+        if block.is_none() && let Some(id) = self.local.active.clone() {
+            return self.close_local(&id);
         }
         let (Some(session), Some(block)) = (self.model.selected.clone(), block.or_else(|| self.focused())) else { return };
         let command = close(HumanClose::Pane, json!({"session_id": session, "block_id": block}));
@@ -634,7 +633,7 @@ impl Client {
 
     /// Closes tab `window` with every pane in it, after asking when the settings say so.
     pub fn close_tab(&mut self, window: String) {
-        if LOCAL.iter().any(|t| t.0 == window) {
+        if window.starts_with(shards::PREFIX) || LOCAL.iter().any(|t| t.0 == window) {
             return self.close_local(&window);
         }
         let Some(session) = self.model.selected.clone() else { return };
@@ -666,6 +665,7 @@ impl Client {
     fn take_dialog_command(&mut self) -> Option<HostCommand> {
         let dialog = self.dialog.take()?;
         match dialog {
+            Dialog::Shards { .. } => None,
             Dialog::Close { command, epoch, .. } => epoch.is_none_or(|e| e == self.model.connection_epoch).then_some(command),
             Dialog::Rename { ref session, .. } => {
                 let Ok(label) = workspace_name(&self.name_edit.text) else {
@@ -729,11 +729,13 @@ impl Client {
                 Some(json!({ "id": id, "label": label, "icon": icon, "title": title, "picked": current == Some(id.as_str()), "status": self.status_of(&id).name() }))
             })
             .collect();
-        for (id, label, icon) in self.local.tabs() {
-            tabs.push(json!({ "id": id, "label": label, "icon": icon, "picked": current == Some(id), "status": "idle", "local": true }));
+        for (id, label, icon, pinnable) in self.local.tabs() {
+            tabs.push(json!({ "id": id, "label": label, "icon": icon, "picked": current == Some(id), "status": "idle", "local": true, "pinnable": pinnable }));
         }
         let mut snapshot = self.group();
         snapshot["tabs"] = Value::Array(tabs);
+        snapshot["sidebar"] = json!(self.local.layout.selected);
+        snapshot["sidebarVisible"] = json!(self.local.visible_pin().is_some());
         snapshot
     }
 
@@ -742,6 +744,7 @@ impl Client {
         match action {
             Action::ShowWorkspace(id) => self.show(id, None),
             Action::ShowTab(id) => self.show_tab(id),
+            Action::Shard(action) => self.shard_action(action),
             Action::NewWorkspace => self.new_workspace(),
             Action::NewTab => self.new_tab(),
             Action::RenameWorkspace(id) => self.ask_rename_workspace(id),
@@ -762,8 +765,9 @@ impl Client {
         let Some(action) = action else { return self.type_key(ev, tx) };
         match action {
             A::Leader => return false,
+            A::Shard(action) => self.shard_action(action),
             A::Settings => self.toggle_settings(),
-            A::Usage if self.local.active == Some(USAGE_ID) => self.close_local(USAGE_ID),
+            A::Usage if self.local.active.as_deref() == Some(USAGE_ID) => self.close_local(USAGE_ID),
             A::Usage => self.show_local(USAGE_ID),
             A::NewAgent => self.new_agent(),
             A::SplitAgentRight => self.split(true, true),
@@ -865,6 +869,7 @@ impl Client {
 pub enum Action {
     ShowWorkspace(String),
     ShowTab(String),
+    Shard(keymap::ShardAction),
     NewWorkspace,
     RenameWorkspace(String),
     NewTab,
@@ -907,7 +912,11 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let c = &s.rex;
     // Keep the zoom control reachable even when zoomed in on a narrow window.
     let min_width = if c.local_active() { 300. } else { 0. };
-    let mut main = col().grow(1.).min_w(min_width).h_full().min_h(0.).child(panes(s, cx));
+    let mut main = row().key("work-area").grow(1.).min_w(min_width).h_full().min_h(0.).clip_soft(0.);
+    if c.local.active_shard().is_none() {
+        main = main.child(col().key("panes").grow(1.).min_w(240.).h_full().min_h(0.).child(panes(s, cx)));
+    }
+    main = shards::views(main, s, cx);
     if s.leader && c.dialog.is_none() {
         main = main.child(leader_bar(s));
     }
@@ -931,6 +940,7 @@ pub fn dialog(s: &State, dialog: &Dialog) -> El {
             .child(text(key).font(small(s)).color(t.c(hint)))
     };
     let (key, role, title, content, accept) = match dialog {
+        Dialog::Shards { pins } => return shards::picker(s, *pins),
         Dialog::Close { question, consequence, .. } => (
             "close-dialog", "alertdialog", question.as_str(),
             text(*consequence).font(body(s, 400.)).color(t.c("muted")).w_full().wrap(),
@@ -980,7 +990,10 @@ fn leader_bar(s: &State) -> El {
     let t = s.theme();
     let cap = |k: String| el().px(5.).py(1.).radius(4.).fill(t.c("raised")).border(1., t.c("border")).child(text(k).font(small(s).mono()).color(t.c("text")));
     let mut grid = row().w_full().flex_wrap().gap(8.);
-    for (keys, label) in s.keymap.leader_menu() {
+    for (keys, label) in s.keymap.leader_menu(|a| match a {
+        keymap::Action::Shard(action) => s.rex.shard_available(action),
+        _ => true,
+    }) {
         let mut item = row().w(LEADER_ITEM_W).gap(4.).items_center();
         for k in keys {
             item = item.child(cap(k));
@@ -1043,7 +1056,7 @@ pub fn tabs(s: &State, cx: &mut Cx<State>) -> El {
                 let label = w.label.clone().filter(|l| !l.is_empty()).unwrap_or_else(|| format!("Tab {}", i + 1));
                 Some((label, current == Some(id.as_str()), Action::ShowTab(id)))
             });
-            let local = s.rex.local.tabs().map(|(id, label, _)| (label.into(), current == Some(id), Action::ShowTab(id.into())));
+            let local = s.rex.local.tabs().map(|(id, label, ..)| (label.into(), current == Some(id), Action::ShowTab(id.into())));
             fallback(s, "Tabs", other, list.chain(local).collect()).row()
         }
     })
@@ -1105,7 +1118,7 @@ fn panes(s: &State, cx: &mut Cx<State>) -> El {
     if c.settings_active() {
         return area.child(crate::settings::pane(s, cx));
     }
-    if c.local.active == Some(USAGE_ID) {
+    if c.local.active.as_deref() == Some(USAGE_ID) {
         return area.child(match s.builtin("usage") {
             Some(sh) if sh.failure().is_none() => col().w_full().h_full().child(sh.script.view(cx)),
             other => empty(s, "Usage could not load", &other.and_then(|sh| sh.failure()).unwrap_or_default()),

@@ -20,6 +20,8 @@ mod nodes;
 mod rex;
 mod settings;
 mod shard;
+#[cfg(test)]
+mod shard_tabs;
 mod ssh;
 mod theme;
 mod usage;
@@ -30,7 +32,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use rune::{AppSpec, Cx, El, KeyEvent, Transition, Tx, Waker, col, row};
+use rune::{AppSpec, Cx, El, KeyEvent, Tx, Waker, col};
 use shard::{Manifest, Shard};
 use theme::{Looks, Settings, Theme};
 
@@ -369,34 +371,15 @@ fn init() -> State {
         }
         log_key_problems(&s);
     }
-    let names = match &s.only {
-        Some(name) => vec![name.clone()],
-        None => shard::scan(&s.root),
-    };
-    sync(&mut s, names);
-    s
-}
-
-/// Opens new shards, drops removed ones, re-reads every `shard.json`, keeps the panel order.
-fn sync(s: &mut State, names: Vec<String>) {
-    s.shards.retain(|sh| names.contains(&sh.name));
-    for name in names {
-        match s.shards.iter_mut().find(|sh| sh.name == name) {
-            Some(sh) => sh.manifest = Manifest::read(&sh.dir),
-            None => {
-                let dir = shard::dir(&s.root, &name);
-                // `drovx check chat` shows the recorded conversation.
-                let chat = (name == shard::CHAT).then_some("check");
-                let mut sh = Shard::open_for(&name, chat, &dir, &s.log_dir, &s.looks, &s.settings, s.dark, &s.kit);
-                if let Some(w) = &s.waker {
-                    sh.script.set_waker(w.clone());
-                }
-                sh.manifest = Manifest::read(&dir);
-                s.shards.push(sh);
-            }
-        }
+    if let Some(name) = &s.only {
+        // Headless checks ignore placement, including closed shards.
+        let dir = shard::dir(&s.root, name);
+        let chat = (name == shard::CHAT).then_some("check");
+        s.shards.push(Shard::open_for(name, chat, &dir, &s.log_dir, &s.looks, &s.settings, s.dark, &s.kit));
+    } else {
+        s.discover_shards(shard::scan(&s.root));
     }
-    s.shards.sort_by(|a, b| (a.manifest.order, &a.name).cmp(&(b.manifest.order, &b.name)));
+    s
 }
 
 /// Applies changed settings or themes: the window's mode, and the shards' look (each shard
@@ -627,11 +610,14 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         }
         changed = true;
     }
+    if s.only.is_none() {
+        changed |= s.flush_shards();
+    }
     if s.only.is_none() && !s.rex.settings_active() && keymap::recording().is_some() {
         keymap::record(None);
         refresh_settings(s);
     }
-    let mut rex_changed = s.rex.poll(tx);
+    let mut rex_changed = s.only.is_none() && s.rex.poll(tx);
     for c in s.background.values_mut() {
         rex_changed |= c.poll(tx);
     }
@@ -644,6 +630,9 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             *rex::client::SNAPSHOT.lock().unwrap() = now.clone();
             s.rex_seen = now;
             refresh(s, &["workspaces", "tabs", "settings"]);
+            if let Some(id) = s.rex.current_tab() {
+                tx.scroll_into_view_in("tabs", id);
+            }
         }
     }
     let new_fonts = NEW_FONTS.lock().unwrap().take();
@@ -659,11 +648,11 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if stamp != s.seen && s.only.is_none() {
         let first = s.seen == 0;
         s.seen = stamp;
-        sync(s, names);
         if !first {
             apply(s, Settings::read(), theme::all(), tx);
             reload_kit(s);
         }
+        s.discover_shards(names);
         changed = true;
     }
     // `system` mode: the view saw the OS switch appearance.
@@ -781,10 +770,10 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     let t = s.theme();
     cx.foreground(t.c("text"));
-    let body = panels(s, cx);
     if s.only.is_some() {
-        return body;
+        return col().w_full().h_full().fill(t.c("canvas")).child(s.shards[0].script.view(cx));
     }
+    let body = rex::client::view(s, cx);
     // A paste no text field takes goes to the focused pane.
     // The window's focus says whether the tab on screen is seen (agent status: Done until seen).
     let mut window = frame::wrap(body, s, own_frame(), cx);
@@ -798,32 +787,6 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             }
         })
         .on_window_focus(|s: &mut State, focused, _: &mut Tx| s.rex.window_focus(focused))
-}
-
-fn panels(s: &State, cx: &mut Cx<State>) -> El {
-    let t = s.theme();
-    let mut panels = row().w_full().h_full().fill(t.c("canvas"));
-    if s.only.is_none() {
-        panels = panels.child(col().grow(1.).min_w(360.).h_full().min_h(0.).child(rex::client::view(s, cx)));
-    }
-    for (i, sh) in s.shards.iter().enumerate() {
-        if i > 0 || s.only.is_none() {
-            panels = panels.child(col().w(1.).h_full().fill(t.c("border")));
-        }
-        let mut panel = col().key(sh.name.as_str()).h_full().min_w(0.).min_h(0.).clip_rounded(0.).fill(t.c("canvas"));
-        panel = match sh.manifest.width {
-            Some(w) => panel.w(w),
-            None => panel.grow(1.),
-        };
-        // A new panel fades in; panels make room for it smoothly.
-        panels = panels.child(
-            panel
-                .transition(Transition::opacity().combined(Transition::scale(0.98)))
-                .animate_layout()
-                .child(sh.script.view(cx)),
-        );
-    }
-    panels
 }
 
 /// Keys the window takes before anything that has focus (a text field, the chat's composer): a
@@ -870,8 +833,8 @@ fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     // Tab and workspace shortcuts work from the chat composer too.
-    use keymap::Action::{GoTab, NextTab, PreviousTab, RenameWorkspace, Settings, Usage};
-    if let Some(action @ (GoTab(_) | NextTab | PreviousTab | RenameWorkspace | Settings | Usage)) = s.keymap.action(&input) {
+    use keymap::Action::{GoTab, NextTab, PreviousTab, RenameWorkspace, Settings, Shard, Usage};
+    if let Some(action @ (GoTab(_) | NextTab | PreviousTab | RenameWorkspace | Settings | Shard(_) | Usage)) = s.keymap.action(&input) {
         return s.rex.key(ev, Some(action), tx);
     }
     false
