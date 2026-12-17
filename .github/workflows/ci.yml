@@ -46,4 +46,7 @@ jobs:
       - run: cargo build --release -p drovx-agent-host --target x86_64-unknown-linux-musl
       # Rune checks are headless. Live Rex/SSH tests are opt-in via #[ignore].
       - run: cargo test --workspace
+        env:
+          # Each render gets an isolated HOME. Reuse compiled shaders within this job.
+          MESA_SHADER_CACHE_DIR: ${{ runner.temp }}
       - run: cargo clippy --workspace --all-targets -- -D warnings
