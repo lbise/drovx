@@ -1,9 +1,11 @@
 //! `@rune/ui` nodes drovx adds for every shard: `ui.markdown`, `ui.input` and `ui.image`.
 //!
-//! - `ui.markdown(source, { streaming, selectable })`: Markdown as rune-kit draws it (headings,
+//! - `ui.markdown(source, { streaming, selectable, onCopyCode, copiedCode })`: Markdown as rune-kit draws it (headings,
 //!   lists, tables, code with highlighting, ```diff fences, ```mermaid diagrams), in the theme's
 //!   colours, the settings' fonts and text size. `streaming: true` while the source is still
 //!   arriving (an unfinished table row or fence draws as what it is about to become).
+//!   `onCopyCode({block, text})` adds copy buttons; pass the returned block ID as `copiedCode`
+//!   to acknowledge that version of the block.
 //! - `ui.input({ key, value, placeholder, label, onChange, onSubmit, keys, onKey, disabled })`: a
 //!   multi-line text field, controlled: it shows `value`, and each edit calls `onChange(e)` with
 //!   `e.value` (set your state to it); Enter calls `onSubmit(e)`, Shift+Enter breaks the line.
@@ -284,18 +286,49 @@ pub fn message(default_size: f32) -> HostNode {
 }
 
 /// `ui.markdown`, at the text size (`size`), in the settings' fonts.
-pub fn markdown(size: f32) -> HostNode {
+pub fn markdown(size: f32, chat: bool) -> HostNode {
     HostNode::new("markdown", move |a| {
         let source = a.content().map(str::to_owned).or_else(|| a.string("source").map(str::to_owned)).unwrap_or_default();
         // drovx's mode, not the system's (`a.dark()`): the theme's canvas is dark or light.
         let dark = a.palette("canvas").map_or(a.dark(), |c| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b < 0.2);
-        let style = style(dark, size, &|name| a.palette(name));
-        // Copying a selection copies the Markdown it was drawn from (its code fences, links and
-        // tables as written), not the drawn text.
-        let md = rune_kit::Markdown::new(source).wrap_anywhere(true).streaming(a.flag("streaming")).selectable(!a.data("selectable").is_some_and(|d| matches!(d, Data::Bool(false)))).copy_source(true);
-        Ok(md.render(&style).w_full())
+        let mut style = style(dark, size, &|name| a.palette(name));
+        let selectable = !matches!(a.data("selectable"), Some(Data::Bool(false)));
+        // Chat has a separate Markdown button. A drag must not expand to whole source blocks.
+        let mut md = rune_kit::Markdown::new(source).wrap_anywhere(true).streaming(a.flag("streaming"))
+            .selectable(selectable).copy_source(!chat);
+        if let Some(copy) = a.press_later("onCopyCode") {
+            let color = |name| a.palette(name).unwrap_or(rune::Color::WHITE);
+            let (fill, border, hover, pressed) = (color("surface"), color("border"), color("raised"), color("selected"));
+            let (muted, accent) = (color("muted"), color("accent"));
+            let copied = a.string("copiedCode").map(str::to_owned);
+            style = style.code_block(fill, fill);
+            let frame = move |card: rune::El, kind: &str, index: usize, source: &str| {
+                let block = format!("{kind}:{index}");
+                // Deltas append: keep the button stable, but not a check for an earlier prefix.
+                let version = format!("{block}:{}", source.len());
+                let done = copied.as_ref() == Some(&version);
+                let help = if done { "Copied" } else { "Copy code" };
+                let icon = crate::icons::get(if done { "check" } else { "copy" }, "regular").unwrap();
+                let side = size + 10.;
+                let button = rune::el().key(format!("copy:{block}")).role("button").label(help).help(help)
+                    .size(side, side).center().radius(4.).hover(hover).press(pressed).cursor(rune::Cursor::Pointer)
+                    .pin(None, Some(4.), Some(4.), None)
+                    .child(rune::icon(icon, size - 1.).color(if done { accent } else { muted }));
+                let button = copy.attach(button, vec![("block", Data::String(version)), ("text", Data::String(source.to_owned()))]);
+                // Keep the renderer's highlighted card intact and the button clear of wrapped lines.
+                rune::col().w_full().pr(side + 4.).min_h(side + 8.).fill(fill).border(0.5, border).border_layout().radius(6.)
+                    .child(card).child(button)
+            };
+            let diff = frame.clone();
+            let diagram = frame.clone();
+            md = md.code_frame(move |card, c| frame(card, "code", c.index, c.source))
+                .diff_frame(move |card, d| diff(card, "diff", d.index, d.source))
+                .diagram_frame(move |card, d| diagram(card, "diagram", d.index, d.source));
+        }
+        // As for ui.message, refocusing the composer between down and drag loses the anchor.
+        Ok(md.render(&style).w_full().preserve_focus_on_press(chat && selectable))
     })
-    .props(|p| matches!(p, "source" | "streaming" | "selectable" | "key"))
+    .props(|p| matches!(p, "source" | "streaming" | "selectable" | "onCopyCode" | "copiedCode" | "key"))
 }
 
 /// rune-kit's Markdown look in the theme's colours (by name) and the text size.

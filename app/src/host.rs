@@ -108,6 +108,14 @@ fn install_kit(host: &mut Host<'_>, source: &str) -> JsResult<()> {
 fn install_app(host: &mut Host<'_>) -> JsResult<()> {
     use crate::theme::Settings;
     let json = |ctx: &mut HostCtx<'_>, value: serde_json::Value| ctx.parse_json(&value.to_string());
+    // Resolve only once the client's clipboard backend accepts the write.
+    let copy = host.async_function("copy", |ctx, args, done| {
+        match args.first().and_then(|v| ctx.as_str(*v)) {
+            Some(text) => crate::request(crate::Request::Copy(text, done)),
+            None => done.reject("copy(text) takes a string"),
+        }
+        Ok(())
+    })?;
     let ctx = host.ctx();
     let settings = ctx.new_local_fn("settings", move |ctx, _| {
         let s = Settings::read();
@@ -206,12 +214,6 @@ fn install_app(host: &mut Host<'_>) -> JsResult<()> {
     });
     let close = ctx.new_local_fn("close", move |_, _| {
         crate::request(crate::Request::Close);
-        Ok(Val::UNDEFINED)
-    });
-    // `copy(text)`: puts the text on the clipboard.
-    let copy = ctx.new_local_fn("copy", move |ctx, args| {
-        let text = ctx.as_str(args.get(0)).ok_or_else(|| ctx.error("copy(text) takes a string"))?;
-        crate::request(crate::Request::Copy(text));
         Ok(Val::UNDEFINED)
     });
     // `scrollToBottom(key)`: glides the scroller keyed `key` to its end (a stickBottom one follows

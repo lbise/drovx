@@ -1,0 +1,130 @@
+//! Real chat shard, pointer and key dispatch, and Rune's clipboard, without a display.
+use super::*;
+use crate::State;
+use rune::{AppSpec, Key, KeyEvent, Mods, Runtime};
+
+fn chat(source: &str, test: impl FnOnce(&mut Runtime<State>, &rune::clipboard::MemoryClipboard, &Conversation)) {
+    // Isolate the app's process-wide recording, settings, and request queue.
+    if std::env::var_os("DROVX_CLIPBOARD_TEST").is_none() {
+        let home = tempfile::tempdir().unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+            .env("DROVX_CLIPBOARD_TEST", "1").env("DROVX_HOME", home.path()).env_remove("DROVX_SHARDS")
+            .output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        return;
+    }
+    let lines = [
+        snapshot(),
+        action(4, started("t1", "hi"), None),
+        action(5, json!({ "type": "chat/responsePart", "turnId": "t1",
+            "part": { "kind": "markdown", "id": "p", "content": source } }), None),
+    ].map(|v| v.to_string()).join("\n");
+    let conv = Conversation::recorded("check", &lines).unwrap();
+    *crate::ONLY.lock().unwrap() = Some("chat".into());
+    let size = (560., 900.);
+    let spec = AppSpec {
+        setup: Some(crate::setup), poll: Some(crate::poll), on_key: Some(crate::on_key),
+        ..AppSpec::new("Test", size, crate::init, crate::view)
+    };
+    let mut rt = rune::App::new(spec).on_key_capture(crate::on_key_capture).headless_runtime(size, rune::Env::new(true, 1.));
+    let clip = rune::clipboard::memory();
+    rt.use_clipboard(&clip);
+    rt.window_focus(true);
+    rt.click("composer:check");
+    settle(&mut rt);
+    test(&mut rt, &clip, &conv);
+}
+
+fn settle(rt: &mut Runtime<State>) {
+    for _ in 0..12 { rt.frame(0.05); }
+}
+
+#[test]
+fn copy_each_block_as_the_answer_streams() {
+    let first = "    const café = 1;\n\n\tconsole.log('雪');";
+    let source = format!("A `word`.\n\n```js\n{first}\n```\n\nThen:\n\n```\nafter-");
+    chat(&source, |rt, clip, conv| {
+        let check = |rt: &mut Runtime<State>, key: &str, expected: &str| {
+            clip.set_text("before");
+            rt.click(key);
+            settle(rt);
+            assert_eq!(clip.text().unwrap().as_str(), expected);
+            let copied: Vec<_> = rt.elements().into_iter().filter(|e| e.help.as_deref() == Some("Copied")).filter_map(|e| e.key).collect();
+            assert_eq!(copied, [key]);
+        };
+        check(rt, "copy:code:0", first);
+        check(rt, "copy:code:1", "after-");
+        let tail = format!("2\n  {}\n```", "long ".repeat(24));
+        for (seq, update) in [
+            (6, json!({ "type": "chat/delta", "turnId": "t1", "partId": "p", "content": tail })),
+            (7, json!({ "type": "chat/turnComplete", "turnId": "t1", "duration": 5 })),
+        ] {
+            conv.view.lock().unwrap().take(&action(seq, update, None), &conv.client_id);
+            conv.news.store(true, Ordering::SeqCst);
+            settle(rt);
+            assert_eq!(rt.elements().iter().filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("copy:code:"))).count(), 2);
+            if seq == 6 {
+                assert!(!rt.elements().iter().any(|e| e.help.as_deref() == Some("Copied")), "the block has grown");
+            }
+            check(rt, "copy:code:1", &format!("after-2\n  {}", "long ".repeat(24)));
+        }
+        check(rt, "copy:code:0", first);
+        check(rt, "copy:a:t1", &format!("{source}{tail}"));
+    });
+}
+
+#[test]
+fn diff_and_diagram_fences_copy_their_source() {
+    chat("```diff\n-old\n+new\n```\n\n```mermaid\nflowchart LR\n  A --> B\n```", |rt, clip, _| {
+        for (key, expected) in [("copy:diff:0", "-old\n+new"), ("copy:diagram:0", "flowchart LR\n  A --> B")] {
+            rt.click(key);
+            settle(rt);
+            assert_eq!(clip.text().unwrap().as_str(), expected);
+        }
+    });
+}
+
+#[test]
+fn rejected_copy_keeps_the_clipboard_and_reports_failure() {
+    chat("after", |rt, clip, _| {
+        clip.set_text("before");
+        clip.fail_writes(Some("clipboard busy"));
+        rt.click("copy:a:t1");
+        settle(rt);
+        assert_eq!(clip.text().unwrap().as_str(), "before");
+        assert!(!rt.elements().iter().any(|e| e.help.as_deref() == Some("Copied")));
+        assert!(rt.elements().iter().any(|e| e.text.as_deref().is_some_and(|s| s.contains("clipboard busy"))));
+    });
+}
+
+#[test]
+fn drag_in_reply_copies_only_the_selected_range() {
+    chat("word word\n\n**more more**\n\n```js\nfirst\nsecond\nthird\n```", |rt, clip, _| {
+        let point = |text: &str, fraction: f32| {
+            let e = rt.elements().into_iter().find(|e| e.text.as_deref() == Some(text)).unwrap();
+            (e.rect[0] + fraction * e.text_size.unwrap()[0], e.rect[1] + e.rect[3] / 2.)
+        };
+        // Repeated words put the first word's end just left of the line's midpoint.
+        let start = point("word word", 0.);
+        let mid = point("word word", 0.47);
+        let end = point("more more", 0.47);
+        let code = point("first\nsecond\nthird", 0.);
+        for ((x, y), (to_x, to_y), shift, expected) in [
+            (start, mid, false, "word"),
+            (mid, end, false, " word\n\nmore"),
+            (code, (code.0 + 100., code.1), true, "second"),
+        ] {
+            clip.set_text("before");
+            rt.pointer_down(x, y);
+            rt.frame(0.05); // Let the composer react before the selection has any length.
+            rt.pointer_move(to_x, to_y);
+            rt.pointer_up(to_x, to_y);
+            settle(rt);
+            let mods = Mods { ctrl: true, shift, ..Default::default() };
+            rt.key_with(KeyEvent { key: Key::Command('c'), mods }, rune::PhysicalKeyCode::KeyC, Some('c'));
+            settle(rt);
+            assert_eq!(clip.text().unwrap().as_str(), expected);
+        }
+    });
+}

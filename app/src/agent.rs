@@ -1184,6 +1184,8 @@ impl Conversation {
 mod tests {
     use super::*;
 
+    mod clipboard;
+
     fn snapshot() -> Value {
         json!({ "jsonrpc": "2.0", "id": 2, "result": { "snapshot": { "resource": "ahp-chat:/x", "fromSeq": 3, "state": {
             "resource": "ahp-chat:/x", "title": "drovx", "status": 1, "modifiedAt": "2026-01-01T00:00:00Z", "turns": [],

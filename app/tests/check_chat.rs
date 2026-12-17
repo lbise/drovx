@@ -1033,7 +1033,8 @@ fn a_chat_error_explains_expired_anthropic_login_and_keeps_the_full_error() {
     ]);
     let _ = std::fs::remove_file(rec);
     assert!(tree.contains("pi auth login anthropic"));
-    assert!(tree.contains("Copied"));
+    // `check` has no clipboard backend to acknowledge the write.
+    assert!(!tree.contains("Copied"));
     assert!(tree.contains(&json!(message).to_string()));
 }
 

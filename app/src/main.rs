@@ -279,7 +279,7 @@ pub enum Request {
     Connection(String, bool),
     Workspace(String, rex::client::Action),
     /// Put this text on the clipboard.
-    Copy(String),
+    Copy(String, rune_psychoscript::Completer),
     PickImages(String),
     CopyImage(String, String),
     /// Glide the scroll viewport keyed so (or holding the element keyed so) to its end.
@@ -601,7 +601,10 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     s.rex.act(action);
                 }
             }
-            Request::Copy(text) => tx.copy(&text),
+            Request::Copy(text, done) => tx.copy_then(text, move |_: &mut State, result, _| match result {
+                Ok(()) => done.complete(true),
+                Err(e) => done.reject(e.to_string()),
+            }),
             Request::PickImages(id) => {
                 let options = rune::FileDialogOptions { title: "Attach images".into(), ..Default::default() }
                     .filter("Images", agent::images::EXTENSIONS);
@@ -835,7 +838,7 @@ fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         record_key(s, rec, &input, tx);
         return true;
     }
-    // Literal chat text keeps the composer focused during a drag. Give that selection
+    // Chat text keeps the composer focused during a drag. Give that selection
     // precedence over the field's Ctrl+C and the underlying terminal's Copy shortcut.
     if !s.leader && let Some(selection) = tx.text_selection()
         && (ev.is_command('c') && tx.text_focused() && !ev.mods.shift && !ev.mods.alt

@@ -790,11 +790,26 @@ function clock(ms) {
 
 // The copy button pressed last shows a check for a moment.
 let copied = null;
+let copyError = null;
+let copyAttempt = 0;
 
-function copy(key, text) {
-  app.copy(text);
-  copied = key;
-  setTimeout(() => { if (copied === key) copied = null; }, 1500);
+async function copy(key, text) {
+  const attempt = ++copyAttempt;
+  copied = copyError = null;
+  try {
+    if (!await app.copy(text) || attempt !== copyAttempt) return;
+    copied = key;
+  } catch (e) {
+    if (attempt !== copyAttempt) return;
+    copyError = `Could not copy: ${e.message}. Try copying again.`;
+  }
+  setTimeout(() => {
+    if (attempt === copyAttempt) copied = copyError = null;
+  }, copyError ? 5000 : 1500);
+}
+
+function copyFailure() {
+  return copyError && kit.body(copyError, { key: "copy-error", color: "danger", wrap: true, w: "full" });
 }
 
 // A small copy button: `text` is a string or a function giving it (read when pressed).
@@ -1021,6 +1036,7 @@ function childChat(st, t) {
         childStatus(t),
         t.endedAt != null && kit.meta(clock(t.endedAt)),
       ]),
+      copyFailure(),
     ]),
     kit.rule(),
     ui.col({ key: `child-log:${t.id}`, grow: 1, minH: 0, w: "full", scrollY: true, stickBottom: true, align: "center" }, [
@@ -1487,7 +1503,12 @@ function answerParts(t) {
     if (p.kind === "error") {
       return ui.box({ key: `e${i}`, w: "full", fill: "danger-bg", radius: 6, px: 12, py: 8 }, [errorMessage(`${t.id}:${i}`, p.text)]);
     }
-    return ui.markdown(p.text, { key: p.id, streaming: running && i === t.parts.length - 1 });
+    const prefix = `block:${t.id}:${p.id}:`;
+    return ui.markdown(p.text, {
+      key: p.id, streaming: running && i === t.parts.length - 1,
+      onCopyCode: (e) => copy(prefix + e.block, e.text),
+      copiedCode: copied?.startsWith(prefix) ? copied.slice(prefix.length) : null,
+    });
   });
 }
 
@@ -1804,6 +1825,7 @@ function composer(st) {
       kit.meta(st.moving.summarizing ? "Summarizing the branch you leave, then going back…" : "Going back…"),
     ]),
     notice && errorMessage("notice", notice, "warning"),
+    !viewing && copyFailure(),
     pendingList(st),
     ask ? askCard(ask) : picker ? pickerView(st) : items.length > 0 && commandMenu(items),
     // While the picker is open, the field filters it (the draft waits).
