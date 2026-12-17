@@ -1154,11 +1154,14 @@ fn agent_pane(s: &State, p: &Placement, aw: f32, ah: f32, outlined: bool, agent:
         .min_h(0.)
         .clip_soft(0.)
         .fill(t.c("canvas"))
-        .on_press_tx(move |s: &mut State, _: &mut Tx| {
+        // Rune targets this press handler even on selectable text. A blur and refocus loses the drag anchor.
+        .preserve_focus_on_press(true)
+        .on_press_tx(move |s: &mut State, tx: &mut Tx| {
             if s.rex.focused().as_deref() != Some(block.as_str())
                 && let Some(term) = s.rex.terms.get(&block)
             {
                 let _ = term.connection.commands.focus();
+                tx.focus(crate::agent::composer_key(&s.rex.agent_id(&block)), false);
             }
         })
         .child(agent.shard.script.view(cx));

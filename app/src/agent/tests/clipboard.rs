@@ -22,15 +22,31 @@ fn chat(source: &str, test: impl FnOnce(&mut Runtime<State>, &rune::clipboard::M
     ].map(|v| v.to_string()).join("\n");
     let conv = Conversation::recorded("check", &lines).unwrap();
     *crate::ONLY.lock().unwrap() = Some("chat".into());
-    let size = (560., 900.);
+    let size = (780., 900.);
     let spec = AppSpec {
-        setup: Some(crate::setup), poll: Some(crate::poll), on_key: Some(crate::on_key),
+        setup: Some(|s: &mut State, wake| {
+            crate::setup(s, wake);
+            // Mount the recording inside a Rex agent pane, just like a live chat.
+            s.only = None;
+            s.rex.model.selected = Some("session".into());
+            s.rex.model.views.insert("session".into(), serde_json::from_value(json!({
+                "revision": 1,
+                "windows": [{"window_id": "one", "focused_block_id": "check",
+                    "layers": [{"kind": "tiled", "layout": {"block_id": "check"}, "blocks": [{"block_id": "check"}]}]}]
+            })).unwrap());
+            s.agents.insert("check".into(), crate::AgentPane {
+                target: String::new(), block: "check".into(),
+                conversation: get("check").unwrap(), shard: s.shards.pop().unwrap(),
+            });
+        }),
+        poll: Some(crate::poll), on_key: Some(crate::on_key),
         ..AppSpec::new("Test", size, crate::init, crate::view)
     };
     let mut rt = rune::App::new(spec).on_key_capture(crate::on_key_capture).headless_runtime(size, rune::Env::new(true, 1.));
     let clip = rune::clipboard::memory();
     rt.use_clipboard(&clip);
     rt.window_focus(true);
+    settle(&mut rt);
     rt.click("composer:check");
     settle(&mut rt);
     test(&mut rt, &clip, &conv);
@@ -121,6 +137,7 @@ fn drag_in_reply_copies_only_the_selected_range() {
             rt.pointer_move(to_x, to_y);
             rt.pointer_up(to_x, to_y);
             settle(rt);
+            assert_eq!(rt.selected_text().as_deref(), Some(expected));
             let mods = Mods { ctrl: true, shift, ..Default::default() };
             rt.key_with(KeyEvent { key: Key::Command('c'), mods }, rune::PhysicalKeyCode::KeyC, Some('c'));
             settle(rt);
