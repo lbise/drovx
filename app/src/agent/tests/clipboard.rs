@@ -52,6 +52,10 @@ fn chat(source: &str, test: impl FnOnce(&mut Runtime<State>, &rune::clipboard::M
     test(&mut rt, &clip, &conv);
 }
 
+fn has_copy_toast(rt: &Runtime<State>) -> bool {
+    rt.elements().iter().any(|e| e.text.as_deref() == Some("Copied to clipboard"))
+}
+
 fn settle(rt: &mut Runtime<State>) {
     for _ in 0..12 { rt.frame(0.05); }
 }
@@ -66,6 +70,7 @@ fn copy_each_block_as_the_answer_streams() {
             rt.click(key);
             settle(rt);
             assert_eq!(clip.text().unwrap().as_str(), expected);
+            assert!(has_copy_toast(rt));
             let copied: Vec<_> = rt.elements().into_iter().filter(|e| e.help.as_deref() == Some("Copied")).filter_map(|e| e.key).collect();
             assert_eq!(copied, [key]);
         };
@@ -109,6 +114,7 @@ fn rejected_copy_keeps_the_clipboard_and_reports_failure() {
         rt.click("copy:a:t1");
         settle(rt);
         assert_eq!(clip.text().unwrap().as_str(), "before");
+        assert!(!has_copy_toast(rt));
         assert!(!rt.elements().iter().any(|e| e.help.as_deref() == Some("Copied")));
         assert!(rt.elements().iter().any(|e| e.text.as_deref().is_some_and(|s| s.contains("clipboard busy"))));
     });
@@ -126,6 +132,11 @@ fn drag_in_reply_copies_only_the_selected_range() {
         let mid = point("word word", 0.47);
         let end = point("more more", 0.47);
         let code = point("first\nsecond\nthird", 0.);
+        let copy = |rt: &mut Runtime<State>, shift| {
+            let mods = Mods { ctrl: true, shift, ..Default::default() };
+            rt.key_with(KeyEvent { key: Key::Command('c'), mods }, rune::PhysicalKeyCode::KeyC, Some('c'));
+            settle(rt);
+        };
         for ((x, y), (to_x, to_y), shift, expected) in [
             (start, mid, false, "word"),
             (mid, end, false, " word\n\nmore"),
@@ -138,10 +149,17 @@ fn drag_in_reply_copies_only_the_selected_range() {
             rt.pointer_up(to_x, to_y);
             settle(rt);
             assert_eq!(rt.selected_text().as_deref(), Some(expected));
-            let mods = Mods { ctrl: true, shift, ..Default::default() };
-            rt.key_with(KeyEvent { key: Key::Command('c'), mods }, rune::PhysicalKeyCode::KeyC, Some('c'));
-            settle(rt);
+            copy(rt, shift);
             assert_eq!(clip.text().unwrap().as_str(), expected);
+            assert!(has_copy_toast(rt));
+            for _ in 0..3 { settle(rt); }
+            assert!(!has_copy_toast(rt), "the toast should disappear");
         }
+        clip.set_text("before");
+        clip.fail_writes(Some("clipboard busy"));
+        copy(rt, false);
+        assert_eq!(clip.text().unwrap().as_str(), "before");
+        assert!(!has_copy_toast(rt));
+        assert!(rt.elements().iter().any(|e| e.text.as_deref().is_some_and(|s| s.contains("clipboard busy"))));
     });
 }

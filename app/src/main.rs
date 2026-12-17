@@ -76,6 +76,8 @@ pub struct State {
     pub agents_swept: std::time::Instant,
     /// The text field (`ui.input`) that has the keyboard focus, if one has.
     pub input_focus: Option<String>,
+    /// Clipboard feedback and its expiry on Rune's clock.
+    copy_toast: Option<(String, f64)>,
     /// The leader was pressed: the next key is a leader sequence's (`keymap.rs`).
     pub leader: bool,
 }
@@ -356,6 +358,7 @@ fn init() -> State {
         agents: BTreeMap::new(),
         agents_swept: std::time::Instant::now(),
         input_focus: None,
+        copy_toast: None,
         leader: false,
     };
     s.rex.restyle(s.settings.font_size, s.looks.for_dark(s.dark));
@@ -565,12 +568,41 @@ fn setup(s: &mut State, waker: Waker) {
     });
 }
 
+fn copy_text(text: String, done: Option<rune_psychoscript::Completer>, tx: &mut Tx) {
+    tx.copy_then(text, move |s: &mut State, result, tx| {
+        let (message, seconds) = match result {
+            Ok(()) => {
+                if let Some(done) = done { done.complete(true); }
+                ("Copied to clipboard".to_owned(), 1.5)
+            }
+            Err(e) => {
+                s.copy_toast = None;
+                if let Some(done) = done {
+                    // The chat button already displays the error inline.
+                    done.reject(e.to_string());
+                    return;
+                }
+                if matches!(e, rune::CopyError::Superseded) { return; }
+                (format!("Could not copy: {e}. Try copying again."), 5.)
+            }
+        };
+        let until = tx.clock() + seconds;
+        tx.announce(&message, rune::LiveRegion::Polite);
+        s.copy_toast = Some((message, until));
+        tx.wake_at(until);
+    });
+}
+
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     if !s.symbols_loaded {
         s.symbols_loaded = true;
         tx.add_font(SYMBOLS.to_vec());
     }
     let mut changed = false;
+    if s.copy_toast.as_ref().is_some_and(|(_, until)| now >= *until) {
+        s.copy_toast = None;
+        changed = true;
+    }
     let requests = std::mem::take(&mut *REQUESTS.lock().unwrap());
     for r in requests {
         match r {
@@ -584,10 +616,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     s.rex.act(action);
                 }
             }
-            Request::Copy(text, done) => tx.copy_then(text, move |_: &mut State, result, _| match result {
-                Ok(()) => done.complete(true),
-                Err(e) => done.reject(e.to_string()),
-            }),
+            Request::Copy(text, done) => copy_text(text, Some(done), tx),
             Request::PickImages(id) => {
                 let options = rune::FileDialogOptions { title: "Attach images".into(), ..Default::default() }
                     .filter("Images", agent::images::EXTENSIONS);
@@ -807,7 +836,7 @@ fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         && (ev.is_command('c') && tx.text_focused() && !ev.mods.shift && !ev.mods.alt
             || s.keymap.action(&input) == Some(keymap::Action::Copy))
     {
-        tx.copy(selection.text().to_owned());
+        copy_text(selection.text().to_owned(), None, tx);
         return true;
     }
     if s.only.is_some() {
