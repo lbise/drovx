@@ -89,6 +89,12 @@ _Avoid_: Mod, plugin, widget
 **Built-in shard**:
 A shard that ships with drovx (settings, workspace list, tab bar, the chat) and may use the app's own modules.
 
+**Shard tab**:
+A full-size view of a shard in drovx, distinct from a workspace's Rex tabs.
+
+**Pinned shard**:
+A user shard kept in the right sidebar instead of a shard tab. The sidebar is shared across workspaces and shows one pinned shard at a time.
+
 **Leader**:
 The key that starts a key sequence, as tmux's prefix: the leader, then one key, does a window action (Leader X closes the pane). Most window actions are on it.
 _Avoid_: Prefix (tmux's and Herdr's word)
