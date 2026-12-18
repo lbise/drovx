@@ -81,8 +81,10 @@ import time
 script = json.loads(open(sys.argv[1]).read().replace("{cwd}", os.getcwd())) if len(sys.argv) > 1 else {}
 args = sys.argv[2:]
 session = args[args.index("--session") + 1] if "--session" in args else None
-with open("agent.json", "w") as f:
+# agent_seen treats the file's existence as readiness. Publish only after close.
+with open("agent.json.tmp", "w") as f:
     json.dump({"argv": sys.argv[1:], "token": os.environ.get("OSC7577_TOKEN")}, f)
+os.replace("agent.json.tmp", "agent.json")
 lock = threading.Lock()
 abort = threading.Event()
 # Dialogs waiting for the client's answer: request ID -> [answered, the response].
