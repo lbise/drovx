@@ -76,6 +76,7 @@ pub struct State {
     pub agents_swept: std::time::Instant,
     /// The text field (`ui.input`) that has the keyboard focus, if one has.
     pub input_focus: Option<String>,
+    picker_dismissal: Option<rune_psychoscript::Press>,
     /// Clipboard feedback and its expiry on Rune's clock.
     copy_toast: Option<(String, f64)>,
     /// The leader was pressed: the next key is a leader sequence's (`keymap.rs`).
@@ -358,6 +359,7 @@ fn init() -> State {
         agents: BTreeMap::new(),
         agents_swept: std::time::Instant::now(),
         input_focus: None,
+        picker_dismissal: None,
         copy_toast: None,
         leader: false,
     };
@@ -800,7 +802,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let t = s.theme();
     cx.foreground(t.c("text"));
     if s.only.is_some() {
-        return col().w_full().h_full().fill(t.c("canvas")).child(s.shards[0].script.view(cx));
+        let panel = col().w_full().h_full().fill(t.c("canvas")).child(s.shards[0].script.view(cx));
+        // A recorded chat has no Rex pane to receive background clicks.
+        return if let Some(id) = &s.shards[0].chat {
+            panel.data(nodes::ChatPane(id.clone())).preserve_focus_on_press(true).on_background_press_tx(nodes::finish_picker_click)
+        } else {
+            panel
+        };
     }
     let body = rex::client::view(s, cx);
     // A paste no text field takes goes to the focused pane.

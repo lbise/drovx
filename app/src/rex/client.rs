@@ -1162,6 +1162,7 @@ fn agent_pane(s: &State, p: &Placement, aw: f32, ah: f32, outlined: bool, agent:
     let block = p.block.clone();
     let mut card = col()
         .key(format!("pane:{}", p.block))
+        .data(crate::nodes::ChatPane(s.rex.agent_id(&p.block)))
         .absolute(x * aw, y * ah)
         .size(w * aw, h * ah)
         .min_h(0.)
@@ -1170,6 +1171,7 @@ fn agent_pane(s: &State, p: &Placement, aw: f32, ah: f32, outlined: bool, agent:
         // Rune targets this press handler even on selectable text. A blur and refocus loses the drag anchor.
         .preserve_focus_on_press(true)
         .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+            crate::nodes::finish_picker_click(s, tx);
             if s.rex.focused().as_deref() != Some(block.as_str())
                 && let Some(term) = s.rex.terms.get(&block)
             {

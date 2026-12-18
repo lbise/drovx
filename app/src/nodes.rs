@@ -60,28 +60,46 @@ fn mirror(s: &mut State, key: &str) {
     EDITS.with(|m| m.borrow_mut().insert(key.to_owned(), e));
 }
 
+/// A press in this chat can move its target if the picker closes before release.
+pub struct ChatPane(pub String);
+
 /// Mark the list and filter without adding a layout element or intercepting the target's click.
 pub fn picker_region(chat: String) -> HostNode {
-    struct Picker(String);
+    struct InsidePicker;
 
     HostNode::new("pickerRegion", move |a| {
         let [child] = std::mem::take(&mut a.children).try_into().map_err(|_| "ui.pickerRegion needs one child")?;
-        let mut region = child.data(Picker(chat.clone()));
+        let mut region = child.data(InsidePicker);
         if let Some(dismiss) = a.press_later("onDismiss") {
             let chat = chat.clone();
-            region = region.on_any_press(move |_: &mut State, _, point, tx| {
+            region = region.on_any_press(move |_: &mut State, button, p, tx| {
                 let (chat, dismiss) = (chat.clone(), dismiss.clone());
-                tx.element_at(point.window_x, point.window_y, move |s: &mut State, hit, tx| {
-                    let owner = hit.as_ref().and_then(|el| el.data::<Picker>());
-                    if owner.is_none_or(|p| p.0 != chat) {
-                        dismiss.run(s, tx, vec![]);
+                tx.element_at(p.window_x, p.window_y, move |s: &mut State, hit, tx| {
+                    if let Some(hit) = hit && hit.data::<ChatPane>().is_some_and(|pane| pane.0 == chat) {
+                        s.picker_dismissal = None;
+                        if hit.data::<InsidePicker>().is_some() {
+                            return;
+                        }
+                        if button == rune::PointerButton::Primary {
+                            s.picker_dismissal = Some(dismiss);
+                            return;
+                        }
                     }
+                    // A different pane or tab can hide the chat before release.
+                    dismiss.run(s, tx, vec![]);
                 });
             });
         }
         Ok(region)
     })
     .props(|p| p == "onDismiss")
+}
+
+/// A chat button or the pane background received the click.
+pub fn finish_picker_click(s: &mut State, tx: &mut rune::Tx) {
+    if tx.press_point().is_some() && let Some(dismiss) = s.picker_dismissal.take() {
+        dismiss.run(s, tx, vec![]);
+    }
 }
 
 /// `ui.input`, in the settings' interface font at the text size.

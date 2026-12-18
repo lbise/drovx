@@ -1823,8 +1823,8 @@ function composer(st) {
   // Plain Enter sends when it is the send key; else it breaks the line.
   const enterSends = K.send.keys.includes("enter");
   const resizable = !ask && !picker;
-  // The list and editor live in separate parts of the tree. Presses in either stay in the picker.
-  const modelRegion = (child, props = {}) => !ask && picker?.kind === "model" ? ui.pickerRegion(props, [child]) : child;
+  const model = !ask && picker?.kind === "model" ? picker : null;
+  const modelRegion = (child, props = {}) => model ? ui.pickerRegion(props, [child]) : child;
   const popup = ask ? askCard(ask) : picker ? pickerView(st) : items.length > 0 && commandMenu(items);
   const browsing = viewing || choosing;
   const shortcuts = st.subagents.length ? K.subagents.keys : [];
@@ -1849,7 +1849,7 @@ function composer(st) {
     notice && errorMessage("notice", notice, "warning"),
     !viewing && copyFailure(),
     pendingList(st),
-    modelRegion(popup, { onDismiss: () => { picker = null; } }),
+    modelRegion(popup, { onDismiss: () => { if (picker === model) picker = null; } }),
     // While the picker is open, the field filters it (the draft waits).
     ui.col({ key: "field", w: "full", minH: 0, shrink: true, fill: "card", border: "input", borderWidth: 1, radius: 12 }, [
       resizable && ui.box({
