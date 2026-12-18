@@ -397,9 +397,14 @@ fn working(name: &str, extra: &[Value]) -> PathBuf {
 
 /// Runs the chat on `recording` with the script's `steps`: (stdout, tree).
 fn play(name: &str, recording: &Path, steps: &[(Value, f64)]) -> (String, String) {
+    play_with(name, recording, steps, &[])
+}
+
+fn play_with(name: &str, recording: &Path, steps: &[(Value, f64)], extra: &[&str]) -> (String, String) {
     let (script, end) = keys_script(name, steps);
     let wait = format!("{}", end + 1.0);
     let mut args = vec!["--script", script.to_str().unwrap(), "--wait", &wait];
+    args.extend_from_slice(extra);
     // Rune samples drags per frame. Keep all the intermediate pointer movements.
     if steps.iter().any(|(event, _)| event["type"] == "drag") {
         args.extend(["--fps", "60"]);
@@ -542,7 +547,7 @@ fn long_drafts_scroll_inside_the_composer_and_follow_edits() {
         let find = |key: &str| tree["elements"].as_array().unwrap().iter().find(|e| e["key"] == key).unwrap();
         let input = find("composer:check");
         // The input is as tall as the draft. Only the editor's viewport is visible.
-        let [_, top, _, height]: [f64; 4] = serde_json::from_value(find("editor")["rect"].clone()).unwrap();
+        let [_, top, _, height]: [f64; 4] = serde_json::from_value(find("editor-viewport")["rect"].clone()).unwrap();
         let [_, y, _, line]: [f64; 4] = serde_json::from_value(input["caret"].clone()).unwrap();
         assert!(input["textSize"][1].as_f64().unwrap() > height, "{name}: draft must overflow");
         assert_eq!(y >= top && y + line <= top + height, visible, "{name}: caret {y}+{line}, editor {top}+{height}");
@@ -553,28 +558,39 @@ fn long_drafts_scroll_inside_the_composer_and_follow_edits() {
     let answer = check_view("draft-paste", &steps, true);
     steps.push((json!({ "type": "wheel", "key": "editor", "dy": 160 }), 0.5));
     assert_eq!(check_view("draft-wheel", &steps, false), answer, "the conversation must not scroll");
-    steps.push((json!({ "type": "key", "name": "Enter", "shift": true }), 0.5));
+    steps.push(shift_enter());
     check_view("draft-newline", &steps, true);
 
     let wrapped = (json!({ "type": "paste", "text": "wrapped words ".repeat(160) }), 0.5);
     check_view("draft-wrap", &[wrapped], true);
 }
 
+fn editor_height(name: &str, size: &str, draft: &str, gestures: &[(Value, f64)]) -> f64 {
+    let mut steps = vec![(json!({ "type": "paste", "text": draft }), 0.5)];
+    steps.extend_from_slice(gestures);
+    let (_, tree) = play_with(name, &fixture("conversation.jsonl"), &steps, &["--size", size]);
+    assert_eq!(composer_text(&tree), draft);
+    let tree: Value = serde_json::from_str(&tree).unwrap();
+    tree["elements"].as_array().unwrap().iter().find(|e| e["key"] == "editor").unwrap()["rect"][3].as_f64().unwrap()
+}
+
 #[test]
 fn dragging_the_composer_grows_it_and_clicking_the_grip_restores_auto_height() {
-    let rec = fixture("conversation.jsonl");
     let drag = (json!({ "type": "drag", "key": "resize-editor", "dy": -90, "dur": 0.2 }), 0.5);
     let reset = (json!({ "type": "click", "key": "resize-editor" }), 0.5);
-    let height = |name, steps: &[(Value, f64)]| {
-        let (_, tree) = play(name, &rec, steps);
-        assert_eq!(composer_text(&tree), "keep me");
-        let tree: Value = serde_json::from_str(&tree).unwrap();
-        tree["elements"].as_array().unwrap().iter().find(|e| e["key"] == "editor").unwrap()["rect"][3].as_f64().unwrap()
-    };
     // The second drag starts at the manual height, not the height of the single line.
-    let tall = height("resize", &[typed("keep me"), drag.clone(), drag.clone()]);
-    let auto = height("resize-reset", &[typed("keep me"), drag, reset]);
+    let tall = editor_height("resize", "560x900", "keep me", &[drag.clone(), drag.clone()]);
+    let auto = editor_height("resize-reset", "560x900", "keep me", &[drag, reset]);
     assert!((tall - auto - 180.).abs() <= 1., "{tall} vs {auto}");
+}
+
+#[test]
+fn resizing_an_overflowing_draft_starts_at_the_visible_height_in_a_short_pane() {
+    let draft = "line\n".repeat(40);
+    let drag = (json!({ "type": "drag", "key": "resize-editor", "dy": 30, "dur": 0.2 }), 0.5);
+    let auto = editor_height("short-pane", "560x280", &draft, &[]);
+    let shrunk = editor_height("short-resize", "560x280", &draft, &[drag]);
+    assert!((auto - shrunk - 30.).abs() <= 1., "{auto} vs {shrunk}");
 }
 
 #[test]
