@@ -535,6 +535,32 @@ fn select_all_updates_the_visible_selection_without_editing_the_draft() {
 }
 
 #[test]
+fn long_drafts_scroll_inside_the_composer_and_follow_edits() {
+    let check_view = |name, steps: &[(Value, f64)], visible: bool| {
+        let (_, tree) = play(name, &fixture("conversation.jsonl"), steps);
+        let tree: Value = serde_json::from_str(&tree).unwrap();
+        let find = |key: &str| tree["elements"].as_array().unwrap().iter().find(|e| e["key"] == key).unwrap();
+        let input = find("composer:check");
+        // The input is as tall as the draft. Only the editor's viewport is visible.
+        let [_, top, _, height]: [f64; 4] = serde_json::from_value(find("editor")["rect"].clone()).unwrap();
+        let [_, y, _, line]: [f64; 4] = serde_json::from_value(input["caret"].clone()).unwrap();
+        assert!(input["textSize"][1].as_f64().unwrap() > height, "{name}: draft must overflow");
+        assert_eq!(y >= top && y + line <= top + height, visible, "{name}: caret {y}+{line}, editor {top}+{height}");
+        find("r:check:t1")["rect"].clone()
+    };
+
+    let mut steps = vec![(json!({ "type": "paste", "text": "line\n".repeat(39) + "last" }), 0.5)];
+    let answer = check_view("draft-paste", &steps, true);
+    steps.push((json!({ "type": "wheel", "key": "editor", "dy": 160 }), 0.5));
+    assert_eq!(check_view("draft-wheel", &steps, false), answer, "the conversation must not scroll");
+    steps.push((json!({ "type": "key", "name": "Enter", "shift": true }), 0.5));
+    check_view("draft-newline", &steps, true);
+
+    let wrapped = (json!({ "type": "paste", "text": "wrapped words ".repeat(160) }), 0.5);
+    check_view("draft-wrap", &[wrapped], true);
+}
+
+#[test]
 fn dragging_the_composer_grows_it_and_clicking_the_grip_restores_auto_height() {
     let rec = fixture("conversation.jsonl");
     let drag = (json!({ "type": "drag", "key": "resize-editor", "dy": -90, "dur": 0.2 }), 0.5);
@@ -545,9 +571,10 @@ fn dragging_the_composer_grows_it_and_clicking_the_grip_restores_auto_height() {
         let tree: Value = serde_json::from_str(&tree).unwrap();
         tree["elements"].as_array().unwrap().iter().find(|e| e["key"] == "editor").unwrap()["rect"][3].as_f64().unwrap()
     };
-    let tall = height("resize", &[typed("keep me"), drag.clone()]);
+    // The second drag starts at the manual height, not the height of the single line.
+    let tall = height("resize", &[typed("keep me"), drag.clone(), drag.clone()]);
     let auto = height("resize-reset", &[typed("keep me"), drag, reset]);
-    assert!((tall - auto - 90.).abs() <= 1., "{tall} vs {auto}");
+    assert!((tall - auto - 180.).abs() <= 1., "{tall} vs {auto}");
 }
 
 #[test]
