@@ -70,29 +70,35 @@ pub fn picker_region(chat: String) -> HostNode {
     HostNode::new("pickerRegion", move |a| {
         let [child] = std::mem::take(&mut a.children).try_into().map_err(|_| "ui.pickerRegion needs one child")?;
         let mut region = child.data(InsidePicker);
-        if let Some(dismiss) = a.press_later("onDismiss") {
+        if let Some(outside) = a.press_later("onOutside") {
             let chat = chat.clone();
             region = region.on_any_press(move |_: &mut State, button, p, tx| {
-                let (chat, dismiss) = (chat.clone(), dismiss.clone());
+                let (chat, outside) = (chat.clone(), outside.clone());
                 tx.element_at(p.window_x, p.window_y, move |s: &mut State, hit, tx| {
                     if let Some(hit) = hit && hit.data::<ChatPane>().is_some_and(|pane| pane.0 == chat) {
-                        s.picker_dismissal = None;
+                        let pending = s.picker_dismissal.take();
                         if hit.data::<InsidePicker>().is_some() {
+                            // A drag off a button cancels its click; resume normal filtering.
+                            if pending.is_some() {
+                                outside.run(s, tx, vec![("cancelled", Data::Bool(true))]);
+                            }
                             return;
                         }
                         if button == rune::PointerButton::Primary {
-                            s.picker_dismissal = Some(dismiss);
+                            // Even a final Backspace can resize the list and move the button.
+                            outside.run(s, tx, vec![("heldHeight", Data::Number(p.h.into()))]);
+                            s.picker_dismissal = Some(outside);
                             return;
                         }
                     }
                     // A different pane or tab can hide the chat before release.
-                    dismiss.run(s, tx, vec![]);
+                    outside.run(s, tx, vec![]);
                 });
             });
         }
         Ok(region)
     })
-    .props(|p| p == "onDismiss")
+    .props(|p| p == "onOutside")
 }
 
 /// A chat button or the pane background received the click.

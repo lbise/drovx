@@ -769,8 +769,8 @@ fn clicking_the_filter_then_a_model_selects_it_once() {
 fn clicking_reuse_while_filtering_still_adds_the_message_once() {
     let rec = recording("picker-reuse", "work.jsonl", None, &models_lines("ahp-chat:/x", "high"));
     // A one-point wobble makes Rune recheck the target under the pointer before release.
-    let click = (json!({ "type": "drag", "key": "reuse:t2", "dx": 1, "dur": 0.1 }), 0.5);
-    let (script, end) = keys_script("picker-reuse", &[typed("draft"), ctrl("l"), typed("o"), click]);
+    let click = (json!({ "type": "drag", "key": "reuse:t2", "dx": 1, "dur": 0.17 }), 0.05);
+    let (script, end) = keys_script("picker-reuse", &[typed("draft"), ctrl("l"), typed("ge"), click, key("Backspace")]);
     let (code, stdout, tree) = check_on(&rec, "picker-reuse", &["--size", "560x720", "--script", script.to_str().unwrap(), "--wait", &end.to_string()]);
     let _ = std::fs::remove_file(script);
     assert_eq!(code, 0, "{stdout}");

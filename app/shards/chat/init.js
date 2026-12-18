@@ -1722,7 +1722,7 @@ function pendingList(st) {
 // the one Enter takes raised; compact's says what Enter does instead.
 function pickerView(st) {
   // The tree opens at its end: the branch the conversation is on.
-  const box = (children) => ui.col({ key: `picker-${picker.kind}`, w: "full", fill: "popover", border: "border", borderWidth: 1, radius: 6, py: 4, maxH: 280, shrink: true, minH: 0, scrollY: true, stickBottom: picker.kind === "tree" }, children);
+  const box = (children) => ui.col({ key: `picker-${picker.kind}`, w: "full", fill: "popover", border: "border", borderWidth: 1, radius: 6, py: 4, h: picker.heldHeight, maxH: 280, shrink: true, minH: 0, scrollY: true, stickBottom: picker.kind === "tree" }, children);
   const note = (key, icon, words) => box([ui.row({ key, w: "full", px: 10, py: 6, gap: 8, align: "center" }, [
     kit.icon(icon, { size: kit.size.sm, color: "muted" }),
     kit.meta(words, { grow: 1, minW: 0, noWrap: false, wrap: true }),
@@ -1849,7 +1849,11 @@ function composer(st) {
     notice && errorMessage("notice", notice, "warning"),
     !viewing && copyFailure(),
     pendingList(st),
-    modelRegion(popup, { onDismiss: () => { if (picker === model) picker = null; } }),
+    modelRegion(popup, { onOutside: (e) => {
+      if (picker !== model) return;
+      if (e.cancelled || e.heldHeight != null) model.heldHeight = e.heldHeight;
+      else picker = null;
+    } }),
     // While the picker is open, the field filters it (the draft waits).
     ui.col({ key: "field", w: "full", minH: 0, shrink: true, fill: "card", border: "input", borderWidth: 1, radius: 12 }, [
       resizable && ui.box({
