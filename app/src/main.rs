@@ -807,8 +807,14 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     if s.picker_dismissal.is_none() {
         return window;
     }
-    // Rune reports the final pointer position before dispatching the click, even on release off the button.
-    window.on_pointer_move_local(|s: &mut State, p, _| s.picker_released = !p.pressing)
+    // Rune reports the final pointer position inside the window. Outside, it releases the held hover.
+    window
+        .on_pointer_move_local(|s: &mut State, p, _| s.picker_released = !p.pressing)
+        .on_hover_change(|s: &mut State, inside, _| {
+            if !inside {
+                s.picker_released = true;
+            }
+        })
 }
 
 fn window_view(s: &State, cx: &mut Cx<State>) -> El {
