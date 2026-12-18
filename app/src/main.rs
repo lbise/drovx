@@ -76,7 +76,9 @@ pub struct State {
     pub agents_swept: std::time::Instant,
     /// The text field (`ui.input`) that has the keyboard focus, if one has.
     pub input_focus: Option<String>,
+    /// An outside press whose chat is waiting for a click or cancellation (nodes.rs).
     picker_dismissal: Option<rune_psychoscript::Press>,
+    picker_released: bool,
     /// Clipboard feedback and its expiry on Rune's clock.
     copy_toast: Option<(String, f64)>,
     /// The leader was pressed: the next key is a leader sequence's (`keymap.rs`).
@@ -360,6 +362,7 @@ fn init() -> State {
         agents_swept: std::time::Instant::now(),
         input_focus: None,
         picker_dismissal: None,
+        picker_released: false,
         copy_toast: None,
         leader: false,
     };
@@ -601,6 +604,11 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         tx.add_font(SYMBOLS.to_vec());
     }
     let mut changed = false;
+    // A release without a button or background click was a cancelled gesture.
+    if std::mem::take(&mut s.picker_released) && let Some(dismiss) = s.picker_dismissal.take() {
+        dismiss.run(s, tx, vec![("cancelled", rune_psychoscript::Data::Bool(true))]);
+        changed = true;
+    }
     if s.copy_toast.as_ref().is_some_and(|(_, until)| now >= *until) {
         s.copy_toast = None;
         changed = true;
@@ -795,6 +803,15 @@ fn sync_agents(s: &mut State, tx: &mut Tx) -> bool {
 }
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
+    let window = window_view(s, cx);
+    if s.picker_dismissal.is_none() {
+        return window;
+    }
+    // Rune reports the final pointer position before dispatching the click, even on release off the button.
+    window.on_pointer_move_local(|s: &mut State, p, _| s.picker_released = !p.pressing)
+}
+
+fn window_view(s: &State, cx: &mut Cx<State>) -> El {
     cx.zoom(f32::from(s.settings.zoom) / 100.);
     if s.settings.mode == "system" && s.only.is_none() {
         s.want_dark.set(cx.system_dark());
@@ -823,7 +840,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 s.rex.paste(text);
             }
         })
-        .on_window_focus(|s: &mut State, focused, _: &mut Tx| s.rex.window_focus(focused))
+        .on_window_focus(|s: &mut State, focused, _: &mut Tx| {
+            if !focused && s.picker_dismissal.is_some() {
+                s.picker_released = true;
+            }
+            s.rex.window_focus(focused)
+        })
 }
 
 /// Keys the window takes before anything that has focus (a text field, the chat's composer): a

@@ -1722,7 +1722,7 @@ function pendingList(st) {
 // the one Enter takes raised; compact's says what Enter does instead.
 function pickerView(st) {
   // The tree opens at its end: the branch the conversation is on.
-  const box = (children) => ui.col({ key: `picker-${picker.kind}`, w: "full", fill: "popover", border: "border", borderWidth: 1, radius: 6, py: 4, h: picker.heldHeight, maxH: 280, shrink: true, minH: 0, scrollY: true, stickBottom: picker.kind === "tree" }, children);
+  const box = (children) => ui.col({ key: `picker-${picker.kind}`, w: "full", fill: "popover", border: "border", borderWidth: 1, radius: 6, py: 4, maxH: 280, shrink: true, minH: 0, scrollY: true, stickBottom: picker.kind === "tree" }, children);
   const note = (key, icon, words) => box([ui.row({ key, w: "full", px: 10, py: 6, gap: 8, align: "center" }, [
     kit.icon(icon, { size: kit.size.sm, color: "muted" }),
     kit.meta(words, { grow: 1, minW: 0, noWrap: false, wrap: true }),
@@ -1824,14 +1824,14 @@ function composer(st) {
   const enterSends = K.send.keys.includes("enter");
   const resizable = !ask && !picker;
   const model = !ask && picker?.kind === "model" ? picker : null;
-  const modelRegion = (child, props = {}) => model ? ui.pickerRegion(props, [child]) : child;
+  const modelRegion = (child) => model ? ui.pickerRegion({}, [child]) : child;
   const popup = ask ? askCard(ask) : picker ? pickerView(st) : items.length > 0 && commandMenu(items);
   const browsing = viewing || choosing;
   const shortcuts = st.subagents.length ? K.subagents.keys : [];
   const keys = browsing ? MENU_KEYS : ask ? askKeys(ask) : composerKeys(st, items, K);
   const height = resizable && editorHeight ? { h: editorHeight + 8 } : { maxH: 240 };
   // Keyed, so the field keeps its place (and the focus) as the lines above it come and go.
-  return ui.col({ key: "composer", w: "full", maxW: COLUMN, minH: 0, shrink: true, px: kit.PAD, pt: 8, pb: 12, gap: 6 }, [
+  const body = ui.col({ key: "composer", w: "full", h: model?.heldHeight, maxW: COLUMN, minH: 0, shrink: true, px: kit.PAD, pt: 8, pb: 12, gap: 6 }, [
     setupCard(st),
     agentState(st),
     st.moving && ui.row({ key: "moving", w: "full", gap: 6, align: "center" }, [
@@ -1849,11 +1849,7 @@ function composer(st) {
     notice && errorMessage("notice", notice, "warning"),
     !viewing && copyFailure(),
     pendingList(st),
-    modelRegion(popup, { onOutside: (e) => {
-      if (picker !== model) return;
-      if (e.cancelled || e.heldHeight != null) model.heldHeight = e.heldHeight;
-      else picker = null;
-    } }),
+    modelRegion(popup),
     // While the picker is open, the field filters it (the draft waits).
     ui.col({ key: "field", w: "full", minH: 0, shrink: true, fill: "card", border: "input", borderWidth: 1, radius: 12 }, [
       resizable && ui.box({
@@ -1890,6 +1886,11 @@ function composer(st) {
     ]),
     !ask && !picker && statusLine(st),
   ]);
+  return model ? ui.pickerRegion({ onOutside: (e) => {
+    if (picker !== model) return;
+    if (e.cancelled || e.heldHeight != null) model.heldHeight = e.heldHeight;
+    else picker = null;
+  } }, [body]) : body;
 }
 
 module.exports = {

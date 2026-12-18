@@ -765,18 +765,40 @@ fn clicking_the_filter_then_a_model_selects_it_once() {
     assert_eq!(configs(&stdout), [json!({ "model": "google/gemini-3-pro" })], "{stdout}");
 }
 
+// A short window keeps Reuse in the part of the transcript that moves with the composer.
+fn picker_reuse(name: &str, steps: &[(Value, f64)]) -> String {
+    let rec = recording(name, "work.jsonl", None, &models_lines("ahp-chat:/x", "high"));
+    let (script, end) = keys_script(name, steps);
+    let (code, stdout, tree) = check_on(&rec, name, &["--size", "560x720", "--script", script.to_str().unwrap(), "--wait", &end.to_string()]);
+    let _ = std::fs::remove_file(script);
+    let _ = std::fs::remove_file(rec);
+    assert_eq!(code, 0, "{stdout}");
+    assert!(actions(&stdout).is_empty(), "{stdout}");
+    tree
+}
+
 #[test]
 fn clicking_reuse_while_filtering_still_adds_the_message_once() {
-    let rec = recording("picker-reuse", "work.jsonl", None, &models_lines("ahp-chat:/x", "high"));
     // A one-point wobble makes Rune recheck the target under the pointer before release.
-    let click = (json!({ "type": "drag", "key": "reuse:t2", "dx": 1, "dur": 0.17 }), 0.05);
-    let (script, end) = keys_script("picker-reuse", &[typed("draft"), ctrl("l"), typed("ge"), click, key("Backspace")]);
-    let (code, stdout, tree) = check_on(&rec, "picker-reuse", &["--size", "560x720", "--script", script.to_str().unwrap(), "--wait", &end.to_string()]);
-    let _ = std::fs::remove_file(script);
-    assert_eq!(code, 0, "{stdout}");
-    let _ = std::fs::remove_file(rec);
-    assert_eq!(composer_text(&tree), "draft\n\nNow run the benchmarks");
-    assert!(actions(&stdout).is_empty(), "{stdout}");
+    for (name, filter) in [("picker-reuse", "ge"), ("picker-newline", "gem\n")] {
+        let paste = (json!({ "paste": filter }), 0.5);
+        let click = (json!({ "type": "drag", "key": "reuse:t2", "dx": 1, "dur": 0.17 }), 0.05);
+        let tree = picker_reuse(name, &[typed("draft"), ctrl("l"), paste, click, key("Backspace")]);
+        assert_eq!(composer_text(&tree), "draft\n\nNow run the benchmarks", "{name}");
+    }
+}
+
+#[test]
+fn dragging_off_reuse_lets_the_picker_grow_again() {
+    let drag = (json!({ "type": "drag", "key": "reuse:t2", "dx": -70, "dur": 0.17 }), 0.5);
+    let tree = picker_reuse("picker-drag", &[ctrl("l"), typed("ge"), drag, key("Backspace"), key("Backspace")]);
+    let tree: Value = serde_json::from_str(&tree).unwrap();
+    let rect = |key: &str| {
+        let row = tree["elements"].as_array().unwrap().iter().find(|e| e["key"] == key).unwrap();
+        let [_, top, _, height]: [f64; 4] = serde_json::from_value(row["rect"].clone()).unwrap();
+        top + height
+    };
+    assert!(rect("model:google/gemini-3-pro") <= rect("picker-model"));
 }
 
 #[test]

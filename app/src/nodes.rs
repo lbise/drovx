@@ -69,34 +69,30 @@ pub fn picker_region(chat: String) -> HostNode {
 
     HostNode::new("pickerRegion", move |a| {
         let [child] = std::mem::take(&mut a.children).try_into().map_err(|_| "ui.pickerRegion needs one child")?;
-        let mut region = child.data(InsidePicker);
-        if let Some(outside) = a.press_later("onOutside") {
-            let chat = chat.clone();
-            region = region.on_any_press(move |_: &mut State, button, p, tx| {
-                let (chat, outside) = (chat.clone(), outside.clone());
-                tx.element_at(p.window_x, p.window_y, move |s: &mut State, hit, tx| {
-                    if let Some(hit) = hit && hit.data::<ChatPane>().is_some_and(|pane| pane.0 == chat) {
-                        let pending = s.picker_dismissal.take();
-                        if hit.data::<InsidePicker>().is_some() {
-                            // A drag off a button cancels its click; resume normal filtering.
-                            if pending.is_some() {
-                                outside.run(s, tx, vec![("cancelled", Data::Bool(true))]);
-                            }
-                            return;
-                        }
-                        if button == rune::PointerButton::Primary {
-                            // Even a final Backspace can resize the list and move the button.
-                            outside.run(s, tx, vec![("heldHeight", Data::Number(p.h.into()))]);
-                            s.picker_dismissal = Some(outside);
-                            return;
-                        }
-                    }
+        let Some(outside) = a.press_later("onOutside") else {
+            return Ok(child.data(InsidePicker));
+        };
+        let chat = chat.clone();
+        Ok(child.on_any_press(move |_: &mut State, button, p, tx| {
+            let (chat, outside) = (chat.clone(), outside.clone());
+            tx.element_at(p.window_x, p.window_y, move |s: &mut State, hit, tx| {
+                let Some(hit) = hit.filter(|el| el.data::<ChatPane>().is_some_and(|pane| pane.0 == chat)) else {
                     // A different pane or tab can hide the chat before release.
+                    return outside.run(s, tx, vec![]);
+                };
+                if hit.data::<InsidePicker>().is_some() {
+                    return;
+                }
+                if button == rune::PointerButton::Primary {
+                    // Hold the whole composer: a filter edit can resize both the list and the field.
+                    outside.run(s, tx, vec![("heldHeight", Data::Number(p.h.into()))]);
+                    s.picker_dismissal = Some(outside);
+                    s.picker_released = false;
+                } else {
                     outside.run(s, tx, vec![]);
-                });
+                }
             });
-        }
-        Ok(region)
+        }))
     })
     .props(|p| p == "onOutside")
 }
