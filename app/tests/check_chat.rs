@@ -745,8 +745,9 @@ fn ctrl_l_opens_the_model_picker_typing_filters_it_and_enter_picks() {
 #[test]
 fn clicking_outside_the_model_picker_restores_the_draft_without_sending() {
     let rec = idle_with_models("picker-outside", &[]);
-    let click = (json!({ "type": "click", "key": "transcript-frame" }), 0.5);
-    let (stdout, tree) = play("picker-outside", &rec, &[typed("keep  this"), ctrl("l"), typed("gem"), click]);
+    // A final filter edit between press and release still belongs to the same picker.
+    let click = (json!({ "type": "click", "key": "transcript-frame", "hold": 0.15 }), 0.06);
+    let (stdout, tree) = play("picker-outside", &rec, &[typed("keep  this"), ctrl("l"), typed("gem"), click, key("Backspace")]);
     let _ = std::fs::remove_file(rec);
     assert_eq!(composer_text(&tree), "keep  this");
     assert!(!tree.contains("model:google/gemini-3-pro"));

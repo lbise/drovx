@@ -1872,8 +1872,10 @@ function composer(st) {
             // A question without words of Leo's own keeps the field empty.
             if (ask) {
               if (ask.questions[asking.at].freeform) asking.replies[asking.at].words = e.value;
-            } else if (picker) picker = { ...picker, filter: e.value, at: 0 };
-            else setDraft(e.value);
+            } else if (picker) {
+              picker.filter = e.value;
+              picker.at = 0;
+            } else setDraft(e.value);
           },
           newlineOnEnter: !ask && !picker && !enterSends,
         }),
