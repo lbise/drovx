@@ -76,6 +76,9 @@ pub struct State {
     pub agents_swept: std::time::Instant,
     /// The text field (`ui.input`) that has the keyboard focus, if one has.
     pub input_focus: Option<String>,
+    /// An outside press whose chat is waiting for a click or cancellation (nodes.rs).
+    picker_dismissal: Option<rune_psychoscript::Press>,
+    picker_released: bool,
     /// Clipboard feedback and its expiry on Rune's clock.
     copy_toast: Option<(String, f64)>,
     /// The leader was pressed: the next key is a leader sequence's (`keymap.rs`).
@@ -358,6 +361,8 @@ fn init() -> State {
         agents: BTreeMap::new(),
         agents_swept: std::time::Instant::now(),
         input_focus: None,
+        picker_dismissal: None,
+        picker_released: false,
         copy_toast: None,
         leader: false,
     };
@@ -599,6 +604,11 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         tx.add_font(SYMBOLS.to_vec());
     }
     let mut changed = false;
+    // A release without a button or background click was a cancelled gesture.
+    if std::mem::take(&mut s.picker_released) && let Some(dismiss) = s.picker_dismissal.take() {
+        dismiss.run(s, tx, vec![("cancelled", rune_psychoscript::Data::Bool(true))]);
+        changed = true;
+    }
     if s.copy_toast.as_ref().is_some_and(|(_, until)| now >= *until) {
         s.copy_toast = None;
         changed = true;
@@ -800,7 +810,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let t = s.theme();
     cx.foreground(t.c("text"));
     if s.only.is_some() {
-        return col().w_full().h_full().fill(t.c("canvas")).child(s.shards[0].script.view(cx));
+        let panel = col().w_full().h_full().fill(t.c("canvas")).child(s.shards[0].script.view(cx));
+        // A recorded chat has no Rex pane to receive background clicks.
+        return if s.shards[0].chat.is_some() {
+            panel.preserve_focus_on_press(true).on_background_press_tx(nodes::finish_picker_click)
+        } else {
+            panel
+        };
     }
     let body = rex::client::view(s, cx);
     // A paste no text field takes goes to the focused pane.
@@ -815,7 +831,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 s.rex.paste(text);
             }
         })
-        .on_window_focus(|s: &mut State, focused, _: &mut Tx| s.rex.window_focus(focused))
+        .on_window_focus(|s: &mut State, focused, _: &mut Tx| {
+            if !focused && s.picker_dismissal.is_some() {
+                s.picker_released = true;
+            }
+            s.rex.window_focus(focused)
+        })
 }
 
 /// Keys the window takes before anything that has focus (a text field, the chat's composer): a

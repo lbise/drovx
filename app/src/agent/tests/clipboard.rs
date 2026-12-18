@@ -52,6 +52,55 @@ fn chat(source: &str, test: impl FnOnce(&mut Runtime<State>, &rune::clipboard::M
     test(&mut rt, &clip, &conv);
 }
 
+fn open_model_picker(rt: &mut Runtime<State>) {
+    let mods = Mods { ctrl: true, ..Default::default() };
+    rt.key_with(KeyEvent { key: Key::Command('l'), mods }, rune::PhysicalKeyCode::KeyL, Some('l'));
+    settle(rt);
+    assert!(rt.find("picker-model").is_some());
+}
+
+#[test]
+fn copying_from_the_transcript_also_dismisses_the_model_picker() {
+    chat("a reply", |rt, clip, _| {
+        open_model_picker(rt);
+        rt.click("copy:u:t1");
+        settle(rt);
+        assert_eq!(clip.text().unwrap().as_str(), "hi");
+        assert!(rt.find("picker-model").is_none());
+    });
+}
+
+#[test]
+fn tab_click_dismisses_the_model_picker() {
+    chat("a reply", |rt, _, _| {
+        rt.update(|s, _| {
+            for name in ["tabs", "settings"] {
+                let dir = crate::shard::dir(&s.root, name);
+                s.builtins.push(crate::shard::Shard::open(name, &dir, &s.log_dir, &s.looks, &s.settings, s.dark, &s.kit));
+            }
+            s.rex.toggle_settings();
+            s.rex.show("session".into(), Some("one".into()));
+        });
+        settle(rt);
+        rt.paste("  draft\nline 2  ");
+        settle(rt);
+        open_model_picker(rt);
+        rt.paste("gem");
+        settle(rt);
+        assert!(rt.find("picker-model").is_some());
+        assert_eq!(crate::nodes::edit(&mut rt.state, "composer:check").text, "gem");
+        rt.click("drovx:settings");
+        settle(rt);
+        assert!(rt.state.rex.settings_active());
+        assert!(rt.find("composer:check").is_none());
+        rt.click("one");
+        settle(rt);
+        assert!(rt.find("composer:check").is_some());
+        assert!(rt.find("picker-model").is_none());
+        assert_eq!(crate::nodes::edit(&mut rt.state, "composer:check").text, "  draft\nline 2  ");
+    });
+}
+
 fn has_copy_toast(rt: &Runtime<State>) -> bool {
     rt.elements().iter().any(|e| e.text.as_deref() == Some("Copied to clipboard"))
 }

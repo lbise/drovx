@@ -1823,12 +1823,15 @@ function composer(st) {
   // Plain Enter sends when it is the send key; else it breaks the line.
   const enterSends = K.send.keys.includes("enter");
   const resizable = !ask && !picker;
+  const model = !ask && picker?.kind === "model" ? picker : null;
+  const modelRegion = (child) => model ? ui.pickerRegion({}, [child]) : child;
+  const popup = ask ? askCard(ask) : picker ? pickerView(st) : items.length > 0 && commandMenu(items);
   const browsing = viewing || choosing;
   const shortcuts = st.subagents.length ? K.subagents.keys : [];
   const keys = browsing ? MENU_KEYS : ask ? askKeys(ask) : composerKeys(st, items, K);
   const height = resizable && editorHeight ? { h: editorHeight + 8 } : { maxH: 240 };
   // Keyed, so the field keeps its place (and the focus) as the lines above it come and go.
-  return ui.col({ key: "composer", w: "full", maxW: COLUMN, minH: 0, shrink: true, px: kit.PAD, pt: 8, pb: 12, gap: 6 }, [
+  const body = ui.col({ key: "composer", w: "full", h: model?.heldHeight, maxW: COLUMN, minH: 0, shrink: true, px: kit.PAD, pt: 8, pb: 12, gap: 6 }, [
     setupCard(st),
     agentState(st),
     st.moving && ui.row({ key: "moving", w: "full", gap: 6, align: "center" }, [
@@ -1846,7 +1849,7 @@ function composer(st) {
     notice && errorMessage("notice", notice, "warning"),
     !viewing && copyFailure(),
     pendingList(st),
-    ask ? askCard(ask) : picker ? pickerView(st) : items.length > 0 && commandMenu(items),
+    modelRegion(popup),
     // While the picker is open, the field filters it (the draft waits).
     ui.col({ key: "field", w: "full", minH: 0, shrink: true, fill: "card", border: "input", borderWidth: 1, radius: 12 }, [
       resizable && ui.box({
@@ -1854,7 +1857,7 @@ function composer(st) {
         help: "Drag to resize · Click to fit the draft",
       }, [ui.box({ w: 36, h: 3, radius: 2, fill: "input" }, [])]),
       resizable && st.images.length > 0 && ui.col({ key: "attachments", w: "full", px: 12, pb: 6, maxH: 192, scrollY: true }, [pictures(st.images, true)]),
-      ui.box({ key: "editor", w: "full", px: 12, pt: resizable ? 0 : 10, pb: 8, minH: kit.CONTROL, shrink: true, scrollY: true, ...height }, [
+      modelRegion(ui.box({ key: "editor", w: "full", px: 12, pt: resizable ? 0 : 10, pb: 8, minH: kit.CONTROL, shrink: true, scrollY: true, ...height }, [
         ui.input({
           key: `composer:${st.id}`,
           acceptImages: resizable && !browsing,
@@ -1869,18 +1872,25 @@ function composer(st) {
             // A question without words of Leo's own keeps the field empty.
             if (ask) {
               if (ask.questions[asking.at].freeform) asking.replies[asking.at].words = e.value;
-            } else if (picker) picker = { ...picker, filter: e.value, at: 0 };
-            else setDraft(e.value);
+            } else if (picker) {
+              picker.filter = e.value;
+              picker.at = 0;
+            } else setDraft(e.value);
           },
           newlineOnEnter: !ask && !picker && !enterSends,
         }),
-      ]),
+      ])),
       !ask && (picker || items.length
         ? kit.meta(pickerHint(K), { px: 12, pb: 8, w: "full", noWrap: false, wrap: true })
         : composerTools(st, K)),
     ]),
     !ask && !picker && statusLine(st),
   ]);
+  return model ? ui.pickerRegion({ onOutside: (e) => {
+    if (picker !== model) return;
+    if (e.cancelled || e.heldHeight != null) model.heldHeight = e.heldHeight;
+    else picker = null;
+  } }, [body]) : body;
 }
 
 module.exports = {
@@ -1900,7 +1910,8 @@ module.exports = {
       ticking = true;
       setTimeout(tick, 1000);
     }
-    return ui.col({ w: "full", h: "full", align: "center", fill: "canvas" }, [header(st), transcript(st), composer(st), viewing && childChat(st, st.children.get(viewing))]);
+    const pane = ui.col({ w: "full", h: "full", align: "center", fill: "canvas" }, [header(st), transcript(st), composer(st), viewing && childChat(st, st.children.get(viewing))]);
+    return picker?.kind === "model" && !st.ask ? ui.pickerRegion({ pane: true }, [pane]) : pane;
   },
   saveHotState() {
     return { draft, lastSent, editorHeight, viewing, choosing, openWork, openSteps, openCompactions, openReports, openFiles, atBottom };

@@ -174,8 +174,14 @@ fn start(name: &str, chat: Option<&str>, dir: &Path, log: &Rc<RefCell<Log>>, err
     if app {
         options = options.node(crate::host::font_text_node(settings.font_size));
     }
-    if chat.is_some() {
-        options = options.node(crate::nodes::message(settings.font_size));
+    if let Some(id) = chat {
+        options = options.node(crate::nodes::message(settings.font_size)).node(crate::nodes::picker_region(id.to_owned()))
+            .around(|state, mut tx, run| {
+                run(tx.as_deref_mut());
+                if let (Some(s), Some(tx)) = (state.downcast_mut::<crate::State>(), tx) {
+                    crate::nodes::finish_picker_click(s, tx);
+                }
+            });
     }
     let chat = chat.map(str::to_owned);
     let options = options

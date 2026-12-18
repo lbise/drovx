@@ -743,6 +743,74 @@ fn ctrl_l_opens_the_model_picker_typing_filters_it_and_enter_picks() {
 }
 
 #[test]
+fn clicking_outside_the_model_picker_restores_the_draft_without_sending() {
+    let rec = idle_with_models("picker-outside", &[]);
+    // A final filter edit between press and release still belongs to the same picker.
+    let click = (json!({ "type": "click", "key": "transcript-frame", "hold": 0.15 }), 0.06);
+    let (stdout, tree) = play("picker-outside", &rec, &[typed("keep  this"), ctrl("l"), typed("gem"), click, key("Backspace")]);
+    let _ = std::fs::remove_file(rec);
+    assert_eq!(composer_text(&tree), "keep  this");
+    assert!(!tree.contains("model:google/gemini-3-pro"));
+    assert!(actions(&stdout).is_empty(), "{stdout}");
+}
+
+#[test]
+fn clicking_the_filter_then_a_model_selects_it_once() {
+    let rec = idle_with_models("picker-row", &[]);
+    let click = |key: &str| (json!({ "type": "click", "key": key }), 0.5);
+    let steps = [typed("draft"), click("model"), click("composer:check"), typed("gem"), click("model:google/gemini-3-pro")];
+    let (stdout, tree) = play("picker-row", &rec, &steps);
+    let _ = std::fs::remove_file(rec);
+    assert_eq!(composer_text(&tree), "draft");
+    assert_eq!(configs(&stdout), [json!({ "model": "google/gemini-3-pro" })], "{stdout}");
+}
+
+// A short window keeps Reuse in the part of the transcript that moves with the composer.
+fn picker_reuse(name: &str, steps: &[(Value, f64)]) -> String {
+    let rec = recording(name, "work.jsonl", None, &models_lines("ahp-chat:/x", "high"));
+    let (script, end) = keys_script(name, steps);
+    let (code, stdout, tree) = check_on(&rec, name, &["--size", "560x720", "--script", script.to_str().unwrap(), "--wait", &end.to_string()]);
+    let _ = std::fs::remove_file(script);
+    let _ = std::fs::remove_file(rec);
+    assert_eq!(code, 0, "{stdout}");
+    assert!(actions(&stdout).is_empty(), "{stdout}");
+    tree
+}
+
+#[test]
+fn clicking_reuse_while_filtering_still_adds_the_message_once() {
+    // A one-point wobble makes Rune recheck the target under the pointer before release.
+    for (name, filter) in [("picker-reuse", "ge"), ("picker-newline", "gem\n")] {
+        let paste = (json!({ "paste": filter }), 0.5);
+        let click = (json!({ "type": "drag", "key": "reuse:t2", "dx": 1, "dur": 0.17 }), 0.05);
+        let tree = picker_reuse(name, &[typed("draft"), ctrl("l"), paste, click, key("Backspace")]);
+        assert_eq!(composer_text(&tree), "draft\n\nNow run the benchmarks", "{name}");
+    }
+}
+
+#[test]
+fn dragging_off_reuse_lets_the_picker_grow_again() {
+    // Release over the transcript, outside the window, or just off the button within one frame.
+    for gesture in [
+        vec![(json!({ "type": "drag", "key": "reuse:t2", "dx": -70, "dur": 0.17 }), 0.5)],
+        vec![(json!({ "type": "drag", "key": "reuse:t2", "dx": 100, "dur": 0.17 }), 0.5)],
+        vec![(json!({ "type": "down", "key": "reuse:t2" }), 0.01), (json!({ "type": "up", "x": 450, "y": 387 }), 0.5)],
+    ] {
+        let mut steps = vec![ctrl("l"), (json!({ "type": "type", "text": "ge" }), 1.01)];
+        steps.extend(gesture);
+        steps.extend([key("Backspace"), key("Backspace")]);
+        let tree = picker_reuse("picker-drag", &steps);
+        let tree: Value = serde_json::from_str(&tree).unwrap();
+        let bottom = |key: &str| {
+            let row = tree["elements"].as_array().unwrap().iter().find(|e| e["key"] == key).unwrap();
+            let [_, top, _, height]: [f64; 4] = serde_json::from_value(row["rect"].clone()).unwrap();
+            top + height
+        };
+        assert!(bottom("model:google/gemini-3-pro") <= bottom("picker-model"), "{steps:?}");
+    }
+}
+
+#[test]
 fn escape_closes_the_picker_and_arrows_move_in_it() {
     let rec = idle_with_models("picker-keys", &[]);
     let (stdout, tree) = play("picker-escape", &rec, &[ctrl("l"), key("Escape")]);
