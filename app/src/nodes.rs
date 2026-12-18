@@ -217,6 +217,10 @@ pub fn input(size: f32, owner: String, chat: Option<String>) -> HostNode {
                 }
             }).accepts_extensions(crate::agent::images::EXTENSIONS);
         }
+        if chat.is_some() {
+            // Fill the extra space when the composer is dragged taller than the draft.
+            field = field.grow(1.);
+        }
         if let Some(report) = a.press_later("onHeight") {
             field = field.on_layout_tx(move |s: &mut State, [_, _, w, h], tx| {
                 report.run(s, tx, vec![("height", Data::Number(h.into())), ("width", Data::Number(w.into()))]);
