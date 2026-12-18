@@ -790,17 +790,23 @@ fn clicking_reuse_while_filtering_still_adds_the_message_once() {
 
 #[test]
 fn dragging_off_reuse_lets_the_picker_grow_again() {
-    // Release over the transcript, then beyond the right edge of the window.
-    for dx in [-70, 100] {
-        let drag = (json!({ "type": "drag", "key": "reuse:t2", "dx": dx, "dur": 0.17 }), 0.5);
-        let tree = picker_reuse("picker-drag", &[ctrl("l"), typed("ge"), drag, key("Backspace"), key("Backspace")]);
+    // Release over the transcript, outside the window, or just off the button within one frame.
+    for gesture in [
+        vec![(json!({ "type": "drag", "key": "reuse:t2", "dx": -70, "dur": 0.17 }), 0.5)],
+        vec![(json!({ "type": "drag", "key": "reuse:t2", "dx": 100, "dur": 0.17 }), 0.5)],
+        vec![(json!({ "type": "down", "key": "reuse:t2" }), 0.01), (json!({ "type": "up", "x": 450, "y": 387 }), 0.5)],
+    ] {
+        let mut steps = vec![ctrl("l"), (json!({ "type": "type", "text": "ge" }), 1.01)];
+        steps.extend(gesture);
+        steps.extend([key("Backspace"), key("Backspace")]);
+        let tree = picker_reuse("picker-drag", &steps);
         let tree: Value = serde_json::from_str(&tree).unwrap();
         let bottom = |key: &str| {
             let row = tree["elements"].as_array().unwrap().iter().find(|e| e["key"] == key).unwrap();
             let [_, top, _, height]: [f64; 4] = serde_json::from_value(row["rect"].clone()).unwrap();
             top + height
         };
-        assert!(bottom("model:google/gemini-3-pro") <= bottom("picker-model"), "dx={dx}");
+        assert!(bottom("model:google/gemini-3-pro") <= bottom("picker-model"), "{steps:?}");
     }
 }
 

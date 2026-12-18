@@ -803,21 +803,6 @@ fn sync_agents(s: &mut State, tx: &mut Tx) -> bool {
 }
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let window = window_view(s, cx);
-    if s.picker_dismissal.is_none() {
-        return window;
-    }
-    // Rune reports the final pointer position inside the window. Outside, it releases the held hover.
-    window
-        .on_pointer_move_local(|s: &mut State, p, _| s.picker_released = !p.pressing)
-        .on_hover_change(|s: &mut State, inside, _| {
-            if !inside {
-                s.picker_released = true;
-            }
-        })
-}
-
-fn window_view(s: &State, cx: &mut Cx<State>) -> El {
     cx.zoom(f32::from(s.settings.zoom) / 100.);
     if s.settings.mode == "system" && s.only.is_none() {
         s.want_dark.set(cx.system_dark());
@@ -827,8 +812,8 @@ fn window_view(s: &State, cx: &mut Cx<State>) -> El {
     if s.only.is_some() {
         let panel = col().w_full().h_full().fill(t.c("canvas")).child(s.shards[0].script.view(cx));
         // A recorded chat has no Rex pane to receive background clicks.
-        return if let Some(id) = &s.shards[0].chat {
-            panel.data(nodes::ChatPane(id.clone())).preserve_focus_on_press(true).on_background_press_tx(nodes::finish_picker_click)
+        return if s.shards[0].chat.is_some() {
+            panel.preserve_focus_on_press(true).on_background_press_tx(nodes::finish_picker_click)
         } else {
             panel
         };

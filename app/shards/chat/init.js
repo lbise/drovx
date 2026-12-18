@@ -1910,7 +1910,8 @@ module.exports = {
       ticking = true;
       setTimeout(tick, 1000);
     }
-    return ui.col({ w: "full", h: "full", align: "center", fill: "canvas" }, [header(st), transcript(st), composer(st), viewing && childChat(st, st.children.get(viewing))]);
+    const pane = ui.col({ w: "full", h: "full", align: "center", fill: "canvas" }, [header(st), transcript(st), composer(st), viewing && childChat(st, st.children.get(viewing))]);
+    return picker?.kind === "model" && !st.ask ? ui.pickerRegion({ pane: true }, [pane]) : pane;
   },
   saveHotState() {
     return { draft, lastSent, editorHeight, viewing, choosing, openWork, openSteps, openCompactions, openReports, openFiles, atBottom };

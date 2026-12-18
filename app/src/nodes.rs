@@ -60,15 +60,24 @@ fn mirror(s: &mut State, key: &str) {
     EDITS.with(|m| m.borrow_mut().insert(key.to_owned(), e));
 }
 
-/// A press in this chat can move its target if the picker closes before release.
-pub struct ChatPane(pub String);
-
 /// Mark the list and filter without adding a layout element or intercepting the target's click.
 pub fn picker_region(chat: String) -> HostNode {
+    struct ChatPane(String);
     struct InsidePicker;
 
     HostNode::new("pickerRegion", move |a| {
         let [child] = std::mem::take(&mut a.children).try_into().map_err(|_| "ui.pickerRegion needs one child")?;
+        if a.flag("pane") {
+            // Listen before mouse-down: a press and its release can arrive in the same frame.
+            // Rune reports the final pointer position inside the pane, or ends the held hover outside it.
+            return Ok(child.data(ChatPane(chat.clone()))
+                .on_pointer_move_local(|s: &mut State, p, _| s.picker_released = !p.pressing)
+                .on_hover_change(|s: &mut State, inside, _| {
+                    if !inside {
+                        s.picker_released = true;
+                    }
+                }));
+        }
         let Some(outside) = a.press_later("onOutside") else {
             return Ok(child.data(InsidePicker));
         };
@@ -94,7 +103,7 @@ pub fn picker_region(chat: String) -> HostNode {
             });
         }))
     })
-    .props(|p| p == "onOutside")
+    .props(|p| matches!(p, "onOutside" | "pane"))
 }
 
 /// A chat button or the pane background received the click.

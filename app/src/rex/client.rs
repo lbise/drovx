@@ -1162,7 +1162,6 @@ fn agent_pane(s: &State, p: &Placement, aw: f32, ah: f32, outlined: bool, agent:
     let block = p.block.clone();
     let mut card = col()
         .key(format!("pane:{}", p.block))
-        .data(crate::nodes::ChatPane(s.rex.agent_id(&p.block)))
         .absolute(x * aw, y * ah)
         .size(w * aw, h * ah)
         .min_h(0.)
