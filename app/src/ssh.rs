@@ -19,6 +19,12 @@ pub struct Host {
     pub startup: bool,
 }
 
+impl Host {
+    pub fn address(&self) -> String {
+        if self.port.is_empty() { self.target.clone() } else { format!("{}:{}", self.target, self.port) }
+    }
+}
+
 pub fn hosts(value: &serde_json::Value) -> Result<Vec<Host>, &'static str> {
     let hosts = Vec::<Host>::deserialize(value).map_err(|_| "Expected a list of SSH hosts.")?;
     for (i, h) in hosts.iter().enumerate() {
@@ -169,14 +175,21 @@ fn skills_on_a_remote_machine() {
 
     if let Some(home) = std::env::var_os("DROVX_TEST_SKILLS_REMOTE") {
         let remote = Remote(Path::new(&home));
-        let preview = skills::run(&remote, &Op::Preview).unwrap();
+        let mut host = Host { target: "user@lab".into(), port: "2200".into(), socket: String::new(), startup: false };
+        let preview = skills::run(&remote, &host.address(), &Op::Preview).unwrap();
         assert_eq!(Path::new(&preview.home), Path::new(&home));
         let file = Path::new(&home).join(".agents/skills/drovx-ui/SKILL.md");
         assert!(!file.exists());
-        let result = skills::run(&remote, &Op::Setup(preview.changes)).unwrap();
+        // Same alias, home and operations, but another port can mean another machine.
+        host.port = "2201".into();
+        let next = skills::run(&remote, &host.address(), &Op::Preview).unwrap();
+        assert_eq!(preview.approval.changes, next.approval.changes);
+        assert!(skills::run(&remote, &host.address(), &Op::Setup(preview.approval)).is_err());
+        assert!(!file.exists());
+        let result = skills::run(&remote, &host.address(), &Op::Setup(next.approval)).unwrap();
         assert!(result.failed.is_empty(), "{result:?}");
         assert_eq!(std::fs::read_to_string(file).unwrap(), skills::CARRIED);
-        assert!(skills::run(&remote, &Op::Preview).unwrap().changes.is_empty());
+        assert!(skills::run(&remote, &host.address(), &Op::Preview).unwrap().approval.changes.is_empty());
         return;
     }
 
@@ -184,7 +197,7 @@ fn skills_on_a_remote_machine() {
     let home = dir.path().join("host's home");
     let bin = dir.path().join("bin");
     std::fs::create_dir(&bin).unwrap();
-    for tool in ["sh", "cat", "cmp", "head", "mkdir", "mktemp", "mv", "rm"] {
+    for tool in ["sh", "cat", "cmp", "head", "mkdir", "mktemp", "mv", "rm", "rmdir", "stat"] {
         std::os::unix::fs::symlink(Path::new("/usr/bin").join(tool), bin.join(tool)).unwrap();
     }
     install::tests::write_program(&bin.join("ssh"), r#"#!/bin/sh
@@ -300,7 +313,7 @@ impl Remote<'_> {
             match rx.recv_timeout(Duration::from_millis(500)) {
                 Ok(Request::Agents(next)) => *agents = next,
                 Ok(Request::Install) => send(Update::Installed(install::install(self, &install::carried()))),
-                Ok(Request::Skills(op, done)) => crate::host::settle_skills(done, crate::skills::run(self, &op)),
+                Ok(Request::Skills(op, done)) => crate::host::settle_skills(done, crate::skills::run(self, &host.address(), &op)),
                 Err(RecvTimeoutError::Disconnected) => return Ok(()),
                 Err(RecvTimeoutError::Timeout) => {
                     if master.0.try_wait().map_err(|e| e.to_string())?.is_some() {

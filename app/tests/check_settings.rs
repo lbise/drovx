@@ -88,7 +88,7 @@ fn skills_are_looked_at_and_set_up_after_a_preview_in_a_home_of_the_tests_own() 
         // Only the shell's tools on the PATH: never this machine's rex or terminal-browser.
         let bin = dir.join("bin");
         fs::create_dir_all(&bin).unwrap();
-        for tool in ["sh", "cat", "cmp", "head", "readlink", "mkdir", "ln", "rm", "mv", "mktemp"] {
+        for tool in ["sh", "cat", "cmp", "head", "readlink", "mkdir", "ln", "rm", "mv", "mktemp", "rmdir", "stat"] {
             let found = ["/usr/bin", "/bin"].iter().map(|d| std::path::Path::new(d).join(tool)).find(|p| p.exists()).unwrap();
             std::os::unix::fs::symlink(found, bin.join(tool)).unwrap();
         }

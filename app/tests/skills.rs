@@ -20,7 +20,7 @@ fn status_preview_and_confirmation_use_the_selected_ssh_host() {
     )
     .unwrap();
     for tool in [
-        "sh", "cat", "cmp", "head", "mkdir", "mktemp", "mv", "rm", "touch",
+        "sh", "cat", "cmp", "head", "mkdir", "mktemp", "mv", "rm", "touch", "rmdir", "stat",
     ] {
         std::os::unix::fs::symlink(std::path::Path::new("/usr/bin").join(tool), bin.join(tool))
             .unwrap();

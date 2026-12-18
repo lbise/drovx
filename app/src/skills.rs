@@ -64,17 +64,33 @@ pub struct Item {
     fix: Option<Fix>,
 }
 
+/// Non-following stat of a foreign entry. A directory needs an explicit recursive deletion warning.
+#[derive(Clone, Debug, PartialEq)]
+struct Replacement {
+    id: String,
+    directory: bool,
+}
+
 /// What setup does for an item.
 #[derive(Clone, Debug, PartialEq)]
 enum Fix {
     /// Writes the carried drovx-ui into `dir`.
-    Ui { dir: String, replace: bool },
+    Ui { dir: String, replace: Option<Replacement> },
     /// Points the link at `link` to `target`.
     Link { link: String, target: String },
     /// Sets the transport of terminal-browser (the program at `program`) to inline.
     Transport { program: String },
     /// Runs `rex skill setup`.
     Rex(Vec<String>),
+}
+
+/// Settings returns the preview unchanged. Only the CLI can authorize a replacement.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, serde::Deserialize)]
+pub struct Approval {
+    pub changes: Vec<String>,
+    pub endpoint: String,
+    #[serde(skip)]
+    replacement: Option<Replacement>,
 }
 
 /// What a status or setup found: every item, what setup changed (or, in a dry run, would
@@ -84,7 +100,7 @@ pub struct Report {
     /// The machine's `$HOME`, which the paths start with.
     pub home: String,
     pub items: Vec<Item>,
-    pub changes: Vec<String>,
+    pub approval: Approval,
     pub failed: Vec<String>,
     #[serde(rename = "dryRun")]
     pub dry_run: bool,
@@ -96,8 +112,10 @@ const PROBE: &str = r#"PATH="$PATH:$HOME/.local/bin"
 field() { printf '%s=%s\0' "$1" "$2"; }
 field home "$HOME"; d="$HOME/.agents/skills"; field dir "$d"
 u="$d/drovx-ui"
+if [ -L "$u" ] || [ -e "$u" ]; then field ui.id "$(LC_ALL=C stat -c '%d:%i:%f|%z' "$u" 2>/dev/null)"; fi
 if [ -L "$u" ]; then field ui :link; field ui.to "$(readlink "$u")"
 elif [ ! -e "$u" ]; then field ui :missing
+elif [ ! -d "$u" ]; then field ui :file
 elif [ -f "$u/.drovx" ] && [ ! -L "$u/.drovx" ]; then
   if cmp -s - "$u/SKILL.md"; then field ui :same; else field ui :differs; fi
   field ui.by "$(head -n 1 "$u/.drovx")"
@@ -138,7 +156,7 @@ pub fn status(m: &dyn Machine) -> Result<Report, String> {
     if !dir.starts_with('/') {
         return Err(format!("cannot tell where the machine's skills go: {said:?}"));
     }
-    let mut items = vec![drovx_ui(dir, get("ui"), get("ui.to"), get("ui.by"))];
+    let mut items = vec![drovx_ui(dir, get("ui"), get("ui.to"), get("ui.by"), get("ui.id"))];
     let tb = get("tb");
     let transport = if tb.is_empty() {
         String::new()
@@ -161,16 +179,18 @@ pub fn status(m: &dyn Machine) -> Result<Report, String> {
     Ok(Report { home: get("home").to_owned(), items, ..Report::default() })
 }
 
-fn drovx_ui(dir: &str, found: &str, to: &str, by: &str) -> Item {
+fn drovx_ui(dir: &str, found: &str, to: &str, by: &str, id: &str) -> Item {
     let path = format!("{dir}/drovx-ui");
     let (state, note) = match found {
         ":missing" => (State::Missing, String::new()),
         ":same" if by == format!("drovx {}", crate::version()) => (State::Current, String::new()),
         ":same" | ":differs" if by.starts_with("drovx ") => (State::Outdated, format!("written by {by}")),
         ":link" => (State::Conflict, format!("a link to {to:?}, not written by drovx")),
-        _ => (State::Conflict, "not written by drovx".into()),
+        ":file" => (State::Conflict, "a file not written by drovx".into()),
+        _ => (State::Conflict, "a directory not written by drovx".into()),
     };
-    let fix = Some(Fix::Ui { dir: path.clone(), replace: state == State::Conflict });
+    let replace = (state == State::Conflict).then(|| Replacement { id: id.to_owned(), directory: !matches!(found, ":link" | ":file") });
+    let fix = Some(Fix::Ui { dir: path.clone(), replace });
     Item { skill: "drovx-ui", path, state, note, fix }
 }
 
@@ -334,7 +354,16 @@ fn plan(m: &dyn Machine, items: &[Item], force: bool) -> Result<Vec<(String, Fix
         let words = match (fix, i.state) {
             (Fix::Ui { dir, .. }, State::Missing) => format!("write drovx-ui to {dir}"),
             (Fix::Ui { dir, .. }, State::Outdated) => format!("update drovx-ui in {dir} ({})", i.note),
-            (Fix::Ui { dir, .. }, State::Conflict) if force => format!("replace {dir} ({}) with drovx-ui", i.note),
+            (Fix::Ui { dir, replace: Some(entry) }, State::Conflict) if force => {
+                if entry.id.is_empty() {
+                    return Err(format!("Cannot identify {dir} for safe replacement."));
+                }
+                if entry.directory {
+                    format!("remove the directory and all its contents at {dir} and install drovx-ui")
+                } else {
+                    format!("replace {dir} ({}) with drovx-ui", i.note)
+                }
+            }
             (Fix::Link { link, target }, State::Missing | State::Outdated) => format!("link {link} to {target}"),
             (Fix::Transport { .. }, State::Outdated) => "set terminal-browser's render.transport to inline".to_owned(),
             _ => continue,
@@ -346,26 +375,36 @@ fn plan(m: &dyn Machine, items: &[Item], force: bool) -> Result<Vec<(String, Fix
 
 fn apply(m: &dyn Machine, fix: &Fix) -> Result<(), String> {
     match fix {
-        // Checked again here: what is not drovx's own goes only when forced. `rm -rf` on a link
-        // removes the link, not what it points to.
         Fix::Ui { dir, replace } => {
             let write = r#"set -eu
                 d="$1"; mkdir -p "${d%/*}"
-                tmp=$(mktemp -d "$d.drovx-new.XXXXXXXX"); trap 'rm -rf "$tmp"' EXIT
-                cat > "$tmp/SKILL.md"; printf 'drovx %s\n' "$2" > "$tmp/.drovx"
-                if [ -e "$d" ] || [ -L "$d" ]; then
+                tmp=$(mktemp -d "$d.drovx-new.XXXXXXXX")
+                trap 'rm -rf "$tmp/new"; rmdir "$tmp"' EXIT
+                mkdir -m 700 "$tmp/new"
+                cat > "$tmp/new/SKILL.md"; printf 'drovx %s\n' "$2" > "$tmp/new/.drovx"
+                if [ -n "$3" ]; then
+                    changed() { echo "The entry at $d changed. Review a new preview." >&2; exit 1; }
+                    [ "$(LC_ALL=C stat -c '%d:%i:%f|%z' "$d")" = "$3" ] || changed
+                    mv -T "$d" "$tmp/old"
+                    # Rename changes ctime. Verify the moved entry before deleting anything.
+                    if [ "$(stat -c '%d:%i:%f' "$tmp/old")" != "${3%%|*}" ]; then
+                        mv -nT "$tmp/old" "$d"
+                        changed
+                    fi
+                elif [ -e "$d" ] || [ -L "$d" ]; then
                     if [ ! -L "$d" ] && [ ! -L "$d/.drovx" ] && [ -f "$d/.drovx" ] &&
                         case "$(head -n 1 "$d/.drovx")" in "drovx "*) true;; *) false;; esac
                     then
-                        mv -fT "$tmp/SKILL.md" "$d/SKILL.md"
-                        mv -fT "$tmp/.drovx" "$d/.drovx"
+                        mv -fT "$tmp/new/SKILL.md" "$d/SKILL.md"
+                        mv -fT "$tmp/new/.drovx" "$d/.drovx"
                         exit
                     fi
-                    [ "$3" = force ] || { echo "Unmanaged drovx-ui at $d" >&2; exit 1; }
-                    rm -rf "$d"
+                    echo "Unmanaged drovx-ui at $d" >&2; exit 1
                 fi
-                mv -T "$tmp" "$d""#;
-            m.sh(write, &[dir, &crate::version(), if *replace { "force" } else { "" }], Some(CARRIED.as_bytes())).map(drop)
+                mv -nT "$tmp/new" "$d"
+                [ ! -d "$tmp/new" ] || { echo "Entry appeared at $d" >&2; exit 1; }
+                rm -rf "$tmp/old""#;
+            m.sh(write, &[dir, &crate::version(), replace.as_ref().map_or("", |entry| &entry.id)], Some(CARRIED.as_bytes())).map(drop)
         }
         Fix::Link { link, target } => {
             let relink = r#"l="$1"
@@ -386,14 +425,19 @@ fn apply(m: &dyn Machine, fix: &Fix) -> Result<(), String> {
 
 /// None previews; only a matching confirmation may apply the plan. A host or its
 /// installed skills may have changed while the question was on screen.
-fn setup(m: &dyn Machine, force: bool, approved: Option<&[String]>) -> Result<Report, String> {
+fn setup(m: &dyn Machine, force: bool, approved: Option<&Approval>) -> Result<Report, String> {
     let found = status(m)?;
     let plan = plan(m, &found.items, force)?;
-    let changes: Vec<String> = plan.iter().map(|(words, _)| words.clone()).collect();
+    let changes = plan.iter().map(|(words, _)| words.clone()).collect();
+    let replacement = plan.iter().find_map(|(_, fix)| match fix {
+        Fix::Ui { replace, .. } => replace.clone(),
+        _ => None,
+    });
+    let approval = Approval { changes, replacement, ..Approval::default() };
     let Some(approved) = approved else {
-        return Ok(Report { changes, dry_run: true, ..found });
+        return Ok(Report { approval, dry_run: true, ..found });
     };
-    if approved != changes {
+    if approved.changes != approval.changes || approved.replacement != approval.replacement {
         return Err("The skills changed. Review the new preview before setting up.".into());
     }
     if plan.is_empty() {
@@ -406,22 +450,25 @@ fn setup(m: &dyn Machine, force: bool, approved: Option<&[String]>) -> Result<Re
     {
         failed.push("terminal-browser did not save render.transport as inline".into());
     }
-    Ok(Report { changes, failed, ..after })
+    Ok(Report { approval, failed, ..after })
 }
 
 /// What Settings asks of a machine.
 pub enum Op {
     Status,
     Preview,
-    Setup(Vec<String>),
+    Setup(Approval),
 }
 
-pub fn run(m: &dyn Machine, op: &Op) -> Result<Report, String> {
-    match op {
+pub fn run(m: &dyn Machine, endpoint: &str, op: &Op) -> Result<Report, String> {
+    let mut report = match op {
         Op::Status => status(m),
         Op::Preview => setup(m, false, None),
-        Op::Setup(approved) => setup(m, false, Some(approved)),
-    }
+        Op::Setup(approved) if approved.endpoint == endpoint => setup(m, false, Some(approved)),
+        Op::Setup(_) => return Err("The SSH destination changed. Review a new preview.".into()),
+    }?;
+    report.approval.endpoint = endpoint.to_owned();
+    Ok(report)
 }
 
 /// The report as `drovx skills status` prints it: one line per item.
@@ -473,10 +520,10 @@ pub fn command(args: &[String]) -> ! {
     let run = |m: &dyn Machine| match what {
         Some("status") => status(m),
         Some("setup") => setup(m, force, None).and_then(|preview| {
-            if preview.changes.is_empty() {
+            if preview.approval.changes.is_empty() {
                 println!("nothing to change");
             } else {
-                for c in &preview.changes {
+                for c in &preview.approval.changes {
                     println!("would {c}");
                 }
                 if !dry_run {
@@ -484,7 +531,7 @@ pub fn command(args: &[String]) -> ! {
                     let mut answer = String::new();
                     std::io::stdin().read_line(&mut answer).map_err(|e| e.to_string())?;
                     if matches!(answer.trim().to_ascii_lowercase().as_str(), "yes" | "y") {
-                        return setup(m, force, Some(&preview.changes));
+                        return setup(m, force, Some(&preview.approval));
                     }
                     println!("Cancelled. Nothing changed.");
                 }
@@ -504,7 +551,7 @@ pub fn command(args: &[String]) -> ! {
         let settings = crate::theme::Settings::read();
         match settings.hosts.iter().find(|h| h.target == *target) {
             Some(host) => {
-                println!("SSH host: {target}");
+                println!("SSH host: {}", host.address());
                 crate::ssh::with_machine(host, run)
             }
             None => Err(format!("No saved SSH host {target:?}. Check Settings → Hosts.")),
@@ -557,7 +604,7 @@ fn offer(changes: Vec<String>, declined: &Path) -> Option<Offer> {
 /// to set up.
 pub fn check() {
     match setup(&Local::default(), false, None) {
-        Ok(r) => *OFFER.lock().unwrap() = offer(r.changes, &declined_path()),
+        Ok(r) => *OFFER.lock().unwrap() = offer(r.approval.changes, &declined_path()),
         Err(e) => eprintln!("drovx: {e}"),
     }
 }
@@ -582,7 +629,7 @@ pub fn answer(yes: bool) {
     }
     offer.busy = true;
     offer.problem = None;
-    let approved = offer.changes.clone();
+    let approved = Approval { changes: offer.changes.clone(), ..Approval::default() };
     std::thread::spawn(move || {
         let m = Local::default();
         let problem = match setup(&m, false, Some(&approved)) {
@@ -591,7 +638,7 @@ pub fn answer(yes: bool) {
             Err(e) => Some(e),
         };
         let retry = problem.map(|why| {
-            let changes = setup(&m, false, None).map(|r| r.changes).unwrap_or(approved);
+            let changes = setup(&m, false, None).map(|r| r.approval.changes).unwrap_or(approved.changes);
             Offer { changes, busy: false, problem: Some(why) }
         });
         *OFFER.lock().unwrap() = retry;
@@ -606,15 +653,15 @@ mod tests {
 
     fn setup(m: &dyn Machine, dry_run: bool, force: bool) -> Result<Report, String> {
         let preview = super::setup(m, force, None)?;
-        if dry_run { Ok(preview) } else { super::setup(m, force, Some(&preview.changes)) }
+        if dry_run { Ok(preview) } else { super::setup(m, force, Some(&preview.approval)) }
     }
 
     #[test]
     fn a_new_change_after_the_preview_requires_new_consent() {
         let h = Home::new("changed");
-        let preview = run(&h.m, &Op::Preview).unwrap();
+        let preview = run(&h.m, "", &Op::Preview).unwrap();
         h.browser();
-        assert!(run(&h.m, &Op::Setup(preview.changes)).is_err());
+        assert!(run(&h.m, "", &Op::Setup(preview.approval)).is_err());
         assert!(!h.skills().exists());
         assert_eq!(std::fs::read_to_string(h.dir.join("transport")).unwrap(), "auto\n");
     }
@@ -632,7 +679,7 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             let bin = dir.join("bin");
             std::fs::create_dir_all(&bin).unwrap();
-            for tool in ["sh", "cat", "cmp", "head", "readlink", "mkdir", "ln", "rm", "mv", "touch", "mktemp", "env", "cp"] {
+            for tool in ["sh", "cat", "cmp", "head", "readlink", "mkdir", "ln", "rm", "mv", "touch", "mktemp", "env", "cp", "rmdir", "stat"] {
                 let found = ["/usr/bin", "/bin"].iter().map(|d| Path::new(d).join(tool)).find(|p| p.exists()).unwrap();
                 std::os::unix::fs::symlink(found, bin.join(tool)).unwrap();
             }
@@ -682,14 +729,14 @@ mod tests {
         assert_eq!(h.state("terminal-browser", "/terminal-browser"), State::NotApplicable);
         assert_eq!(h.state("rex", "/rex"), State::NotApplicable);
         let dry = setup(&h.m, true, false).unwrap();
-        assert_eq!(dry.changes.len(), 1, "{dry:?}");
+        assert_eq!(dry.approval.changes.len(), 1, "{dry:?}");
         assert!(!h.skills().join("drovx-ui").exists(), "a dry run changes nothing");
         let r = setup(&h.m, false, false).unwrap();
         assert!(r.failed.is_empty(), "{r:?}");
         assert_eq!(std::fs::read_to_string(h.skills().join("drovx-ui/SKILL.md")).unwrap(), CARRIED);
         assert_eq!(std::fs::read_to_string(h.skills().join("drovx-ui/.drovx")).unwrap(), format!("drovx {}\n", crate::version()));
         assert_eq!(h.state("drovx-ui", "/drovx-ui"), State::Current);
-        assert_eq!(setup(&h.m, false, false).unwrap().changes, Vec::<String>::new(), "a second run changes nothing");
+        assert_eq!(setup(&h.m, false, false).unwrap().approval.changes, Vec::<String>::new(), "a second run changes nothing");
     }
 
     #[test]
@@ -720,13 +767,58 @@ mod tests {
         std::fs::write(ui.join("SKILL.md"), "Leo's own").unwrap();
         assert_eq!(h.state("drovx-ui", "/drovx-ui"), State::Conflict);
         let r = setup(&h.m, false, false).unwrap();
-        assert!(r.changes.is_empty(), "{r:?}");
+        assert!(r.approval.changes.is_empty(), "{r:?}");
         assert_eq!(std::fs::read_to_string(ui.join("SKILL.md")).unwrap(), "Leo's own");
         let r = setup(&h.m, true, true).unwrap();
-        assert_eq!(r.changes.len(), 1);
+        assert_eq!(r.approval.changes.len(), 1);
         assert_eq!(std::fs::read_to_string(ui.join("SKILL.md")).unwrap(), "Leo's own", "a forced dry run changes nothing either");
         setup(&h.m, false, true).unwrap();
         assert_eq!(std::fs::read_to_string(ui.join("SKILL.md")).unwrap(), CARRIED);
+    }
+
+    #[test]
+    fn force_only_removes_the_entry_in_the_preview() {
+        let h = Home::new("force-swap");
+        let ui = h.skills().join("drovx-ui");
+        std::fs::create_dir_all(h.skills()).unwrap();
+        std::fs::write(&ui, "foreign file").unwrap();
+        let file = super::setup(&h.m, true, None).unwrap();
+        std::fs::remove_file(&ui).unwrap();
+        std::fs::create_dir(&ui).unwrap();
+        std::fs::write(ui.join("notes.md"), "keep").unwrap();
+        assert!(super::setup(&h.m, true, Some(&file.approval)).is_err());
+        assert!(file.approval.changes[0].contains("file"));
+
+        let directory = super::setup(&h.m, true, None).unwrap();
+        assert!(directory.approval.changes[0].contains("directory and all its contents"));
+        std::fs::rename(&ui, h.dir.join("original")).unwrap();
+        std::fs::create_dir(&ui).unwrap();
+        std::fs::write(ui.join("notes.md"), "new notes").unwrap();
+        assert!(super::setup(&h.m, true, Some(&directory.approval)).is_err());
+        // Even a swap after the final plan check must not remove the new directory.
+        assert!(apply(&h.m, directory.items[0].fix.as_ref().unwrap()).is_err());
+        assert_eq!(std::fs::read_to_string(ui.join("notes.md")).unwrap(), "new notes");
+        assert_eq!(std::fs::read_to_string(h.dir.join("original/notes.md")).unwrap(), "keep");
+        assert!(setup(&h.m, false, true).unwrap().failed.is_empty());
+    }
+
+    #[test]
+    fn a_swap_during_the_move_is_restored_not_deleted() {
+        let h = Home::new("force-move");
+        let ui = h.skills().join("drovx-ui");
+        std::fs::create_dir_all(h.skills()).unwrap();
+        std::fs::write(&ui, "foreign file").unwrap();
+        let mv = h.dir.join("bin/mv");
+        std::fs::rename(&mv, h.dir.join("bin/real-mv")).unwrap();
+        h.program("mv", r#"if [ "$1" = -T ]; then
+            real-mv "$2" "$HOME/original"
+            mkdir "$2"
+            echo keep > "$2/notes.md"
+        fi
+        exec real-mv "$@""#);
+        let result = setup(&h.m, false, true).unwrap();
+        assert!(!result.failed.is_empty());
+        assert_eq!(std::fs::read_to_string(ui.join("notes.md")).unwrap(), "keep\n");
     }
 
     #[test]
@@ -755,8 +847,8 @@ mod tests {
         std::fs::create_dir_all(h.skills()).unwrap();
         let target = "first line\ntb=/not-a-browser\nrex=not-rex\nlast line";
         std::os::unix::fs::symlink(target, h.skills().join("drovx-ui")).unwrap();
-        let preview = run(&h.m, &Op::Preview).unwrap();
-        assert!(preview.changes.is_empty());
+        let preview = run(&h.m, "", &Op::Preview).unwrap();
+        assert!(preview.approval.changes.is_empty());
         assert_eq!(preview.items[0].state, State::Conflict);
         assert!(preview.items[0].note.contains("last line"));
         assert!(!preview.items[0].note.contains('\n'));
@@ -774,7 +866,7 @@ mod tests {
         assert_eq!(std::fs::read_link(h.skills().join("terminal-browser")).unwrap(), skill);
         assert_eq!(std::fs::read_to_string(h.dir.join("transport")).unwrap().trim(), "inline");
         assert!(r.items.iter().filter(|i| i.skill == "terminal-browser").all(|i| i.state == State::Current), "{r:?}");
-        assert!(setup(&h.m, false, false).unwrap().changes.is_empty(), "a second run changes nothing");
+        assert!(setup(&h.m, false, false).unwrap().approval.changes.is_empty(), "a second run changes nothing");
     }
 
     #[test]
@@ -806,7 +898,7 @@ mod tests {
         let dry = setup(&h.m, true, true).unwrap();
         clean();
         assert!(!h.skills().exists());
-        assert!(dry.changes.iter().any(|c| c.contains("render.transport")));
+        assert!(dry.approval.changes.iter().any(|c| c.contains("render.transport")));
         let r = setup(&h.m, false, false).unwrap();
         clean();
         assert!(r.failed.is_empty(), "{r:?}");
@@ -823,8 +915,8 @@ mod tests {
         assert_eq!(t.state, State::Outdated);
         assert!(t.note.contains("terminal-browser upgrade"), "{t:?}");
         let r = setup(&h.m, false, false).unwrap();
-        assert!(!r.changes.iter().any(|c| c.contains("transport")), "{r:?}");
-        assert!(setup(&h.m, false, false).unwrap().changes.is_empty());
+        assert!(!r.approval.changes.iter().any(|c| c.contains("transport")), "{r:?}");
+        assert!(setup(&h.m, false, false).unwrap().approval.changes.is_empty());
     }
 
     // Status and setup are separate: the dry run can report a different operation on the
@@ -858,11 +950,11 @@ mod tests {
         let h = Home::new("rex");
         fake_rex(&h);
         let preview = super::setup(&h.m, true, None).unwrap();
-        assert!(preview.changes.iter().any(|c| c.contains("create skill") && c.contains("/rex") && c.contains("create hook")), "{preview:?}");
+        assert!(preview.approval.changes.iter().any(|c| c.contains("create skill") && c.contains("/rex") && c.contains("create hook")), "{preview:?}");
         std::fs::write(h.dir.join("updated"), "").unwrap();
-        assert!(super::setup(&h.m, true, Some(&preview.changes)).is_err());
+        assert!(super::setup(&h.m, true, Some(&preview.approval)).is_err());
         std::fs::write(h.dir.join("foreign"), "").unwrap();
-        assert!(super::setup(&h.m, true, Some(&preview.changes)).is_err());
+        assert!(super::setup(&h.m, true, Some(&preview.approval)).is_err());
         assert!(!h.dir.join("done").exists());
         assert!(!h.skills().exists());
         std::fs::remove_file(h.dir.join("foreign")).unwrap();
@@ -871,7 +963,7 @@ mod tests {
         let calls = std::fs::read_to_string(h.dir.join("rex.log")).unwrap();
         assert!(calls.lines().all(|l| l.starts_with("--autostart=false skill ") && !l.contains("--force")), "{calls}");
         assert!(calls.contains("skill setup --dry-run --json"), "{calls}");
-        assert!(setup(&h.m, false, false).unwrap().changes.is_empty());
+        assert!(setup(&h.m, false, false).unwrap().approval.changes.is_empty());
     }
 
     #[test]
@@ -879,11 +971,11 @@ mod tests {
         let h = Home::new("rex-conflict");
         fake_rex(&h);
         std::fs::write(h.dir.join("foreign"), "").unwrap();
-        let preview = run(&h.m, &Op::Preview).unwrap();
-        assert_eq!(preview.changes.len(), 1);
-        assert!(offer(preview.changes.clone(), &h.dir.join("declined")).is_some());
+        let preview = run(&h.m, "", &Op::Preview).unwrap();
+        assert_eq!(preview.approval.changes.len(), 1);
+        assert!(offer(preview.approval.changes.clone(), &h.dir.join("declined")).is_some());
         assert!(preview.items.iter().any(|i| i.skill == "rex" && i.state == State::Conflict));
-        let r = run(&h.m, &Op::Setup(preview.changes)).unwrap();
+        let r = run(&h.m, "", &Op::Setup(preview.approval)).unwrap();
         assert_eq!(r.items[0].state, State::Current);
         assert!(!h.dir.join("done").exists());
     }

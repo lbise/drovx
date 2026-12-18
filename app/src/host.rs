@@ -23,9 +23,9 @@
 //!   (Escape stops; `recordKey(null)` too); `unbindKey(name)`, `resetKey(name)` (back to its defaults): each saved
 //!   to `settings.json`'s `keys` and applied
 //! - `close()`: closes the Settings tab
-//! - `skills(target, op, approvedChanges?)` → Promise of `{ home, items: [{ skill, path, state, note }], changes: [words],
-//!   failed: [words], dryRun }`: the agent skills on a machine (`skills.rs`; target `""` is this
-//!   machine, else a connected SSH host's); op `status`, `preview` (setup's dry run) or `setup`
+//! - `skills(target, op, approval?)` → Promise of `{ home, items: [{ skill, path, state, note }],
+//!   approval: { endpoint, changes: [words] }, failed: [words], dryRun }`. Target `""` is this machine,
+//!   else a connected SSH host. Op `status`, `preview` (dry run) or `setup` with that preview's approval.
 //! - `usage()`: local subscription snapshot ({ providers }, null while starting); `refreshUsage(id?)`
 //!   asks for a fresh reading from one provider or all of them
 //! - `rex()` → `{ connected, status, workspaces: [{ id, label, picked, status }], tabs: [{ id, label, icon, title?, picked, status }] }`:
@@ -130,8 +130,8 @@ fn install_app(host: &mut Host<'_>) -> JsResult<()> {
             Some("status") => Op::Status,
             Some("preview") => Op::Preview,
             Some("setup") => {
-                let changes = args.get(2).map(|v| json_of(&Data::from_val(ctx, *v)));
-                let Some(approved) = changes.and_then(|v| serde_json::from_value(v).ok()) else {
+                let preview = args.get(2).map(|v| json_of(&Data::from_val(ctx, *v)));
+                let Some(approved) = preview.and_then(|v| serde_json::from_value(v).ok()) else {
                     done.reject("Confirm the skill preview first.");
                     return Ok(());
                 };
