@@ -26,6 +26,8 @@ fn check_on(recording: &Path, name: &str, extra: &[&str]) -> (i32, String, Strin
 fn check_in(dir: &Path, recording: &Path, extra: &[&str]) -> (i32, String, String) {
     std::fs::create_dir_all(dir).unwrap();
     let (png, tree) = (dir.join("chat.png"), dir.join("tree.json"));
+    // Rune types every 35 ms. At 30 fps each character gets its own frame.
+    let fps = if extra.contains(&"--script") { "30" } else { "20" };
     let out = Command::new(env!("CARGO_BIN_EXE_drovx"))
         .args(["check", "chat", "--recording"])
         .arg(recording)
@@ -33,9 +35,10 @@ fn check_in(dir: &Path, recording: &Path, extra: &[&str]) -> (i32, String, Strin
         .arg(&png)
         .arg("--tree")
         .arg(&tree)
-        .args(["--size", "560x900", "--mode", "dark"])
+        .args(["--size", "560x900", "--mode", "dark", "--fps", fps])
         .args(extra)
         // A home of its own: the user's settings and shards play no part.
+        .env_remove("DROVX_HOME")
         .env("HOME", dir)
         .env("XDG_STATE_HOME", dir.join("state"))
         .env("DROVX_SHARDS", dir.join("shards"))
@@ -131,7 +134,8 @@ fn clicks(keys: &[&str]) -> PathBuf {
 /// The work recording (`work.jsonl`, from `fixtures/record_work.py`), after clicking `keys`.
 fn work(name: &str, keys: &[&str]) -> (String, String) {
     let script = clicks(keys);
-    let (code, stdout, tree) = check_on(&fixture("work.jsonl"), name, &["--size", "640x2000", "--script", script.to_str().unwrap()]);
+    // Opening successive steps depends on the animated layout between clicks.
+    let (code, stdout, tree) = check_on(&fixture("work.jsonl"), name, &["--size", "640x2000", "--fps", "60", "--script", script.to_str().unwrap()]);
     let _ = std::fs::remove_file(&script);
     assert_eq!(code, 0, "{stdout}");
     (stdout, tree)
@@ -395,7 +399,12 @@ fn working(name: &str, extra: &[Value]) -> PathBuf {
 fn play(name: &str, recording: &Path, steps: &[(Value, f64)]) -> (String, String) {
     let (script, end) = keys_script(name, steps);
     let wait = format!("{}", end + 1.0);
-    let (code, stdout, tree) = check_on(recording, name, &["--script", script.to_str().unwrap(), "--wait", &wait]);
+    let mut args = vec!["--script", script.to_str().unwrap(), "--wait", &wait];
+    // Rune samples drags per frame. Keep all the intermediate pointer movements.
+    if steps.iter().any(|(event, _)| event["type"] == "drag") {
+        args.extend(["--fps", "60"]);
+    }
+    let (code, stdout, tree) = check_on(recording, name, &args);
     let _ = std::fs::remove_file(&script);
     assert_eq!(code, 0, "{stdout}");
     (stdout, tree)
@@ -470,6 +479,17 @@ fn composer_text(tree: &str) -> String {
     let tree: Value = serde_json::from_str(tree).unwrap();
     let field = tree["elements"].as_array().unwrap().iter().find(|e| e["role"] == "textbox").unwrap_or_else(|| panic!("no composer in {tree}"));
     field["value"].as_str().or(field["text"].as_str()).unwrap_or("").to_owned()
+}
+
+#[test]
+fn scripted_typing_renders_between_adjacent_characters() {
+    let (script, _) = keys_script("typing-frames", &[typed("/impeccable")]);
+    // The p arrives at 0.705 s and the e at 0.740 s. Frame 22 at 30 fps is between them.
+    let wait = (22.0 / 30.0).to_string();
+    let (code, stdout, tree) = check("typing-frames", &["--script", script.to_str().unwrap(), "--wait", &wait]);
+    let _ = std::fs::remove_file(script);
+    assert_eq!(code, 0, "{stdout}");
+    assert_eq!(composer_text(&tree), "/imp");
 }
 
 #[test]

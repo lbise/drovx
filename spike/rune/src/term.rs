@@ -133,12 +133,6 @@ impl Pane {
         connection.commands.try_send(Command::Key(payload)).is_ok()
     }
 
-    pub fn paste(&self, text: String) {
-        if let Some((_, connection)) = self.connection() {
-            let _ = connection.commands.try_send(Command::Paste(text));
-        }
-    }
-
     pub fn view(&self) -> El {
         let Some(frame) = &self.frame else {
             return el().w_full().h_full().fill(rgb(0x1e1e2e)).padding(12.).child(text(self.status.clone()).color(rgb(0xcdd6f4)));
