@@ -24,8 +24,8 @@
 //!   to `settings.json`'s `keys` and applied
 //! - `close()`: closes the Settings tab
 //! - `skills(target, op, approval?)` → Promise of `{ home, items: [{ skill, path, state, note }],
-//!   approval: { endpoint, changes: [words] }, failed: [words], dryRun }`. Target `""` is this machine,
-//!   else a connected SSH host. Op `status`, `preview` (dry run) or `setup` with that preview's approval.
+//!   approval: { endpoint, changes: [words], entries }, failed: [words], dryRun }`. Target `""` is this
+//!   machine, else a connected SSH host. Op `status`, `preview` (dry run) or `setup` with the full approval unchanged.
 //! - `usage()`: local subscription snapshot ({ providers }, null while starting); `refreshUsage(id?)`
 //!   asks for a fresh reading from one provider or all of them
 //! - `rex()` → `{ connected, status, workspaces: [{ id, label, picked, status }], tabs: [{ id, label, icon, title?, picked, status }] }`:

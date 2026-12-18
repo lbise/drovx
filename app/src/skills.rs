@@ -64,33 +64,25 @@ pub struct Item {
     fix: Option<Fix>,
 }
 
-/// Non-following stat of a foreign entry. A directory needs an explicit recursive deletion warning.
-#[derive(Clone, Debug, PartialEq)]
-struct Replacement {
-    id: String,
-    directory: bool,
-}
-
-/// What setup does for an item.
+/// What setup does for an item. Existing entries carry their non-following stat identity.
 #[derive(Clone, Debug, PartialEq)]
 enum Fix {
-    /// Writes the carried drovx-ui into `dir`.
-    Ui { dir: String, replace: Option<Replacement> },
-    /// Points the link at `link` to `target`.
-    Link { link: String, target: String },
+    CreateUi { dir: String },
+    UpdateUi { dir: String, id: String },
+    ReplaceUi { dir: String, id: String, directory: bool },
+    Link { link: String, target: String, old: Option<String> },
     /// Sets the transport of terminal-browser (the program at `program`) to inline.
     Transport { program: String },
     /// Runs `rex skill setup`.
     Rex(Vec<String>),
 }
 
-/// Settings returns the preview unchanged. Only the CLI can authorize a replacement.
+/// Settings returns the approval unchanged. The endpoint and entry identities bind the displayed changes to the preview.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, serde::Deserialize)]
 pub struct Approval {
     pub changes: Vec<String>,
     pub endpoint: String,
-    #[serde(skip)]
-    replacement: Option<Replacement>,
+    entries: Vec<String>,
 }
 
 /// What a status or setup found: every item, what setup changed (or, in a dry run, would
@@ -126,7 +118,9 @@ s="${XDG_DATA_HOME:-$HOME/.local/share}/terminal-browser/app/skills/default/term
 if [ -f "$s/SKILL.md" ]; then field tb.skill "$s"; else s=; fi
 l="$d/terminal-browser"
 if [ -L "$l" ] && [ -n "$s" ] && [ "$l" -ef "$s" ]; then field tb.link :same
-elif [ -L "$l" ]; then field tb.link :link; field tb.to "$(readlink "$l")"
+elif [ -L "$l" ]; then
+  field tb.link :link; field tb.to "$(readlink "$l")"
+  field tb.id "$(LC_ALL=C stat -c '%d:%i:%f|%z' "$l" 2>/dev/null)"
 elif [ -e "$l" ]; then field tb.link :foreign
 else field tb.link :missing; fi
 field rex "$(command -v rex 2>/dev/null)""#;
@@ -167,7 +161,7 @@ pub fn status(m: &dyn Machine) -> Result<Report, String> {
             Err(e) => return Err(format!("terminal-browser config get render.transport: {e}")),
         }
     };
-    items.extend(terminal_browser(dir, tb, get("tb.skill"), get("tb.link"), get("tb.to"), transport.trim()));
+    items.extend(terminal_browser(dir, tb, get("tb.skill"), get("tb.link"), get("tb.to"), get("tb.id"), transport.trim()));
     if get("rex").is_empty() {
         items.push(Item { skill: "rex", path: format!("{dir}/rex"), state: State::NotApplicable, note: "Rex is not installed".into(), fix: None });
     } else {
@@ -189,25 +183,31 @@ fn drovx_ui(dir: &str, found: &str, to: &str, by: &str, id: &str) -> Item {
         ":file" => (State::Conflict, "a file not written by drovx".into()),
         _ => (State::Conflict, "a directory not written by drovx".into()),
     };
-    let replace = (state == State::Conflict).then(|| Replacement { id: id.to_owned(), directory: !matches!(found, ":link" | ":file") });
-    let fix = Some(Fix::Ui { dir: path.clone(), replace });
+    let fix = match state {
+        State::Missing => Some(Fix::CreateUi { dir: path.clone() }),
+        State::Outdated => Some(Fix::UpdateUi { dir: path.clone(), id: id.to_owned() }),
+        State::Conflict => Some(Fix::ReplaceUi { dir: path.clone(), id: id.to_owned(), directory: !matches!(found, ":link" | ":file") }),
+        _ => None,
+    };
     Item { skill: "drovx-ui", path, state, note, fix }
 }
 
-fn terminal_browser(dir: &str, program: &str, skill: &str, link: &str, to: &str, transport: &str) -> Vec<Item> {
+fn terminal_browser(dir: &str, program: &str, skill: &str, link: &str, to: &str, id: &str, transport: &str) -> Vec<Item> {
     let path = format!("{dir}/terminal-browser");
     if program.is_empty() {
         return vec![Item { skill: "terminal-browser", path, state: State::NotApplicable, note: format!("not installed (install: {BROWSER_INSTALL})"), fix: None }];
     }
-    let fix = (!skill.is_empty()).then(|| Fix::Link { link: path.clone(), target: skill.to_owned() });
     let (state, note) = match link {
         _ if skill.is_empty() => (State::NotApplicable, "cannot find the skill its install ships".into()),
         ":same" => (State::Current, String::new()),
         ":missing" => (State::Missing, String::new()),
         ":foreign" => (State::Conflict, "not a link to terminal-browser's skill".into()),
-        ":link" if to.ends_with("/terminal-browser/app/skills/default/terminal-browser") => (State::Outdated, format!("links to {to}")),
+        ":link" if to.ends_with("/terminal-browser/app/skills/default/terminal-browser") => (State::Outdated, format!("links to {to:?}")),
         _ => (State::Conflict, format!("a link to {to:?}, not terminal-browser's skill")),
     };
+    let fix = matches!(state, State::Missing | State::Outdated).then(|| Fix::Link {
+        link: path.clone(), target: skill.to_owned(), old: (state == State::Outdated).then(|| id.to_owned()),
+    });
     let mut items = vec![Item { skill: "terminal-browser", path, state, note, fix }];
     let setting = "render.transport".to_owned();
     items.push(match transport {
@@ -351,21 +351,19 @@ fn plan(m: &dyn Machine, items: &[Item], force: bool) -> Result<Vec<(String, Fix
     plan.extend(rex_preview(m, items)?);
     for i in items {
         let Some(fix) = &i.fix else { continue };
-        let words = match (fix, i.state) {
-            (Fix::Ui { dir, .. }, State::Missing) => format!("write drovx-ui to {dir}"),
-            (Fix::Ui { dir, .. }, State::Outdated) => format!("update drovx-ui in {dir} ({})", i.note),
-            (Fix::Ui { dir, replace: Some(entry) }, State::Conflict) if force => {
-                if entry.id.is_empty() {
-                    return Err(format!("Cannot identify {dir} for safe replacement."));
-                }
-                if entry.directory {
+        let words = match fix {
+            Fix::CreateUi { dir } => format!("write drovx-ui to {dir}"),
+            Fix::UpdateUi { dir, .. } => format!("update drovx-ui in {dir} ({})", i.note),
+            Fix::ReplaceUi { dir, directory, .. } if force => {
+                if *directory {
                     format!("remove the directory and all its contents at {dir} and install drovx-ui")
                 } else {
                     format!("replace {dir} ({}) with drovx-ui", i.note)
                 }
             }
-            (Fix::Link { link, target }, State::Missing | State::Outdated) => format!("link {link} to {target}"),
-            (Fix::Transport { .. }, State::Outdated) => "set terminal-browser's render.transport to inline".to_owned(),
+            Fix::Link { link, target, old: None } => format!("link {link} to {target}"),
+            Fix::Link { link, target, old: Some(_) } => format!("replace the link {link} ({}) with a link to {target}", i.note),
+            Fix::Transport { .. } => "set terminal-browser's render.transport to inline".to_owned(),
             _ => continue,
         };
         plan.push((words, fix.clone()));
@@ -373,45 +371,65 @@ fn plan(m: &dyn Machine, items: &[Item], force: bool) -> Result<Vec<(String, Fix
     Ok(plan)
 }
 
+/// Publish without clobbering. For replacements, isolate the old entry and verify
+/// what moved before removing it. Never recursively clean up an unverified entry.
+const PUBLISH: &str = r#"set -eu
+    d=$1; id=$2
+    changed() { echo "The entry at $d changed. Review a new preview." >&2; exit 1; }
+    mkdir -p "${d%/*}"
+    cd -P "${d%/*}"
+    name="./${d##*/}"
+    tmp=$(mktemp -d "$name.drovx-new.XXXXXXXX")
+    cleanup() {
+        if [ -e "$tmp/old" ] || [ -L "$tmp/old" ]; then mv -nT "$tmp/old" "$name"; fi
+        rm -rf "$tmp/new"; rmdir "$tmp"
+    }
+    trap cleanup EXIT
+    if [ "$3" = ui ]; then
+        mkdir -m 700 "$tmp/new"
+        cat > "$tmp/new/SKILL.md"; printf 'drovx %s\n' "$4" > "$tmp/new/.drovx"
+    fi
+    if [ -n "$id" ]; then
+        [ "$3" != link ] || [ -L "$name" ] || changed
+        [ "$(LC_ALL=C stat -c '%d:%i:%f|%z' "$name")" = "$id" ] || changed
+        mv -T "$name" "$tmp/old"
+        # Rename changes ctime, but not device, inode or mode.
+        [ "$(stat -c '%d:%i:%f' "$tmp/old")" = "${id%%|*}" ] || changed
+    fi
+    if [ "$3" = link ]; then
+        ln -sT "$4" "$name" || changed
+        rm -f "$tmp/old"
+    else
+        mv -nT "$tmp/new" "$name"
+        [ ! -d "$tmp/new" ] || changed
+        rm -rf "$tmp/old"
+    fi"#;
+
+/// Pin the managed directory as cwd. A concurrent rename can make the update
+/// fail, but neither move can follow a new symlink at the old pathname.
+const UPDATE_UI: &str = r#"set -eu
+    d=$1; id=$2
+    changed() { echo "The entry at $d changed. Review a new preview." >&2; exit 1; }
+    check() { [ "$(stat -c '%d:%i:%f' "$d")" = "${id%%|*}" ] || changed; }
+    cd -P "$d" || changed
+    [ "$(LC_ALL=C stat -c '%d:%i:%f|%z' .)" = "$id" ] || changed
+    check
+    [ ! -L .drovx ] && [ -f .drovx ] || changed
+    case "$(head -n 1 .drovx)" in "drovx "*) ;; *) changed;; esac
+    tmp=$(mktemp -d ./.drovx-new.XXXXXXXX); trap 'rm -rf "$tmp"' EXIT
+    cat > "$tmp/SKILL.md"; printf 'drovx %s\n' "$3" > "$tmp/.drovx"
+    mv -fT "$tmp/SKILL.md" ./SKILL.md
+    check
+    mv -fT "$tmp/.drovx" ./.drovx
+    check"#;
+
 fn apply(m: &dyn Machine, fix: &Fix) -> Result<(), String> {
+    let skill = Some(CARRIED.as_bytes());
     match fix {
-        Fix::Ui { dir, replace } => {
-            let write = r#"set -eu
-                d="$1"; mkdir -p "${d%/*}"
-                tmp=$(mktemp -d "$d.drovx-new.XXXXXXXX")
-                trap 'rm -rf "$tmp/new"; rmdir "$tmp"' EXIT
-                mkdir -m 700 "$tmp/new"
-                cat > "$tmp/new/SKILL.md"; printf 'drovx %s\n' "$2" > "$tmp/new/.drovx"
-                if [ -n "$3" ]; then
-                    changed() { echo "The entry at $d changed. Review a new preview." >&2; exit 1; }
-                    [ "$(LC_ALL=C stat -c '%d:%i:%f|%z' "$d")" = "$3" ] || changed
-                    mv -T "$d" "$tmp/old"
-                    # Rename changes ctime. Verify the moved entry before deleting anything.
-                    if [ "$(stat -c '%d:%i:%f' "$tmp/old")" != "${3%%|*}" ]; then
-                        mv -nT "$tmp/old" "$d"
-                        changed
-                    fi
-                elif [ -e "$d" ] || [ -L "$d" ]; then
-                    if [ ! -L "$d" ] && [ ! -L "$d/.drovx" ] && [ -f "$d/.drovx" ] &&
-                        case "$(head -n 1 "$d/.drovx")" in "drovx "*) true;; *) false;; esac
-                    then
-                        mv -fT "$tmp/new/SKILL.md" "$d/SKILL.md"
-                        mv -fT "$tmp/new/.drovx" "$d/.drovx"
-                        exit
-                    fi
-                    echo "Unmanaged drovx-ui at $d" >&2; exit 1
-                fi
-                mv -nT "$tmp/new" "$d"
-                [ ! -d "$tmp/new" ] || { echo "Entry appeared at $d" >&2; exit 1; }
-                rm -rf "$tmp/old""#;
-            m.sh(write, &[dir, &crate::version(), replace.as_ref().map_or("", |entry| &entry.id)], Some(CARRIED.as_bytes())).map(drop)
-        }
-        Fix::Link { link, target } => {
-            let relink = r#"l="$1"
-                [ -L "$l" ] || [ ! -e "$l" ] || { echo "$l is not a link" >&2; exit 1; }
-                mkdir -p "${l%/*}" && ln -sfn "$2" "$l""#;
-            m.sh(relink, &[link, target], None).map(drop)
-        }
+        Fix::CreateUi { dir } => m.sh(PUBLISH, &[dir, "", "ui", &crate::version()], skill).map(drop),
+        Fix::ReplaceUi { dir, id, .. } => m.sh(PUBLISH, &[dir, id, "ui", &crate::version()], skill).map(drop),
+        Fix::UpdateUi { dir, id } => m.sh(UPDATE_UI, &[dir, id, &crate::version()], skill).map(drop),
+        Fix::Link { link, target, old } => m.sh(PUBLISH, &[link, old.as_deref().unwrap_or(""), "link", target], None).map(drop),
         Fix::Transport { program } => m.sh(BROWSER_CONFIG, &[program, "set", "render.transport", "inline"], None).map(drop),
         Fix::Rex(paths) => {
             let paths: Vec<_> = paths.iter().map(String::as_str).collect();
@@ -429,21 +447,30 @@ fn setup(m: &dyn Machine, force: bool, approved: Option<&Approval>) -> Result<Re
     let found = status(m)?;
     let plan = plan(m, &found.items, force)?;
     let changes = plan.iter().map(|(words, _)| words.clone()).collect();
-    let replacement = plan.iter().find_map(|(_, fix)| match fix {
-        Fix::Ui { replace, .. } => replace.clone(),
+    let entries: Vec<_> = plan.iter().filter_map(|(_, fix)| match fix {
+        Fix::UpdateUi { id, .. } | Fix::ReplaceUi { id, .. } | Fix::Link { old: Some(id), .. } => Some(id.clone()),
         _ => None,
-    });
-    let approval = Approval { changes, replacement, ..Approval::default() };
+    }).collect();
+    if entries.iter().any(String::is_empty) {
+        return Err("Cannot identify an existing skill for safe setup. Check stat on this machine.".into());
+    }
+    let approval = Approval { changes, entries, ..Approval::default() };
     let Some(approved) = approved else {
         return Ok(Report { approval, dry_run: true, ..found });
     };
-    if approved.changes != approval.changes || approved.replacement != approval.replacement {
+    if approved.changes != approval.changes || approved.entries != approval.entries {
         return Err("The skills changed. Review the new preview before setting up.".into());
     }
     if plan.is_empty() {
         return Ok(found);
     }
-    let mut failed: Vec<_> = plan.iter().filter_map(|(words, fix)| apply(m, fix).err().map(|e| format!("{words}: {e}"))).collect();
+    let mut failed = Vec::new();
+    for (words, fix) in &plan {
+        if let Err(e) = apply(m, fix) {
+            failed.push(format!("{words}: {e}"));
+            break;
+        }
+    }
     let after = status(m)?;
     if failed.is_empty() && plan.iter().any(|(_, fix)| matches!(fix, Fix::Transport { .. }))
         && !after.items.iter().any(|i| i.path == "render.transport" && i.state == State::Current)
@@ -578,7 +605,8 @@ pub fn command(args: &[String]) -> ! {
 /// trust rule is offered): what setup would change, while Leo has not said no to those changes.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Offer {
-    pub changes: Vec<String>,
+    #[serde(flatten)]
+    approval: Approval,
     /// Setup runs.
     pub busy: bool,
     /// Why the last setup did not finish.
@@ -592,19 +620,20 @@ fn declined_path() -> PathBuf {
     crate::state_dir().join("skills-declined")
 }
 
-/// The offer for `changes`: none when there is nothing to change or Leo said no to these.
-fn offer(changes: Vec<String>, declined: &Path) -> Option<Offer> {
+/// Remember declines by displayed changes, but keep the full preview for a yes.
+fn offer(approval: Approval, declined: &Path) -> Option<Offer> {
+    let changes = &approval.changes;
     if changes.is_empty() || std::fs::read_to_string(declined).is_ok_and(|no| no == changes.join("\n")) {
         return None;
     }
-    Some(Offer { changes, ..Offer::default() })
+    Some(Offer { approval, ..Offer::default() })
 }
 
 /// Looks at this machine's skills (off the UI thread) and makes the offer if there is something
 /// to set up.
 pub fn check() {
     match setup(&Local::default(), false, None) {
-        Ok(r) => *OFFER.lock().unwrap() = offer(r.approval.changes, &declined_path()),
+        Ok(r) => *OFFER.lock().unwrap() = offer(r.approval, &declined_path()),
         Err(e) => eprintln!("drovx: {e}"),
     }
 }
@@ -623,13 +652,13 @@ pub fn answer(yes: bool) {
         if let Some(dir) = declined.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let _ = std::fs::write(declined, offer.changes.join("\n"));
+        let _ = std::fs::write(declined, offer.approval.changes.join("\n"));
         *o = None;
         return;
     }
     offer.busy = true;
     offer.problem = None;
-    let approved = Approval { changes: offer.changes.clone(), ..Approval::default() };
+    let approved = offer.approval.clone();
     std::thread::spawn(move || {
         let m = Local::default();
         let problem = match setup(&m, false, Some(&approved)) {
@@ -638,8 +667,8 @@ pub fn answer(yes: bool) {
             Err(e) => Some(e),
         };
         let retry = problem.map(|why| {
-            let changes = setup(&m, false, None).map(|r| r.approval.changes).unwrap_or(approved.changes);
-            Offer { changes, busy: false, problem: Some(why) }
+            let approval = setup(&m, false, None).map(|r| r.approval).unwrap_or(approved);
+            Offer { approval, busy: false, problem: Some(why) }
         });
         *OFFER.lock().unwrap() = retry;
         crate::agent::touch_all();
@@ -760,6 +789,30 @@ mod tests {
     }
 
     #[test]
+    fn managed_update_rejects_a_swap_to_a_checkout_during_the_first_move() {
+        let h = Home::new("managed-swap");
+        let ui = h.skills().join("drovx-ui");
+        let checkout = h.dir.join("checkout");
+        std::fs::create_dir_all(&ui).unwrap();
+        std::fs::write(ui.join(".drovx"), "drovx old\n").unwrap();
+        std::fs::create_dir(&checkout).unwrap();
+        std::fs::write(checkout.join("SKILL.md"), "personal").unwrap();
+        std::fs::rename(h.dir.join("bin/mv"), h.dir.join("bin/real-mv")).unwrap();
+        h.program("mv", r#"if [ "$1" = -fT ] && [ ! -e "$HOME/original" ]; then
+            d="$HOME/.agents/skills/drovx-ui"
+            real-mv "$d" "$HOME/original"
+            ln -s "$HOME/checkout" "$d"
+        fi
+        exec real-mv "$@""#);
+
+        let result = setup(&h.m, false, false).unwrap();
+        assert!(ui.is_symlink());
+        assert_eq!(std::fs::read_to_string(checkout.join("SKILL.md")).unwrap(), "personal");
+        assert!(!checkout.join(".drovx").exists());
+        assert!(!result.failed.is_empty());
+    }
+
+    #[test]
     fn a_drovx_ui_drovx_did_not_write_is_left_alone_unless_forced() {
         let h = Home::new("conflict");
         let ui = h.skills().join("drovx-ui");
@@ -870,6 +923,38 @@ mod tests {
     }
 
     #[test]
+    fn a_browser_link_appearing_during_rex_setup_is_left_alone() {
+        let h = Home::new("browser-appeared");
+        h.browser();
+        fake_rex(&h);
+        std::fs::create_dir_all(h.skills()).unwrap();
+        std::fs::create_dir(h.dir.join("checkout")).unwrap();
+        let result = setup(&h.m, false, false).unwrap();
+        assert!(h.dir.join("done").exists());
+        assert_eq!(std::fs::read_link(h.skills().join("terminal-browser")).unwrap(), h.dir.join("checkout"));
+        assert!(!result.failed.is_empty());
+        assert_eq!(std::fs::read_to_string(h.dir.join("transport")).unwrap(), "auto\n", "stop for a fresh preview");
+    }
+
+    #[test]
+    fn only_the_previewed_outdated_browser_link_can_be_replaced() {
+        let h = Home::new("browser-replaced");
+        let skill = h.browser();
+        std::fs::create_dir_all(h.skills()).unwrap();
+        let link = h.skills().join("terminal-browser");
+        let old = h.dir.join("old/terminal-browser/app/skills/default/terminal-browser");
+        std::os::unix::fs::symlink(&old, &link).unwrap();
+        let preview = run(&h.m, "", &Op::Preview).unwrap();
+        std::fs::rename(&link, h.dir.join("previous")).unwrap();
+        std::os::unix::fs::symlink(&old, &link).unwrap();
+        assert!(run(&h.m, "", &Op::Setup(preview.approval)).is_err());
+        assert!(apply(&h.m, preview.items[1].fix.as_ref().unwrap()).is_err());
+        assert_eq!(std::fs::read_link(&link).unwrap(), old);
+        assert!(setup(&h.m, false, false).unwrap().failed.is_empty());
+        assert_eq!(std::fs::read_link(link).unwrap(), skill);
+    }
+
+    #[test]
     fn browser_first_run_effects_stay_out_of_the_users_home_even_on_config_get() {
         let mut h = Home::new("first-run");
         h.browser();
@@ -940,6 +1025,7 @@ mod tests {
                     echo "{\"dry_run\":true,\"scope\":\"user\",\"action\":\"install\",\"steps\":[{\"harnesses\":[\"codex\"],\"kind\":\"skill\",\"path\":\"$path\",\"change\":\"$change\"},{\"harnesses\":[\"codex\"],\"kind\":\"hook\",\"path\":\"$HOME/hooks.json\",\"change\":\"created\"}]}"
                     [ "$state" != foreign ]
                 else
+                    if [ -d "$HOME/checkout" ]; then ln -s "$HOME/checkout" "$HOME/.agents/skills/terminal-browser"; fi
                     touch "$HOME/done"
                 fi ;;
             esac"#);
@@ -973,7 +1059,7 @@ mod tests {
         std::fs::write(h.dir.join("foreign"), "").unwrap();
         let preview = run(&h.m, "", &Op::Preview).unwrap();
         assert_eq!(preview.approval.changes.len(), 1);
-        assert!(offer(preview.approval.changes.clone(), &h.dir.join("declined")).is_some());
+        assert!(offer(preview.approval.clone(), &h.dir.join("declined")).is_some());
         assert!(preview.items.iter().any(|i| i.skill == "rex" && i.state == State::Conflict));
         let r = run(&h.m, "", &Op::Setup(preview.approval)).unwrap();
         assert_eq!(r.items[0].state, State::Current);
@@ -1017,12 +1103,15 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("drovx-skills-{}-offer", std::process::id()));
         let declined = dir.join("skills-declined");
         let changes = vec!["write drovx-ui to /home/you/.agents/skills/drovx-ui".to_owned()];
-        assert!(offer(vec![], &declined).is_none(), "nothing to change, nothing offered");
-        assert_eq!(offer(changes.clone(), &declined).unwrap().changes, changes);
+        let approval = Approval { changes: changes.clone(), entries: vec!["entry".into()], ..Approval::default() };
+        assert!(offer(Approval::default(), &declined).is_none(), "nothing to change, nothing offered");
+        let shown = offer(approval.clone(), &declined).unwrap();
+        assert_eq!(shown.approval, approval);
+        assert_eq!(serde_json::json!(shown)["changes"], serde_json::json!(changes));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(&declined, changes.join("\n")).unwrap();
-        assert!(offer(changes.clone(), &declined).is_none(), "a no is remembered");
-        assert!(offer(vec!["update drovx-ui".into()], &declined).is_some(), "other changes are offered again");
+        assert!(offer(approval, &declined).is_none(), "a no is remembered");
+        assert!(offer(Approval { changes: vec!["update drovx-ui".into()], ..Approval::default() }, &declined).is_some(), "other changes are offered again");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
