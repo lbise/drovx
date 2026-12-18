@@ -60,6 +60,30 @@ fn mirror(s: &mut State, key: &str) {
     EDITS.with(|m| m.borrow_mut().insert(key.to_owned(), e));
 }
 
+/// Mark the list and filter without adding a layout element or intercepting the target's click.
+pub fn picker_region(chat: String) -> HostNode {
+    struct Picker(String);
+
+    HostNode::new("pickerRegion", move |a| {
+        let [child] = std::mem::take(&mut a.children).try_into().map_err(|_| "ui.pickerRegion needs one child")?;
+        let mut region = child.data(Picker(chat.clone()));
+        if let Some(dismiss) = a.press_later("onDismiss") {
+            let chat = chat.clone();
+            region = region.on_any_press(move |_: &mut State, _, point, tx| {
+                let (chat, dismiss) = (chat.clone(), dismiss.clone());
+                tx.element_at(point.window_x, point.window_y, move |s: &mut State, hit, tx| {
+                    let owner = hit.as_ref().and_then(|el| el.data::<Picker>());
+                    if owner.is_none_or(|p| p.0 != chat) {
+                        dismiss.run(s, tx, vec![]);
+                    }
+                });
+            });
+        }
+        Ok(region)
+    })
+    .props(|p| p == "onDismiss")
+}
+
 /// `ui.input`, in the settings' interface font at the text size.
 pub fn input(size: f32, owner: String, chat: Option<String>) -> HostNode {
     HostNode::new("input", move |a| {

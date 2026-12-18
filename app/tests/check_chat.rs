@@ -743,6 +743,38 @@ fn ctrl_l_opens_the_model_picker_typing_filters_it_and_enter_picks() {
 }
 
 #[test]
+fn clicking_outside_the_model_picker_restores_the_draft_without_sending() {
+    let rec = idle_with_models("picker-outside", &[]);
+    let click = (json!({ "type": "click", "key": "transcript-frame" }), 0.5);
+    let (stdout, tree) = play("picker-outside", &rec, &[typed("keep  this"), ctrl("l"), typed("gem"), click]);
+    let _ = std::fs::remove_file(rec);
+    assert_eq!(composer_text(&tree), "keep  this");
+    assert!(!tree.contains("model:google/gemini-3-pro"));
+    assert!(actions(&stdout).is_empty(), "{stdout}");
+}
+
+#[test]
+fn clicking_the_filter_then_a_model_selects_it_once() {
+    let rec = idle_with_models("picker-row", &[]);
+    let click = |key: &str| (json!({ "type": "click", "key": key }), 0.5);
+    let steps = [typed("draft"), click("model"), click("composer:check"), typed("gem"), click("model:google/gemini-3-pro")];
+    let (stdout, tree) = play("picker-row", &rec, &steps);
+    let _ = std::fs::remove_file(rec);
+    assert_eq!(composer_text(&tree), "draft");
+    assert_eq!(configs(&stdout), [json!({ "model": "google/gemini-3-pro" })], "{stdout}");
+}
+
+#[test]
+fn clicking_reuse_while_filtering_still_adds_the_message_once() {
+    let rec = recording("picker-reuse", "work.jsonl", None, &models_lines("ahp-chat:/x", "high"));
+    let click = (json!({ "type": "click", "key": "reuse:t2", "hold": 0.3 }), 0.5);
+    let (stdout, tree) = play("picker-reuse", &rec, &[typed("draft"), ctrl("l"), typed("o"), click]);
+    let _ = std::fs::remove_file(rec);
+    assert_eq!(composer_text(&tree), "draft\n\nNow run the benchmarks");
+    assert!(actions(&stdout).is_empty(), "{stdout}");
+}
+
+#[test]
 fn escape_closes_the_picker_and_arrows_move_in_it() {
     let rec = idle_with_models("picker-keys", &[]);
     let (stdout, tree) = play("picker-escape", &rec, &[ctrl("l"), key("Escape")]);

@@ -1823,6 +1823,9 @@ function composer(st) {
   // Plain Enter sends when it is the send key; else it breaks the line.
   const enterSends = K.send.keys.includes("enter");
   const resizable = !ask && !picker;
+  // The list and editor live in separate parts of the tree. Presses in either stay in the picker.
+  const modelRegion = (child, props = {}) => !ask && picker?.kind === "model" ? ui.pickerRegion(props, [child]) : child;
+  const popup = ask ? askCard(ask) : picker ? pickerView(st) : items.length > 0 && commandMenu(items);
   const browsing = viewing || choosing;
   const shortcuts = st.subagents.length ? K.subagents.keys : [];
   const keys = browsing ? MENU_KEYS : ask ? askKeys(ask) : composerKeys(st, items, K);
@@ -1846,7 +1849,7 @@ function composer(st) {
     notice && errorMessage("notice", notice, "warning"),
     !viewing && copyFailure(),
     pendingList(st),
-    ask ? askCard(ask) : picker ? pickerView(st) : items.length > 0 && commandMenu(items),
+    modelRegion(popup, { onDismiss: () => { picker = null; } }),
     // While the picker is open, the field filters it (the draft waits).
     ui.col({ key: "field", w: "full", minH: 0, shrink: true, fill: "card", border: "input", borderWidth: 1, radius: 12 }, [
       resizable && ui.box({
@@ -1854,7 +1857,7 @@ function composer(st) {
         help: "Drag to resize · Click to fit the draft",
       }, [ui.box({ w: 36, h: 3, radius: 2, fill: "input" }, [])]),
       resizable && st.images.length > 0 && ui.col({ key: "attachments", w: "full", px: 12, pb: 6, maxH: 192, scrollY: true }, [pictures(st.images, true)]),
-      ui.box({ key: "editor", w: "full", px: 12, pt: resizable ? 0 : 10, pb: 8, minH: kit.CONTROL, shrink: true, scrollY: true, ...height }, [
+      modelRegion(ui.box({ key: "editor", w: "full", px: 12, pt: resizable ? 0 : 10, pb: 8, minH: kit.CONTROL, shrink: true, scrollY: true, ...height }, [
         ui.input({
           key: `composer:${st.id}`,
           acceptImages: resizable && !browsing,
@@ -1874,7 +1877,7 @@ function composer(st) {
           },
           newlineOnEnter: !ask && !picker && !enterSends,
         }),
-      ]),
+      ])),
       !ask && (picker || items.length
         ? kit.meta(pickerHint(K), { px: 12, pb: 8, w: "full", noWrap: false, wrap: true })
         : composerTools(st, K)),
