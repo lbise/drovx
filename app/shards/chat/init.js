@@ -71,7 +71,7 @@ const app = require("@drovx/app");
 let draft = null;
 // The composer grows with the draft until dragged. A click on the grip restores automatic height.
 let editorHeight = null;
-let textHeight = 0;
+let viewportHeight = 0;
 let editorWidth = kit.size.md * 32;
 let dragStart = 0;
 // The last message sent (Up in an empty composer brings it back).
@@ -1824,7 +1824,7 @@ function pickerHint(K) {
 function resizeEditor(e) {
   if (e.cancelled) return;
   if (e.phase === "down") {
-    dragStart = editorHeight ? Math.min(editorHeight, textHeight) : Math.min(230, textHeight);
+    dragStart = viewportHeight;
   } else if (Math.abs(e.dy) >= 3) {
     editorHeight = Math.max(Math.round(kit.size.md * 1.45), Math.round(dragStart - e.dy));
   } else if (e.phase === "up") {
@@ -1875,12 +1875,11 @@ function composer(st) {
         help: "Drag to resize · Click to fit the draft",
       }, [ui.box({ w: 36, h: 3, radius: 2, fill: "input" }, [])]),
       resizable && st.images.length > 0 && ui.col({ key: "attachments", w: "full", px: 12, pb: 6, maxH: 192, scrollY: true }, [pictures(st.images, true)]),
-      // A row stretches the input to the viewport height, leaving Rune no overflow to scroll.
-      modelRegion(ui.col({ key: "editor", w: "full", px: 12, pt: resizable ? 0 : 10, pb: 8, minH: kit.CONTROL, shrink: true, scrollY: true, ...height }, [
+      modelRegion(ui.box({ key: "editor", w: "full", px: 12, pt: resizable ? 0 : 10, pb: 8, minH: kit.CONTROL, shrink: true, ...height }, [
         ui.input({
           key: `composer:${st.id}`,
           acceptImages: resizable && !browsing,
-          onHeight: (e) => { textHeight = e.height; editorWidth = e.width; },
+          onHeight: (e) => { viewportHeight = e.height; editorWidth = e.width; },
           value: ask ? asking.replies[asking.at].words : picker ? picker.filter : draft,
           label: ask ? "Your answer to the agent's question" : picker ? LABELS[picker.kind] : "Message to the agent",
           placeholder: ask ? askPlaceholder(ask) : picker ? LABELS[picker.kind] : st.working ? "Steer or queue a follow-up" : "Ask the agent",

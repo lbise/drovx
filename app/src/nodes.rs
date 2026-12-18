@@ -217,20 +217,22 @@ pub fn input(size: f32, owner: String, chat: Option<String>) -> HostNode {
                 }
             }).accepts_extensions(crate::agent::images::EXTENSIONS);
         }
-        if chat.is_some() {
-            // Fill the extra space when the composer is dragged taller than the draft.
-            field = field.grow(1.);
-        }
-        if let Some(report) = a.press_later("onHeight") {
-            field = field.on_layout_tx(move |s: &mut State, [_, _, w, h], tx| {
-                report.run(s, tx, vec![("height", Data::Number(h.into())), ("width", Data::Number(w.into()))]);
-            });
-        }
         if a.flag("newlineOnEnter") {
             field = field.return_inserts_newline(true);
         }
         if a.flag("disabled") {
             field = field.disabled(true);
+        }
+        if chat.is_some() {
+            // Measure the viewport for the resize grip, but let the input fill it or grow beyond it.
+            field = rune::col().key("editor-viewport").w_full()
+                .scroll(rune::ScrollSpec { stick_bottom: false })
+                .child(field.grow(1.));
+        }
+        if let Some(report) = a.press_later("onHeight") {
+            field = field.on_layout_tx(move |s: &mut State, [_, _, w, h], tx| {
+                report.run(s, tx, vec![("height", Data::Number(h.into())), ("width", Data::Number(w.into()))]);
+            });
         }
         Ok(field)
     })
