@@ -22,6 +22,7 @@ mod settings;
 mod shard;
 #[cfg(test)]
 mod shard_tabs;
+mod skills;
 mod ssh;
 mod theme;
 mod usage;
@@ -293,10 +294,19 @@ pub enum Request {
     ScrollToBottom(String),
     /// Scroll the element keyed so into the middle of its viewport.
     ScrollCenter(String),
+    /// Look at or set up the agent skills on a machine (`""`: this one, else a connected host).
+    Skills(String, skills::Op, rune_psychoscript::Completer),
 }
 
 static REQUESTS: Mutex<Vec<Request>> = Mutex::new(Vec::new());
 static WAKER: Mutex<Option<Waker>> = Mutex::new(None);
+
+/// Redraws the window (from any thread).
+pub fn wake() {
+    if let Some(w) = WAKER.lock().unwrap().as_ref() {
+        w();
+    }
+}
 
 pub fn request(r: Request) {
     REQUESTS.lock().unwrap().push(r);
@@ -627,6 +637,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 }
             }
             Request::Copy(text, done) => copy_text(text, Some(done), tx),
+            Request::Skills(target, op, done) => s.skills(&target, op, done),
             Request::PickImages(id) => {
                 let options = rune::FileDialogOptions { title: "Attach images".into(), ..Default::default() }
                     .filter("Images", agent::images::EXTENSIONS);
@@ -1156,15 +1167,13 @@ usage:
   drovx check <shard> [...]  render one shard headless, print its log (drovx check --help)
   drovx snap [...]           draw what the window shows now (live panes) to a PNG (drovx snap --help)
   drovx --skill              print the agent skill for building shards (Markdown)
+  drovx skills [...]         agent skills locally or over SSH: status, setup (drovx skills --help)
   drovx dev <flags>          Rune's developer tools: --snap, --script, --tree, ... (drovx dev --help)
   drovx --version            the version and build
   drovx --help               this help
 
 Files: ~/.config/drovx/ (settings.json, shards/, themes/, kit/, lib/); logs in ~/.local/state/drovx/logs/.
 $DROVX_HOME moves both to $DROVX_HOME/config and $DROVX_HOME/state (a development build's own).";
-
-/// The agent skill: how to build shards (`drovx --skill`), the repository's `skills/drovx-ui`.
-const SKILL: &str = include_str!("../../skills/drovx-ui/SKILL.md");
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -1179,10 +1188,11 @@ fn main() {
             std::process::exit(0);
         }
         Some("--skill") => {
-            print!("{SKILL}");
+            print!("{}", skills::CARRIED);
             std::process::exit(0);
         }
         Some("snap") => snap(&args[1..]),
+        Some("skills") => skills::command(&args[1..]),
         Some("check") if args.get(1).is_some_and(|a| a == "--help" || a == "-h") => {
             println!("{CHECK_USAGE}");
             std::process::exit(0);

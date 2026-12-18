@@ -2,6 +2,7 @@
 use crate::{
     State,
     rex::client::Client,
+    skills,
     ssh::{Host, Tunnel},
 };
 
@@ -60,6 +61,27 @@ impl State {
             });
         }
         self.rex.invalidate();
+    }
+
+    /// Settings' look at, or setup of, the agent skills on a machine: this one (`""`) on a thread
+    /// of its own, a connected host by its SSH worker.
+    pub fn skills(&self, target: &str, op: skills::Op, done: rune_psychoscript::Completer) {
+        if target.is_empty() {
+            rune_psychoscript::spawn_blocking(move || {
+                let r = skills::run(&crate::install::Local::default(), "", &op);
+                if matches!(op, skills::Op::Setup(_)) {
+                    skills::check();
+                    crate::agent::touch_all();
+                }
+                crate::host::settle_skills(done, r);
+            });
+            return;
+        }
+        let client = if self.rex.target() == target { Some(&self.rex) } else { self.background.get(target) };
+        match client.and_then(|c| c.remote.as_ref()) {
+            Some(tunnel) => tunnel.skills(op, done),
+            None => crate::host::settle_skills(done, Err(format!("{target} is not connected"))),
+        }
     }
 
     pub fn configure_hosts(&mut self, next: &[Host]) {

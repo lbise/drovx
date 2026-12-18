@@ -19,6 +19,12 @@ pub struct Host {
     pub startup: bool,
 }
 
+impl Host {
+    pub fn address(&self) -> String {
+        if self.port.is_empty() { self.target.clone() } else { format!("{}:{}", self.target, self.port) }
+    }
+}
+
 pub fn hosts(value: &serde_json::Value) -> Result<Vec<Host>, &'static str> {
     let hosts = Vec::<Host>::deserialize(value).map_err(|_| "Expected a list of SSH hosts.")?;
     for (i, h) in hosts.iter().enumerate() {
@@ -62,6 +68,7 @@ pub struct Tunnel {
 enum Request {
     Agents(HashSet<String>),
     Install,
+    Skills(crate::skills::Op, rune_psychoscript::Completer),
 }
 
 pub enum Update {
@@ -71,9 +78,7 @@ pub enum Update {
 
 impl Tunnel {
     pub fn open(host: Host, wake: rune::Waker) -> Result<Self, String> {
-        // Short paths (sockaddr_un), private even when several windows use the same alias.
-        let tmp =
-            tempfile::Builder::new().prefix("drovx-").permissions(std::fs::Permissions::from_mode(0o700)).tempdir_in("/tmp").map_err(|e| e.to_string())?;
+        let tmp = socket_dir()?;
         let dir = tmp.path().to_owned();
         let (requests, rx) = mpsc::channel();
         let (tx, updates) = mpsc::channel();
@@ -94,6 +99,7 @@ impl Tunnel {
                     match rx.recv_timeout(Duration::from_secs(3)) {
                         Ok(Request::Agents(next)) => agents = next,
                         Ok(Request::Install) => send(Update::Installed(Err("SSH disconnected. Try New agent again.".into()))),
+                        Ok(Request::Skills(_, done)) => crate::host::settle_skills(done, Err("SSH disconnected. Try again once it reconnects.".into())),
                         Err(RecvTimeoutError::Disconnected) => return,
                         Err(RecvTimeoutError::Timeout) => break,
                     }
@@ -126,6 +132,27 @@ impl Tunnel {
     pub fn install(&self) {
         let _ = self.requests.send(Request::Install);
     }
+
+    /// Looks at or sets up the host's agent skills (`skills.rs`), on the SSH worker.
+    pub fn skills(&self, op: crate::skills::Op, done: rune_psychoscript::Completer) {
+        if let Err(mpsc::SendError(Request::Skills(_, done))) = self.requests.send(Request::Skills(op, done)) {
+            crate::host::settle_skills(done, Err("SSH is not running.".into()));
+        }
+    }
+}
+
+fn socket_dir() -> Result<tempfile::TempDir, String> {
+    // Short paths (sockaddr_un), private even when several clients use the same alias.
+    tempfile::Builder::new().prefix("drovx-").permissions(std::fs::Permissions::from_mode(0o700)).tempdir_in("/tmp").map_err(|e| e.to_string())
+}
+
+/// CLI operations share a private connection through confirmation and application.
+/// No Rex discovery or forwards: even a machine without Rex can be set up.
+pub fn with_machine<T>(host: &Host, run: impl FnOnce(&dyn Machine) -> Result<T, String>) -> Result<T, String> {
+    let tmp = socket_dir()?;
+    let remote = Remote(tmp.path());
+    let _master = remote.master(host)?;
+    run(&remote)
 }
 
 struct Master(Child);
@@ -138,6 +165,54 @@ impl Drop for Master {
 }
 
 struct Remote<'a>(&'a Path);
+
+/// Run the real SSH Machine with a stand-in for ssh that hands the quoted command and
+/// stdin to a shell in a different home. Give only the test child this PATH.
+#[cfg(test)]
+#[test]
+fn skills_on_a_remote_machine() {
+    use crate::skills::{self, Op};
+
+    if let Some(home) = std::env::var_os("DROVX_TEST_SKILLS_REMOTE") {
+        let remote = Remote(Path::new(&home));
+        let mut host = Host { target: "user@lab".into(), port: "2200".into(), socket: String::new(), startup: false };
+        let preview = skills::run(&remote, &host.address(), &Op::Preview).unwrap();
+        assert_eq!(Path::new(&preview.home), Path::new(&home));
+        let file = Path::new(&home).join(".agents/skills/drovx-ui/SKILL.md");
+        assert!(!file.exists());
+        // Same alias, home and operations, but another port can mean another machine.
+        host.port = "2201".into();
+        let next = skills::run(&remote, &host.address(), &Op::Preview).unwrap();
+        assert_eq!(preview.approval.changes, next.approval.changes);
+        assert!(skills::run(&remote, &host.address(), &Op::Setup(preview.approval)).is_err());
+        assert!(!file.exists());
+        let result = skills::run(&remote, &host.address(), &Op::Setup(next.approval)).unwrap();
+        assert!(result.failed.is_empty(), "{result:?}");
+        assert_eq!(std::fs::read_to_string(file).unwrap(), skills::CARRIED);
+        assert!(skills::run(&remote, &host.address(), &Op::Preview).unwrap().approval.changes.is_empty());
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("host's home");
+    let bin = dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    for tool in ["sh", "cat", "cmp", "head", "mkdir", "mktemp", "mv", "rm", "rmdir", "stat"] {
+        std::os::unix::fs::symlink(Path::new("/usr/bin").join(tool), bin.join(tool)).unwrap();
+    }
+    install::tests::write_program(&bin.join("ssh"), r#"#!/bin/sh
+        for command do :; done
+        HOME="$DROVX_TEST_SKILLS_REMOTE" exec sh -c "$command""#);
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", std::thread::current().name().unwrap()])
+        .env_clear()
+        .env("PATH", bin)
+        .env("HOME", dir.path())
+        .env("DROVX_TEST_SKILLS_REMOTE", home)
+        .status().unwrap();
+    assert!(status.success());
+    assert!(!dir.path().join(".agents").exists());
+}
 
 impl Machine for Remote<'_> {
     fn sh(&self, script: &str, args: &[&str], input: Option<&[u8]>) -> Result<String, String> {
@@ -171,7 +246,7 @@ impl Remote<'_> {
         Ok(())
     }
 
-    fn session(&self, host: &Host, rx: &Receiver<Request>, agents: &mut HashSet<String>, send: &impl Fn(Update)) -> Result<(), String> {
+    fn master(&self, host: &Host) -> Result<Master, String> {
         let control = self.0.join("control");
         let _ = std::fs::remove_file(&control);
         let mut cmd = Command::new("ssh");
@@ -208,6 +283,11 @@ impl Remote<'_> {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+        Ok(master)
+    }
+
+    fn session(&self, host: &Host, rx: &Receiver<Request>, agents: &mut HashSet<String>, send: &impl Fn(Update)) -> Result<(), String> {
+        let mut master = self.master(host)?;
         let rex = if host.socket.is_empty() {
             let info = self.sh(r#"PATH="$PATH:$HOME/.local/bin" rex whoami --json"#, &[], None)?;
             let json: serde_json::Value = serde_json::from_str(&info).map_err(|e| format!("rex whoami: {e}"))?;
@@ -233,6 +313,7 @@ impl Remote<'_> {
             match rx.recv_timeout(Duration::from_millis(500)) {
                 Ok(Request::Agents(next)) => *agents = next,
                 Ok(Request::Install) => send(Update::Installed(install::install(self, &install::carried()))),
+                Ok(Request::Skills(op, done)) => crate::host::settle_skills(done, crate::skills::run(self, &host.address(), &op)),
                 Err(RecvTimeoutError::Disconnected) => return Ok(()),
                 Err(RecvTimeoutError::Timeout) => {
                     if master.0.try_wait().map_err(|e| e.to_string())?.is_some() {

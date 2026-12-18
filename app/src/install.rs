@@ -46,7 +46,8 @@ pub fn problem() -> Option<String> {
     HOST.lock().unwrap().as_ref().and_then(|r| r.as_ref().err()).map(|why| format!("drovx could not install its agent host: {why}"))
 }
 
-/// Installs the host and checks the trust rule, off the UI thread; `wake` when done.
+/// Installs the host and checks the trust rule and the agent skills (`skills.rs`), off the UI
+/// thread; `wake` when done.
 pub fn setup(wake: impl Fn() + Send + 'static) {
     std::thread::spawn(move || {
         let host = host_program();
@@ -56,6 +57,7 @@ pub fn setup(wake: impl Fn() + Send + 'static) {
                 Err(why) => eprintln!("drovx: {why}"),
             }
         }
+        crate::skills::check();
         wake();
     });
 }
@@ -228,7 +230,7 @@ fn version(program: &Path) -> Result<String, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
@@ -245,9 +247,16 @@ mod tests {
     fn carried(dir: &Path, version: &str) -> PathBuf {
         let path = dir.join("carried/drovx-agent-host");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, format!("#!/bin/sh\necho 'drovx-agent-host {version}'\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_program(&path, &format!("#!/bin/sh\necho 'drovx-agent-host {version}'\n"));
         path
+    }
+
+    /// Writes a program for a test to run, by a child process: a file the tests' own process
+    /// held open for writing could leak into a command another test starts meanwhile, and running
+    /// it would then fail ("Text file busy").
+    pub fn write_program(path: &Path, script: &str) {
+        let r = run(std::process::Command::new("sh").args(["-c", r#"cat > "$1" && chmod 755 "$1""#, "sh"]).arg(path), Some(script.as_bytes()));
+        r.unwrap_or_else(|e| panic!("cannot write {}: {e}", path.display()));
     }
 
     /// The machine, with its data folder in `dir/data`.
