@@ -68,8 +68,8 @@ impl State {
     pub fn skills(&self, target: &str, op: skills::Op, done: rune_psychoscript::Completer) {
         if target.is_empty() {
             rune_psychoscript::spawn_blocking(move || {
-                let r = skills::run(&crate::install::Local::default(), op);
-                if op == skills::Op::Setup {
+                let r = skills::run(&crate::install::Local::default(), &op);
+                if matches!(op, skills::Op::Setup(_)) {
                     skills::check();
                     crate::agent::touch_all();
                 }

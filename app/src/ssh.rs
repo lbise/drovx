@@ -148,6 +148,47 @@ impl Drop for Master {
 
 struct Remote<'a>(&'a Path);
 
+/// Run the real SSH Machine with a stand-in for ssh that hands the quoted command and
+/// stdin to a shell in a different home. Give only the test child this PATH.
+#[cfg(test)]
+#[test]
+fn skills_on_a_remote_machine() {
+    use crate::skills::{self, Op};
+
+    if let Some(home) = std::env::var_os("DROVX_TEST_SKILLS_REMOTE") {
+        let remote = Remote(Path::new(&home));
+        let preview = skills::run(&remote, &Op::Preview).unwrap();
+        assert_eq!(Path::new(&preview.home), Path::new(&home));
+        let file = Path::new(&home).join(".agents/skills/drovx-ui/SKILL.md");
+        assert!(!file.exists());
+        let result = skills::run(&remote, &Op::Setup(preview.changes)).unwrap();
+        assert!(result.failed.is_empty(), "{result:?}");
+        assert_eq!(std::fs::read_to_string(file).unwrap(), skills::CARRIED);
+        assert!(skills::run(&remote, &Op::Preview).unwrap().changes.is_empty());
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("host's home");
+    let bin = dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    for tool in ["sh", "cat", "cmp", "head", "mkdir", "mktemp", "mv", "rm"] {
+        std::os::unix::fs::symlink(Path::new("/usr/bin").join(tool), bin.join(tool)).unwrap();
+    }
+    install::tests::write_program(&bin.join("ssh"), r#"#!/bin/sh
+        for command do :; done
+        HOME="$DROVX_TEST_SKILLS_REMOTE" exec sh -c "$command""#);
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", std::thread::current().name().unwrap()])
+        .env_clear()
+        .env("PATH", bin)
+        .env("HOME", dir.path())
+        .env("DROVX_TEST_SKILLS_REMOTE", home)
+        .status().unwrap();
+    assert!(status.success());
+    assert!(!dir.path().join(".agents").exists());
+}
+
 impl Machine for Remote<'_> {
     fn sh(&self, script: &str, args: &[&str], input: Option<&[u8]>) -> Result<String, String> {
         // ssh joins arguments into a single shell command. Quote every word, including
@@ -242,7 +283,7 @@ impl Remote<'_> {
             match rx.recv_timeout(Duration::from_millis(500)) {
                 Ok(Request::Agents(next)) => *agents = next,
                 Ok(Request::Install) => send(Update::Installed(install::install(self, &install::carried()))),
-                Ok(Request::Skills(op, done)) => crate::host::settle_skills(done, crate::skills::run(self, op)),
+                Ok(Request::Skills(op, done)) => crate::host::settle_skills(done, crate::skills::run(self, &op)),
                 Err(RecvTimeoutError::Disconnected) => return Ok(()),
                 Err(RecvTimeoutError::Timeout) => {
                     if master.0.try_wait().map_err(|e| e.to_string())?.is_some() {

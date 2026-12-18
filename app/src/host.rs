@@ -23,7 +23,7 @@
 //!   (Escape stops; `recordKey(null)` too); `unbindKey(name)`, `resetKey(name)` (back to its defaults): each saved
 //!   to `settings.json`'s `keys` and applied
 //! - `close()`: closes the Settings tab
-//! - `skills(target, op)` → Promise of `{ home, items: [{ skill, path, state, note }], changes: [words],
+//! - `skills(target, op, approvedChanges?)` → Promise of `{ home, items: [{ skill, path, state, note }], changes: [words],
 //!   failed: [words], dryRun }`: the agent skills on a machine (`skills.rs`; target `""` is this
 //!   machine, else a connected SSH host's); op `status`, `preview` (setup's dry run) or `setup`
 //! - `usage()`: local subscription snapshot ({ providers }, null while starting); `refreshUsage(id?)`
@@ -121,14 +121,29 @@ fn install_app(host: &mut Host<'_>) -> JsResult<()> {
         Ok(())
     })?;
     let skills = host.async_function("skills", |ctx, args, done| {
-        let target = args.first().and_then(|v| ctx.as_str(*v)).unwrap_or_default();
-        match args.get(1).and_then(|v| ctx.as_str(*v)).as_deref().and_then(crate::skills::Op::named) {
-            Some(op) => {
-                PENDING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                crate::request(crate::Request::Skills(target, op, done));
+        use crate::skills::Op;
+        let Some(target) = args.first().and_then(|v| ctx.as_str(*v)) else {
+            done.reject("skills needs a machine");
+            return Ok(());
+        };
+        let op = match args.get(1).and_then(|v| ctx.as_str(*v)).as_deref() {
+            Some("status") => Op::Status,
+            Some("preview") => Op::Preview,
+            Some("setup") => {
+                let changes = args.get(2).map(|v| json_of(&Data::from_val(ctx, *v)));
+                let Some(approved) = changes.and_then(|v| serde_json::from_value(v).ok()) else {
+                    done.reject("Confirm the skill preview first.");
+                    return Ok(());
+                };
+                Op::Setup(approved)
             }
-            None => done.reject("skills(target, op): op is status, preview or setup"),
-        }
+            _ => {
+                done.reject("Expected status, preview or setup");
+                return Ok(());
+            }
+        };
+        PENDING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        crate::request(crate::Request::Skills(target, op, done));
         Ok(())
     })?;
     let ctx = host.ctx();

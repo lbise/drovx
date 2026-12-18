@@ -196,18 +196,21 @@ function hostsPage({ hosts, hostError: invalid, path }) {
 // Skills: the agent skills on each machine (`skills.rs`), looked at only once this section is
 // open. Set up shows setup's dry run first, and changes nothing until it is confirmed.
 // By machine ("" is this one): { report, error, busy: "status" | "preview" | "setup", preview }.
-let skills = {};
+const skills = Object.create(null);
 
 function askSkills(target, op) {
   const m = skills[target] || (skills[target] = {});
   if (m.busy) return;
   m.busy = op;
   m.error = "";
-  app.skills(target, op).then((r) => {
-    if (op === "preview") m.preview = r;
-    else { m.preview = null; m.report = r; }
+  app.skills(target, op, op === "setup" ? m.preview.changes : null).then((r) => {
+    m.report = r;
+    m.preview = op === "preview" ? r : null;
     if (op === "setup" && r.failed.length) m.error = r.failed.join("\n");
-  }, (e) => { m.error = String((e && e.message) || e); }).then(() => { m.busy = null; });
+  }, (e) => {
+    m.preview = null;
+    m.error = String((e && e.message) || e);
+  }).then(() => { m.busy = null; });
 }
 
 const SKILL_TONE = { current: "success", missing: "warning", outdated: "warning", conflict: "danger", "not-applicable": "neutral" };
@@ -215,7 +218,10 @@ const SKILL_WORDS = { current: "Current", missing: "Missing", outdated: "Outdate
 
 function skillsMachine(target, name, connected) {
   const note = (words, color, key) => kit.meta(words, { key, w: "full", wrap: true, noWrap: false, color: color || "muted", selectable: true });
-  if (!connected) return block(name, [ui.col({ w: "full", px: kit.PAD }, [note("Connect to this host to see its skills.")])]);
+  if (!connected) {
+    delete skills[target];
+    return block(name, [ui.col({ w: "full", px: kit.PAD }, [note("Connect to this host to see its skills.")])]);
+  }
   const m = skills[target];
   if (!m) askSkills(target, "status");
   const r = m && m.report;
@@ -226,14 +232,14 @@ function skillsMachine(target, name, connected) {
       kit.meta(short(i.path), { grow: 1, minW: 0, truncate: true, help: i.path }),
       kit.chip(SKILL_WORDS[i.state] || i.state, SKILL_TONE[i.state]),
     ]),
-    i.note ? note(i.note, "dim") : null,
+    i.note ? note(i.note, "muted") : null,
   ])) : [!(m && m.error) && ui.col({ w: "full", px: kit.PAD }, [note("Looking…")])];
   const busy = m && m.busy;
   const p = m && m.preview;
   const actions = p
     ? ui.col({ key: "preview", w: "full", gap: 8, px: kit.PAD, pt: 8 }, [
       p.changes.length
-        ? kit.body("Set up would:", { weight: "medium" })
+        ? kit.body("Apply these changes?", { weight: "medium" })
         : note("Nothing to set up. A conflict is left alone; drovx skills setup --force replaces it."),
       ...p.changes.map((c, n) => note("• " + c, "text", `change-${n}`)),
       ui.row({ w: "full", justify: "end", gap: 8 }, [
@@ -254,7 +260,7 @@ function skillsPage({ hosts }) {
   return [
     ui.col({ w: "full", px: kit.PAD, pt: 16, gap: 4 }, [
       kit.body("What an agent in drovx reads to build panels (drovx-ui), show web pages (terminal-browser) and drive Rex, in each machine's ~/.agents/skills.", { w: "full", wrap: true }),
-      kit.meta("A drovx-ui drovx did not write is left alone. terminal-browser is set up only where it is installed.", { w: "full", wrap: true, noWrap: false }),
+      kit.meta("Setup leaves your own drovx-ui skill alone and only configures terminal-browser if it’s installed.", { w: "full", wrap: true, noWrap: false }),
     ]),
     skillsMachine("", "This machine", true),
     ...hosts.map((h) => {
