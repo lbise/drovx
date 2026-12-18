@@ -382,6 +382,7 @@ const PUBLISH: &str = r#"set -eu
     tmp=$(mktemp -d "$name.drovx-new.XXXXXXXX")
     cleanup() {
         if [ -e "$tmp/old" ] || [ -L "$tmp/old" ]; then mv -nT "$tmp/old" "$name"; fi
+        rm -f "$tmp/pin"
         rm -rf "$tmp/new"; rmdir "$tmp"
     }
     trap cleanup EXIT
@@ -391,9 +392,21 @@ const PUBLISH: &str = r#"set -eu
     fi
     if [ -n "$id" ]; then
         [ "$3" != link ] || [ -L "$name" ] || changed
-        [ "$(LC_ALL=C stat -c '%d:%i:%f|%z' "$name")" = "$id" ] || changed
+        # Keep the inode allocated across mv, even if the name is unlinked and recreated.
+        if [ ! -L "$name" ] && [ -d "$name" ]; then
+            exec 3<"$name/"
+            [ "$(LC_ALL=C stat -Lc '%d:%i:%f|%z' /proc/self/fd/3)" = "$id" ] || changed
+        else
+            # Pin the entry itself, never a symlink's target. Hard-linking changes ctime,
+            # so check birth time across ln and refuse to guess when it isn't available.
+            before=$(LC_ALL=C stat -c '%d:%i:%f|%z|%w' "$name")
+            [ "${before%|*}" = "$id" ] || changed
+            birth=${before##*|}
+            case "$birth" in ""|-|\?) echo "Cannot verify the birth time of $d" >&2; exit 1;; esac
+            ln -PT "$name" "$tmp/pin"
+            [ "$(LC_ALL=C stat -c '%d:%i:%f|%w' "$tmp/pin")" = "${id%%|*}|$birth" ] || changed
+        fi
         mv -T "$name" "$tmp/old"
-        # Rename changes ctime, but not device, inode or mode.
         [ "$(stat -c '%d:%i:%f' "$tmp/old")" = "${id%%|*}" ] || changed
     fi
     if [ "$3" = link ]; then
@@ -861,17 +874,61 @@ mod tests {
         let ui = h.skills().join("drovx-ui");
         std::fs::create_dir_all(h.skills()).unwrap();
         std::fs::write(&ui, "foreign file").unwrap();
-        let mv = h.dir.join("bin/mv");
-        std::fs::rename(&mv, h.dir.join("bin/real-mv")).unwrap();
-        h.program("mv", r#"if [ "$1" = -T ]; then
-            real-mv "$2" "$HOME/original"
-            mkdir "$2"
-            echo keep > "$2/notes.md"
-        fi
-        exec real-mv "$@""#);
+        swap_during_move(&h, r#"real-mv "$2" "$HOME/original"; mkdir "$2"; echo keep > "$2/notes.md""#);
         let result = setup(&h.m, false, true).unwrap();
         assert!(!result.failed.is_empty());
         assert_eq!(std::fs::read_to_string(ui.join("notes.md")).unwrap(), "keep\n");
+    }
+
+    fn swap_during_move(h: &Home, swap: &str) {
+        std::fs::rename(h.dir.join("bin/mv"), h.dir.join("bin/real-mv")).unwrap();
+        h.program("mv", &format!(r#"set -e
+            if [ "$1" = -T ]; then
+                {swap}
+            fi
+            exec real-mv "$@""#));
+    }
+
+    #[test]
+    fn a_recreated_directory_during_force_keeps_its_new_contents() {
+        let h = Home::new("recreate-directory");
+        let ui = h.skills().join("drovx-ui");
+        std::fs::create_dir_all(&ui).unwrap();
+        // Unlike a rename, removing the approved directory lets the filesystem reuse its inode.
+        swap_during_move(&h, r#"rmdir "$2"; mkdir "$2"; echo keep > "$2/notes.md""#);
+        let result = setup(&h.m, false, true).unwrap();
+        assert!(!result.failed.is_empty(), "accepted the recreated directory");
+        assert_eq!(std::fs::read_to_string(ui.join("notes.md")).unwrap(), "keep\n");
+        assert!(!ui.join(".drovx").exists());
+    }
+
+    #[test]
+    fn a_recreated_browser_link_during_replacement_is_restored() {
+        let h = Home::new("recreate-link");
+        h.browser();
+        std::fs::create_dir_all(h.skills()).unwrap();
+        let link = h.skills().join("terminal-browser");
+        std::os::unix::fs::symlink("old/terminal-browser/app/skills/default/terminal-browser", &link).unwrap();
+        swap_during_move(&h, r#"rm "$2"; ln -s "$HOME/checkout" "$2""#);
+        let result = setup(&h.m, false, false).unwrap();
+        assert!(!result.failed.is_empty(), "accepted the recreated link");
+        assert_eq!(std::fs::read_link(link).unwrap(), h.dir.join("checkout"));
+    }
+
+    #[test]
+    fn force_refuses_an_unverifiable_link() {
+        let h = Home::new("no-birth-time");
+        let ui = h.skills().join("drovx-ui");
+        std::fs::create_dir_all(h.skills()).unwrap();
+        std::os::unix::fs::symlink("personal", &ui).unwrap();
+        std::fs::rename(h.dir.join("bin/stat"), h.dir.join("bin/real-stat")).unwrap();
+        h.program("stat", r#"case "$2" in
+            *%w) exec real-stat "$1" "${2%\%w}-" "$3";;
+            *) exec real-stat "$@";;
+        esac"#);
+        let result = setup(&h.m, false, true).unwrap();
+        assert!(result.failed.iter().any(|e| e.contains("birth time")));
+        assert_eq!(std::fs::read_link(ui).unwrap(), Path::new("personal"));
     }
 
     #[test]
