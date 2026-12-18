@@ -1119,7 +1119,7 @@ usage:
   drovx check <shard> [...]  render one shard headless, print its log (drovx check --help)
   drovx snap [...]           draw what the window shows now (live panes) to a PNG (drovx snap --help)
   drovx --skill              print the agent skill for building shards (Markdown)
-  drovx skills [...]         the agent skills on this machine: status, setup (drovx skills --help)
+  drovx skills [...]         agent skills locally or over SSH: status, setup (drovx skills --help)
   drovx dev <flags>          Rune's developer tools: --snap, --script, --tree, ... (drovx dev --help)
   drovx --version            the version and build
   drovx --help               this help

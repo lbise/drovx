@@ -72,9 +72,7 @@ pub enum Update {
 
 impl Tunnel {
     pub fn open(host: Host, wake: rune::Waker) -> Result<Self, String> {
-        // Short paths (sockaddr_un), private even when several windows use the same alias.
-        let tmp =
-            tempfile::Builder::new().prefix("drovx-").permissions(std::fs::Permissions::from_mode(0o700)).tempdir_in("/tmp").map_err(|e| e.to_string())?;
+        let tmp = socket_dir()?;
         let dir = tmp.path().to_owned();
         let (requests, rx) = mpsc::channel();
         let (tx, updates) = mpsc::channel();
@@ -135,6 +133,20 @@ impl Tunnel {
             crate::host::settle_skills(done, Err("SSH is not running.".into()));
         }
     }
+}
+
+fn socket_dir() -> Result<tempfile::TempDir, String> {
+    // Short paths (sockaddr_un), private even when several clients use the same alias.
+    tempfile::Builder::new().prefix("drovx-").permissions(std::fs::Permissions::from_mode(0o700)).tempdir_in("/tmp").map_err(|e| e.to_string())
+}
+
+/// CLI operations share a private connection through confirmation and application.
+/// No Rex discovery or forwards: even a machine without Rex can be set up.
+pub fn with_machine<T>(host: &Host, run: impl FnOnce(&dyn Machine) -> Result<T, String>) -> Result<T, String> {
+    let tmp = socket_dir()?;
+    let remote = Remote(tmp.path());
+    let _master = remote.master(host)?;
+    run(&remote)
 }
 
 struct Master(Child);
@@ -221,7 +233,7 @@ impl Remote<'_> {
         Ok(())
     }
 
-    fn session(&self, host: &Host, rx: &Receiver<Request>, agents: &mut HashSet<String>, send: &impl Fn(Update)) -> Result<(), String> {
+    fn master(&self, host: &Host) -> Result<Master, String> {
         let control = self.0.join("control");
         let _ = std::fs::remove_file(&control);
         let mut cmd = Command::new("ssh");
@@ -258,6 +270,11 @@ impl Remote<'_> {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+        Ok(master)
+    }
+
+    fn session(&self, host: &Host, rx: &Receiver<Request>, agents: &mut HashSet<String>, send: &impl Fn(Update)) -> Result<(), String> {
+        let mut master = self.master(host)?;
         let rex = if host.socket.is_empty() {
             let info = self.sh(r#"PATH="$PATH:$HOME/.local/bin" rex whoami --json"#, &[], None)?;
             let json: serde_json::Value = serde_json::from_str(&info).map_err(|e| format!("rex whoami: {e}"))?;

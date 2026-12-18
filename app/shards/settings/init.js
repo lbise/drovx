@@ -240,7 +240,7 @@ function skillsMachine(target, name, connected) {
     ? ui.col({ key: "preview", w: "full", gap: 8, px: kit.PAD, pt: 8 }, [
       p.changes.length
         ? kit.body("Apply these changes?", { weight: "medium" })
-        : note("Nothing to set up. A conflict is left alone; drovx skills setup --force replaces it."),
+        : note("Nothing to set up. Conflicting skills are left alone."),
       ...p.changes.map((c, n) => note("• " + c, "text", `change-${n}`)),
       ui.row({ w: "full", justify: "end", gap: 8 }, [
         kit.button(p.changes.length ? "Cancel" : "Close", () => { m.preview = null; }, { key: `skills-cancel-${target}`, disabled: !!busy }),

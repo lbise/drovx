@@ -68,13 +68,13 @@ pub struct Item {
 #[derive(Clone, Debug, PartialEq)]
 enum Fix {
     /// Writes the carried drovx-ui into `dir`.
-    Ui { dir: String },
+    Ui { dir: String, replace: bool },
     /// Points the link at `link` to `target`.
     Link { link: String, target: String },
     /// Sets the transport of terminal-browser (the program at `program`) to inline.
     Transport { program: String },
     /// Runs `rex skill setup`.
-    Rex,
+    Rex(Vec<String>),
 }
 
 /// What a status or setup found: every item, what setup changed (or, in a dry run, would
@@ -90,27 +90,28 @@ pub struct Report {
     pub dry_run: bool,
 }
 
-/// What the machine has: one `key=value` per line. The carried skill comes on stdin, to compare.
+/// NUL terminates each field: links and paths may contain newlines or backslashes.
+/// The carried skill comes on stdin, to compare.
 const PROBE: &str = r#"PATH="$PATH:$HOME/.local/bin"
-echo "home=$HOME"; d="$HOME/.agents/skills"; echo "dir=$d"
+field() { printf '%s=%s\0' "$1" "$2"; }
+field home "$HOME"; d="$HOME/.agents/skills"; field dir "$d"
 u="$d/drovx-ui"
-if [ -L "$u" ]; then echo "ui=:link"; echo "ui.to=$(readlink "$u")"
-elif [ ! -e "$u" ]; then echo "ui=:missing"
+if [ -L "$u" ]; then field ui :link; field ui.to "$(readlink "$u")"
+elif [ ! -e "$u" ]; then field ui :missing
 elif [ -f "$u/.drovx" ] && [ ! -L "$u/.drovx" ]; then
-  if cmp -s - "$u/SKILL.md"; then echo "ui=:same"; else echo "ui=:differs"; fi
-  echo "ui.by=$(head -n 1 "$u/.drovx")"
-else echo "ui=:foreign"; fi
+  if cmp -s - "$u/SKILL.md"; then field ui :same; else field ui :differs; fi
+  field ui.by "$(head -n 1 "$u/.drovx")"
+else field ui :foreign; fi
 cat > /dev/null
-tb=$(command -v terminal-browser 2>/dev/null); echo "tb=$tb"
+field tb "$(command -v terminal-browser 2>/dev/null)"
 s="${XDG_DATA_HOME:-$HOME/.local/share}/terminal-browser/app/skills/default/terminal-browser"
-if [ -f "$s/SKILL.md" ]; then echo "tb.skill=$s"; else s=; fi
+if [ -f "$s/SKILL.md" ]; then field tb.skill "$s"; else s=; fi
 l="$d/terminal-browser"
-if [ -L "$l" ] && [ -n "$s" ] && [ "$l" -ef "$s" ]; then echo "tb.link=:same"
-elif [ -L "$l" ]; then echo "tb.link=$(readlink "$l")"; [ -e "$l" ] || echo "tb.dangling=1"
-elif [ -e "$l" ]; then echo "tb.link=:foreign"
-else echo "tb.link=:missing"; fi
-echo "rex=$(command -v rex 2>/dev/null)"
-true"#;
+if [ -L "$l" ] && [ -n "$s" ] && [ "$l" -ef "$s" ]; then field tb.link :same
+elif [ -L "$l" ]; then field tb.link :link; field tb.to "$(readlink "$l")"
+elif [ -e "$l" ]; then field tb.link :foreign
+else field tb.link :missing; fi
+field rex "$(command -v rex 2>/dev/null)""#;
 
 // Even "config get" in v0.19 runs first-use setup (agent links, state and editor settings).
 // Give it a private home and no inherited XDG or agent overrides. On reads expose only a
@@ -132,7 +133,7 @@ const REX: &str = r#"PATH="$PATH:$HOME/.local/bin"; exec rex --autostart=false s
 /// The skills on the machine.
 pub fn status(m: &dyn Machine) -> Result<Report, String> {
     let said = m.sh(PROBE, &[], Some(CARRIED.as_bytes())).map_err(|e| format!("cannot look at the machine's skills: {e}"))?;
-    let get = |key: &str| said.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix('=')).unwrap_or("");
+    let get = |key: &str| said.split_terminator('\0').find_map(|l| l.strip_prefix(key)?.strip_prefix('=')).unwrap_or("");
     let dir = get("dir");
     if !dir.starts_with('/') {
         return Err(format!("cannot tell where the machine's skills go: {said:?}"));
@@ -148,30 +149,32 @@ pub fn status(m: &dyn Machine) -> Result<Report, String> {
             Err(e) => return Err(format!("terminal-browser config get render.transport: {e}")),
         }
     };
-    items.extend(terminal_browser(dir, tb, get("tb.skill"), get("tb.link"), !get("tb.dangling").is_empty(), transport.trim()));
+    items.extend(terminal_browser(dir, tb, get("tb.skill"), get("tb.link"), get("tb.to"), transport.trim()));
     if get("rex").is_empty() {
         items.push(Item { skill: "rex", path: format!("{dir}/rex"), state: State::NotApplicable, note: "Rex is not installed".into(), fix: None });
     } else {
         let json = m.sh(REX, &["status", "--json"], None).map_err(|e| format!("rex skill status: {e}"))?;
-        items.extend(rex(&json, dir)?);
+        let mut targets = rex(&json, dir)?;
+        rex_destinations(m, &mut targets)?;
+        items.extend(targets);
     }
     Ok(Report { home: get("home").to_owned(), items, ..Report::default() })
 }
 
 fn drovx_ui(dir: &str, found: &str, to: &str, by: &str) -> Item {
     let path = format!("{dir}/drovx-ui");
-    let fix = Some(Fix::Ui { dir: path.clone() });
     let (state, note) = match found {
         ":missing" => (State::Missing, String::new()),
         ":same" if by == format!("drovx {}", crate::version()) => (State::Current, String::new()),
         ":same" | ":differs" if by.starts_with("drovx ") => (State::Outdated, format!("written by {by}")),
-        ":link" => (State::Conflict, format!("a link to {to}, not written by drovx")),
+        ":link" => (State::Conflict, format!("a link to {to:?}, not written by drovx")),
         _ => (State::Conflict, "not written by drovx".into()),
     };
+    let fix = Some(Fix::Ui { dir: path.clone(), replace: state == State::Conflict });
     Item { skill: "drovx-ui", path, state, note, fix }
 }
 
-fn terminal_browser(dir: &str, program: &str, skill: &str, link: &str, dangling: bool, transport: &str) -> Vec<Item> {
+fn terminal_browser(dir: &str, program: &str, skill: &str, link: &str, to: &str, transport: &str) -> Vec<Item> {
     let path = format!("{dir}/terminal-browser");
     if program.is_empty() {
         return vec![Item { skill: "terminal-browser", path, state: State::NotApplicable, note: format!("not installed (install: {BROWSER_INSTALL})"), fix: None }];
@@ -182,8 +185,8 @@ fn terminal_browser(dir: &str, program: &str, skill: &str, link: &str, dangling:
         ":same" => (State::Current, String::new()),
         ":missing" => (State::Missing, String::new()),
         ":foreign" => (State::Conflict, "not a link to terminal-browser's skill".into()),
-        l if dangling || l.ends_with("/terminal-browser/app/skills/default/terminal-browser") => (State::Outdated, format!("links to {l}")),
-        l => (State::Conflict, format!("a link to {l}, not terminal-browser's skill")),
+        ":link" if to.ends_with("/terminal-browser/app/skills/default/terminal-browser") => (State::Outdated, format!("links to {to}")),
+        _ => (State::Conflict, format!("a link to {to:?}, not terminal-browser's skill")),
     };
     let mut items = vec![Item { skill: "terminal-browser", path, state, note, fix }];
     let setting = "render.transport".to_owned();
@@ -238,80 +241,145 @@ fn rex(json: &str, dir: &str) -> Result<Vec<Item>, String> {
                     item.note = note.into();
                 }
             } else {
-                items.push(Item { skill, path: path.to_owned(), state, note: note.into(), fix: Some(Fix::Rex) });
+                items.push(Item { skill, path: path.to_owned(), state, note: note.into(), fix: None });
             }
         }
     }
     Ok(items)
 }
 
-/// What setup would change: each change in words, and the fix (Rex's once). A conflict only
-/// when forced.
-fn plan(items: &[Item], force: bool) -> Vec<(String, Fix)> {
-    let mut plan: Vec<(String, Fix)> = Vec::new();
-    let mut rex = Vec::new();
+/// Rex follows a symlink at a skill directory even when it calls the step "created".
+/// Check its destinations on the same machine, not the local filesystem.
+const REX_LINKS: &str = r#"for p do
+    if [ -L "$p" ] || [ -L "$p/SKILL.md" ]; then printf '%s\0' "$p"; fi
+done"#;
+
+fn rex_destinations(m: &dyn Machine, items: &mut [Item]) -> Result<(), String> {
+    let paths: Vec<_> = items.iter().map(|i| i.path.as_str()).collect();
+    let links = m.sh(REX_LINKS, &paths, None)?;
+    for i in items.iter_mut() {
+        if links.split_terminator('\0').any(|p| p == i.path) {
+            i.state = State::Conflict;
+            i.note = "Rex would follow a symlink".into();
+        }
+    }
+    // Rex exits nonzero for the whole batch even if it could separately install a hook.
+    if items.iter().any(|i| i.state == State::Conflict) {
+        for i in items.iter_mut().filter(|i| i.state != State::Current) {
+            i.note = match i.state {
+                State::Conflict => format!("Rex setup skipped: {}", i.note),
+                _ => "Rex setup skipped: resolve the Rex conflict first".into(),
+            };
+        }
+    }
+    Ok(())
+}
+
+#[derive(serde::Deserialize)]
+struct RexPreview {
+    dry_run: bool,
+    steps: Vec<RexStep>,
+}
+
+#[derive(serde::Deserialize)]
+struct RexStep {
+    change: String,
+    kind: String,
+    path: Option<String>,
+    harnesses: Vec<String>,
+}
+
+/// The Rex command runs once. The confirmation includes each operation, not just a list
+/// of paths: a change from creating to updating must invalidate the previous approval.
+fn rex_preview(m: &dyn Machine, items: &[Item]) -> Result<Option<(String, Fix)>, String> {
+    let rex: Vec<_> = items.iter().filter(|i| matches!(i.skill, "rex" | "rex hook")).collect();
+    if rex.iter().any(|i| i.state == State::Conflict) || !rex.iter().any(|i| matches!(i.state, State::Missing | State::Outdated)) {
+        return Ok(None);
+    }
+    let json = m.sh(REX, &["setup", "--dry-run", "--json"], None).map_err(|e| format!("rex skill setup --dry-run: {e}"))?;
+    let preview: RexPreview = serde_json::from_str(&json).map_err(|e| format!("rex skill setup --dry-run: {e}"))?;
+    if !preview.dry_run {
+        return Err("Rex did not return a dry run".into());
+    }
+    let mut steps = vec![];
+    let mut paths = vec![];
+    for step in preview.steps {
+        let verb = match step.change.as_str() {
+            "unchanged" | "skipped" => continue,
+            "created" => "create",
+            "updated" => "update",
+            other => return Err(format!("Rex setup stopped: unexpected change {other:?}")),
+        };
+        let path = step.path.ok_or("Rex did not name a destination")?;
+        let skill = match step.kind.as_str() {
+            "skill" => "rex",
+            "hook" => "rex hook",
+            _ => return Err("Rex reported an unknown step".into()),
+        };
+        if !rex.iter().any(|i| i.skill == skill && i.path == path) {
+            return Err(format!("Rex reported an unexpected destination: {path}"));
+        }
+        steps.push(format!("{verb} {} at {path:?} for {}", step.kind, step.harnesses.join(", ")));
+        paths.push(path);
+    }
+    Ok((!steps.is_empty()).then(|| (format!("run rex skill setup: {}", steps.join("; ")), Fix::Rex(paths))))
+}
+
+/// Force only authorizes the explicitly previewed replacement of a foreign drovx-ui.
+fn plan(m: &dyn Machine, items: &[Item], force: bool) -> Result<Vec<(String, Fix)>, String> {
+    let mut plan = Vec::new();
+    plan.extend(rex_preview(m, items)?);
     for i in items {
         let Some(fix) = &i.fix else { continue };
-        let todo = matches!(i.state, State::Missing | State::Outdated) || (i.state == State::Conflict && force);
-        if !todo {
-            continue;
-        }
         let words = match (fix, i.state) {
-            (Fix::Rex, _) => {
-                rex.push(i.path.clone());
-                continue;
-            }
-            (Fix::Ui { dir }, State::Missing) => format!("write drovx-ui to {dir}"),
-            (Fix::Ui { dir }, State::Outdated) => format!("update drovx-ui in {dir} ({})", i.note),
-            (Fix::Ui { dir }, _) => format!("replace {dir} ({}) with drovx-ui", i.note),
-            (Fix::Link { link, target }, State::Conflict) => format!("replace {link} ({}) with a link to {target}", i.note),
-            (Fix::Link { link, target }, _) => format!("link {link} to {target}"),
-            (Fix::Transport { .. }, _) => "set terminal-browser's render.transport to inline".to_owned(),
+            (Fix::Ui { dir, .. }, State::Missing) => format!("write drovx-ui to {dir}"),
+            (Fix::Ui { dir, .. }, State::Outdated) => format!("update drovx-ui in {dir} ({})", i.note),
+            (Fix::Ui { dir, .. }, State::Conflict) if force => format!("replace {dir} ({}) with drovx-ui", i.note),
+            (Fix::Link { link, target }, State::Missing | State::Outdated) => format!("link {link} to {target}"),
+            (Fix::Transport { .. }, State::Outdated) => "set terminal-browser's render.transport to inline".to_owned(),
+            _ => continue,
         };
         plan.push((words, fix.clone()));
     }
-    if !rex.is_empty() {
-        rex.dedup();
-        plan.push((format!("run rex skill setup{} ({})", if force { " --force" } else { "" }, rex.join(", ")), Fix::Rex));
-    }
-    plan
+    Ok(plan)
 }
 
-fn apply(m: &dyn Machine, fix: &Fix, force: bool) -> Result<(), String> {
-    let replace = if force { "force" } else { "" };
+fn apply(m: &dyn Machine, fix: &Fix) -> Result<(), String> {
     match fix {
         // Checked again here: what is not drovx's own goes only when forced. `rm -rf` on a link
         // removes the link, not what it points to.
-        Fix::Ui { dir } => {
+        Fix::Ui { dir, replace } => {
             let write = r#"set -eu
                 d="$1"; mkdir -p "${d%/*}"
                 tmp=$(mktemp -d "$d.drovx-new.XXXXXXXX"); trap 'rm -rf "$tmp"' EXIT
                 cat > "$tmp/SKILL.md"; printf 'drovx %s\n' "$2" > "$tmp/.drovx"
                 if [ -e "$d" ] || [ -L "$d" ]; then
-                    if [ "$3" != force ]; then
-                        [ ! -L "$d" ] && [ ! -L "$d/.drovx" ] && [ -f "$d/.drovx" ] || exit 1
-                        case "$(head -n 1 "$d/.drovx")" in "drovx "*) ;; *) exit 1;; esac
+                    if [ ! -L "$d" ] && [ ! -L "$d/.drovx" ] && [ -f "$d/.drovx" ] &&
+                        case "$(head -n 1 "$d/.drovx")" in "drovx "*) true;; *) false;; esac
+                    then
                         mv -fT "$tmp/SKILL.md" "$d/SKILL.md"
                         mv -fT "$tmp/.drovx" "$d/.drovx"
                         exit
                     fi
+                    [ "$3" = force ] || { echo "Unmanaged drovx-ui at $d" >&2; exit 1; }
                     rm -rf "$d"
                 fi
                 mv -T "$tmp" "$d""#;
-            m.sh(write, &[dir, &crate::version(), replace], Some(CARRIED.as_bytes())).map(drop)
+            m.sh(write, &[dir, &crate::version(), if *replace { "force" } else { "" }], Some(CARRIED.as_bytes())).map(drop)
         }
         Fix::Link { link, target } => {
             let relink = r#"l="$1"
-                if [ -e "$l" ] && [ ! -L "$l" ]; then
-                  [ "$3" = force ] || { echo "$l is not a link" >&2; exit 1; }
-                  rm -rf "$l"; fi
+                [ -L "$l" ] || [ ! -e "$l" ] || { echo "$l is not a link" >&2; exit 1; }
                 mkdir -p "${l%/*}" && ln -sfn "$2" "$l""#;
-            m.sh(relink, &[link, target, replace], None).map(drop)
+            m.sh(relink, &[link, target], None).map(drop)
         }
         Fix::Transport { program } => m.sh(BROWSER_CONFIG, &[program, "set", "render.transport", "inline"], None).map(drop),
-        Fix::Rex => {
-            let args: &[&str] = if force { &["setup", "--force"] } else { &["setup"] };
-            m.sh(REX, args, None).map(drop)
+        Fix::Rex(paths) => {
+            let paths: Vec<_> = paths.iter().map(String::as_str).collect();
+            if !m.sh(REX_LINKS, &paths, None)?.is_empty() {
+                return Err("Rex destination changed to a symlink".into());
+            }
+            m.sh(REX, &["setup"], None).map(drop)
         }
     }
 }
@@ -320,11 +388,7 @@ fn apply(m: &dyn Machine, fix: &Fix, force: bool) -> Result<(), String> {
 /// installed skills may have changed while the question was on screen.
 fn setup(m: &dyn Machine, force: bool, approved: Option<&[String]>) -> Result<Report, String> {
     let found = status(m)?;
-    let plan = plan(&found.items, force);
-    if plan.iter().any(|(_, fix)| *fix == Fix::Rex) {
-        let args: &[&str] = if force { &["setup", "--dry-run", "--force"] } else { &["setup", "--dry-run"] };
-        m.sh(REX, args, None).map_err(|e| format!("rex skill setup --dry-run: {e}"))?;
-    }
+    let plan = plan(m, &found.items, force)?;
     let changes: Vec<String> = plan.iter().map(|(words, _)| words.clone()).collect();
     let Some(approved) = approved else {
         return Ok(Report { changes, dry_run: true, ..found });
@@ -335,7 +399,7 @@ fn setup(m: &dyn Machine, force: bool, approved: Option<&[String]>) -> Result<Re
     if plan.is_empty() {
         return Ok(found);
     }
-    let mut failed: Vec<_> = plan.iter().filter_map(|(words, fix)| apply(m, fix, force).err().map(|e| format!("{words}: {e}"))).collect();
+    let mut failed: Vec<_> = plan.iter().filter_map(|(words, fix)| apply(m, fix).err().map(|e| format!("{words}: {e}"))).collect();
     let after = status(m)?;
     if failed.is_empty() && plan.iter().any(|(_, fix)| matches!(fix, Fix::Transport { .. }))
         && !after.items.iter().any(|i| i.path == "render.transport" && i.state == State::Current)
@@ -373,23 +437,31 @@ pub fn table(r: &Report) -> String {
     rows.iter().map(|r| format!("{:a$}  {:b$}  {:c$}  {}", r[0], r[1], r[2], r[3]).trim_end().to_owned() + "\n").collect()
 }
 
-const USAGE: &str = "usage: drovx skills status
-       drovx skills setup [--dry-run] [--force]
-The skills an agent in drovx needs on this machine, in ~/.agents/skills (Pi, Codex, OpenCode):
+const USAGE: &str = "usage: drovx skills status [--host TARGET]
+       drovx skills setup [--host TARGET] [--dry-run] [--force]
+The skills an agent in drovx needs on the selected machine, in ~/.agents/skills (Pi, Codex, OpenCode):
 drovx-ui (the one drovx carries), terminal-browser's (when it is installed; and its frames sent
 inline) and Rex's (rex skill setup). Each is missing, current, outdated, a conflict (a drovx-ui
 drovx did not write), or not applicable (its program is not installed).
   --dry-run  say what setup would change, and change nothing
-  --force    replace a conflicting drovx-ui or terminal-browser entry (the entry itself: a link is
-             removed, not written through), and pass --force to rex skill setup
-SSH hosts: Settings → Skills.";
+  --force    replace only a conflicting drovx-ui entry (a link is removed, not written through)
+  --host     use an SSH target saved in Settings → Hosts instead of this machine.";
 
 /// `drovx skills ...`.
 pub fn command(args: &[String]) -> ! {
     let (mut dry_run, mut force) = (false, false);
     let what = args.first().map(String::as_str);
-    for flag in args.iter().skip(1) {
+    let mut target = None;
+    let mut rest = args.iter().skip(1);
+    while let Some(flag) = rest.next() {
         match (what, flag.as_str()) {
+            (Some("status" | "setup"), "--host") if target.is_none() => {
+                let Some(name) = rest.next().filter(|s| !s.starts_with('-') && !s.is_empty()) else {
+                    eprintln!("--host needs a saved SSH target\n{USAGE}");
+                    std::process::exit(2);
+                };
+                target = Some(name);
+            }
             (Some("setup"), "--dry-run") => dry_run = true,
             (Some("setup"), "--force") => force = true,
             _ => {
@@ -398,10 +470,9 @@ pub fn command(args: &[String]) -> ! {
             }
         }
     }
-    let m = Local::default();
-    let result = match what {
-        Some("status") => status(&m),
-        Some("setup") => setup(&m, force, None).and_then(|preview| {
+    let run = |m: &dyn Machine| match what {
+        Some("status") => status(m),
+        Some("setup") => setup(m, force, None).and_then(|preview| {
             if preview.changes.is_empty() {
                 println!("nothing to change");
             } else {
@@ -413,7 +484,7 @@ pub fn command(args: &[String]) -> ! {
                     let mut answer = String::new();
                     std::io::stdin().read_line(&mut answer).map_err(|e| e.to_string())?;
                     if matches!(answer.trim().to_ascii_lowercase().as_str(), "yes" | "y") {
-                        return setup(&m, force, Some(&preview.changes));
+                        return setup(m, force, Some(&preview.changes));
                     }
                     println!("Cancelled. Nothing changed.");
                 }
@@ -428,6 +499,18 @@ pub fn command(args: &[String]) -> ! {
             eprintln!("{USAGE}");
             std::process::exit(2);
         }
+    };
+    let result = if let Some(target) = target {
+        let settings = crate::theme::Settings::read();
+        match settings.hosts.iter().find(|h| h.target == *target) {
+            Some(host) => {
+                println!("SSH host: {target}");
+                crate::ssh::with_machine(host, run)
+            }
+            None => Err(format!("No saved SSH host {target:?}. Check Settings → Hosts.")),
+        }
+    } else {
+        run(&Local::default())
     };
     match result {
         Ok(r) => {
@@ -623,7 +706,9 @@ mod tests {
         setup(&h.m, false, false).unwrap();
         assert_eq!(h.state("drovx-ui", "/drovx-ui"), State::Current);
         std::fs::write(ui.join("SKILL.md"), "edited").unwrap();
-        setup(&h.m, false, false).unwrap();
+        std::fs::write(ui.join("notes.md"), "keep").unwrap();
+        setup(&h.m, false, true).unwrap();
+        assert_eq!(std::fs::read_to_string(ui.join("notes.md")).unwrap(), "keep");
         assert_eq!(std::fs::read_to_string(ui.join("SKILL.md")).unwrap(), CARRIED);
     }
 
@@ -662,6 +747,20 @@ mod tests {
         assert_eq!(std::fs::read_to_string(h.skills().join("drovx-ui/SKILL.md")).unwrap(), CARRIED);
         assert_eq!(std::fs::read_to_string(checkout.join("SKILL.md")).unwrap(), "the repository's", "never written through");
         assert!(!checkout.join(".drovx").exists());
+    }
+
+    #[test]
+    fn a_multiline_link_target_cannot_supply_probe_fields() {
+        let h = Home::new("multiline");
+        std::fs::create_dir_all(h.skills()).unwrap();
+        let target = "first line\ntb=/not-a-browser\nrex=not-rex\nlast line";
+        std::os::unix::fs::symlink(target, h.skills().join("drovx-ui")).unwrap();
+        let preview = run(&h.m, &Op::Preview).unwrap();
+        assert!(preview.changes.is_empty());
+        assert_eq!(preview.items[0].state, State::Conflict);
+        assert!(preview.items[0].note.contains("last line"));
+        assert!(!preview.items[0].note.contains('\n'));
+        assert!(preview.items[1..].iter().all(|i| i.state == State::NotApplicable));
     }
 
     #[test]
@@ -728,33 +827,77 @@ mod tests {
         assert!(setup(&h.m, false, false).unwrap().changes.is_empty());
     }
 
+    // Status and setup are separate: the dry run can report a different operation on the
+    // very same path. A conflict still produces JSON but exits nonzero (Rex 1.0.2-preview.3).
+    fn fake_rex(h: &Home) {
+        h.program("rex", r#"
+            echo "$@" >> "$HOME/rex.log"
+            path="$HOME/.agents/skills/rex"
+            state=missing
+            [ ! -e "$HOME/done" ] || state=current
+            [ ! -e "$HOME/foreign" ] || state=foreign
+            hook=missing
+            [ ! -e "$HOME/done" ] || hook=current
+            case "$3" in
+                status) echo "{\"harnesses\":[{\"detected\":true,\"items\":[{\"kind\":\"skill\",\"path\":\"$path\",\"state\":\"$state\"},{\"kind\":\"hook\",\"path\":\"$HOME/hooks.json\",\"state\":\"$hook\"}]}]}" ;;
+                setup) if [ "$4" = --dry-run ]; then
+                    change=created
+                    [ ! -e "$HOME/updated" ] || change=updated
+                    [ "$state" != foreign ] || change=conflict
+                    [ "$state" != current ] || change=unchanged
+                    echo "{\"dry_run\":true,\"scope\":\"user\",\"action\":\"install\",\"steps\":[{\"harnesses\":[\"codex\"],\"kind\":\"skill\",\"path\":\"$path\",\"change\":\"$change\"},{\"harnesses\":[\"codex\"],\"kind\":\"hook\",\"path\":\"$HOME/hooks.json\",\"change\":\"created\"}]}"
+                    [ "$state" != foreign ]
+                else
+                    touch "$HOME/done"
+                fi ;;
+            esac"#);
+    }
+
     #[test]
-    fn rex_is_set_up_by_its_own_command_without_starting_a_server() {
+    fn rex_rechecks_the_steps_not_just_the_paths_and_never_inherits_force() {
         let h = Home::new("rex");
-        let log = h.dir.join("rex.log");
-        let done = h.dir.join("rex.done");
-        let status_json = |state: &str| {
-            format!(r#"{{"harnesses":[{{"id":"pi","detected":true,"items":[{{"kind":"skill","path":"{}/.agents/skills/rex","state":"{state}"}},{{"kind":"hook","path":null,"state":"unsupported"}}]}},{{"id":"claude","detected":false,"items":[{{"kind":"skill","path":"/x","state":"missing"}}]}}]}}"#, h.dir.display())
-        };
-        h.program(
-            "rex",
-            &format!(
-                "echo \"$@\" >> '{log}'\nif [ \"$4\" = --dry-run ]; then exit 0; fi\nif [ \"$3\" = setup ]; then touch '{done}'; exit 0; fi\nif [ -e '{done}' ]; then echo '{}'; else echo '{}'; fi",
-                status_json("current"),
-                status_json("missing"),
-                log = log.display(),
-                done = done.display()
-            ),
-        );
-        let items: Vec<Item> = status(&h.m).unwrap().items.into_iter().filter(|i| i.skill.starts_with("rex")).collect();
-        assert_eq!(items.len(), 1, "only the agents Rex found, without what they cannot hold: {items:?}");
-        assert_eq!(items[0].state, State::Missing);
-        let r = setup(&h.m, false, false).unwrap();
-        assert!(r.failed.is_empty() && r.changes.iter().any(|c| c.starts_with("run rex skill setup")), "{r:?}");
-        let calls = std::fs::read_to_string(&log).unwrap();
-        assert!(calls.lines().all(|l| l.starts_with("--autostart=false skill ")), "{calls}");
-        assert!(calls.contains("skill setup --dry-run\n--autostart=false skill setup\n"), "{calls}");
+        fake_rex(&h);
+        let preview = super::setup(&h.m, true, None).unwrap();
+        assert!(preview.changes.iter().any(|c| c.contains("create skill") && c.contains("/rex") && c.contains("create hook")), "{preview:?}");
+        std::fs::write(h.dir.join("updated"), "").unwrap();
+        assert!(super::setup(&h.m, true, Some(&preview.changes)).is_err());
+        std::fs::write(h.dir.join("foreign"), "").unwrap();
+        assert!(super::setup(&h.m, true, Some(&preview.changes)).is_err());
+        assert!(!h.dir.join("done").exists());
+        assert!(!h.skills().exists());
+        std::fs::remove_file(h.dir.join("foreign")).unwrap();
+        let r = setup(&h.m, false, true).unwrap();
+        assert!(r.failed.is_empty() && h.dir.join("done").exists(), "{r:?}");
+        let calls = std::fs::read_to_string(h.dir.join("rex.log")).unwrap();
+        assert!(calls.lines().all(|l| l.starts_with("--autostart=false skill ") && !l.contains("--force")), "{calls}");
+        assert!(calls.contains("skill setup --dry-run --json"), "{calls}");
         assert!(setup(&h.m, false, false).unwrap().changes.is_empty());
+    }
+
+    #[test]
+    fn conflicting_rex_and_missing_hooks_do_not_block_other_skills() {
+        let h = Home::new("rex-conflict");
+        fake_rex(&h);
+        std::fs::write(h.dir.join("foreign"), "").unwrap();
+        let preview = run(&h.m, &Op::Preview).unwrap();
+        assert_eq!(preview.changes.len(), 1);
+        assert!(offer(preview.changes.clone(), &h.dir.join("declined")).is_some());
+        assert!(preview.items.iter().any(|i| i.skill == "rex" && i.state == State::Conflict));
+        let r = run(&h.m, &Op::Setup(preview.changes)).unwrap();
+        assert_eq!(r.items[0].state, State::Current);
+        assert!(!h.dir.join("done").exists());
+    }
+
+    #[test]
+    fn rex_cannot_create_a_skill_through_a_symlink() {
+        let h = Home::new("rex-link");
+        fake_rex(&h);
+        std::fs::create_dir_all(h.skills()).unwrap();
+        std::os::unix::fs::symlink(&h.dir, h.skills().join("rex")).unwrap();
+        let r = setup(&h.m, false, true).unwrap();
+        assert!(!h.dir.join("done").exists());
+        assert!(r.items.iter().any(|i| i.skill == "rex" && i.state == State::Conflict));
+        assert_eq!(r.items[0].state, State::Current);
     }
 
     #[test]
