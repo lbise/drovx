@@ -169,6 +169,32 @@ fn plain_urls_keep_login_details_and_skip_nested_schemes() {
 }
 
 #[test]
+fn chat_links_preserve_wildcards_and_separate_origins() {
+    let line = "URL=https://a.test,https://b.test:8443,http://localhost:8080 https://search.test/q?q=* https://x.test/a,https://x.test/b";
+    exchange(line, line, |rt, _, _| {
+        let elements = rt.elements();
+        for key in ["https://a.test", "https://b.test:8443", "http://localhost:8080", "https://search.test/q?q=*", "https://x.test/a,https://x.test/b"] {
+            assert_eq!(elements.iter().filter(|e| e.key.as_deref() == Some(key)).count(), 2, "{key}");
+        }
+    });
+}
+
+#[test]
+fn ordinary_link_click_dismisses_the_picker() {
+    exchange("https://example.org", "[guide](https://docs.example)", |rt, _, _| {
+        for url in ["https://example.org", "https://docs.example"] {
+            open_model_picker(rt);
+            rt.physical_input(rune::PhysicalInput::Modifiers(Mods::default()));
+            settle(rt);
+            rt.click(url);
+            settle(rt);
+            assert!(rt.find("picker-model").is_none());
+        }
+        assert!(rt.state.links.opened.is_empty());
+    });
+}
+
+#[test]
 fn ctrl_hover_shows_the_host_before_long_login_details() {
     let url = format!("https://docs.example:{}@other.example/path", "x".repeat(500));
     chat(&format!("[guide]({url})"), |rt, _, _| {

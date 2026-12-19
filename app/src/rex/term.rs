@@ -794,41 +794,52 @@ impl Term {
         if !(0.0..width).contains(&x) || !(0.0..height).contains(&y) {
             return None;
         }
-        let link = frame.link_at(self.index(x, y, cell))?;
-        if !crate::links::web_url(&link.uri) {
+        let cols = usize::from(frame.cols);
+        let at = |i: usize| &frame.cells[i / cols][i % cols];
+        let mut hit = self.index(x, y, cell);
+        if at(hit).spacer_tail {
+            hit = hit.checked_sub(1)?;
+        }
+        // Only Rex knows the target and cell range behind an OSC 8 label.
+        if at(hit).link.is_some() {
+            return frame.link_at(hit).filter(|l| crate::links::web_url(&l.uri));
+        }
+
+        // Scan the same whole token as chat, not a substring of a path or another
+        // scheme. Rex exposes outgoing wraps, not a continuation flag for row zero.
+        let joins_next = |i: usize| i % cols != cols - 1 || frame.wrapped.get(i / cols) == Some(&true);
+        let boundary = |c: &Cell| !c.spacer_tail && (c.text.is_empty() || c.text.starts_with(crate::links::boundary));
+        let mut start = hit;
+        while start > 0 && joins_next(start - 1) && !boundary(at(start - 1)) {
+            start -= 1;
+        }
+        let mut token = String::new();
+        let mut offsets = Vec::new();
+        let mut i = start;
+        while !boundary(at(i)) {
+            if at(i).spacer_tail {
+                offsets.push(*offsets.last()?);
+            } else {
+                offsets.push(token.len());
+                token.push_str(&at(i).text);
+            }
+            if !joins_next(i) {
+                break;
+            }
+            i += 1;
+            if i == frame.cells.len() * cols {
+                return None; // The unseen continuation could change the host.
+            }
+        }
+        let byte = *offsets.get(hit - start)?;
+        let range = crate::links::plain_links(&token).into_iter().find(|r| r.contains(&byte))?;
+        let first = start + offsets.partition_point(|&n| n < range.start);
+        let last = start + offsets.partition_point(|&n| n < range.end) - 1;
+        if (first..=last).any(|i| at(i).link.is_some()) {
             return None;
         }
-        // Rex can find the https suffix of git+https. OSC 8 labels aren't URL text.
-        let cols = usize::from(frame.cols);
-        if frame.cells[link.start / cols][link.start % cols].link.is_none() {
-            // A quote inside a login or path ends Rex's match early. Reject a
-            // partial token, including a soft wrap that runs off the bottom.
-            let mut i = link.end;
-            loop {
-                if i % cols == cols - 1 && frame.wrapped.get(i / cols) != Some(&true) {
-                    break;
-                }
-                i += 1;
-                let tail = frame.cells.get(i / cols)?.get(i % cols)?.text.as_str();
-                if tail.is_empty() || tail.starts_with(crate::links::boundary) {
-                    break;
-                }
-                if !matches!(tail, "'" | "." | "," | ";" | ":" | "!" | "?" | ")" | "]" | "}") {
-                    return None;
-                }
-            }
-            // Rex exposes wraps into the next row only. At the top of the frame the
-            // visible text is all we have; a preceding off-screen scheme isn't available.
-            let before = (0..link.start).rev()
-                .take_while(|i| i % cols != cols - 1 || frame.wrapped.get(i / cols) == Some(&true))
-                .map(|i| &frame.cells[i / cols][i % cols])
-                .filter(|c| !c.spacer_tail)
-                .map(|c| c.text.chars().next().unwrap_or(' '));
-            if !crate::links::standalone(before) {
-                return None;
-            }
-        }
-        Some(link)
+        let uri = url::Url::parse(&token[range]).ok()?.into();
+        Some(Link { start: first, end: last, uri })
     }
 
     /// The server's cell (column, row) under a point in the grid's own coordinates, clamped

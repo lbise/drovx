@@ -108,7 +108,13 @@ pub fn picker_region(chat: String) -> HostNode {
 
 /// A chat button or the pane background received the click.
 pub fn finish_picker_click(s: &mut State, tx: &mut rune::Tx) {
-    if tx.press_point().is_some() && let Some(dismiss) = s.picker_dismissal.take() {
+    if tx.press_point().is_some() {
+        dismiss_picker(s, tx);
+    }
+}
+
+pub fn dismiss_picker(s: &mut State, tx: &mut rune::Tx) {
+    if let Some(dismiss) = s.picker_dismissal.take() {
         dismiss.run(s, tx, vec![]);
     }
 }

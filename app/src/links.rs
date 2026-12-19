@@ -26,7 +26,7 @@ pub fn boundary(c: char) -> bool {
 
 /// Read the surrounding token backwards. Don't take the suffix of a path or a
 /// different scheme, even after a separator like the '=' in magnet:?xs=https://…
-pub fn standalone(before: impl Iterator<Item = char>) -> bool {
+fn standalone(before: impl Iterator<Item = char>) -> bool {
     let mut token = before.take_while(|c| !boundary(*c));
     match token.next() {
         None => true,
@@ -48,17 +48,30 @@ pub fn plain_links(text: &str) -> Vec<std::ops::Range<usize>> {
             let start = colon.checked_sub(scheme.len())?;
             text.get(start..colon)?.eq_ignore_ascii_case(scheme).then_some(start)
         }) else { continue };
-        if !standalone(text[..start].chars().rev()) {
+        if !standalone(text[scanned..start].chars().rev()) {
             continue;
         }
-        scanned = start + text[start..].find(boundary).unwrap_or(text.len() - start);
-        let raw = &text[start..scanned];
+        // Origin lists are common in environment variables. Commas in a path
+        // or query belong to that URL, even if another scheme follows them.
+        let authority = colon + 3;
+        let tail = &text[authority..];
+        let stop = tail.find(|c| boundary(c) || matches!(c, '/' | '?' | '#' | ',')).unwrap_or(tail.len());
+        let next = &tail[stop..];
+        let origins = [",https://", ",http://"].iter().any(|p| next.get(..p.len()).is_some_and(|s| s.eq_ignore_ascii_case(p)));
+        let end = if origins { authority + stop } else { authority + stop + next.find(boundary).unwrap_or(next.len()) };
+        let raw = &text[start..end];
+        let mut stars = text[..start].chars().rev().take_while(|&c| c == '*').count();
+        scanned = end + usize::from(origins);
         let excess = |open, close| raw.matches(close).count().saturating_sub(raw.matches(open).count());
         let mut extra = [excess('(', ')'), excess('[', ']'), excess('{', '}')];
         let url = raw.trim_end_matches(|c| {
             let index = match c {
                 ')' => 0, ']' => 1, '}' => 2,
-                _ => return matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | '*' | '\''),
+                '*' if stars > 0 => {
+                    stars -= 1;
+                    return true;
+                }
+                _ => return matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | '\''),
             };
             if extra[index] == 0 { return false; }
             extra[index] -= 1;
@@ -135,6 +148,7 @@ pub fn activate(s: &mut State, url: &str, tx: &mut Tx) {
     if tx.press_activation().is_none() || tx.button() != PointerButton::Primary {
         return;
     }
+    crate::nodes::dismiss_picker(s, tx);
     if let Some(pressed) = s.links.pressed.take() {
         if s.links.ctrl && pressed == url {
             s.links.open(pressed);

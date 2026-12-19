@@ -1469,6 +1469,29 @@ mod tests {
     }
 
     #[test]
+    fn terminal_separates_origins_and_never_borrows_an_osc_label() {
+        use rex_rune::connection::{Connection, TerminalSender};
+        let mut vt = ghostty_vt::Terminal::new(ghostty_vt::TerminalOptions { cols: 60, rows: 3, ..Default::default() }).unwrap();
+        vt.vt_write(b"ALLOWED_ORIGINS=https://one.example,https://two.example\r\n\
+            /tmp/\x1b]8;;file:///tmp/x\x1b\\https://x.io\x1b]8;;\x1b\\/doc\r\n\
+            https://good.example/\x1b]8;;https://label.example\x1b\\end\x1b]8;;\x1b\\");
+        let mut term = Term::new(Connection {
+            model: Default::default(),
+            commands: TerminalSender::new(flume::unbounded().0, "session".into(), "test".into()),
+            wake: flume::unbounded().1,
+        });
+        term.rect = [0., 0., 600., 60.];
+        term.frame = Some(Arc::new(rex_rune::terminal::Renderer::new().unwrap().frame(&vt).unwrap()));
+        let hit = |col: u16, row: u16| term.link_at(f32::from(col) * 10., f32::from(row) * 20., (10., 20.)).map(|l| l.uri);
+        assert_eq!(hit(17, 0).as_deref(), Some("https://one.example/"));
+        assert_eq!(hit(35, 0), None);
+        assert_eq!(hit(38, 0).as_deref(), Some("https://two.example/"));
+        assert_eq!(hit(19, 1), None);
+        assert_eq!(hit(1, 2), None);
+        assert_eq!(hit(22, 2).as_deref(), Some("https://label.example/"));
+    }
+
+    #[test]
     fn ctrl_click_in_a_terminal_preempts_mouse_tracking() {
         use rex_rune::connection::{Connection, Model, TerminalSender};
         if !crate::shard_tabs::isolated() { return; }
@@ -1512,7 +1535,7 @@ mod tests {
         let uri = |row| term.link_at(x - left, y(row) - top, (cw, ch)).map(|l| l.uri);
         assert_eq!(uri(12).as_deref(), Some("https://x.io/"));
         assert_eq!(uri(13).as_deref(), Some("https://a.io/"));
-        assert!(uri(14).is_none(), "Rex stops at the apostrophe; never open a partial URL");
+        assert_eq!(uri(14).as_deref(), Some("https://b.io/O'Reilly"));
         rt.pointer_move(x, y(2));
         settle(&mut rt);
         let preview = |rt: &rune::Runtime<State>| rt.elements().iter().any(|e| e.text.as_deref() == Some("http://site.example"));
