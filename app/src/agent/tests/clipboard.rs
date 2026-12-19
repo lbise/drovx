@@ -144,6 +144,22 @@ fn ctrl_click_chat_links() {
 }
 
 #[test]
+fn plain_urls_keep_login_details_and_skip_nested_schemes() {
+    let address = "https://public.example%40mail.example@private.example/path";
+    let line = format!("data:text/plain,https://data.example magnet:?xs=https://other.example URL=https://docs.example ({address})");
+    exchange(&line, &line, |rt, _, _| {
+        let elements = rt.elements();
+        let count = |key| elements.iter().filter(|e| e.key.as_deref() == Some(key)).count();
+        for key in [address, "https://docs.example"] {
+            assert_eq!(count(key), 2, "{key}");
+        }
+        for key in ["https://public.example", "https://data.example", "https://other.example"] {
+            assert_eq!(count(key), 0, "{key}");
+        }
+    });
+}
+
+#[test]
 fn ctrl_hover_shows_the_host_before_long_login_details() {
     let url = format!("https://docs.example:{}@other.example/path", "x".repeat(500));
     chat(&format!("[guide]({url})"), |rt, _, _| {
