@@ -69,8 +69,7 @@ pub struct Term {
     /// The last cell a motion report named, so moves within a cell send nothing.
     pub mouse_cell: Option<(u16, u16)>,
     images: HashMap<usize, (Arc<ImagePixels>, rune::Image)>,
-    /// Window point, so a moving split can change hover without a mouse move.
-    pub pointer: Option<(f32, f32)>,
+    pub hovered: bool,
     /// The link a Ctrl+press went down on; releasing over the same link opens it.
     pub pressed_link: Option<Link>,
     /// The search field over the grid, while this terminal is being searched.
@@ -288,7 +287,7 @@ impl Term {
             mouse: None,
             mouse_cell: None,
             images: HashMap::new(),
-            pointer: None,
+            hovered: false,
             pressed_link: None,
             search: None,
             find: Default::default(),
@@ -802,17 +801,13 @@ impl Term {
         // Rex can find the https suffix of git+https. OSC 8 labels aren't URL text.
         let cols = usize::from(frame.cols);
         if frame.cells[link.start / cols][link.start % cols].link.is_none() {
-            for i in (0..link.start).rev() {
-                if i % cols == cols - 1 && !frame.wrapped.get(i / cols).copied().unwrap_or(false) {
-                    break;
-                }
-                let c = frame.cells[i / cols][i % cols].text.as_str();
-                if c.starts_with(|ch: char| ch.is_ascii_alphabetic()) {
-                    return None;
-                }
-                if !c.starts_with(|ch: char| ch.is_ascii_digit() || matches!(ch, '+' | '-' | '.')) {
-                    break;
-                }
+            let before = (0..link.start).rev()
+                .take_while(|i| i % cols != cols - 1 || frame.wrapped.get(i / cols) == Some(&true))
+                .map(|i| &frame.cells[i / cols][i % cols])
+                .filter(|c| !c.spacer_tail)
+                .map(|c| c.text.chars().next().unwrap_or(' '));
+            if !crate::links::standalone(before) {
+                return None;
             }
         }
         Some(link)
