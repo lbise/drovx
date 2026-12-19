@@ -197,6 +197,26 @@ fn ordinary_link_click_dismisses_the_picker() {
 }
 
 #[test]
+fn streaming_a_different_host_under_a_held_click_cancels_it() {
+    chat("See https://one.example", |rt, _, conv| {
+        let (x, y) = rt.find("https://one.example").unwrap();
+        rt.physical_input(rune::PhysicalInput::Modifiers(Mods { ctrl: true, ..Default::default() }));
+        rt.pointer_move(x, y);
+        settle(rt);
+        rt.pointer_down(x, y);
+        settle(rt);
+        let delta = json!({ "type": "chat/delta", "turnId": "t1", "partId": "p", "content": ".org/path" });
+        conv.view.lock().unwrap().take(&action(6, delta, None), &conv.client_id);
+        conv.news.store(true, Ordering::SeqCst);
+        settle(rt);
+        assert!(rt.find("https://one.example.org/path").is_some());
+        rt.pointer_up(x, y);
+        settle(rt);
+        assert!(rt.state.links.opened.is_empty());
+    });
+}
+
+#[test]
 fn ctrl_hover_shows_the_host_before_long_login_details() {
     let url = format!("https://docs.example:{}@other.example/path", "x".repeat(500));
     chat(&format!("[guide]({url})"), |rt, _, _| {
