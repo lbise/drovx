@@ -8,10 +8,10 @@ cd "$(dirname "$0")"
 export PATH="$HOME/.cargo/bin:$PATH"
 export DROVX_HOME="${DROVX_HOME:-$HOME/.local/state/drovx-dev}"
 host_target=x86_64-unknown-linux-musl
-target=${CARGO_TARGET_DIR:-target}
+export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target}
 hash=$({ echo "$host_target"; cat agent-host/Cargo.toml agent-host/src/*.rs agent-host/src/*.js; } | sha256sum | cut -c1-12)
 export DROVX_BUILD="dev-$hash"
 cargo build -p drovx-agent-host --target "$host_target"
-mkdir -p "$target/debug"
-ln -f "$target/$host_target/debug/drovx-agent-host" "$target/debug/drovx-agent-host"
+mkdir -p "$CARGO_TARGET_DIR/debug"
+ln -f "$CARGO_TARGET_DIR/$host_target/debug/drovx-agent-host" "$CARGO_TARGET_DIR/debug/drovx-agent-host"
 cargo run -p drovx -- "$@"
