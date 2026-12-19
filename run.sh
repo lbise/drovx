@@ -7,11 +7,16 @@ set -eo pipefail
 cd "$(dirname "$0")"
 export PATH="$HOME/.cargo/bin:$PATH"
 export DROVX_HOME="${DROVX_HOME:-$HOME/.local/state/drovx-dev}"
+native=$(rustc --print host-tuple)
 host_target=x86_64-unknown-linux-musl
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target}
 hash=$({ echo "$host_target"; cat agent-host/Cargo.toml agent-host/src/*.rs agent-host/src/*.js; } | sha256sum | cut -c1-12)
 export DROVX_BUILD="dev-$hash"
 cargo build -p drovx-agent-host --target "$host_target"
-mkdir -p "$CARGO_TARGET_DIR/debug"
-ln -f "$CARGO_TARGET_DIR/$host_target/debug/drovx-agent-host" "$CARGO_TARGET_DIR/debug/drovx-agent-host"
-cargo run -p drovx -- "$@"
+cargo build -p drovx --target "$native"
+
+# Cargo can replace debug/drovx-agent-host with a native test build while this app is open.
+dev="$CARGO_TARGET_DIR/drovx-dev"
+mkdir -p "$dev"
+ln -f "$CARGO_TARGET_DIR/$host_target/debug/drovx-agent-host" "$CARGO_TARGET_DIR/$native/debug/drovx" "$dev/"
+exec "$dev/drovx" "$@"

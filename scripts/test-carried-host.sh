@@ -18,8 +18,12 @@ check() {
     [[ $("$host" --version) == "drovx-agent-host ${version#drovx }" ]]
 }
 
+export CARGO_BUILD_TARGET
+CARGO_BUILD_TARGET=$(rustc --print host-tuple)
 scripts/install.sh
 installed=$(readlink -f "$HOME/.local/bin/drovx")
 check "${installed%/*}"
 ./run.sh --version
-check "${CARGO_TARGET_DIR:-target}/debug"
+# Native tests must not replace the host a running dev app will copy to a remote.
+cargo test -p drovx-agent-host --test host --no-run
+check "${CARGO_TARGET_DIR:-target}/drovx-dev"
