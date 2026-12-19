@@ -53,6 +53,7 @@ pub fn plain_links(text: &str) -> Vec<std::ops::Range<usize>> {
         if !standalone(text[scanned..start].chars().rev()) {
             continue;
         }
+        let quoted = text[..start].ends_with(['\'', '‘']);
         let tail = &text[colon + 3..];
         let mut depth = [0; 3];
         let mut in_host = true;
@@ -72,7 +73,8 @@ pub fn plain_links(text: &str) -> Vec<std::ops::Range<usize>> {
                     depth[i] < 0
                 }
                 '/' | '?' | '#' => { in_host = false; false }
-                ',' | ';' | '—' | '–' | '，' | '；' | '。' | '、' | '：' | '！' | '？' | '&' if in_host => true,
+                '\'' | '’' if quoted => tail[offset + c.len_utf8()..].starts_with([',', ';', '，', '；']),
+                ',' | ';' | '—' | '–' | '，' | '；' | '、' | '：' | '！' | '？' | '&' if in_host => true,
                 _ => boundary(c),
             };
             if stop {
@@ -94,7 +96,8 @@ pub fn plain_links(text: &str) -> Vec<std::ops::Range<usize>> {
                 stars -= 1;
                 return true;
             }
-            matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '’')
+            // IDNA treats 。 as a dot between domain labels.
+            matches!(c, '.' | '。' | ',' | ';' | ':' | '!' | '?' | '\'' | '’')
         });
         if web_url(url) {
             ranges.push(start..start + url.len());
@@ -110,6 +113,16 @@ fn literal_links_stop_at_markup_but_keep_balanced_paths_and_apostrophes() {
     let found: Vec<_> = plain_links(text).into_iter().map(|r| &text[r]).collect();
     assert_eq!(found, ["https://public.example/doc", "https://a.example/x_(y)", "https://b.example/",
         "https://docs.example/O’Reilly", "https://docs.example/O’Reilly"]);
+}
+
+#[test]
+fn ideographic_dots_separate_host_labels_and_quoted_list_entries_stay_separate() {
+    let text = "https://example.com。au/login https://example.com。 \
+        ['https://a.test/one','file:///tmp/secret'] ['https://a.test/O'Reilly','https://b.test/two']";
+    let found: Vec<_> = plain_links(text).into_iter().map(|r| &text[r]).collect();
+    assert_eq!(found, ["https://example.com。au/login", "https://example.com",
+        "https://a.test/one", "https://a.test/O'Reilly", "https://b.test/two"]);
+    assert_eq!(Url::parse(found[0]).unwrap().host_str(), Some("example.com.au"));
 }
 
 #[test]
