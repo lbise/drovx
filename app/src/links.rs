@@ -22,7 +22,7 @@ pub fn web_url(url: &str) -> bool {
 
 pub fn boundary(c: char) -> bool {
     c.is_whitespace() || c.is_control()
-        || matches!(c, '<' | '>' | '"' | '`' | '|' | '«' | '»' | '‹' | '›' | '“' | '”' | '‘' | '’' | '\u{2500}'..='\u{259f}')
+        || matches!(c, '<' | '>' | '"' | '`' | '|' | '«' | '»' | '‹' | '›' | '“' | '”' | '‘' | '\u{2500}'..='\u{259f}')
 }
 
 /// Read the surrounding token backwards. Don't take the suffix of a path or a
@@ -53,39 +53,48 @@ pub fn plain_links(text: &str) -> Vec<std::ops::Range<usize>> {
         if !standalone(text[scanned..start].chars().rev()) {
             continue;
         }
-        // These separators end a bare origin, not a path or query. If that
-        // could instead split login details, don't guess which host was meant.
         let tail = &text[colon + 3..];
-        let stop = tail.find(|c| boundary(c) || matches!(c, '/' | '?' | '#')).unwrap_or(tail.len());
-        let authority = &tail[..stop];
-        let end = if let Some((offset, separator)) = authority.match_indices([',', ';', '—', '–']).next() {
-            if authority[offset..].contains('@') {
-                scanned = colon + 3 + stop;
-                continue;
-            }
-            let end = colon + 3 + offset;
-            scanned = end + separator.len();
-            end
-        } else {
-            scanned = colon + 3 + stop + tail[stop..].find(boundary).unwrap_or(tail.len() - stop);
-            scanned
-        };
-        let raw = &text[start..end];
-        let mut stars = text[..start].chars().rev().take_while(|&c| c == '*').count();
-        let excess = |open, close| raw.matches(close).count().saturating_sub(raw.matches(open).count());
-        let mut extra = [excess('(', ')'), excess('[', ']'), excess('{', '}')];
-        let url = raw.trim_end_matches(|c| {
-            let index = match c {
-                ')' => 0, ']' => 1, '}' => 2,
-                '*' if stars > 0 => {
-                    stars -= 1;
-                    return true;
+        let mut depth = [0; 3];
+        let mut in_host = true;
+        let mut ambiguous = false;
+        let mut end = text.len();
+        scanned = end;
+        for (offset, c) in tail.char_indices() {
+            let stop = match c {
+                '(' => { depth[0] += 1; false }
+                '[' => { depth[1] += 1; false }
+                '{' => { depth[2] += 1; false }
+                ')' | ']' | '}' => {
+                    // An unmatched closer ends the URL even in the middle of a
+                    // token, e.g. a literal [https://site/doc](file:///tmp/x).
+                    let i = match c { ')' => 0, ']' => 1, _ => 2 };
+                    depth[i] -= 1;
+                    depth[i] < 0
                 }
-                _ => return matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | '\''),
+                '/' | '?' | '#' => { in_host = false; false }
+                ',' | ';' | '—' | '–' if in_host => {
+                    // Don't split login details and guess the wrong host.
+                    ambiguous = tail[offset..].chars().take_while(|&ch| !boundary(ch) && !matches!(ch, '/' | '?' | '#')).any(|ch| ch == '@');
+                    true
+                }
+                _ => boundary(c),
             };
-            if extra[index] == 0 { return false; }
-            extra[index] -= 1;
-            true
+            if stop {
+                end = colon + 3 + offset;
+                scanned = end + c.len_utf8();
+                break;
+            }
+        }
+        if ambiguous {
+            continue;
+        }
+        let mut stars = text[..start].chars().rev().take_while(|&c| c == '*').count();
+        let url = text[start..end].trim_end_matches(|c| {
+            if c == '*' && stars > 0 {
+                stars -= 1;
+                return true;
+            }
+            matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '’')
         });
         if web_url(url) {
             ranges.push(start..start + url.len());
@@ -94,7 +103,15 @@ pub fn plain_links(text: &str) -> Vec<std::ops::Range<usize>> {
     ranges
 }
 
-#[cfg(test)]
+#[test]
+fn literal_links_stop_at_markup_but_keep_balanced_paths_and_apostrophes() {
+    let text = "[https://public.example/doc](file:///home/leo/private.txt) \
+        [https://a.example/x_(y)](https://b.example/) https://docs.example/O’Reilly ‘https://docs.example/O’Reilly’";
+    let found: Vec<_> = plain_links(text).into_iter().map(|r| &text[r]).collect();
+    assert_eq!(found, ["https://public.example/doc", "https://a.example/x_(y)", "https://b.example/",
+        "https://docs.example/O’Reilly", "https://docs.example/O’Reilly"]);
+}
+
 #[test]
 fn plain_links_distinguish_prose_and_commands_from_paths() {
     let text = "https://docs.example;file:/tmp/report https://site.example,/tmp/data \
