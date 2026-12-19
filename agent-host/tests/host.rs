@@ -1416,7 +1416,8 @@ fn real_pi_uses_the_pin_once_then_keeps_the_active_model_for_new_conversations()
     let mut c = Client::connect(&h.socket, "pin");
     c.open();
     c.wait("initial model", |c| !selection(c.chat()).0.is_empty() && !models(c).is_empty());
-    assert_eq!(selection(c.chat()).0, "team/server/my-model");
+    assert_eq!(selection(c.chat()).0, "team%2Fserver/my-model");
+    assert!(models(&c).iter().any(|(id, _, vendor)| id == "team/server/my-model" && vendor == "team"));
     c.wait("pinned model's context", |c| c.chat().meta.as_ref().unwrap().contains_key("drovx/contextUsage"));
     assert_eq!(c.chat().meta.as_ref().unwrap()["drovx/contextUsage"]["contextWindow"], 65432);
     config(&mut c, 1, json!({ "model": "openai/gpt-4o" }));
