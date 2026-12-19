@@ -333,13 +333,21 @@ pub fn message(default_size: f32) -> HostNode {
         let size = a.number("size").map_or(default_size, |n| n as f32);
         let style = TextStyle { line_height: (size * 1.5).round(), ..TextStyle::new(size, 400.) };
         let color = a.color("color").or_else(|| a.palette("text")).unwrap_or(rune::Color::WHITE);
-        Ok(rune::text(a.content().unwrap_or("").to_owned())
+        let source = a.content().unwrap_or("");
+        let mut message = rune::text(source.to_owned())
             .font(if a.flag("mono") { style.mono() } else { style })
             .color(color)
             .w_full()
             .wrap_anywhere()
             .selectable(true)
-            .preserve_focus_on_press(true))
+            .preserve_focus_on_press(true);
+        // Literal messages (including tool output) must not interpret Markdown or change copy ranges.
+        let mut finder = linkify::LinkFinder::new();
+        finder.kinds(&[linkify::LinkKind::Url]);
+        for link in finder.links(source).filter(|l| crate::links::web_url(l.as_str())) {
+            message = message.link(rune::Link::new(link.start()..link.end(), link.as_str()));
+        }
+        Ok(message.link_menu(false).on_link(crate::links::activate).on_link_hover(crate::links::hover))
     })
     .props(|p| matches!(p, "key" | "size" | "mono" | "color"))
 }
@@ -355,6 +363,10 @@ pub fn markdown(size: f32, chat: bool) -> HostNode {
         // Chat has a separate Markdown button. A drag must not expand to whole source blocks.
         let mut md = rune_kit::Markdown::new(source).wrap_anywhere(true).streaming(a.flag("streaming"))
             .selectable(selectable).copy_source(!chat);
+        if chat {
+            md = md.link_targets(crate::links::web_url).link_menu(false)
+                .on_link_tx(crate::links::activate).on_link_hover(crate::links::hover);
+        }
         if let Some(copy) = a.press_later("onCopyCode") {
             let color = |name| a.palette(name).unwrap_or(rune::Color::WHITE);
             let (fill, border, hover, pressed) = (color("surface"), color("border"), color("raised"), color("selected"));

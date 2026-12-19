@@ -1207,12 +1207,27 @@ fn pane(s: &State, p: &Placement, aw: f32, ah: f32, outlined: bool) -> El {
     let look = GridLook { cursor: Some(if focused { CursorLook::Block } else { CursorLook::Hollow }), cursor_force: None, ime: None, colors: c.colors };
     let block = p.block.clone();
     let (b1, b2, b3) = (block.clone(), block.clone(), block.clone());
+    let (move_block, leave_block) = (block.clone(), block.clone());
+    let hovered = term.pointer.filter(|_| s.links.ctrl).and_then(|(x, y)| term.link_at(x, y, c.metrics.cell));
     let grid = el()
         .w_full()
         .h_full()
         .instant_changes()
         .motion(STILL)
-        .cursor(if term.tracking() { Cursor::Default } else { Cursor::Text })
+        .cursor(if hovered.is_some() { Cursor::Pointer } else if term.tracking() { Cursor::Default } else { Cursor::Text })
+        .on_pointer_move_local(move |s: &mut State, p, tx| {
+            if let Some(t) = s.rex.terms.get_mut(&move_block) {
+                t.pointer = Some((p.x, p.y));
+            }
+            if !s.links.ctrl {
+                tx.live_only();
+            }
+        })
+        .on_hover_change(move |s: &mut State, inside, _| {
+            if !inside && let Some(t) = s.rex.terms.get_mut(&leave_block) {
+                t.pointer = None;
+            }
+        })
         .on_layout(move |s: &mut State, r| {
             let cell = s.rex.metrics.cell;
             if let Some(t) = s.rex.terms.get_mut(&b1) {
@@ -1233,8 +1248,11 @@ fn pane(s: &State, p: &Placement, aw: f32, ah: f32, outlined: bool) -> El {
             }
             true
         })
-        .child(term::grid(&format!("g{block}"), term, &c.metrics, look));
+        .child(term::grid(&format!("g{block}"), term, &c.metrics, look, hovered.as_ref()));
     let mut card = card.fill(super::theme::rgb(term.body(&c.colors))).child(grid);
+    if let Some(link) = hovered {
+        card = card.child(crate::links::preview(s, &link.uri));
+    }
     if outlined {
         card = card.outline(1., -1., t.c("accent").alpha(0.7));
     }
@@ -1255,7 +1273,7 @@ fn pane(s: &State, p: &Placement, aw: f32, ah: f32, outlined: bool) -> El {
 
 /// A press, drag and release on a grid: focuses the pane, goes to a program that tracks the
 /// mouse (Shift keeps it local), else selects (double click words, triple lines). From
-/// rex-rune's `panes.rs`, without copy mode, links and middle-click paste.
+/// rex-rune's `panes.rs`, without copy mode and middle-click paste.
 fn pointer(s: &mut State, block: &str, d: &mut rune::Drag, tx: &mut Tx) {
     let cell = s.rex.metrics.cell;
     let focused = s.rex.focused().as_deref() == Some(block);
@@ -1271,6 +1289,12 @@ fn pointer(s: &mut State, block: &str, d: &mut rune::Drag, tx: &mut Tx) {
         if !focused {
             let _ = t.connection.commands.focus();
         }
+        // Claim the entire gesture before a mouse-tracking program sees the press.
+        t.pressed_link = None;
+        if button == "left" && d.press_mods().ctrl && let Some(link) = t.link_at(d.x, d.y, cell) {
+            t.pressed_link = Some(link);
+            return;
+        }
         if t.tracking() && !mods.shift && t.status().live {
             t.clear_selection();
             t.mouse = Some(MouseGesture { button });
@@ -1278,6 +1302,14 @@ fn pointer(s: &mut State, block: &str, d: &mut rune::Drag, tx: &mut Tx) {
             return;
         }
         t.mouse = None;
+    }
+    if t.pressed_link.is_some() {
+        if d.phase == Phase::Up && let Some(link) = t.pressed_link.take()
+            && !d.cancelled() && s.links.ctrl && t.link_at(d.x, d.y, cell).as_ref() == Some(&link)
+        {
+            s.links.open(link.uri);
+        }
+        return;
     }
     if let Some(gesture) = t.mouse {
         match d.phase {
@@ -1415,6 +1447,91 @@ mod tests {
         assert_eq!(tabs[1]["icon"], "robot");
         assert_eq!(tabs[2]["label"], "Build");
         assert_eq!(tabs[2]["icon"], "terminal");
+    }
+
+    #[test]
+    fn ctrl_click_in_a_terminal_preempts_mouse_tracking() {
+        use rex_rune::connection::{Connection, Model, TerminalSender};
+        if !crate::shard_tabs::isolated() { return; }
+        let mut vt = ghostty_vt::Terminal::new(ghostty_vt::TerminalOptions { cols: 24, rows: 6, ..Default::default() }).unwrap();
+        vt.vt_write(b"see https://example.org/long-path\r\n\
+            \x1b]8;;http://site.example/doc\x1b\\here\x1b]8;;\x1b\\\r\n\
+            ftp://files.example\r\nhttp://plain.example\r\n\x1b[?1000h\x1b[?1006h");
+        let frame = rex_rune::terminal::Renderer::new().unwrap().frame(&vt).unwrap();
+        let (send, recv) = flume::unbounded();
+        let term = Term::new(Connection {
+            model: Arc::new(std::sync::Mutex::new(Model {
+                frame: Some(Arc::new(frame)), connected: true, control_connected: true, ..Default::default()
+            })),
+            commands: TerminalSender::new(send, "session".into(), "test".into()),
+            wake: flume::unbounded().1,
+        });
+        assert!(term.tracking());
+        let size = (640., 300.);
+        let spec = rune::AppSpec::new("Test", size, crate::init, |s, _| {
+            let p = Placement { block: "test".into(), rect: [0., 0., 1., 1.], layer_index: 0 };
+            el().size(640., 300.).child(pane(s, &p, 640., 300., false))
+        });
+        let mut rt = rune::App::new(spec).on_modifiers(crate::links::modifiers).headless_runtime(size, rune::Env::new(true, 1.));
+        rt.state.rex.terms.insert("test".into(), term);
+        let settle = |rt: &mut rune::Runtime<State>| { for _ in 0..6 { rt.frame(0.05); } };
+        settle(&mut rt);
+        let [left, top, ..] = rt.state.rex.terms["test"].rect;
+        let (cw, ch) = rt.state.rex.metrics.cell;
+        let x = left + cw * 1.5;
+        let y = |row: usize| top + (row as f32 + 0.5) * ch;
+        let ctrl = |rt: &mut rune::Runtime<State>, ctrl| {
+            rt.physical_input(rune::PhysicalInput::Modifiers(Mods { ctrl, ..Default::default() }));
+            settle(rt);
+        };
+        rt.pointer_move(x, y(2));
+        settle(&mut rt);
+        let preview = |rt: &rune::Runtime<State>| rt.elements().iter().any(|e| e.text.as_deref() == Some("http://site.example/doc"));
+        assert!(!preview(&rt));
+        ctrl(&mut rt, true);
+        assert!(preview(&rt));
+        for (row, count) in [(2, 0), (1, 1), (4, 2)] {
+            rt.pointer_down(x, y(row));
+            settle(&mut rt);
+            assert_eq!(rt.state.links.opened.len(), count);
+            rt.pointer_up(x, y(row));
+            ctrl(&mut rt, false);
+            ctrl(&mut rt, true);
+        }
+        rt.pointer_down(x, y(1));
+        rt.pointer_up(x, y(2));
+        rt.pointer_down(x, y(2));
+        ctrl(&mut rt, false);
+        rt.pointer_up(x, y(2));
+        settle(&mut rt);
+        ctrl(&mut rt, true);
+        rt.pointer_down(x, y(2));
+        rt.pointer_up(left - 2., y(2));
+        rt.pointer_down(x, y(2));
+        rt.cancel_pointer();
+        settle(&mut rt);
+        assert_eq!(rt.state.links.opened, ["http://site.example/doc", "https://example.org/long-path", "http://plain.example/"]);
+        let mouse = || recv.try_iter().filter_map(|cmd| match cmd {
+            HostCommand::Terminal { command: Command::Mouse(m), .. } => Some(m["action"].as_str().unwrap().to_owned()),
+            _ => None,
+        }).collect::<Vec<_>>();
+        assert!(mouse().is_empty());
+        // A non-web URL with Ctrl, and a normal press on a web link, still belong to the program.
+        for (row, held) in [(3, true), (2, false)] {
+            ctrl(&mut rt, held);
+            rt.pointer_down(x, y(row));
+            rt.pointer_up(x, y(row));
+            settle(&mut rt);
+            assert_eq!(mouse(), ["press", "release"]);
+        }
+        rt.physical_input(rune::PhysicalInput::Modifiers(Mods { shift: true, ..Default::default() }));
+        rt.pointer_down(x, y(4));
+        rt.pointer_move(x + 4. * cw, y(4));
+        rt.pointer_up(x + 4. * cw, y(4));
+        settle(&mut rt);
+        assert!(rt.state.rex.terms["test"].selection.is_some());
+        assert!(mouse().is_empty());
+        assert_eq!(rt.state.links.opened.len(), 3);
     }
 
     // Point REX_SERVER at a private Rex with one terminal displaying "hello world" on row 1.
