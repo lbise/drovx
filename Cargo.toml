@@ -6,17 +6,18 @@ resolver = "3"
 [workspace.package]
 version = "0.2.0"
 
-# rex-rune at the 0.16.5 release, and the Rune revision it pins. Rex-rune's own [patch] table only
-# applies inside its repository, so it is repeated here: its vendored crates (rexrs with the newer API
-# revisions, ghostty-vt, fontique, Rune's packaging copy) come from its repository at the same commit,
-# Rune's upstream registry patches from Rune's.
-[patch."https://github.com/anomalyco/rune.git"]
-rune = { git = "https://github.com/shuv1337/rex-rune.git", rev = "59d37c34ede864c5adce9afb396779a99c30e5fa" }
+# Pin Rune independently of rex-rune's optional UI. Update all anomalyco/rune revisions
+# together, including the registry patches below (docs/adr/0003-rune-for-the-ui-with-javascript-shards.md).
+[workspace.dependencies]
+rune = { git = "https://github.com/anomalyco/rune.git", rev = "80b1b01f040d9eecff14b1ac6c0bc0853de57bd5", default-features = false, features = ["accessibility", "dbus", "embedded-fonts", "png", "svg", "tooling", "x11"] }
+rune-kit = { git = "https://github.com/anomalyco/rune.git", rev = "80b1b01f040d9eecff14b1ac6c0bc0853de57bd5", features = ["markdown", "mermaid"] }
+rune-psychoscript = { git = "https://github.com/anomalyco/rune.git", rev = "80b1b01f040d9eecff14b1ac6c0bc0853de57bd5", features = ["watch"] }
 
 [patch."https://github.com/a10y/rexrs"]
 rexrs = { git = "https://github.com/shuv1337/rex-rune.git", rev = "59d37c34ede864c5adce9afb396779a99c30e5fa" }
 
 [patch.crates-io]
+# Cargo only applies patches from the workspace root. Mirror Rune's registry patches.
 winit = { git = "https://github.com/anomalyco/rune.git", rev = "80b1b01f040d9eecff14b1ac6c0bc0853de57bd5" }
 sctk-adwaita = { git = "https://github.com/anomalyco/rune.git", rev = "80b1b01f040d9eecff14b1ac6c0bc0853de57bd5" }
 parley_engine = { git = "https://github.com/anomalyco/rune.git", rev = "80b1b01f040d9eecff14b1ac6c0bc0853de57bd5" }
@@ -26,6 +27,7 @@ accesskit_windows = { git = "https://github.com/anomalyco/rune.git", rev = "80b1
 accesskit_macos = { git = "https://github.com/anomalyco/rune.git", rev = "80b1b01f040d9eecff14b1ac6c0bc0853de57bd5" }
 accesskit_atspi_common = { git = "https://github.com/anomalyco/rune.git", rev = "80b1b01f040d9eecff14b1ac6c0bc0853de57bd5" }
 accesskit_unix = { git = "https://github.com/anomalyco/rune.git", rev = "80b1b01f040d9eecff14b1ac6c0bc0853de57bd5" }
+# Rex's terminal library and its Linux fontconfig fix (keep installed families visible).
 ghostty-vt = { git = "https://github.com/shuv1337/rex-rune.git", rev = "59d37c34ede864c5adce9afb396779a99c30e5fa" }
 fontique = { git = "https://github.com/shuv1337/rex-rune.git", rev = "59d37c34ede864c5adce9afb396779a99c30e5fa" }
 

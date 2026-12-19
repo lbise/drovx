@@ -17,7 +17,7 @@ Settings are environment variables because Rune's tooling owns the command line:
 
 ## Pins
 
-rex-rune `59d37c34` (0.16.5) without its `ui` feature; Rune, rune-kit and rune-psychoscript at `80b1b01f`, the revision rex-rune pins. The root `Cargo.toml` repeats rex-rune's `[patch]` table (its vendored rexrs, ghostty-vt, fontique and Rune copy, from its repository). `Cargo.lock` started from rex-rune's, plus `idna_adapter` 1.1.0 for PsychoScript. Toolchain: Rust 1.99.1, Zig 0.17.1 (Ghostty's VT library).
+The spike and app share the [workspace's](../../Cargo.toml) direct upstream Rune pins and registry patches. See [ADR 0003](../../docs/adr/0003-rune-for-the-ui-with-javascript-shards.md#updating-rune) for upgrades. The original spike used rex-rune `59d37c34` (0.16.5) without its `ui` feature and its patched Rune at `80b1b01f`. `Cargo.lock` started from rex-rune's, plus `idna_adapter` 1.1.0 for PsychoScript. Toolchain: Rust 1.99.1, Zig 0.17.1 (Ghostty's VT library).
 
 ## Results (2026-12-08, WSL Ubuntu 24.04 under WSLg, CPU rendering through lavapipe)
 
