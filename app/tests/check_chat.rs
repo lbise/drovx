@@ -807,8 +807,28 @@ fn stars_in_the_full_picker_limit_the_cycle_across_restarts() {
 }
 
 #[test]
+fn legacy_stars_still_cycle_to_a_provider_with_a_slash() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join(".config/drovx")).unwrap();
+    std::fs::write(dir.path().join(".config/drovx/settings.json"), r#"{"model_cycle":["team/server/my-model"]}"#).unwrap();
+    let mut lines = models_lines("ahp-chat:/x", "high");
+    lines[0]["params"]["action"]["agents"][0]["models"][1] =
+        json!({"id":"team%2Fserver/my-model","name":"My model","provider":"pi","vendor":"team/server"});
+    let rec = recording("slash-provider", "conversation.jsonl", None, &lines);
+    let (script, end) = keys_script("slash-provider", &[ctrl("p")]);
+    let (code, stdout, _) = check_in(dir.path(), &rec, &["--script", script.to_str().unwrap(), "--wait", &end.to_string()]);
+    let _ = std::fs::remove_file(script);
+    let _ = std::fs::remove_file(rec);
+    assert_eq!(code, 0, "{stdout}");
+    assert_eq!(configs(&stdout), [json!({"model":"team%2Fserver/my-model"})]);
+}
+
+#[test]
 fn pinning_a_default_persists_without_switching_or_starring_and_can_be_cleared() {
     let dir = std::env::temp_dir().join(format!("drovx-check-chat-{}-pin", std::process::id()));
+    std::fs::create_dir_all(dir.join(".config/drovx")).unwrap();
+    // Inside the picker Alt+Enter pins, even if it cycles models outside the picker.
+    std::fs::write(dir.join(".config/drovx/settings.json"), r#"{"keys":{"chat.follow_up":null,"chat.cycle_model":"alt+enter"}}"#).unwrap();
     let rec = idle_with_models("pin", &[]);
     let pick = |steps: &[(Value, f64)]| {
         let (script, end) = keys_script("pin", steps);
@@ -824,6 +844,7 @@ fn pinning_a_default_persists_without_switching_or_starring_and_can_be_cleared()
     let (settings, tree) = pick(&[ctrl("l"), alt("Enter"), click]);
     assert_eq!(settings["default_model"], json!(["google", "gemini-3-pro"]));
     assert!(tree.contains("Clear default model for new panes"));
+    assert!(tree.contains("Alt+Enter pins default") && !tree.contains("Alt+Enter cycles"));
     let (settings, tree) = pick(&[ctrl("l"), typed("gem"), alt("Enter")]);
     assert!(settings["default_model"].is_null() && !tree.contains("Clear default model for new panes"));
     let _ = std::fs::remove_file(rec);

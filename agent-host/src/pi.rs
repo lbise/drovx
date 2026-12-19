@@ -267,9 +267,15 @@ const CONFIG_STATE: &str = "drovx-config";
 const MODEL: &str = "model";
 const THINKING: &str = "thinkingLevel";
 
-/// A Pi model's ID as AHP carries it: `provider/id`.
+/// AHP clients treat the ID as opaque. Escape the provider so the first slash
+/// separates it from the model ID even when either contains slashes.
+fn model_key(provider: &str, id: &str) -> String {
+    let provider = provider.replace('%', "%25").replace('/', "%2F");
+    format!("{provider}/{id}")
+}
+
 fn model_id(model: &Value) -> Option<String> {
-    Some(format!("{}/{}", model["provider"].as_str()?, model["id"].as_str()?))
+    Some(model_key(model["provider"].as_str()?, model["id"].as_str()?))
 }
 
 /// A message Leo sent while the agent worked (AHP's pending message).
@@ -371,7 +377,7 @@ impl Usage {
         self.cache_write += n("cacheWrite");
         self.cost += u["cost"]["total"].as_f64().unwrap_or(0.0);
         if let (Some(provider), Some(model)) = (m["provider"].as_str(), m["model"].as_str()) {
-            self.model = Some(format!("{provider}/{model}"));
+            self.model = Some(model_key(provider, model));
             self.provider = Some(provider.to_owned());
         }
         self.any = true;

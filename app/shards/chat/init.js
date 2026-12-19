@@ -309,8 +309,18 @@ function matches(said, filter) {
 }
 
 // The models whose name, ID or provider has every word of `filter`.
-function modelsMatching(filter) {
-  return chat.models().filter((m) => matches(`${m.name} ${m.id} ${m.provider || ""}`, filter));
+function modelsMatching(filter, stars = []) {
+  const models = chat.models();
+  const ids = new Set(models.map((m) => m.id));
+  return models.filter((m) => {
+    // Older hosts join the raw provider and ID. New ones escape the provider.
+    const slash = m.provider && m.id.startsWith(`${m.provider}/`) ? m.provider.length : m.id.indexOf("/");
+    m.pair = m.provider && slash > 0 ? [m.provider, m.id.slice(slash + 1)] : null;
+    const raw = m.pair ? m.pair.join("/") : m.id;
+    // Keep a legacy star unless that ID now belongs to another model.
+    m.starId = !ids.has(raw) && stars.includes(raw) ? raw : m.id;
+    return !filter || matches(`${m.name} ${m.id} ${raw}`, filter);
+  });
 }
 
 function chooseModel(m) {
@@ -320,7 +330,7 @@ function chooseModel(m) {
 
 function cycleModel() {
   const stars = app.settings().modelCycle;
-  const models = chat.models().filter((m) => !stars.length || stars.includes(m.id));
+  const models = modelsMatching("", stars).filter((m) => !stars.length || stars.includes(m.starId));
   if (!models.length) {
     openPicker("model");
     if (stars.length) refused = "No starred models are available. Star a model below to cycle to it.";
@@ -462,15 +472,14 @@ function pickerRows(st) {
   if (picker.kind === "model") {
     const { modelCycle, defaultModel } = app.settings();
     picker.hasStars = modelCycle.length > 0;
-    return modelsMatching(f).map((m) => {
-      const starred = modelCycle.includes(m.id);
-      // Strip the known provider prefix, not the first slash: either field can contain one.
-      const pair = m.provider && m.id.startsWith(`${m.provider}/`) ? [m.provider, m.id.slice(m.provider.length + 1)] : null;
+    return modelsMatching(f, modelCycle).map((m) => {
+      const starred = modelCycle.includes(m.starId);
+      const pair = m.pair;
       const pinned = pair && defaultModel?.[0] === pair[0] && defaultModel[1] === pair[1];
       const key = m.provider?.includes("/") ? `model-pair:${JSON.stringify(pair)}` : `model:${m.id}`;
       return {
         key, label: m.name, aside: m.provider, current: m.current, run: () => chooseModel(m),
-        starred, toggle: () => saveModelPreference({ modelCycle: starred ? modelCycle.filter((id) => id !== m.id) : [...modelCycle, m.id] }),
+        starred, toggle: () => saveModelPreference({ modelCycle: starred ? modelCycle.filter((id) => id !== m.starId) : [...modelCycle, m.id] }),
         pinned, pin: pair && (() => saveModelPreference({ defaultModel: pinned ? null : pair })),
       };
     });
@@ -636,11 +645,12 @@ function stop(st) {
 
 // The `/` menu's own keys, which come before the composer's while it is open.
 const MENU_KEYS = ["up", "down", "tab", "enter", "escape"];
+const MODEL_PREF_KEYS = ["shift+enter", "alt+enter"];
 
 // The keys the composer handles itself, now (`K`: the keymap's, from chat.keys()).
 function composerKeys(st, items, K) {
   if (picker) {
-    const own = picker.kind === "model" ? ["shift+enter", "alt+enter", ...K.cycleModel.keys] : picker.kind === "tree" ? ["shift+enter"] : [];
+    const own = picker.kind === "model" ? [...MODEL_PREF_KEYS, ...K.cycleModel.keys] : picker.kind === "tree" ? ["shift+enter"] : [];
     return [...MENU_KEYS, ...K.model.keys, ...K.conversations.keys, ...own];
   }
   const keys = [...K.send.keys, ...K.followUp.keys, ...K.model.keys, ...K.cycleModel.keys, ...K.thinking.keys, ...K.conversations.keys,
@@ -673,8 +683,6 @@ function onPickerKey(e, st, K) {
   if (rows.length === 0) return;
   const at = pickedAt(rows);
   if (e.chord === "up" || e.chord === "down") picker.at = (at + (e.chord === "up" ? rows.length - 1 : 1)) % rows.length;
-  else if (model && e.chord === "shift+enter") rows[at].toggle();
-  else if (model && e.chord === "alt+enter") rows[at].pin?.();
   else if (e.chord === "shift+enter") rows[at].ask();
   else rows[at].run();
 }
@@ -1848,7 +1856,8 @@ function pickerHint(K) {
   }
   if (picker && picker.kind === "model") {
     const cycle = picker.hasStars ? "starred models" : "all models";
-    return `Enter picks · Shift+Enter stars · Alt+Enter pins default · Esc closes${K.cycleModel.label ? `\n${K.cycleModel.label} cycles ${cycle}` : ""}`;
+    const label = MODEL_PREF_KEYS.includes(K.cycleModel.keys[0]) ? null : K.cycleModel.label;
+    return `Enter picks · Shift+Enter stars · Alt+Enter pins default · Esc closes${label ? `\n${label} cycles ${cycle}` : ""}`;
   }
   return "Enter picks · Esc closes";
 }
@@ -1916,7 +1925,17 @@ function composer(st) {
           label: ask ? "Your answer to the agent's question" : picker ? LABELS[picker.kind] : "Message to the agent",
           placeholder: ask ? askPlaceholder(ask) : picker ? LABELS[picker.kind] : st.working ? "Steer or queue a follow-up" : "Ask the agent",
           keys: [...keys, ...shortcuts],
-          onKey: (e) => browsing || shortcuts.includes(e.chord) ? childKey(e, st, K) : ask ? onAskKey(e, ask) : onKey(e, st, items, K),
+          onKey: (e) => {
+            // While picking a model these shortcuts take precedence over rebound chat keys.
+            if (model && !browsing && MODEL_PREF_KEYS.includes(e.chord)) {
+              const rows = pickerRows(st);
+              if (!rows.length) return;
+              const row = rows[pickedAt(rows)];
+              return e.chord === "alt+enter" ? row.pin?.() : row.toggle();
+            }
+            if (browsing || shortcuts.includes(e.chord)) return childKey(e, st, K);
+            return ask ? onAskKey(e, ask) : onKey(e, st, items, K);
+          },
           onChange: (e) => {
             if (browsing) return;
             // A question without words of Leo's own keeps the field empty.

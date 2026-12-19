@@ -1718,6 +1718,22 @@ mod tests {
     }
 
     #[test]
+    fn the_composer_and_picker_select_only_the_pinned_provider_when_names_contain_slashes() {
+        let mut v = View::default();
+        v.take(&snapshot(), "me");
+        let mut listed = models_listed(4);
+        listed["params"]["action"]["agents"][0]["models"] = json!([
+            { "id": "team/server/my-model", "provider": "pi", "name": "Other", "vendor": "team" },
+            { "id": "team%2Fserver/my-model", "provider": "pi", "name": "Pinned", "vendor": "team/server" }
+        ]);
+        v.take(&listed, "me");
+        v.take(&configured(5, "team%2Fserver/my-model", "off"), "me");
+        assert_eq!(v.describe("x")["model"]["provider"], "team/server");
+        assert_eq!(v.models()[0]["current"], false);
+        assert_eq!(v.models()[1]["current"], true);
+    }
+
+    #[test]
     fn context_estimates_can_be_unknown_and_do_not_follow_a_conversation_switch() {
         let mut v = View::default();
         v.take(&snapshot(), "me");
