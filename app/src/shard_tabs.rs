@@ -3,7 +3,7 @@ use super::*;
 use rune::{Key, Mods, Runtime};
 use serde_json::json;
 
-fn isolated() -> bool {
+pub(super) fn isolated() -> bool {
     if std::env::var_os("DROVX_SHARD_TEST").is_some() {
         return true;
     }

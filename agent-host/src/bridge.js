@@ -29,17 +29,17 @@ export default function (pi) {
     parent = ctx;
     if (event.reason === "reload") ctx.ui.setStatus("drovx-reload", JSON.stringify({ reloaded: true }));
     // Consume the pin once. Pi's --model would reapply it on every new_session.
-    const id = process.env.DROVX_DEFAULT_MODEL;
+    const pin = process.env.DROVX_DEFAULT_MODEL;
     delete process.env.DROVX_DEFAULT_MODEL;
-    if (!id || (event.reason !== "startup" && event.reason !== "new")) return;
-    // Match Pi's full picker ID: either side can contain a slash.
-    const model = ctx.modelRegistry.getAvailable().find((m) => `${m.provider}/${m.id}` === id);
-    if (!model || !(await pi.setModel(model))) console.error(`drovx: model ${id} unavailable; keeping Pi's selection`);
+    if (!pin || (event.reason !== "startup" && event.reason !== "new")) return;
+    // Neither provider nor ID is slash-free. Never fall back to a different pair with the same spelling.
+    const model = ctx.modelRegistry.getAvailable().find((m) => JSON.stringify([m.provider, m.id]) === pin);
+    if (!model || !(await pi.setModel(model))) console.error(`drovx: model ${pin} unavailable; keeping Pi's selection`);
   });
   pi.on("session_shutdown", (event, ctx) => {
     parent = undefined;
     // Pi recreates the extension for New conversation. Carry the active model, not the pin.
-    if (event.reason === "new" && ctx.model) process.env.DROVX_DEFAULT_MODEL = `${ctx.model.provider}/${ctx.model.id}`;
+    if (event.reason === "new" && ctx.model) process.env.DROVX_DEFAULT_MODEL = JSON.stringify([ctx.model.provider, ctx.model.id]);
   });
   pi.events.on("delegate:tasks", (tasks) => {
     if (parent && Array.isArray(tasks)) {
