@@ -94,6 +94,14 @@ fn ctrl_click_chat_links() {
         rt.pointer_down(x, y);
         rt.pointer_up(px, py);
         settle(rt);
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        settle(rt);
+        rt.pointer_leave();
+        rt.pointer_up(x, y);
+        settle(rt);
+        assert_eq!(rt.state.links.opened, [guide]);
+        rt.pointer_move(x, y);
         rt.button_down(x, y, rune::PointerButton::Middle);
         rt.button_up(x, y, rune::PointerButton::Middle);
         settle(rt);
@@ -146,11 +154,12 @@ fn ctrl_click_chat_links() {
 #[test]
 fn plain_urls_keep_login_details_and_skip_nested_schemes() {
     let address = "https://public.example%40mail.example@private.example/path";
-    let line = format!("data:text/plain,https://data.example magnet:?xs=https://other.example URL=https://docs.example ({address})");
+    let line = format!("data:text/plain,https://data.example magnet:?xs=https://other.example URL=https://docs.example ({address}) \
+            ║https://x.io║ 'https://a.io' https://b.io/O'Reilly https://public.example'john@private.example/path");
     exchange(&line, &line, |rt, _, _| {
         let elements = rt.elements();
         let count = |key| elements.iter().filter(|e| e.key.as_deref() == Some(key)).count();
-        for key in [address, "https://docs.example"] {
+        for key in [address, "https://docs.example", "https://x.io", "https://a.io", "https://b.io/O'Reilly", "https://public.example'john@private.example/path"] {
             assert_eq!(count(key), 2, "{key}");
         }
         for key in ["https://public.example", "https://data.example", "https://other.example"] {
