@@ -417,6 +417,7 @@ pub fn apply(s: &mut State, settings: Settings, themes: BTreeMap<String, Theme>,
     let looks = Looks::pick(&settings, &themes);
     let restyle = looks != s.looks || settings.font_size != s.settings.font_size;
     let rekey = settings.keys != s.settings.keys;
+    let models_changed = settings.default_model != s.settings.default_model || settings.model_cycle != s.settings.model_cycle;
     if settings.hosts != s.settings.hosts && s.only.is_none() {
         s.configure_hosts(&settings.hosts);
     }
@@ -428,13 +429,14 @@ pub fn apply(s: &mut State, settings: Settings, themes: BTreeMap<String, Theme>,
         s.keymap = keymap::Keymap::build(&s.settings.keys);
         *keymap::CHAT_KEYS.lock().unwrap() = Some(s.keymap.chat_keys());
         log_key_problems(s);
-        // The chats show their keys.
+        // The workspace list's and tab bar's tooltips name keys.
+        refresh(s, &["workspaces", "tabs"]);
+    }
+    if rekey || models_changed {
         let (looks, dark) = (s.looks.clone(), s.dark);
         for sh in s.agents.values_mut().map(|p| &mut p.shard).chain(s.shards.iter_mut().filter(|sh| sh.chat.is_some())) {
             sh.refresh(&looks, dark);
         }
-        // The workspace list's and tab bar's tooltips name keys.
-        refresh(s, &["workspaces", "tabs"]);
     }
     s.themes = themes;
     s.looks = looks;
