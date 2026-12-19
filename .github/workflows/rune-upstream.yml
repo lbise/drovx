@@ -1,0 +1,39 @@
+name: Review upstream Rune
+
+on:
+  schedule:
+    - cron: '17 8 * * 1' # Mondays, UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency: rune-upstream
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Open one review issue when upstream moves
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          pinned=$(python3 scripts/rune-rev.py)
+          latest=$(git ls-remote --exit-code https://github.com/anomalyco/rune.git refs/heads/dev | cut -f1)
+          echo "Pinned: $pinned; upstream dev: $latest"
+          if [[ "$pinned" == "$latest" ]]; then exit 0; fi
+
+          title="Review upstream Rune changes"
+          open=$(gh issue list --state open --search "\"$title\" in:title" --json number,title \
+            --jq ".[] | select(.title == \"$title\") | .number")
+          if [[ -n "$open" ]]; then exit 0; fi
+
+          gh issue create --title "$title" --label needs-triage --body "Review [changes since the drovx pin](https://github.com/anomalyco/rune/compare/$pinned...dev).
+          At detection, dev was [$latest](https://github.com/anomalyco/rune/commit/$latest).
+
+          Follow the [Rune upgrade checklist](https://github.com/$GITHUB_REPOSITORY/blob/main/docs/adr/0003-rune-for-the-ui-with-javascript-shards.md#updating-rune). Keep this issue open while an upgrade is deferred."

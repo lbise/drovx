@@ -26,6 +26,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Verify the locked Rune source
+        run: python3 scripts/rune-rev.py
+
       - name: Install Linux build and headless rendering dependencies
         run: |
           sudo apt-get update
@@ -51,10 +54,10 @@ jobs:
           restore-keys: |
             linux-${{ env.RUSTUP_TOOLCHAIN }}-${{ env.ZIG_VERSION }}-
 
-      - run: cargo build --release -p drovx-agent-host --target x86_64-unknown-linux-musl
+      - run: cargo build --locked --release -p drovx-agent-host --target x86_64-unknown-linux-musl
       # Rune checks are headless. Live Rex/SSH tests are opt-in via #[ignore].
-      - run: cargo test --workspace
+      - run: cargo test --workspace --locked
         env:
           # Each render gets an isolated HOME. Reuse compiled shaders within this job.
           MESA_SHADER_CACHE_DIR: ${{ runner.temp }}
-      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
