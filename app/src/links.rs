@@ -72,14 +72,14 @@ pub fn plain_links(text: &str) -> Vec<std::ops::Range<usize>> {
                     depth[i] < 0
                 }
                 '/' | '?' | '#' => { in_host = false; false }
-                ',' | ';' | '—' | '–' if in_host => {
-                    // Don't split login details and guess the wrong host.
-                    ambiguous = tail[offset..].chars().take_while(|&ch| !boundary(ch) && !matches!(ch, '/' | '?' | '#')).any(|ch| ch == '@');
-                    true
-                }
+                ',' | ';' | '—' | '–' | '，' | '；' | '。' | '、' | '：' | '！' | '？' | '&' if in_host => true,
                 _ => boundary(c),
             };
             if stop {
+                // No punctuation rule should turn part of a login into a host.
+                ambiguous = in_host && tail[offset..].chars()
+                    .take_while(|&ch| !boundary(ch) && !matches!(ch, '/' | '?' | '#'))
+                    .any(|ch| ch == '@');
                 end = colon + 3 + offset;
                 scanned = end + c.len_utf8();
                 break;
@@ -110,6 +110,16 @@ fn literal_links_stop_at_markup_but_keep_balanced_paths_and_apostrophes() {
     let found: Vec<_> = plain_links(text).into_iter().map(|r| &text[r]).collect();
     assert_eq!(found, ["https://public.example/doc", "https://a.example/x_(y)", "https://b.example/",
         "https://docs.example/O’Reilly", "https://docs.example/O’Reilly"]);
+}
+
+#[test]
+fn host_separators_never_turn_a_login_into_a_site() {
+    for separator in [")", "]", "}", ",", ";", "—", "&&", "，"] {
+        assert!(plain_links(&format!("https://alice{separator}work@real.example/doc")).is_empty());
+    }
+    let text = "curl https://docs.example&&echo done See https://example.org，相关文档。 https://a.example/x&&y?q=a&&b";
+    let found: Vec<_> = plain_links(text).into_iter().map(|r| &text[r]).collect();
+    assert_eq!(found, ["https://docs.example", "https://example.org", "https://a.example/x&&y?q=a&&b"]);
 }
 
 #[test]
