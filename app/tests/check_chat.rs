@@ -822,7 +822,7 @@ fn pinning_a_default_persists_without_switching_or_starring_and_can_be_cleared()
     };
     let click = (json!({"type":"click","key":"pin:model:google/gemini-3-pro"}), 0.5);
     let (settings, tree) = pick(&[ctrl("l"), alt("Enter"), click]);
-    assert_eq!(settings["default_model"], "google/gemini-3-pro");
+    assert_eq!(settings["default_model"], json!(["google", "gemini-3-pro"]));
     assert!(tree.contains("Clear default model for new panes"));
     let (settings, tree) = pick(&[ctrl("l"), typed("gem"), alt("Enter")]);
     assert!(settings["default_model"].is_null() && !tree.contains("Clear default model for new panes"));

@@ -78,7 +78,7 @@ fn an_open_model_picker_tracks_pins_from_another_pane() {
         let pinned = |rt: &Runtime<State>| rt.elements().iter().any(|e| e.help.as_deref().is_some_and(|s| s.starts_with("Clear default model")));
         assert!(!pinned(rt));
         let mut settings = crate::theme::Settings::read();
-        settings.default_model = Some("openai/mini".into());
+        settings.default_model = Some(("openai".into(), "mini".into()));
         settings.write().unwrap();
         crate::request(crate::Request::Apply);
         settle(rt);

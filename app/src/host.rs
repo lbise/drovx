@@ -192,7 +192,9 @@ fn install_app(host: &mut Host<'_>) -> JsResult<()> {
                     }
                     s.hosts = crate::ssh::hosts(&json_of(&value)).map_err(|e| ctx.error(e))?;
                 }
-                ("defaultModel", Data::String(id)) => s.default_model = (!id.is_empty()).then_some(id),
+                ("defaultModel", value) => {
+                    s.default_model = serde_json::from_value(json_of(&value)).map_err(|_| ctx.error("defaultModel takes [provider, model ID] or null"))?;
+                }
                 ("modelCycle", value) => {
                     s.model_cycle = serde_json::from_value(json_of(&value)).map_err(|_| ctx.error("modelCycle takes a list of model IDs"))?;
                 }

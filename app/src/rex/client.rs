@@ -522,7 +522,7 @@ impl Client {
         // An older host on the same Rex server ignores the environment variable; a new
         // command-line flag would prevent it from starting.
         let command = match crate::theme::Settings::read().default_model {
-            Some(model) => vec!["/usr/bin/env".into(), format!("DROVX_DEFAULT_MODEL={model}"), program],
+            Some(model) => vec!["/usr/bin/env".into(), format!("DROVX_DEFAULT_MODEL={}", json!(model)), program],
             None => vec![program],
         };
         self.agent_layout(command, None)
@@ -1349,6 +1349,20 @@ fn divider(s: &State, d: &Divider, aw: f32, ah: f32) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_agent_commands_follow_the_saved_pin() {
+        if !crate::shard_tabs::isolated() { return; }
+        let client = Client::new();
+        let command = || client.new_agent_layout("/bin/host".into())["block"]["options"]["command"].clone();
+        let mut settings = crate::theme::Settings::read();
+        settings.default_model = Some(("team/server".into(), "my-model".into()));
+        settings.write().unwrap();
+        assert_eq!(command(), json!(["/usr/bin/env", r#"DROVX_DEFAULT_MODEL=["team/server","my-model"]"#, "/bin/host"]));
+        settings.default_model = None;
+        settings.write().unwrap();
+        assert_eq!(command(), json!(["/bin/host"]));
+    }
 
     #[test]
     fn rename_targets_the_workspace_that_opened_the_dialog() {

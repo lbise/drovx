@@ -464,11 +464,14 @@ function pickerRows(st) {
     picker.hasStars = modelCycle.length > 0;
     return modelsMatching(f).map((m) => {
       const starred = modelCycle.includes(m.id);
-      const pinned = defaultModel === m.id;
+      // Strip the known provider prefix, not the first slash: either field can contain one.
+      const pair = m.provider && m.id.startsWith(`${m.provider}/`) ? [m.provider, m.id.slice(m.provider.length + 1)] : null;
+      const pinned = pair && defaultModel?.[0] === pair[0] && defaultModel[1] === pair[1];
+      const key = m.provider?.includes("/") ? `model-pair:${JSON.stringify(pair)}` : `model:${m.id}`;
       return {
-        key: `model:${m.id}`, label: m.name, aside: m.provider, current: m.current, run: () => chooseModel(m),
+        key, label: m.name, aside: m.provider, current: m.current, run: () => chooseModel(m),
         starred, toggle: () => saveModelPreference({ modelCycle: starred ? modelCycle.filter((id) => id !== m.id) : [...modelCycle, m.id] }),
-        pinned, pin: () => saveModelPreference({ defaultModel: pinned ? "" : m.id }),
+        pinned, pin: pair && (() => saveModelPreference({ defaultModel: pinned ? null : pair })),
       };
     });
   }
@@ -671,7 +674,7 @@ function onPickerKey(e, st, K) {
   const at = pickedAt(rows);
   if (e.chord === "up" || e.chord === "down") picker.at = (at + (e.chord === "up" ? rows.length - 1 : 1)) % rows.length;
   else if (model && e.chord === "shift+enter") rows[at].toggle();
-  else if (model && e.chord === "alt+enter") rows[at].pin();
+  else if (model && e.chord === "alt+enter") rows[at].pin?.();
   else if (e.chord === "shift+enter") rows[at].ask();
   else rows[at].run();
 }
@@ -1807,7 +1810,7 @@ function pickerView(st) {
     if (!r.toggle) return row;
     return ui.row({ key: `row:${r.key}`, w: "full", align: "center", pr: 4 }, [
       row,
-      kit.iconButton("push-pin", r.pin, { key: `pin:${r.key}`, active: r.pinned,
+      r.pin && kit.iconButton("push-pin", r.pin, { key: `pin:${r.key}`, active: r.pinned,
         help: `${r.pinned ? "Clear" : "Set as"} default model for new panes (Alt+Enter)` }),
       kit.iconButton("star", r.toggle, { key: `star:${r.key}`, active: r.starred,
         help: `${r.starred ? "Remove from" : "Add to"} model cycle (Shift+Enter)` }),
