@@ -311,15 +311,22 @@ function matches(said, filter) {
 // The models whose name, ID or provider has every word of `filter`.
 function modelsMatching(filter, stars = []) {
   const models = chat.models();
-  const ids = new Set(models.map((m) => m.id));
-  return models.filter((m) => {
+  const legacy = new Map();
+  for (const m of models) {
     // Older hosts join the raw provider and ID. New ones escape the provider.
     const slash = m.provider && m.id.startsWith(`${m.provider}/`) ? m.provider.length : m.id.indexOf("/");
     m.pair = m.provider && slash > 0 ? [m.provider, m.id.slice(slash + 1)] : null;
-    const raw = m.pair ? m.pair.join("/") : m.id;
-    // Keep a legacy star unless that ID now belongs to another model.
-    m.starId = !ids.has(raw) && stars.includes(raw) ? raw : m.id;
-    return !filter || matches(`${m.name} ${m.id} ${raw}`, filter);
+    m.raw = m.pair ? m.pair.join("/") : m.id;
+    // Legacy keys always contain a slash. Use a slash-free pair for ambiguous names,
+    // independent of the host's wire ID or which other models happen to be available.
+    m.starId = m.pair?.some((s) => s.includes("/")) ? JSON.stringify(m.pair).replace(/\//g, "\\u002f") : m.raw;
+    if (m.starId !== m.raw && stars.includes(m.raw)) legacy.set(m.raw, legacy.has(m.raw) ? null : m);
+  }
+  // A pre-upgrade star may identify only one of the available models. Never guess between two.
+  for (const m of legacy.values()) if (m) m.starred = true;
+  return models.filter((m) => {
+    m.starred ||= stars.includes(m.starId);
+    return !filter || matches(`${m.name} ${m.id} ${m.raw}`, filter);
   });
 }
 
@@ -330,7 +337,7 @@ function chooseModel(m) {
 
 function cycleModel() {
   const stars = app.settings().modelCycle;
-  const models = modelsMatching("", stars).filter((m) => !stars.length || stars.includes(m.starId));
+  const models = modelsMatching("", stars).filter((m) => !stars.length || m.starred);
   if (!models.length) {
     openPicker("model");
     if (stars.length) refused = "No starred models are available. Star a model below to cycle to it.";
@@ -473,13 +480,15 @@ function pickerRows(st) {
     const { modelCycle, defaultModel } = app.settings();
     picker.hasStars = modelCycle.length > 0;
     return modelsMatching(f, modelCycle).map((m) => {
-      const starred = modelCycle.includes(m.starId);
       const pair = m.pair;
       const pinned = pair && defaultModel?.[0] === pair[0] && defaultModel[1] === pair[1];
       const key = m.provider?.includes("/") ? `model-pair:${JSON.stringify(pair)}` : `model:${m.id}`;
       return {
         key, label: m.name, aside: m.provider, current: m.current, run: () => chooseModel(m),
-        starred, toggle: () => saveModelPreference({ modelCycle: starred ? modelCycle.filter((id) => id !== m.starId) : [...modelCycle, m.id] }),
+        starred: m.starred, toggle: () => {
+          const other = app.settings().modelCycle.filter((id) => id !== m.starId && id !== m.raw);
+          saveModelPreference({ modelCycle: m.starred ? other : [...other, m.starId] });
+        },
         pinned, pin: pair && (() => saveModelPreference({ defaultModel: pinned ? null : pair })),
       };
     });

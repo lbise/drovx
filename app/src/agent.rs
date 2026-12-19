@@ -586,7 +586,10 @@ impl View {
 
     fn current_model(&self) -> Option<&ahp_types::state::SessionModelInfo> {
         let id = self.selected(MODEL)?;
-        self.model_list().iter().find(|m| m.id == id)
+        // An older host may use the same ID for two providers. Don't guess which is active.
+        let mut matches = self.model_list().iter().filter(|m| m.id == id);
+        let model = matches.next()?;
+        matches.next().is_none().then_some(model)
     }
 
     /// The current model's thinking levels (its config schema's `thinkingLevel`).
@@ -598,8 +601,8 @@ impl View {
 
     /// The models for the picker (`@drovx/chat`'s `models()`): `[{ id, name, provider, current }]`.
     pub fn models(&self) -> Value {
-        let current = self.selected(MODEL);
-        let list: Vec<Value> = self.model_list().iter().map(|m| json!({ "id": m.id, "name": m.name, "provider": m.vendor, "current": current.as_deref() == Some(m.id.as_str()) })).collect();
+        let current = self.current_model().map(|m| m.id.as_str());
+        let list: Vec<Value> = self.model_list().iter().map(|m| json!({ "id": m.id, "name": m.name, "provider": m.vendor, "current": current == Some(m.id.as_str()) })).collect();
         Value::Array(list)
     }
 
@@ -1019,6 +1022,9 @@ impl Conversation {
     /// once the agent has, or refuses it with why (the chat's notice).
     fn configure(&self, key: &str, value: &str) -> Result<(), String> {
         let mut v = self.view.lock().unwrap();
+        if key == MODEL && v.model_list().iter().filter(|m| m.id == value).nth(1).is_some() {
+            return Err("This agent host can't distinguish these providers. Open a new agent pane to switch models.".into());
+        }
         let n = self.client_seq.fetch_add(1, Ordering::SeqCst) + 1;
         self.dispatch(&v.chat_uri, n, json!({ "type": "chat/configChanged", "config": { key: value } }))?;
         v.quiet();
