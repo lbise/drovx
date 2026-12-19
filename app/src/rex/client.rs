@@ -1165,6 +1165,13 @@ fn panes(s: &State, cx: &mut Cx<State>) -> El {
     area
 }
 
+pub fn focus_agent(s: &State, block: &str, tx: &mut Tx) {
+    if s.rex.focused().as_deref() != Some(block) && let Some(term) = s.rex.terms.get(block) {
+        let _ = term.connection.commands.focus();
+        tx.focus(crate::agent::composer_key(&s.rex.agent_id(block)), false);
+    }
+}
+
 /// An agent pane: the chat (its shard) in the pane's place; a press in it focuses the pane.
 fn agent_pane(s: &State, p: &Placement, aw: f32, ah: f32, outlined: bool, agent: &crate::AgentPane, cx: &mut Cx<State>) -> El {
     let t = s.theme();
@@ -1181,12 +1188,7 @@ fn agent_pane(s: &State, p: &Placement, aw: f32, ah: f32, outlined: bool, agent:
         .preserve_focus_on_press(true)
         .on_press_tx(move |s: &mut State, tx: &mut Tx| {
             crate::nodes::finish_picker_click(s, tx);
-            if s.rex.focused().as_deref() != Some(block.as_str())
-                && let Some(term) = s.rex.terms.get(&block)
-            {
-                let _ = term.connection.commands.focus();
-                tx.focus(crate::agent::composer_key(&s.rex.agent_id(&block)), false);
-            }
+            focus_agent(s, &block, tx);
         })
         .child(agent.shard.script.view(cx));
     if outlined {
@@ -1208,7 +1210,9 @@ fn pane(s: &State, p: &Placement, aw: f32, ah: f32, outlined: bool) -> El {
     let block = p.block.clone();
     let (b1, b2, b3) = (block.clone(), block.clone(), block.clone());
     let (move_block, leave_block) = (block.clone(), block.clone());
-    let hovered = term.pointer.filter(|_| s.links.ctrl).and_then(|(x, y)| term.link_at(x, y, c.metrics.cell));
+    let hovered = term.pointer.filter(|_| s.links.ctrl).and_then(|(x, y)| {
+        term.link_at(x - term.rect[0], y - term.rect[1], c.metrics.cell)
+    });
     let grid = el()
         .w_full()
         .h_full()
@@ -1217,7 +1221,7 @@ fn pane(s: &State, p: &Placement, aw: f32, ah: f32, outlined: bool) -> El {
         .cursor(if hovered.is_some() { Cursor::Pointer } else if term.tracking() { Cursor::Default } else { Cursor::Text })
         .on_pointer_move_local(move |s: &mut State, p, tx| {
             if let Some(t) = s.rex.terms.get_mut(&move_block) {
-                t.pointer = Some((p.x, p.y));
+                t.pointer = Some((p.window_x, p.window_y));
             }
             if !s.links.ctrl {
                 tx.live_only();
@@ -1453,10 +1457,10 @@ mod tests {
     fn ctrl_click_in_a_terminal_preempts_mouse_tracking() {
         use rex_rune::connection::{Connection, Model, TerminalSender};
         if !crate::shard_tabs::isolated() { return; }
-        let mut vt = ghostty_vt::Terminal::new(ghostty_vt::TerminalOptions { cols: 24, rows: 6, ..Default::default() }).unwrap();
+        let mut vt = ghostty_vt::Terminal::new(ghostty_vt::TerminalOptions { cols: 24, rows: 7, ..Default::default() }).unwrap();
         vt.vt_write(b"see https://example.org/long-path\r\n\
             \x1b]8;;http://site.example/doc\x1b\\here\x1b]8;;\x1b\\\r\n\
-            ftp://files.example\r\nhttp://plain.example\r\n\x1b[?1000h\x1b[?1006h");
+            ftp://files.example\r\nhttp://plain.example\r\ngit+https://example.org\r\n\x1b[?1000h\x1b[?1006h");
         let frame = rex_rune::terminal::Renderer::new().unwrap().frame(&vt).unwrap();
         let (send, recv) = flume::unbounded();
         let term = Term::new(Connection {
@@ -1470,7 +1474,7 @@ mod tests {
         let size = (640., 300.);
         let spec = rune::AppSpec::new("Test", size, crate::init, |s, _| {
             let p = Placement { block: "test".into(), rect: [0., 0., 1., 1.], layer_index: 0 };
-            el().size(640., 300.).child(pane(s, &p, 640., 300., false))
+            el().size(640., 300.).child(pane(s, &p, 640., 300., false).absolute(s.rex.area[0], 0.))
         });
         let mut rt = rune::App::new(spec).on_modifiers(crate::links::modifiers).headless_runtime(size, rune::Env::new(true, 1.));
         rt.state.rex.terms.insert("test".into(), term);
@@ -1490,6 +1494,11 @@ mod tests {
         assert!(!preview(&rt));
         ctrl(&mut rt, true);
         assert!(preview(&rt));
+        rt.update(|s, _| s.rex.area[0] = 80.);
+        settle(&mut rt);
+        assert!(!preview(&rt));
+        rt.update(|s, _| s.rex.area[0] = 0.);
+        settle(&mut rt);
         for (row, count) in [(2, 0), (1, 1), (4, 2)] {
             rt.pointer_down(x, y(row));
             settle(&mut rt);
@@ -1517,10 +1526,11 @@ mod tests {
         }).collect::<Vec<_>>();
         assert!(mouse().is_empty());
         // A non-web URL with Ctrl, and a normal press on a web link, still belong to the program.
-        for (row, held) in [(3, true), (2, false)] {
+        for (row, held) in [(3, true), (5, true), (2, false)] {
             ctrl(&mut rt, held);
-            rt.pointer_down(x, y(row));
-            rt.pointer_up(x, y(row));
+            let hit = if row == 5 { x + 4. * cw } else { x };
+            rt.pointer_down(hit, y(row));
+            rt.pointer_up(hit, y(row));
             settle(&mut rt);
             assert_eq!(mouse(), ["press", "release"]);
         }

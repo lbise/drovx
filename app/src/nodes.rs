@@ -342,9 +342,7 @@ pub fn message(default_size: f32) -> HostNode {
             .selectable(true)
             .preserve_focus_on_press(true);
         // Literal messages (including tool output) must not interpret Markdown or change copy ranges.
-        let mut finder = linkify::LinkFinder::new();
-        finder.kinds(&[linkify::LinkKind::Url]);
-        for link in finder.links(source).filter(|l| crate::links::web_url(l.as_str())) {
+        for link in crate::links::plain_links(source) {
             message = message.link(rune::Link::new(link.start()..link.end(), link.as_str()));
         }
         Ok(message.link_menu(false).on_link(crate::links::activate).on_link_hover(crate::links::hover))
@@ -364,7 +362,13 @@ pub fn markdown(size: f32, chat: bool) -> HostNode {
         let mut md = rune_kit::Markdown::new(source).wrap_anywhere(true).streaming(a.flag("streaming"))
             .selectable(selectable).copy_source(!chat);
         if chat {
-            md = md.link_targets(crate::links::web_url).link_menu(false)
+            // Match whole schemes as in literal messages, not the https suffix of git+https.
+            let accent = a.palette("accent").unwrap_or(rune::Color::WHITE);
+            md = md.autolink(false).text_links("web", |run| {
+                crate::links::plain_links(run).map(|l| rune_kit::TextLink::new(l.start()..l.end(), l.as_str())).collect()
+            }).code_link(accent, |code| {
+                (!code.contains(char::is_whitespace) && crate::links::web_url(code)).then(|| code.to_owned())
+            }).link_targets(crate::links::web_url).link_menu(false)
                 .on_link_tx(crate::links::activate).on_link_hover(crate::links::hover);
         }
         if let Some(copy) = a.press_later("onCopyCode") {

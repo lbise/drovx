@@ -19,10 +19,10 @@ pub fn wrap(body: El, s: &State, own_frame: bool, cx: &mut Cx<State>) -> El {
         .fill(s.theme().c("canvas"))
         .child(bar(s, own_frame, maximized, cx))
         .child(col().w_full().grow(1.).min_h(0.).child(body));
-    if let Some((message, _)) = &s.copy_toast {
+    if let Some((message, _)) = &s.toast {
         let t = s.theme();
         window = window.child(
-            el().key("copy-toast").pin(Some(12.), None, Some(12.), Some(16.)).center().inert().child(
+            el().key("toast").pin(Some(12.), None, Some(12.), Some(16.)).center().inert().child(
                 el().max_w(420.).px(12.).py(8.).radius(6.).fill(t.c("raised")).border(1., t.c("input"))
                     .child(text(message.clone()).font(rune::TextStyle::new(s.settings.font_size, 500.)).color(t.c("text")).wrap_anywhere()),
             ),

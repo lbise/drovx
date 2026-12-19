@@ -59,8 +59,8 @@ fn exchange(user: &str, source: &str, test: impl FnOnce(&mut Runtime<State>, &ru
 
 #[test]
 fn ctrl_click_chat_links() {
-    let user = "Try (http://localhost:8080/start).";
-    let reply = "[guide](https://docs.example/path) or https://plain.example/test. [file](file:///tmp/x) [mail](mailto:a@example.org)";
+    let user = "Try (http://localhost:8080/start). git+https://git.example";
+    let reply = "[guide](https://docs.example/path) or https://plain.example/test. [file](file:///tmp/x) [mail](mailto:a@example.org) git+https://repo.example `http://localhost:3000` `/tmp/a` `https://ignore.example and more`";
     exchange(user, reply, |rt, clip, _| {
         let guide = "https://docs.example/path";
         let plain = "https://plain.example/test";
@@ -68,7 +68,9 @@ fn ctrl_click_chat_links() {
         let (x, y) = rt.find(guide).unwrap();
         let (px, py) = rt.find(plain).unwrap();
         let (ux, uy) = rt.find(local).unwrap();
-        assert!(rt.find("file:///tmp/x").is_none() && rt.find("mailto:a@example.org").is_none());
+        for excluded in ["file:///tmp/x", "mailto:a@example.org", "https://git.example", "https://repo.example", "/tmp/a", "https://ignore.example and more"] {
+            assert!(rt.find(excluded).is_none(), "{excluded}");
+        }
         let ctrl = |rt: &mut Runtime<State>, ctrl| {
             rt.physical_input(rune::PhysicalInput::Modifiers(Mods { ctrl, ..Default::default() }));
             settle(rt);
@@ -85,6 +87,7 @@ fn ctrl_click_chat_links() {
         settle(rt);
         assert!(rt.state.links.opened.is_empty());
         rt.pointer_up(x, y);
+        rt.pointer_move(0., 0.);
         ctrl(rt, false); // Ctrl-up can arrive after the click but before Rune dispatches it.
         assert_eq!(rt.state.links.opened, [guide]);
         ctrl(rt, true);
@@ -109,7 +112,21 @@ fn ctrl_click_chat_links() {
             rt.pointer_up(x, y);
             settle(rt);
         }
-        assert_eq!(rt.state.links.opened, [guide, plain, local]);
+        let inline = "http://localhost:3000";
+        let (ix, iy) = rt.find(inline).unwrap();
+        rt.pointer_move(ix, iy);
+        settle(rt);
+        assert!(rt.find("link-preview").is_some());
+        // Native PointerDispatch::Immediate drains button edges before later motion.
+        // The headless driver needs explicit zero-time steps for that policy.
+        rt.pointer_down(ix, iy);
+        rt.frame(0.);
+        rt.physical_input(rune::PhysicalInput::Modifiers(Mods { ctrl: true, ..Default::default() }));
+        rt.pointer_up(ix, iy);
+        rt.frame(0.);
+        rt.pointer_move(0., 0.);
+        settle(rt);
+        assert_eq!(rt.state.links.opened, [guide, plain, local, inline]);
 
         ctrl(rt, false);
         rt.pointer_down(ux, uy);
@@ -122,7 +139,52 @@ fn ctrl_click_chat_links() {
             rune::PhysicalKeyCode::KeyC, Some('c'));
         settle(rt);
         assert_eq!(clip.text().unwrap().as_str(), selected);
-        assert_eq!(rt.state.links.opened.len(), 3);
+        assert_eq!(rt.state.links.opened.len(), 4);
+    });
+}
+
+#[test]
+fn ctrl_hover_shows_the_host_before_long_login_details() {
+    let url = format!("https://docs.example:{}@other.example/path", "x".repeat(500));
+    chat(&format!("[guide]({url})"), |rt, _, _| {
+        let (x, y) = rt.find(&url).unwrap();
+        rt.physical_input(rune::PhysicalInput::Modifiers(Mods { ctrl: true, ..Default::default() }));
+        rt.pointer_move(x, y);
+        settle(rt);
+        assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("https://other.example/path")));
+    });
+}
+
+#[test]
+fn browser_start_failure_is_visible() {
+    chat("reply", |rt, _, _| {
+        let message = "Could not start xdg-open: No such file or directory";
+        crate::request(crate::Request::OpenFailed(message.into()));
+        settle(rt);
+        assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some(message)));
+    });
+}
+
+#[test]
+fn ordinary_link_click_focuses_the_chat_pane() {
+    use rex_rune::connection::{Connection, HostCommand, TerminalSender};
+    exchange("http://user.example", "[docs](https://docs.example)", |rt, _, _| {
+        let (send, recv) = flume::unbounded();
+        let term = crate::rex::term::Term::new(Connection {
+            model: Default::default(), commands: TerminalSender::new(send, "session".into(), "check".into()),
+            wake: flume::unbounded().1,
+        });
+        rt.state.rex.terms.insert("check".into(), term);
+        rt.state.rex.model.views.get_mut("session").unwrap().windows[0].focused_block_id = Some("other".into());
+        for url in ["http://user.example", "https://docs.example"] {
+            let (x, y) = rt.find(url).unwrap();
+            rt.pointer_move(x, y);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            settle(rt);
+            assert!(recv.try_iter().any(|cmd| matches!(cmd, HostCommand::Request { method, .. } if method == "session.focus_block")));
+        }
+        assert!(rt.state.links.opened.is_empty());
     });
 }
 

@@ -69,7 +69,7 @@ pub struct Term {
     /// The last cell a motion report named, so moves within a cell send nothing.
     pub mouse_cell: Option<(u16, u16)>,
     images: HashMap<usize, (Arc<ImagePixels>, rune::Image)>,
-    /// Grid-local point, so Ctrl and fresh frames can change hover without a mouse move.
+    /// Window point, so a moving split can change hover without a mouse move.
     pub pointer: Option<(f32, f32)>,
     /// The link a Ctrl+press went down on; releasing over the same link opens it.
     pub pressed_link: Option<Link>,
@@ -795,7 +795,27 @@ impl Term {
         if !(0.0..width).contains(&x) || !(0.0..height).contains(&y) {
             return None;
         }
-        frame.link_at(self.index(x, y, cell)).filter(|l| crate::links::web_url(&l.uri))
+        let link = frame.link_at(self.index(x, y, cell))?;
+        if !crate::links::web_url(&link.uri) {
+            return None;
+        }
+        // Rex can find the https suffix of git+https. OSC 8 labels aren't URL text.
+        let cols = usize::from(frame.cols);
+        if frame.cells[link.start / cols][link.start % cols].link.is_none() {
+            for i in (0..link.start).rev() {
+                if i % cols == cols - 1 && !frame.wrapped.get(i / cols).copied().unwrap_or(false) {
+                    break;
+                }
+                let c = frame.cells[i / cols][i % cols].text.as_str();
+                if c.starts_with(|ch: char| ch.is_ascii_alphabetic()) {
+                    return None;
+                }
+                if !c.starts_with(|ch: char| ch.is_ascii_digit() || matches!(ch, '+' | '-' | '.')) {
+                    break;
+                }
+            }
+        }
+        Some(link)
     }
 
     /// The server's cell (column, row) under a point in the grid's own coordinates, clamped
