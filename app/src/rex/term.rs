@@ -801,15 +801,24 @@ impl Term {
         // Rex can find the https suffix of git+https. OSC 8 labels aren't URL text.
         let cols = usize::from(frame.cols);
         if frame.cells[link.start / cols][link.start % cols].link.is_none() {
-            // The next row could change even the hostname. OSC 8 already supplied its full target.
-            if frame.wrapped.last() == Some(&true) && link.end / cols + 1 == frame.cells.len()
-                && frame.cells[link.end / cols][link.end % cols + 1..].iter().all(|c| {
-                    // Rex trims trailing punctuation, including a dot before the next domain label.
-                    c.spacer_tail || matches!(c.text.as_str(), "." | "," | ";" | ":" | "!" | "?" | ")" | "]" | "}")
-                })
-            {
-                return None;
+            // A quote inside a login or path ends Rex's match early. Reject a
+            // partial token, including a soft wrap that runs off the bottom.
+            let mut i = link.end;
+            loop {
+                if i % cols == cols - 1 && frame.wrapped.get(i / cols) != Some(&true) {
+                    break;
+                }
+                i += 1;
+                let tail = frame.cells.get(i / cols)?.get(i % cols)?.text.as_str();
+                if tail.is_empty() || tail.starts_with(crate::links::boundary) {
+                    break;
+                }
+                if !matches!(tail, "'" | "." | "," | ";" | ":" | "!" | "?" | ")" | "]" | "}") {
+                    return None;
+                }
             }
+            // Rex exposes wraps into the next row only. At the top of the frame the
+            // visible text is all we have; a preceding off-screen scheme isn't available.
             let before = (0..link.start).rev()
                 .take_while(|i| i % cols != cols - 1 || frame.wrapped.get(i / cols) == Some(&true))
                 .map(|i| &frame.cells[i / cols][i % cols])

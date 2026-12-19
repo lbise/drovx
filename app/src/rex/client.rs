@@ -1301,7 +1301,9 @@ fn pointer(s: &mut State, block: &str, d: &mut rune::Drag, tx: &mut Tx) {
     }
     if t.pressed_link.is_some() {
         if d.phase == Phase::Up && let Some(link) = t.pressed_link.take()
-            && !d.cancelled() && s.links.ctrl && t.link_at(d.x, d.y, cell).as_ref() == Some(&link)
+            // After leaving the window Rune can deliver Up at the last known cell.
+            && !d.cancelled() && s.links.ctrl && tx.is_hovered(&format!("pane:{block}"))
+            && t.link_at(d.x, d.y, cell).as_ref() == Some(&link)
         {
             s.links.open(link.uri);
         }
@@ -1470,12 +1472,13 @@ mod tests {
     fn ctrl_click_in_a_terminal_preempts_mouse_tracking() {
         use rex_rune::connection::{Connection, Model, TerminalSender};
         if !crate::shard_tabs::isolated() { return; }
-        let mut vt = ghostty_vt::Terminal::new(ghostty_vt::TerminalOptions { cols: 24, rows: 13, ..Default::default() }).unwrap();
+        let mut vt = ghostty_vt::Terminal::new(ghostty_vt::TerminalOptions { cols: 24, rows: 16, ..Default::default() }).unwrap();
         vt.vt_write(b"see https://example.org/long-path\r\n\
             \x1b]8;;http://site.example/doc\x1b\\here\x1b]8;;\x1b\\\r\n\
             ftp://files.example\r\nhttp://plain.example\r\ngit+https://example.org\r\n\
             /tmp/https://site.test\r\nview-source:https://x.io\r\n\
             data:text/plain,https://data.example\r\nmagnet:?xs=https://other.example\r\n\x1b[?1000h\x1b[?1006h");
+        vt.vt_write("║https://x.io║\r\n'https://a.io'\r\nhttps://b.io/O'Reilly".as_bytes());
         let frame = rex_rune::terminal::Renderer::new().unwrap().frame(&vt).unwrap();
         let (send, recv) = flume::unbounded();
         let term = Term::new(Connection {
@@ -1486,11 +1489,11 @@ mod tests {
             wake: flume::unbounded().1,
         });
         assert!(term.tracking());
-        let size = (640., 300.);
+        let size = (640., 500.);
         let spec = rune::AppSpec::new("Test", size, crate::init, |s, _| {
             let block = s.rex.model.selected.clone().unwrap_or_else(|| "test".into());
             let p = Placement { block, rect: [0., 0., 1., 1.], layer_index: 0 };
-            crate::links::window(el().size(640., 300.).child(pane(s, &p, 640., 300., false).absolute(s.rex.area[0], 0.)), s)
+            crate::links::window(el().size(640., 500.).child(pane(s, &p, 640., 500., false).absolute(s.rex.area[0], 0.)), s)
         });
         let mut rt = rune::App::new(spec).on_modifiers(crate::links::modifiers).headless_runtime(size, rune::Env::new(true, 1.));
         rt.state.rex.terms.insert("second".into(), Term::new(term.connection.clone()));
@@ -1505,6 +1508,11 @@ mod tests {
             rt.physical_input(rune::PhysicalInput::Modifiers(Mods { ctrl, ..Default::default() }));
             settle(rt);
         };
+        let term = &rt.state.rex.terms["test"];
+        let uri = |row| term.link_at(x - left, y(row) - top, (cw, ch)).map(|l| l.uri);
+        assert_eq!(uri(12).as_deref(), Some("https://x.io/"));
+        assert_eq!(uri(13).as_deref(), Some("https://a.io/"));
+        assert!(uri(14).is_none(), "Rex stops at the apostrophe; never open a partial URL");
         rt.pointer_move(x, y(2));
         settle(&mut rt);
         let preview = |rt: &rune::Runtime<State>| rt.elements().iter().any(|e| e.text.as_deref() == Some("http://site.example"));
@@ -1538,6 +1546,12 @@ mod tests {
         ctrl(&mut rt, true);
         rt.pointer_down(x, y(2));
         rt.pointer_up(left - 2., y(2));
+        rt.pointer_down(x, y(2));
+        settle(&mut rt);
+        rt.pointer_leave();
+        rt.pointer_up(x, y(2));
+        settle(&mut rt);
+        rt.pointer_move(x, y(2));
         rt.pointer_down(x, y(2));
         rt.cancel_pointer();
         settle(&mut rt);

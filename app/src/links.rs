@@ -20,8 +20,8 @@ pub fn web_url(url: &str) -> bool {
     }) && !url.contains(char::is_control) && Url::parse(url).is_ok()
 }
 
-fn boundary(c: char) -> bool {
-    c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"' | '\'' | '`' | '│' | '┃')
+pub fn boundary(c: char) -> bool {
+    c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"' | '`' | '\u{2500}'..='\u{259f}')
 }
 
 /// Read the surrounding token backwards. Don't take the suffix of a path or a
@@ -30,7 +30,7 @@ pub fn standalone(before: impl Iterator<Item = char>) -> bool {
     let mut token = before.take_while(|c| !boundary(*c));
     match token.next() {
         None => true,
-        Some('=' | ',' | '(' | '[' | '{' | '*' | ';' | '|') => !token.any(|c| matches!(c, ':' | '/' | '\\')),
+        Some('=' | ',' | '(' | '[' | '{' | '*' | ';' | '|' | '\'') => !token.any(|c| matches!(c, ':' | '/' | '\\')),
         _ => false,
     }
 }
@@ -58,7 +58,7 @@ pub fn plain_links(text: &str) -> Vec<std::ops::Range<usize>> {
         let url = raw.trim_end_matches(|c| {
             let index = match c {
                 ')' => 0, ']' => 1, '}' => 2,
-                _ => return matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | '*'),
+                _ => return matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | '*' | '\''),
             };
             if extra[index] == 0 { return false; }
             extra[index] -= 1;
