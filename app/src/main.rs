@@ -16,6 +16,7 @@ mod hosts;
 mod icons;
 mod install;
 mod keymap;
+mod links;
 mod nodes;
 mod rex;
 mod settings;
@@ -80,6 +81,7 @@ pub struct State {
     /// An outside press whose chat is waiting for a click or cancellation (nodes.rs).
     picker_dismissal: Option<rune_psychoscript::Press>,
     picker_released: bool,
+    links: links::Links,
     /// Clipboard feedback and its expiry on Rune's clock.
     copy_toast: Option<(String, f64)>,
     /// The leader was pressed: the next key is a leader sequence's (`keymap.rs`).
@@ -373,6 +375,7 @@ fn init() -> State {
         input_focus: None,
         picker_dismissal: None,
         picker_released: false,
+        links: Default::default(),
         copy_toast: None,
         leader: false,
     };
@@ -826,7 +829,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         let panel = col().w_full().h_full().fill(t.c("canvas")).child(s.shards[0].script.view(cx));
         // A recorded chat has no Rex pane to receive background clicks.
         return if s.shards[0].chat.is_some() {
-            panel.preserve_focus_on_press(true).on_background_press_tx(nodes::finish_picker_click)
+            links::window(panel.preserve_focus_on_press(true).on_background_press_tx(nodes::finish_picker_click), s)
         } else {
             panel
         };
@@ -838,7 +841,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     if let Some(dialog) = &s.rex.dialog {
         window = window.child(rex::client::dialog(s, dialog));
     }
-    window
+    links::window(window, s)
         .on_paste(|s: &mut State, text: &str, _: &mut Tx| {
             if s.rex.dialog.is_none() {
                 s.rex.paste(text);
@@ -1271,6 +1274,7 @@ fn main() {
     // normal frame works, but WSLg hides the mouse pointer over the window.)
     let app = rune::App::new(spec)
         .on_key_capture(on_key_capture)
+        .on_modifiers(links::modifiers)
         .args(rune_args)
         .color_scheme(settings.scheme())
         .window_options(rune::WindowOptions { borderless: own_frame(), ..Default::default() })

@@ -4,6 +4,10 @@ use crate::State;
 use rune::{AppSpec, Key, KeyEvent, Mods, Runtime};
 
 fn chat(source: &str, test: impl FnOnce(&mut Runtime<State>, &rune::clipboard::MemoryClipboard, &Conversation)) {
+    exchange("hi", source, test);
+}
+
+fn exchange(user: &str, source: &str, test: impl FnOnce(&mut Runtime<State>, &rune::clipboard::MemoryClipboard, &Conversation)) {
     // Isolate the app's process-wide recording, settings, and request queue.
     if std::env::var_os("DROVX_CLIPBOARD_TEST").is_none() {
         let home = tempfile::tempdir().unwrap();
@@ -16,7 +20,7 @@ fn chat(source: &str, test: impl FnOnce(&mut Runtime<State>, &rune::clipboard::M
     }
     let lines = [
         snapshot(),
-        action(4, started("t1", "hi"), None),
+        action(4, started("t1", user), None),
         action(5, json!({ "type": "chat/responsePart", "turnId": "t1",
             "part": { "kind": "markdown", "id": "p", "content": source } }), None),
     ].map(|v| v.to_string()).join("\n");
@@ -42,7 +46,8 @@ fn chat(source: &str, test: impl FnOnce(&mut Runtime<State>, &rune::clipboard::M
         poll: Some(crate::poll), on_key: Some(crate::on_key),
         ..AppSpec::new("Test", size, crate::init, crate::view)
     };
-    let mut rt = rune::App::new(spec).on_key_capture(crate::on_key_capture).headless_runtime(size, rune::Env::new(true, 1.));
+    let mut rt = rune::App::new(spec).on_key_capture(crate::on_key_capture)
+        .on_modifiers(crate::links::modifiers).headless_runtime(size, rune::Env::new(true, 1.));
     let clip = rune::clipboard::memory();
     rt.use_clipboard(&clip);
     rt.window_focus(true);
@@ -50,6 +55,75 @@ fn chat(source: &str, test: impl FnOnce(&mut Runtime<State>, &rune::clipboard::M
     rt.click("composer:check");
     settle(&mut rt);
     test(&mut rt, &clip, &conv);
+}
+
+#[test]
+fn ctrl_click_chat_links() {
+    let user = "Try (http://localhost:8080/start).";
+    let reply = "[guide](https://docs.example/path) or https://plain.example/test. [file](file:///tmp/x) [mail](mailto:a@example.org)";
+    exchange(user, reply, |rt, clip, _| {
+        let guide = "https://docs.example/path";
+        let plain = "https://plain.example/test";
+        let local = "http://localhost:8080/start";
+        let (x, y) = rt.find(guide).unwrap();
+        let (px, py) = rt.find(plain).unwrap();
+        let (ux, uy) = rt.find(local).unwrap();
+        assert!(rt.find("file:///tmp/x").is_none() && rt.find("mailto:a@example.org").is_none());
+        let ctrl = |rt: &mut Runtime<State>, ctrl| {
+            rt.physical_input(rune::PhysicalInput::Modifiers(Mods { ctrl, ..Default::default() }));
+            settle(rt);
+        };
+        rt.pointer_move(x, y);
+        settle(rt);
+        assert!(rt.find("link-preview").is_none());
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        settle(rt);
+        ctrl(rt, true);
+        assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some(guide)));
+        rt.pointer_down(x, y);
+        settle(rt);
+        assert!(rt.state.links.opened.is_empty());
+        rt.pointer_up(x, y);
+        ctrl(rt, false); // Ctrl-up can arrive after the click but before Rune dispatches it.
+        assert_eq!(rt.state.links.opened, [guide]);
+        ctrl(rt, true);
+        rt.pointer_down(x, y);
+        rt.pointer_up(px, py);
+        settle(rt);
+        rt.button_down(x, y, rune::PointerButton::Middle);
+        rt.button_up(x, y, rune::PointerButton::Middle);
+        settle(rt);
+        rt.pointer_down(px, py);
+        ctrl(rt, false);
+        rt.pointer_up(px, py);
+        settle(rt);
+        assert!(rt.find("link-preview").is_none());
+        rt.pointer_down(px, py);
+        ctrl(rt, true);
+        rt.pointer_up(px, py);
+        settle(rt);
+        for (x, y) in [(px, py), (ux, uy)] {
+            rt.pointer_move(x, y);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            settle(rt);
+        }
+        assert_eq!(rt.state.links.opened, [guide, plain, local]);
+
+        ctrl(rt, false);
+        rt.pointer_down(ux, uy);
+        rt.pointer_move(ux + 45., uy);
+        rt.pointer_up(ux + 45., uy);
+        settle(rt);
+        let selected = rt.selected_text().unwrap();
+        assert!(!selected.is_empty() && user.contains(&selected));
+        rt.key_with(KeyEvent { key: Key::Command('c'), mods: Mods { ctrl: true, ..Default::default() } },
+            rune::PhysicalKeyCode::KeyC, Some('c'));
+        settle(rt);
+        assert_eq!(clip.text().unwrap().as_str(), selected);
+        assert_eq!(rt.state.links.opened.len(), 3);
+    });
 }
 
 fn open_model_picker(rt: &mut Runtime<State>) {

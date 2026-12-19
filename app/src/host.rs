@@ -684,7 +684,7 @@ pub fn install(host: &mut Host<'_>, dir: &Path, theme: &ThemeInfo, app: bool, ch
     })?;
     let open = host.async_function("open", |ctx, args, done| {
         match args.first().and_then(|v| ctx.as_str(*v)) {
-            Some(url) if url.starts_with("https://") || url.starts_with("http://") => {
+            Some(url) if crate::links::web_url(&url) => {
                 spawn_blocking(move || match open_url(&url) {
                     Ok(()) => done.complete(Data::Nil),
                     Err(e) => done.reject(format!("cannot open {url}: {e}")),
@@ -816,7 +816,7 @@ fn run_command(dir: &PathBuf, argv: Vec<String>, timeout: f64, done: Completer) 
     }
 }
 
-fn open_url(url: &str) -> std::io::Result<()> {
+pub(crate) fn open_url(url: &str) -> std::io::Result<()> {
     let mut command = if crate::wsl() {
         // Windows' browser. explorer.exe is not on PATH in every WSL shell (appendWindowsPath).
         let explorer = ["explorer.exe", "/mnt/c/Windows/explorer.exe", "/mnt/c/WINDOWS/explorer.exe"]

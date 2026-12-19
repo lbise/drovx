@@ -69,10 +69,10 @@ pub struct Term {
     /// The last cell a motion report named, so moves within a cell send nothing.
     pub mouse_cell: Option<(u16, u16)>,
     images: HashMap<usize, (Arc<ImagePixels>, rune::Image)>,
-    /// The link under the pointer while Ctrl is held, with the cell the pointer is on.
-    pub link: Option<(usize, Link)>,
+    /// Grid-local point, so Ctrl and fresh frames can change hover without a mouse move.
+    pub pointer: Option<(f32, f32)>,
     /// The link a Ctrl+press went down on; releasing over the same link opens it.
-    pub pressed_link: Option<String>,
+    pub pressed_link: Option<Link>,
     /// The search field over the grid, while this terminal is being searched.
     pub search: Option<TextEdit>,
     /// The last text searched here and the corner the find bar is in.
@@ -288,7 +288,7 @@ impl Term {
             mouse: None,
             mouse_cell: None,
             images: HashMap::new(),
-            link: None,
+            pointer: None,
             pressed_link: None,
             search: None,
             find: Default::default(),
@@ -450,14 +450,6 @@ impl Term {
         self.initial_size
             .observe(frame.as_ref().map(|frame| (frame.cols, frame.rows)));
         self.frame = frame;
-        // The same cell may hold a different link, or none, after output.
-        if let Some((index, _)) = self.link.take() {
-            self.link = self
-                .frame
-                .as_ref()
-                .and_then(|f| f.link_at(index))
-                .map(|l| (index, l));
-        }
     }
 
     pub fn cache_images(&mut self, cache: Option<&rune::ImageCache>) {
@@ -795,10 +787,15 @@ impl Term {
         self.frame.as_ref().is_some_and(|f| f.mouse_tracking)
     }
 
-    /// The openable link under a point in the grid's own coordinates, with its cell index.
-    pub fn link_at(&self, x: f32, y: f32, cell: (f32, f32)) -> Option<(usize, Link)> {
-        let index = self.index(x, y, cell);
-        self.frame.as_ref()?.link_at(index).map(|l| (index, l))
+    /// Unlike a selection, a captured release outside the grid must not hit an edge cell.
+    pub fn link_at(&self, x: f32, y: f32, cell: (f32, f32)) -> Option<Link> {
+        let frame = self.display_frame()?;
+        let width = self.rect[2].min(f32::from(frame.cols) * cell.0);
+        let height = self.rect[3].min(self.visible_rows(cell).min(frame.rows as usize) as f32 * cell.1);
+        if !(0.0..width).contains(&x) || !(0.0..height).contains(&y) {
+            return None;
+        }
+        frame.link_at(self.index(x, y, cell)).filter(|l| crate::links::web_url(&l.uri))
     }
 
     /// The server's cell (column, row) under a point in the grid's own coordinates, clamped
@@ -1734,7 +1731,7 @@ impl Term {
 }
 
 /// The visible rows of `term`'s frame, each memoized by its content.
-pub fn grid(key: &str, term: &Term, m: &Metrics, look: GridLook) -> El {
+pub fn grid(key: &str, term: &Term, m: &Metrics, look: GridLook, hovered: Option<&Link>) -> El {
     let (cw, ch) = m.cell;
     let ime_anchor = |x, y, mode| {
         el().key(format!("{key}/ime"))
@@ -1839,7 +1836,7 @@ pub fn grid(key: &str, term: &Term, m: &Metrics, look: GridLook) -> El {
         grid = rows(grid, RowPass::Text);
         grid = images(grid, 2);
     }
-    if let Some((_, link)) = &term.link {
+    if let Some(link) = hovered {
         for mark in link_marks(key, frame, link, start..start + visible, m, body) {
             grid = grid.child(mark);
         }
@@ -2053,8 +2050,7 @@ fn cursor_el(shape: CursorShape, at: (f32, f32), cell: (f32, f32), color: rune::
 }
 
 /// The link Ctrl+click would open, underlined in its own colour, row by row, over the
-/// `rows` on screen. Its tooltip names the target itself, since OSC 8 text can show a
-/// different address.
+/// `rows` on screen.
 fn link_marks(
     key: &str,
     frame: &Frame,
@@ -2065,11 +2061,6 @@ fn link_marks(
 ) -> Vec<El> {
     let (cw, ch) = m.cell;
     let cols = frame.cols as usize;
-    let help = format!(
-        "{}+click to open {}",
-        super::platform::keys::primary_name(),
-        link.uri
-    );
     let color = frame
         .cells
         .get(link.start / cols)
@@ -2092,7 +2083,6 @@ fn link_marks(
             el().key(format!("{key}/link{y}"))
                 .absolute(c0 as f32 * cw, (y - rows.start) as f32 * ch)
                 .size(width, ch)
-                .help(help.clone())
                 .child(
                     el().absolute(0., ch - 2. - m.leading)
                         .size(width, 1.)

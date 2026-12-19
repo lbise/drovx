@@ -6,11 +6,6 @@ pub mod fonts {
 }
 
 pub mod keys {
-    /// What the primary shortcut modifier is called.
-    pub fn primary_name() -> &'static str {
-        "Ctrl"
-    }
-
     /// Control as the platform means it (Linux: the Ctrl key).
     pub fn control(m: rune::Mods) -> bool {
         m.ctrl
