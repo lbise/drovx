@@ -59,16 +59,16 @@ fn exchange(user: &str, source: &str, test: impl FnOnce(&mut Runtime<State>, &ru
 
 #[test]
 fn ctrl_click_chat_links() {
-    let user = "Try (http://localhost:8080/start). git+https://git.example";
-    let reply = "[guide](https://docs.example/path) or https://plain.example/test. [file](file:///tmp/x) [mail](mailto:a@example.org) git+https://repo.example `http://localhost:3000` `/tmp/a` `https://ignore.example and more`";
+    let user = "Try (http://localhost:8080#start). git+https://git.example /tmp/https://path.example";
+    let reply = "[guide](https://docs.example/path) or https://plain.example#test. view-source:https://outer.example [file](file:///tmp/x) [mail](mailto:a@example.org) git+https://repo.example `http://localhost:3000` `/tmp/a` `https://ignore.example and more`";
     exchange(user, reply, |rt, clip, _| {
         let guide = "https://docs.example/path";
-        let plain = "https://plain.example/test";
-        let local = "http://localhost:8080/start";
+        let plain = "https://plain.example#test";
+        let local = "http://localhost:8080#start";
         let (x, y) = rt.find(guide).unwrap();
         let (px, py) = rt.find(plain).unwrap();
         let (ux, uy) = rt.find(local).unwrap();
-        for excluded in ["file:///tmp/x", "mailto:a@example.org", "https://git.example", "https://repo.example", "/tmp/a", "https://ignore.example and more"] {
+        for excluded in ["file:///tmp/x", "mailto:a@example.org", "https://git.example", "https://repo.example", "https://path.example", "https://outer.example", "/tmp/a", "https://ignore.example and more"] {
             assert!(rt.find(excluded).is_none(), "{excluded}");
         }
         let ctrl = |rt: &mut Runtime<State>, ctrl| {
@@ -82,7 +82,7 @@ fn ctrl_click_chat_links() {
         rt.pointer_up(x, y);
         settle(rt);
         ctrl(rt, true);
-        assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some(guide)));
+        assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("https://docs.example")));
         rt.pointer_down(x, y);
         settle(rt);
         assert!(rt.state.links.opened.is_empty());
@@ -151,8 +151,22 @@ fn ctrl_hover_shows_the_host_before_long_login_details() {
         rt.physical_input(rune::PhysicalInput::Modifiers(Mods { ctrl: true, ..Default::default() }));
         rt.pointer_move(x, y);
         settle(rt);
-        assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("https://other.example/path")));
+        assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("https://other.example")));
     });
+}
+
+#[test]
+fn link_preview_fits_a_narrow_pane() {
+    if !crate::shard_tabs::isolated() { return; }
+    let size = (320., 200.);
+    let mut rt = Runtime::new(crate::init(), |s, _| {
+        rune::el().w_full().h_full().child(crate::links::preview(s,
+            "https://docs.example.account.login.support.example.net:8080/path?query#fragment"))
+    }, size, rune::Env::new(true, 1.));
+    settle(&mut rt);
+    let elements = rt.elements();
+    let origin = elements.iter().find(|e| e.text.as_deref().is_some_and(|t| t.ends_with("example.net:8080"))).unwrap();
+    assert!(origin.rect[0] >= 8. && origin.rect[0] + origin.rect[2] <= size.0 - 8., "{:?}", origin.rect);
 }
 
 #[test]

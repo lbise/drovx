@@ -1,5 +1,5 @@
 //! Ctrl+click on web links in the transcript and terminal grids.
-use rune::{El, Mods, PointerButton, TextStyle, Tx, el, text};
+use rune::{El, Mods, PointerButton, TextStyle, Tx, col, el, text};
 
 use crate::State;
 use url::{Position, Url};
@@ -7,6 +7,7 @@ use url::{Position, Url};
 #[derive(Default)]
 pub struct Links {
     pub ctrl: bool,
+    pub pointer: Option<(f32, f32)>,
     hovered: Option<String>,
     pressed: Option<String>,
     #[cfg(test)]
@@ -19,9 +20,25 @@ pub fn web_url(url: &str) -> bool {
     }) && !url.contains(char::is_control) && Url::parse(url).is_ok()
 }
 
-pub fn plain_links(text: &str) -> impl Iterator<Item = linkify::Link<'_>> {
-    linkify::LinkFinder::new().kinds(&[linkify::LinkKind::Url]).links(text)
-        .filter(|l| web_url(l.as_str()))
+/// Characters immediately before a plain-text match, nearest first. Don't treat a
+/// suffix of a path or another scheme (view-source:https, git+https) as a URL.
+pub fn standalone(mut before: impl Iterator<Item = char>) -> bool {
+    match before.next() {
+        Some('/' | '\\' | ':' | '@') => false,
+        Some('+' | '-' | '.') => !before.find(|c| !c.is_ascii_digit() && !matches!(c, '+' | '-' | '.'))
+            .is_some_and(|c| c.is_ascii_alphabetic()),
+        _ => true,
+    }
+}
+
+pub fn plain_links(text: &str) -> Vec<std::ops::Range<usize>> {
+    // linkify stops at a fragment directly after the authority. A slash has the
+    // same byte width and lets its path scanner find the end, punctuation included.
+    let scan = text.contains('#').then(|| text.replace('#', "/"));
+    linkify::LinkFinder::new().kinds(&[linkify::LinkKind::Url]).links(scan.as_deref().unwrap_or(text))
+        .map(|l| l.start()..l.end())
+        .filter(|r| standalone(text[..r.start].chars().rev()) && web_url(&text[r.clone()]))
+        .collect()
 }
 
 impl Links {
@@ -53,11 +70,14 @@ pub fn hover(s: &mut State, url: Option<&str>, _: Option<[f32; 4]>, _: &mut Tx) 
 pub fn preview(s: &State, url: &str) -> El {
     // Never let long login details push the real host out of the preview.
     let Ok(parsed) = Url::parse(url) else { return el() };
-    let destination = format!("{}://{}", parsed.scheme(), &parsed[Position::BeforeHost..]);
+    let origin = format!("{}://{}", parsed.scheme(), &parsed[Position::BeforeHost..Position::BeforePath]);
+    let path = &parsed[Position::BeforePath..];
     let t = s.theme();
+    let font = TextStyle::new(s.settings.font_size, 400.);
     el().key("link-preview").pin(Some(8.), None, Some(8.), Some(8.)).inert().child(
-        el().px(8.).py(4.).radius(4.).fill(t.c("raised")).border(1., t.c("input"))
-            .child(text(destination).font(TextStyle::new(s.settings.font_size, 400.)).color(t.c("text")).wrap_anywhere().max_lines(3)),
+        col().w_full().min_w(0.).max_w(540.).px(8.).py(4.).radius(4.).fill(t.c("raised")).border(1., t.c("input"))
+            .child(text(origin).w_full().min_w(0.).font(font).color(t.c("text")).truncate_middle())
+            .children((path != "/").then(|| text(path.to_owned()).w_full().min_w(0.).font(font).color(t.c("muted")).truncate_middle())),
     )
 }
 
@@ -67,7 +87,12 @@ pub fn window(mut window: El, s: &State) -> El {
     }
     // Rune matches the text node and span on release. Also remember its destination:
     // a streaming answer can replace the URL under the same label between frames.
-    window.on_any_press(|s: &mut State, button, _, tx| {
+    window.on_pointer_move_local(|s: &mut State, p, tx| {
+        s.links.pointer = Some((p.window_x, p.window_y));
+        if !s.links.ctrl {
+            tx.live_only();
+        }
+    }).on_any_press(|s: &mut State, button, _, tx| {
         s.links.pressed = if button == PointerButton::Primary && s.links.ctrl {
             tx.hovered().filter(|url| web_url(url)).map(str::to_owned)
         } else {
