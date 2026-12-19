@@ -32,8 +32,8 @@ export default function (pi) {
     const id = process.env.DROVX_DEFAULT_MODEL;
     delete process.env.DROVX_DEFAULT_MODEL;
     if (!id || (event.reason !== "startup" && event.reason !== "new")) return;
-    const slash = id.indexOf("/");
-    const model = ctx.modelRegistry.find(id.slice(0, slash), id.slice(slash + 1));
+    // Match Pi's full picker ID: either side can contain a slash.
+    const model = ctx.modelRegistry.getAvailable().find((m) => `${m.provider}/${m.id}` === id);
     if (!model || !(await pi.setModel(model))) console.error(`drovx: model ${id} unavailable; keeping Pi's selection`);
   });
   pi.on("session_shutdown", (event, ctx) => {

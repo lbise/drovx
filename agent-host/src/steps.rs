@@ -66,10 +66,22 @@ pub fn invocation(name: &str, args: &Value, cwd: &Path) -> String {
     }
 }
 
-/// Lines added and removed in a unified patch.
+#[test]
+fn patch_headers_are_not_edits_but_header_like_lines_inside_hunks_are() {
+    let patch = "--- a\n+++ a\n@@ -1 +1 @@\n----\n+++i;\n@@ -7,0 +8 @@\n+more\n";
+    assert_eq!(diff_stats(patch), (2, 1));
+}
+
+/// In Pi's single-file patch, only the lines before the first hunk are file headers.
 pub fn diff_stats(patch: &str) -> (i64, i64) {
-    let added = patch.lines().filter(|l| l.starts_with('+') && !l.starts_with("+++")).count() as i64;
-    let removed = patch.lines().filter(|l| l.starts_with('-') && !l.starts_with("---")).count() as i64;
+    let (mut added, mut removed) = (0, 0);
+    for line in patch.lines().skip_while(|line| !line.starts_with("@@")) {
+        match line.as_bytes().first() {
+            Some(b'+') => added += 1,
+            Some(b'-') => removed += 1,
+            _ => {}
+        }
+    }
     (added, removed)
 }
 

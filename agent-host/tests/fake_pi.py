@@ -83,7 +83,7 @@ args = sys.argv[2:]
 session = args[args.index("--session") + 1] if "--session" in args else None
 # agent_seen treats the file's existence as readiness. Publish only after close.
 with open("agent.json.tmp", "w") as f:
-    json.dump({"argv": sys.argv[1:], "token": os.environ.get("OSC7577_TOKEN")}, f)
+    json.dump({"argv": sys.argv[1:], "token": os.environ.get("OSC7577_TOKEN"), "pin": os.environ.get("DROVX_DEFAULT_MODEL")}, f)
 os.replace("agent.json.tmp", "agent.json")
 lock = threading.Lock()
 abort = threading.Event()

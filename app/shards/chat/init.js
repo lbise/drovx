@@ -94,6 +94,7 @@ let openReports = {};
 // the steps open (`turn/step`), and the changed files open to their diff (`turn:path`).
 let openWork = {};
 let openSteps = {};
+let fileHistory;
 let openFileLists = {};
 let openFiles = {};
 // The agent's question open now, as the card has it: its ID, the question the keys go to, and
@@ -298,11 +299,6 @@ function openPicker(kind, filter) {
     chat.listTree();
     picker.at = null;
   }
-  if (kind === "model") {
-    const settings = app.settings();
-    picker.stars = settings.modelCycle;
-    picker.defaultModel = settings.defaultModel;
-  }
 }
 
 // Whether `said` has every word of `filter`.
@@ -334,18 +330,9 @@ function cycleModel() {
   chooseModel(models[(at + 1) % models.length]);
 }
 
-function toggleModelPreference(id, pin) {
+function saveModelPreference(patch) {
   try {
-    const { modelCycle, defaultModel } = app.settings();
-    if (pin) {
-      const next = defaultModel === id ? "" : id;
-      app.set({ defaultModel: next });
-      picker.defaultModel = next;
-    } else {
-      const next = modelCycle.includes(id) ? modelCycle.filter((s) => s !== id) : [...modelCycle, id];
-      app.set({ modelCycle: next });
-      picker.stars = next;
-    }
+    app.set(patch);
     refused = null;
   } catch (e) {
     refused = String(e);
@@ -473,11 +460,17 @@ function forkable(st) {
 function pickerRows(st) {
   const f = picker.filter;
   if (picker.kind === "model") {
-    return modelsMatching(f).map((m) => ({
-      key: `model:${m.id}`, label: m.name, aside: m.provider, current: m.current, run: () => chooseModel(m),
-      starred: picker.stars.includes(m.id), toggle: () => toggleModelPreference(m.id, false),
-      pinned: picker.defaultModel === m.id, pin: () => toggleModelPreference(m.id, true),
-    }));
+    const { modelCycle, defaultModel } = app.settings();
+    picker.hasStars = modelCycle.length > 0;
+    return modelsMatching(f).map((m) => {
+      const starred = modelCycle.includes(m.id);
+      const pinned = defaultModel === m.id;
+      return {
+        key: `model:${m.id}`, label: m.name, aside: m.provider, current: m.current, run: () => chooseModel(m),
+        starred, toggle: () => saveModelPreference({ modelCycle: starred ? modelCycle.filter((id) => id !== m.id) : [...modelCycle, m.id] }),
+        pinned, pin: () => saveModelPreference({ defaultModel: pinned ? "" : m.id }),
+      };
+    });
   }
   if (picker.kind === "menu") return MENU.filter((m) => matches(m.label, f));
   if (picker.kind === "resume") {
@@ -1851,7 +1844,7 @@ function pickerHint(K) {
     return how ? `Enter goes back (the branch you leave: ${how}) · Shift+Enter asks · Esc closes` : "Enter picks · Esc closes";
   }
   if (picker && picker.kind === "model") {
-    const cycle = picker.stars.length ? "starred models" : "all models";
+    const cycle = picker.hasStars ? "starred models" : "all models";
     return `Enter picks · Shift+Enter stars · Alt+Enter pins default · Esc closes${K.cycleModel.label ? `\n${K.cycleModel.label} cycles ${cycle}` : ""}`;
   }
   return "Enter picks · Esc closes";
@@ -1950,6 +1943,12 @@ function composer(st) {
 module.exports = {
   render() {
     const st = chat.state();
+    // Resumed histories reuse turn IDs, even for different conversations.
+    if (fileHistory !== st.historyRevision) {
+      fileHistory = st.historyRevision;
+      openFileLists = {};
+      openFiles = {};
+    }
     st.subagents ||= [];
     if (!st.connected) {
       for (const t of st.subagents.filter(activeChild)) {
@@ -1968,7 +1967,7 @@ module.exports = {
     return picker?.kind === "model" && !st.ask ? ui.pickerRegion({ pane: true }, [pane]) : pane;
   },
   saveHotState() {
-    return { draft, lastSent, editorHeight, viewing, choosing, openWork, openSteps, openCompactions, openReports, openFileLists, openFiles, atBottom };
+    return { draft, lastSent, editorHeight, viewing, choosing, openWork, openSteps, openCompactions, openReports, fileHistory, openFileLists, openFiles, atBottom };
   },
   loadHotState(s) {
     if (!s) return;
@@ -1981,6 +1980,7 @@ module.exports = {
     if (s.openSteps) openSteps = s.openSteps;
     if (s.openCompactions) openCompactions = s.openCompactions;
     if (s.openReports) openReports = s.openReports;
+    fileHistory = s.fileHistory;
     if (s.openFileLists) openFileLists = s.openFileLists;
     if (s.openFiles) openFiles = s.openFiles;
     if (typeof s.atBottom === "boolean") atBottom = s.atBottom;

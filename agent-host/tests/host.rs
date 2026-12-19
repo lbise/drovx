@@ -1401,14 +1401,19 @@ fn config(c: &mut Client, seq: i64, values: Value) {
 fn real_pi_uses_the_pin_once_then_keeps_the_active_model_for_new_conversations() {
     let dir = std::env::temp_dir().join(format!("drovx-pi-pin-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
+    // Both providers and model names can contain slashes.
+    std::fs::write(dir.join("models.json"), json!({ "providers": {
+        "team/server": { "baseUrl": "https://example.invalid", "api": "openai-completions", "apiKey": "unused",
+            "models": [{ "id": "my-model", "name": "Test model" }] }
+    }}).to_string()).unwrap();
     let h = launch(dir.clone(), true, &[], &[
         ("PI_OFFLINE", "1"), ("PI_CODING_AGENT_DIR", dir.to_str().unwrap()),
-        ("OPENAI_API_KEY", "unused"), ("DROVX_DEFAULT_MODEL", "openai/gpt-4o-mini"),
+        ("OPENAI_API_KEY", "unused"), ("DROVX_DEFAULT_MODEL", "team/server/my-model"),
     ]);
     let mut c = Client::connect(&h.socket, "pin");
     c.open();
     c.wait("initial model", |c| !selection(c.chat()).0.is_empty() && !models(c).is_empty());
-    assert_eq!(selection(c.chat()).0, "openai/gpt-4o-mini");
+    assert_eq!(selection(c.chat()).0, "team/server/my-model");
     config(&mut c, 1, json!({ "model": "openai/gpt-4o" }));
     c.wait("manual switch", |c| selection(c.chat()).0 == "openai/gpt-4o");
     let echo = converse(&mut c, 2, json!({ "type": "drovx/newConversation" }));
@@ -2364,7 +2369,8 @@ fn an_agent_that_crashes_says_why_and_starts_again_on_the_same_conversation() {
         { "role": "user", "content": "first", "timestamp": 1_000 },
         { "role": "assistant", "stopReason": "stop", "timestamp": 2_000, "content": [{ "type": "text", "text": "Hello world!" }] },
     ]);
-    let h = host_in(&temp("crash"), json!({ "reply": REPLY, "sessionId": SESSION, "crashOn": 2, "history": history }), None, &[], &[]);
+    let h = host_in(&temp("crash"), json!({ "reply": REPLY, "sessionId": SESSION, "crashOn": 2, "history": history }), None, &[], &[("DROVX_DEFAULT_MODEL", "vendor/model")]);
+    assert_eq!(agent_seen(&h)["pin"], "vendor/model");
     let mut c = Client::connect(&h.socket, "crash");
     c.open();
     assert_eq!(c.chat().meta.as_ref().unwrap()["drovx/conversation"]["cwd"], h.dir.display().to_string(), "the pane's folder");
@@ -2385,6 +2391,7 @@ fn an_agent_that_crashes_says_why_and_starts_again_on_the_same_conversation() {
     c.wait("the agent running again", |c| agent_report(c)["state"] == "running");
     c.wait("its saved turns", |c| c.chat().turns.len() == 1 && c.chat().active_turn.is_none());
     assert_eq!(answer(c.chat(), 0), "Hello world!", "the conversation as Pi saved it");
+    assert!(agent_seen(&h)["pin"].is_null(), "a restart must not reapply the new-pane pin");
     let argv = agent_seen(&h)["argv"].clone();
     assert_eq!(argv.as_array().unwrap()[1..], [json!("--session"), json!(SESSION)], "on the same conversation");
     c.prompt("t3", "third");
