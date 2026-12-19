@@ -824,6 +824,37 @@ fn legacy_stars_still_cycle_to_a_provider_with_a_slash() {
 }
 
 #[test]
+fn stars_follow_the_same_pair_across_model_lists_and_host_versions() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = json!({"id":"team/server/my-model","name":"First","provider":"pi","vendor":"team"});
+    let second = json!({"id":"team%2Fserver/my-model","name":"Second","provider":"pi","vendor":"team/server"});
+    let mut older = second.clone();
+    older["id"] = first["id"].clone();
+    let run = |models: &[&Value], steps: &[(Value, f64)]| {
+        let mut lines = models_lines("ahp-chat:/x", "high");
+        let list = lines[0]["params"]["action"]["agents"][0]["models"].as_array_mut().unwrap();
+        list.truncate(1);
+        list.extend(models.iter().copied().cloned());
+        let rec = recording("pair-stars", "conversation.jsonl", None, &lines);
+        let (script, end) = keys_script("pair-stars", steps);
+        let (code, stdout, _) = check_in(dir.path(), &rec, &["--script", script.to_str().unwrap(), "--wait", &end.to_string()]);
+        let _ = std::fs::remove_file(script);
+        let _ = std::fs::remove_file(rec);
+        assert_eq!(code, 0, "{stdout}");
+        configs(&stdout)
+    };
+    let star = |name| [ctrl("l"), typed(name), (json!({"type":"key","name":"Enter","shift":true}), 0.5)];
+    assert!(run(&[&first, &second], &star("First")).is_empty());
+    assert!(run(&[&second], &[ctrl("p")]).is_empty(), "the starred provider is unavailable");
+    assert!(run(&[&second], &star("Second")).is_empty());
+    assert_eq!(run(&[&older], &[ctrl("p")]), [json!({"model":older["id"]})]);
+    // An older host would switch to the first match, even when the second one was picked.
+    assert!(run(&[&first, &older], &[ctrl("l"), typed("Second"), key("Enter")]).is_empty());
+    assert!(run(&[&older], &star("Second")).is_empty());
+    assert_eq!(run(&[&first, &second], &[ctrl("p")]), [json!({"model":first["id"]})]);
+}
+
+#[test]
 fn pinning_a_default_persists_without_switching_or_starring_and_can_be_cleared() {
     let dir = std::env::temp_dir().join(format!("drovx-check-chat-{}-pin", std::process::id()));
     std::fs::create_dir_all(dir.join(".config/drovx")).unwrap();
