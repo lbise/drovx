@@ -4,7 +4,7 @@ Commit messages are [Conventional Commits](https://www.conventionalcommits.org):
 
 - `scripts/install.sh`: release build into `~/.local/opt/drovx/<git describe>/`, `~/.local/bin/drovx` pointed at it. Leo runs this drovx day to day.
 - `run.sh`: the development build, with its own config and state (`DROVX_HOME=~/.local/state/drovx-dev`); it shares the Rex server and agent sockets with the installed one.
-- `scripts/release.sh [version]`: bumps the workspace version (`[workspace.package]`), regenerates `CHANGELOG.md`, commits `chore(release): vX.Y.Z` and tags it. Only Leo pushes.
+- `scripts/release.sh [version]`: bumps the workspace version (`[workspace.package]`), regenerates `CHANGELOG.md`, commits `chore(release): vX.Y.Z` and tags it.
 - drovx and the agent host from different builds can meet on one Rex server: a change to what they say to each other must keep working with the other side's last release, or change the protocol version they agree on.
 
 ## Agent skills
