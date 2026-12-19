@@ -16,6 +16,7 @@ mod hosts;
 mod icons;
 mod install;
 mod keymap;
+mod links;
 mod nodes;
 mod rex;
 mod settings;
@@ -80,8 +81,9 @@ pub struct State {
     /// An outside press whose chat is waiting for a click or cancellation (nodes.rs).
     picker_dismissal: Option<rune_psychoscript::Press>,
     picker_released: bool,
-    /// Clipboard feedback and its expiry on Rune's clock.
-    copy_toast: Option<(String, f64)>,
+    links: links::Links,
+    /// Brief feedback and its expiry on Rune's clock.
+    toast: Option<(String, f64)>,
     /// The leader was pressed: the next key is a leader sequence's (`keymap.rs`).
     pub leader: bool,
 }
@@ -288,6 +290,7 @@ pub enum Request {
     Workspace(String, rex::client::Action),
     /// Put this text on the clipboard.
     Copy(String, rune_psychoscript::Completer),
+    OpenFailed(String),
     PickImages(String),
     CopyImage(String, String),
     /// Glide the scroll viewport keyed so (or holding the element keyed so) to its end.
@@ -373,7 +376,8 @@ fn init() -> State {
         input_focus: None,
         picker_dismissal: None,
         picker_released: false,
-        copy_toast: None,
+        links: Default::default(),
+        toast: None,
         leader: false,
     };
     s.rex.restyle(s.settings.font_size, s.looks.for_dark(s.dark));
@@ -593,7 +597,7 @@ fn copy_text(text: String, done: Option<rune_psychoscript::Completer>, tx: &mut 
                 ("Copied to clipboard".to_owned(), 1.5)
             }
             Err(e) => {
-                s.copy_toast = None;
+                s.toast = None;
                 if let Some(done) = done {
                     // The chat button already displays the error inline.
                     done.reject(e.to_string());
@@ -603,11 +607,15 @@ fn copy_text(text: String, done: Option<rune_psychoscript::Completer>, tx: &mut 
                 (format!("Could not copy: {e}. Try copying again."), 5.)
             }
         };
-        let until = tx.clock() + seconds;
-        tx.announce(&message, rune::LiveRegion::Polite);
-        s.copy_toast = Some((message, until));
-        tx.wake_at(until);
+        toast(s, message, seconds, tx);
     });
+}
+
+fn toast(s: &mut State, message: String, seconds: f64, tx: &mut Tx) {
+    let until = tx.clock() + seconds;
+    tx.announce(&message, rune::LiveRegion::Polite);
+    s.toast = Some((message, until));
+    tx.wake_at(until);
 }
 
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
@@ -621,8 +629,8 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         dismiss.run(s, tx, vec![("cancelled", rune_psychoscript::Data::Bool(true))]);
         changed = true;
     }
-    if s.copy_toast.as_ref().is_some_and(|(_, until)| now >= *until) {
-        s.copy_toast = None;
+    if s.toast.as_ref().is_some_and(|(_, until)| now >= *until) {
+        s.toast = None;
         changed = true;
     }
     let requests = std::mem::take(&mut *REQUESTS.lock().unwrap());
@@ -639,6 +647,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 }
             }
             Request::Copy(text, done) => copy_text(text, Some(done), tx),
+            Request::OpenFailed(message) => toast(s, message, 5., tx),
             Request::Skills(target, op, done) => s.skills(&target, op, done),
             Request::PickImages(id) => {
                 let options = rune::FileDialogOptions { title: "Attach images".into(), ..Default::default() }
@@ -826,7 +835,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         let panel = col().w_full().h_full().fill(t.c("canvas")).child(s.shards[0].script.view(cx));
         // A recorded chat has no Rex pane to receive background clicks.
         return if s.shards[0].chat.is_some() {
-            panel.preserve_focus_on_press(true).on_background_press_tx(nodes::finish_picker_click)
+            links::window(panel.preserve_focus_on_press(true).on_background_press_tx(nodes::finish_picker_click), s)
         } else {
             panel
         };
@@ -838,7 +847,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     if let Some(dialog) = &s.rex.dialog {
         window = window.child(rex::client::dialog(s, dialog));
     }
-    window
+    links::window(window, s)
         .on_paste(|s: &mut State, text: &str, _: &mut Tx| {
             if s.rex.dialog.is_none() {
                 s.rex.paste(text);
@@ -1271,6 +1280,9 @@ fn main() {
     // normal frame works, but WSLg hides the mouse pointer over the window.)
     let app = rune::App::new(spec)
         .on_key_capture(on_key_capture)
+        .on_modifiers(links::modifiers)
+        // Resolve clicks before later motion or modifier changes in the same display frame.
+        .pointer_dispatch(rune::PointerDispatch::Immediate)
         .args(rune_args)
         .color_scheme(settings.scheme())
         .window_options(rune::WindowOptions { borderless: own_frame(), ..Default::default() })

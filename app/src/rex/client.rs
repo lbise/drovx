@@ -1165,6 +1165,13 @@ fn panes(s: &State, cx: &mut Cx<State>) -> El {
     area
 }
 
+pub fn focus_agent(s: &State, block: &str, tx: &mut Tx) {
+    if s.rex.focused().as_deref() != Some(block) && let Some(term) = s.rex.terms.get(block) {
+        let _ = term.connection.commands.focus();
+        tx.focus(crate::agent::composer_key(&s.rex.agent_id(block)), false);
+    }
+}
+
 /// An agent pane: the chat (its shard) in the pane's place; a press in it focuses the pane.
 fn agent_pane(s: &State, p: &Placement, aw: f32, ah: f32, outlined: bool, agent: &crate::AgentPane, cx: &mut Cx<State>) -> El {
     let t = s.theme();
@@ -1181,12 +1188,7 @@ fn agent_pane(s: &State, p: &Placement, aw: f32, ah: f32, outlined: bool, agent:
         .preserve_focus_on_press(true)
         .on_press_tx(move |s: &mut State, tx: &mut Tx| {
             crate::nodes::finish_picker_click(s, tx);
-            if s.rex.focused().as_deref() != Some(block.as_str())
-                && let Some(term) = s.rex.terms.get(&block)
-            {
-                let _ = term.connection.commands.focus();
-                tx.focus(crate::agent::composer_key(&s.rex.agent_id(&block)), false);
-            }
+            focus_agent(s, &block, tx);
         })
         .child(agent.shard.script.view(cx));
     if outlined {
@@ -1207,12 +1209,21 @@ fn pane(s: &State, p: &Placement, aw: f32, ah: f32, outlined: bool) -> El {
     let look = GridLook { cursor: Some(if focused { CursorLook::Block } else { CursorLook::Hollow }), cursor_force: None, ime: None, colors: c.colors };
     let block = p.block.clone();
     let (b1, b2, b3) = (block.clone(), block.clone(), block.clone());
+    let hover_block = block.clone();
+    let hovered = s.links.pointer.filter(|_| s.links.ctrl && term.hovered).and_then(|(x, y)| {
+        term.link_at(x - term.rect[0], y - term.rect[1], c.metrics.cell)
+    });
     let grid = el()
         .w_full()
         .h_full()
         .instant_changes()
         .motion(STILL)
-        .cursor(if term.tracking() { Cursor::Default } else { Cursor::Text })
+        .cursor(if hovered.is_some() { Cursor::Pointer } else if term.tracking() { Cursor::Default } else { Cursor::Text })
+        .on_hover_change(move |s: &mut State, inside, _| {
+            if let Some(t) = s.rex.terms.get_mut(&hover_block) {
+                t.hovered = inside;
+            }
+        })
         .on_layout(move |s: &mut State, r| {
             let cell = s.rex.metrics.cell;
             if let Some(t) = s.rex.terms.get_mut(&b1) {
@@ -1233,8 +1244,11 @@ fn pane(s: &State, p: &Placement, aw: f32, ah: f32, outlined: bool) -> El {
             }
             true
         })
-        .child(term::grid(&format!("g{block}"), term, &c.metrics, look));
+        .child(term::grid(&format!("g{block}"), term, &c.metrics, look, hovered.as_ref()));
     let mut card = card.fill(super::theme::rgb(term.body(&c.colors))).child(grid);
+    if let Some(link) = hovered {
+        card = card.child(crate::links::preview(s, &link.uri));
+    }
     if outlined {
         card = card.outline(1., -1., t.c("accent").alpha(0.7));
     }
@@ -1255,7 +1269,7 @@ fn pane(s: &State, p: &Placement, aw: f32, ah: f32, outlined: bool) -> El {
 
 /// A press, drag and release on a grid: focuses the pane, goes to a program that tracks the
 /// mouse (Shift keeps it local), else selects (double click words, triple lines). From
-/// rex-rune's `panes.rs`, without copy mode, links and middle-click paste.
+/// rex-rune's `panes.rs`, without copy mode and middle-click paste.
 fn pointer(s: &mut State, block: &str, d: &mut rune::Drag, tx: &mut Tx) {
     let cell = s.rex.metrics.cell;
     let focused = s.rex.focused().as_deref() == Some(block);
@@ -1271,6 +1285,12 @@ fn pointer(s: &mut State, block: &str, d: &mut rune::Drag, tx: &mut Tx) {
         if !focused {
             let _ = t.connection.commands.focus();
         }
+        // Claim the entire gesture before a mouse-tracking program sees the press.
+        t.pressed_link = None;
+        if button == "left" && d.press_mods().ctrl && let Some(link) = t.link_at(d.x, d.y, cell) {
+            t.pressed_link = Some(link);
+            return;
+        }
         if t.tracking() && !mods.shift && t.status().live {
             t.clear_selection();
             t.mouse = Some(MouseGesture { button });
@@ -1278,6 +1298,16 @@ fn pointer(s: &mut State, block: &str, d: &mut rune::Drag, tx: &mut Tx) {
             return;
         }
         t.mouse = None;
+    }
+    if t.pressed_link.is_some() {
+        if d.phase == Phase::Up && let Some(link) = t.pressed_link.take()
+            // After leaving the window Rune can deliver Up at the last known cell.
+            && !d.cancelled() && s.links.ctrl && tx.is_hovered(&format!("pane:{block}"))
+            && t.link_at(d.x, d.y, cell).as_ref() == Some(&link)
+        {
+            s.links.open(link.uri);
+        }
+        return;
     }
     if let Some(gesture) = t.mouse {
         match d.phase {
@@ -1415,6 +1445,180 @@ mod tests {
         assert_eq!(tabs[1]["icon"], "robot");
         assert_eq!(tabs[2]["label"], "Build");
         assert_eq!(tabs[2]["icon"], "terminal");
+    }
+
+    fn link_term(width: f32, height: f32) -> Term {
+        use rex_rune::connection::{Connection, TerminalSender};
+        let mut term = Term::new(Connection {
+            model: Default::default(),
+            commands: TerminalSender::new(flume::unbounded().0, "session".into(), "test".into()),
+            wake: flume::unbounded().1,
+        });
+        term.rect = [0., 0., width, height];
+        term
+    }
+
+    #[test]
+    fn terminal_never_opens_the_visible_prefix_of_a_wrapped_host() {
+        use ghostty_vt::terminal::ScrollViewport;
+        let mut vt = ghostty_vt::Terminal::new(ghostty_vt::TerminalOptions { cols: 19, rows: 2, max_scrollback: 100 }).unwrap();
+        vt.vt_write(b"above\r\nhttps://example.com.au/path");
+        let mut renderer = rex_rune::terminal::Renderer::new().unwrap();
+        let mut term = link_term(190., 40.);
+        vt.scroll_viewport(ScrollViewport::Top);
+        term.frame = Some(Arc::new(renderer.frame(&vt).unwrap()));
+        assert!(term.link_at(5., 25., (10., 20.)).is_none());
+        vt.scroll_viewport(ScrollViewport::Bottom);
+        term.frame = Some(Arc::new(renderer.frame(&vt).unwrap()));
+        assert_eq!(term.link_at(5., 5., (10., 20.)).unwrap().uri, "https://example.com.au/path");
+    }
+
+    #[test]
+    fn wide_glyphs_do_not_split_a_wrapped_host() {
+        let mut term = link_term(220., 40.);
+        for cols in [21, 22] {
+            let mut vt = ghostty_vt::Terminal::new(ghostty_vt::TerminalOptions { cols, rows: 2, ..Default::default() }).unwrap();
+            vt.vt_write("https://example.com.中国/path".as_bytes());
+            term.frame = Some(Arc::new(rex_rune::terminal::Renderer::new().unwrap().frame(&vt).unwrap()));
+            for (x, y) in [(5., 5.), (5., 25.), (15., 25.)] {
+                assert_eq!(term.link_at(x, y, (10., 20.)).unwrap().uri, "https://example.com.xn--fiqs8s/path");
+            }
+        }
+    }
+
+    #[test]
+    fn terminal_separates_origins_and_never_borrows_an_osc_label() {
+        let mut vt = ghostty_vt::Terminal::new(ghostty_vt::TerminalOptions { cols: 60, rows: 5, ..Default::default() }).unwrap();
+        vt.vt_write(b"ALLOWED_ORIGINS=https://one.example,https://two.example\r\n\
+            /tmp/\x1b]8;;file:///tmp/x\x1b\\https://x.io\x1b]8;;\x1b\\/doc\r\n\
+            https://good.example/\x1b]8;;https://label.example\x1b\\end\x1b]8;;\x1b\\\r\n\
+            https://a.example,file:///tmp/report\r\n\
+            ASPNETCORE_URLS=https://localhost:5001;http://localhost:5000");
+        let mut term = link_term(600., 100.);
+        term.frame = Some(Arc::new(rex_rune::terminal::Renderer::new().unwrap().frame(&vt).unwrap()));
+        let hit = |col: u16, row: u16| term.link_at(f32::from(col) * 10., f32::from(row) * 20., (10., 20.)).map(|l| l.uri);
+        assert_eq!(hit(17, 0).as_deref(), Some("https://one.example/"));
+        assert_eq!(hit(35, 0), None);
+        assert_eq!(hit(38, 0).as_deref(), Some("https://two.example/"));
+        assert_eq!(hit(19, 1), None);
+        assert_eq!(hit(1, 2), None);
+        assert_eq!(hit(22, 2).as_deref(), Some("https://label.example/"));
+        assert_eq!(hit(5, 3).as_deref(), Some("https://a.example/"));
+        assert_eq!(hit(30, 3), None);
+        assert_eq!(hit(20, 4).as_deref(), Some("https://localhost:5001/"));
+        assert_eq!(hit(45, 4).as_deref(), Some("http://localhost:5000/"));
+    }
+
+    #[test]
+    fn ctrl_click_in_a_terminal_preempts_mouse_tracking() {
+        use rex_rune::connection::{Connection, Model, TerminalSender};
+        if !crate::shard_tabs::isolated() { return; }
+        let mut vt = ghostty_vt::Terminal::new(ghostty_vt::TerminalOptions { cols: 24, rows: 16, ..Default::default() }).unwrap();
+        vt.vt_write(b"see https://example.org/long-path\r\n\
+            \x1b]8;;http://site.example/doc\x1b\\here\x1b]8;;\x1b\\\r\n\
+            ftp://files.example\r\nhttp://plain.example\r\ngit+https://example.org\r\n\
+            /tmp/https://site.test\r\nview-source:https://x.io\r\n\
+            data:text/plain,https://data.example\r\nmagnet:?xs=https://other.example\r\n\x1b[?1000h\x1b[?1006h");
+        vt.vt_write("║https://x.io║\r\n'https://a.io'\r\nhttps://b.io/O'Reilly".as_bytes());
+        let frame = rex_rune::terminal::Renderer::new().unwrap().frame(&vt).unwrap();
+        let (send, recv) = flume::unbounded();
+        let term = Term::new(Connection {
+            model: Arc::new(std::sync::Mutex::new(Model {
+                frame: Some(Arc::new(frame)), connected: true, control_connected: true, ..Default::default()
+            })),
+            commands: TerminalSender::new(send, "session".into(), "test".into()),
+            wake: flume::unbounded().1,
+        });
+        assert!(term.tracking());
+        let size = (640., 500.);
+        let spec = rune::AppSpec::new("Test", size, crate::init, |s, _| {
+            let block = s.rex.model.selected.clone().unwrap_or_else(|| "test".into());
+            let p = Placement { block, rect: [0., 0., 1., 1.], layer_index: 0 };
+            crate::links::window(el().size(640., 500.).child(pane(s, &p, 640., 500., false).absolute(s.rex.area[0], 0.)), s)
+        });
+        let mut rt = rune::App::new(spec).on_modifiers(crate::links::modifiers).headless_runtime(size, rune::Env::new(true, 1.));
+        rt.state.rex.terms.insert("second".into(), Term::new(term.connection.clone()));
+        rt.state.rex.terms.insert("test".into(), term);
+        let settle = |rt: &mut rune::Runtime<State>| { for _ in 0..6 { rt.frame(0.05); } };
+        settle(&mut rt);
+        let [left, top, ..] = rt.state.rex.terms["test"].rect;
+        let (cw, ch) = rt.state.rex.metrics.cell;
+        let x = left + cw * 1.5;
+        let y = |row: usize| top + (row as f32 + 0.5) * ch;
+        let ctrl = |rt: &mut rune::Runtime<State>, ctrl| {
+            rt.physical_input(rune::PhysicalInput::Modifiers(Mods { ctrl, ..Default::default() }));
+            settle(rt);
+        };
+        let term = &rt.state.rex.terms["test"];
+        let uri = |row| term.link_at(x - left, y(row) - top, (cw, ch)).map(|l| l.uri);
+        assert_eq!(uri(12).as_deref(), Some("https://x.io/"));
+        assert_eq!(uri(13).as_deref(), Some("https://a.io/"));
+        assert_eq!(uri(14).as_deref(), Some("https://b.io/O'Reilly"));
+        rt.pointer_move(x, y(2));
+        settle(&mut rt);
+        let preview = |rt: &rune::Runtime<State>| rt.elements().iter().any(|e| e.text.as_deref() == Some("http://site.example"));
+        assert!(!preview(&rt));
+        ctrl(&mut rt, true);
+        assert!(preview(&rt));
+        rt.update(|s, _| s.rex.model.selected = Some("second".into()));
+        settle(&mut rt);
+        assert!(preview(&rt));
+        rt.update(|s, _| s.rex.model.selected = None);
+        settle(&mut rt);
+        rt.update(|s, _| s.rex.area[0] = 80.);
+        settle(&mut rt);
+        assert!(!preview(&rt));
+        rt.update(|s, _| s.rex.area[0] = 0.);
+        settle(&mut rt);
+        for (row, count) in [(2, 0), (1, 1), (4, 2)] {
+            rt.pointer_down(x, y(row));
+            settle(&mut rt);
+            assert_eq!(rt.state.links.opened.len(), count);
+            rt.pointer_up(x, y(row));
+            ctrl(&mut rt, false);
+            ctrl(&mut rt, true);
+        }
+        rt.pointer_down(x, y(1));
+        rt.pointer_up(x, y(2));
+        rt.pointer_down(x, y(2));
+        ctrl(&mut rt, false);
+        rt.pointer_up(x, y(2));
+        settle(&mut rt);
+        ctrl(&mut rt, true);
+        rt.pointer_down(x, y(2));
+        rt.pointer_up(left - 2., y(2));
+        rt.pointer_down(x, y(2));
+        settle(&mut rt);
+        rt.pointer_leave();
+        rt.pointer_up(x, y(2));
+        settle(&mut rt);
+        rt.pointer_move(x, y(2));
+        rt.pointer_down(x, y(2));
+        rt.cancel_pointer();
+        settle(&mut rt);
+        assert_eq!(rt.state.links.opened, ["http://site.example/doc", "https://example.org/long-path", "http://plain.example/"]);
+        let mouse = || recv.try_iter().filter_map(|cmd| match cmd {
+            HostCommand::Terminal { command: Command::Mouse(m), .. } => Some(m["action"].as_str().unwrap().to_owned()),
+            _ => None,
+        }).collect::<Vec<_>>();
+        assert!(mouse().is_empty());
+        // A non-web URL with Ctrl, and a normal press on a web link, still belong to the program.
+        for (row, offset) in [(3, 0.), (5, 4.), (6, 5.), (7, 12.), (8, 16.), (10, 11.), (2, 0.)] {
+            ctrl(&mut rt, row != 2);
+            let hit = x + offset * cw;
+            rt.pointer_down(hit, y(row));
+            rt.pointer_up(hit, y(row));
+            settle(&mut rt);
+            assert_eq!(mouse(), ["press", "release"]);
+        }
+        rt.physical_input(rune::PhysicalInput::Modifiers(Mods { shift: true, ..Default::default() }));
+        rt.pointer_down(x, y(4));
+        rt.pointer_move(x + 4. * cw, y(4));
+        rt.pointer_up(x + 4. * cw, y(4));
+        settle(&mut rt);
+        assert!(rt.state.rex.terms["test"].selection.is_some());
+        assert!(mouse().is_empty());
+        assert_eq!(rt.state.links.opened.len(), 3);
     }
 
     // Point REX_SERVER at a private Rex with one terminal displaying "hello world" on row 1.

@@ -69,10 +69,9 @@ pub struct Term {
     /// The last cell a motion report named, so moves within a cell send nothing.
     pub mouse_cell: Option<(u16, u16)>,
     images: HashMap<usize, (Arc<ImagePixels>, rune::Image)>,
-    /// The link under the pointer while Ctrl is held, with the cell the pointer is on.
-    pub link: Option<(usize, Link)>,
+    pub hovered: bool,
     /// The link a Ctrl+press went down on; releasing over the same link opens it.
-    pub pressed_link: Option<String>,
+    pub pressed_link: Option<Link>,
     /// The search field over the grid, while this terminal is being searched.
     pub search: Option<TextEdit>,
     /// The last text searched here and the corner the find bar is in.
@@ -288,7 +287,7 @@ impl Term {
             mouse: None,
             mouse_cell: None,
             images: HashMap::new(),
-            link: None,
+            hovered: false,
             pressed_link: None,
             search: None,
             find: Default::default(),
@@ -450,14 +449,6 @@ impl Term {
         self.initial_size
             .observe(frame.as_ref().map(|frame| (frame.cols, frame.rows)));
         self.frame = frame;
-        // The same cell may hold a different link, or none, after output.
-        if let Some((index, _)) = self.link.take() {
-            self.link = self
-                .frame
-                .as_ref()
-                .and_then(|f| f.link_at(index))
-                .map(|l| (index, l));
-        }
     }
 
     pub fn cache_images(&mut self, cache: Option<&rune::ImageCache>) {
@@ -795,10 +786,74 @@ impl Term {
         self.frame.as_ref().is_some_and(|f| f.mouse_tracking)
     }
 
-    /// The openable link under a point in the grid's own coordinates, with its cell index.
-    pub fn link_at(&self, x: f32, y: f32, cell: (f32, f32)) -> Option<(usize, Link)> {
-        let index = self.index(x, y, cell);
-        self.frame.as_ref()?.link_at(index).map(|l| (index, l))
+    /// Unlike a selection, a captured release outside the grid must not hit an edge cell.
+    pub fn link_at(&self, x: f32, y: f32, cell: (f32, f32)) -> Option<Link> {
+        let frame = self.display_frame()?;
+        let width = self.rect[2].min(f32::from(frame.cols) * cell.0);
+        let height = self.rect[3].min(self.visible_rows(cell).min(frame.rows as usize) as f32 * cell.1);
+        if !(0.0..width).contains(&x) || !(0.0..height).contains(&y) {
+            return None;
+        }
+        let cols = usize::from(frame.cols);
+        let at = |i: usize| &frame.cells[i / cols][i % cols];
+        let mut hit = self.index(x, y, cell);
+        if at(hit).spacer_tail {
+            hit = hit.checked_sub(1)?;
+        }
+        // Only Rex knows the target and cell range behind an OSC 8 label.
+        if at(hit).link.is_some() {
+            return frame.link_at(hit).filter(|l| crate::links::web_url(&l.uri));
+        }
+
+        // Scan the same whole token as chat, not a substring of a path or another
+        // scheme. Rex exposes outgoing wraps, not a continuation flag for row zero.
+        let joins_next = |i: usize| i % cols != cols - 1 || frame.wrapped.get(i / cols) == Some(&true);
+        if at(hit).text.is_empty() {
+            return None;
+        }
+        let boundary = |i| {
+            let c = at(i);
+            if c.spacer_tail {
+                return false;
+            }
+            if !c.text.is_empty() {
+                return c.text.starts_with(crate::links::boundary);
+            }
+            // Ghostty pads the last column when a wide glyph has to wrap.
+            !(i % cols == cols - 1 && joins_next(i)
+                && frame.cells.get(i / cols + 1).is_none_or(|row| row.get(1).is_some_and(|c| c.spacer_tail)))
+        };
+        let mut start = hit;
+        while start > 0 && joins_next(start - 1) && !boundary(start - 1) {
+            start -= 1;
+        }
+        let mut token = String::new();
+        let mut offsets = Vec::new();
+        let mut i = start;
+        while !boundary(i) {
+            if at(i).spacer_tail {
+                offsets.push(*offsets.last()?);
+            } else {
+                offsets.push(token.len());
+                token.push_str(&at(i).text);
+            }
+            if !joins_next(i) {
+                break;
+            }
+            i += 1;
+            if i == frame.cells.len() * cols {
+                return None; // The unseen continuation could change the host.
+            }
+        }
+        let byte = *offsets.get(hit - start)?;
+        let range = crate::links::plain_links(&token).into_iter().find(|r| r.contains(&byte))?;
+        let first = start + offsets.partition_point(|&n| n < range.start);
+        let last = start + offsets.partition_point(|&n| n < range.end) - 1;
+        if (first..=last).any(|i| at(i).link.is_some()) {
+            return None;
+        }
+        let uri = url::Url::parse(&token[range]).ok()?.into();
+        Some(Link { start: first, end: last, uri })
     }
 
     /// The server's cell (column, row) under a point in the grid's own coordinates, clamped
@@ -1734,7 +1789,7 @@ impl Term {
 }
 
 /// The visible rows of `term`'s frame, each memoized by its content.
-pub fn grid(key: &str, term: &Term, m: &Metrics, look: GridLook) -> El {
+pub fn grid(key: &str, term: &Term, m: &Metrics, look: GridLook, hovered: Option<&Link>) -> El {
     let (cw, ch) = m.cell;
     let ime_anchor = |x, y, mode| {
         el().key(format!("{key}/ime"))
@@ -1839,7 +1894,7 @@ pub fn grid(key: &str, term: &Term, m: &Metrics, look: GridLook) -> El {
         grid = rows(grid, RowPass::Text);
         grid = images(grid, 2);
     }
-    if let Some((_, link)) = &term.link {
+    if let Some(link) = hovered {
         for mark in link_marks(key, frame, link, start..start + visible, m, body) {
             grid = grid.child(mark);
         }
@@ -2053,8 +2108,7 @@ fn cursor_el(shape: CursorShape, at: (f32, f32), cell: (f32, f32), color: rune::
 }
 
 /// The link Ctrl+click would open, underlined in its own colour, row by row, over the
-/// `rows` on screen. Its tooltip names the target itself, since OSC 8 text can show a
-/// different address.
+/// `rows` on screen.
 fn link_marks(
     key: &str,
     frame: &Frame,
@@ -2065,11 +2119,6 @@ fn link_marks(
 ) -> Vec<El> {
     let (cw, ch) = m.cell;
     let cols = frame.cols as usize;
-    let help = format!(
-        "{}+click to open {}",
-        super::platform::keys::primary_name(),
-        link.uri
-    );
     let color = frame
         .cells
         .get(link.start / cols)
@@ -2092,7 +2141,6 @@ fn link_marks(
             el().key(format!("{key}/link{y}"))
                 .absolute(c0 as f32 * cw, (y - rows.start) as f32 * ch)
                 .size(width, ch)
-                .help(help.clone())
                 .child(
                     el().absolute(0., ch - 2. - m.leading)
                         .size(width, 1.)

@@ -108,7 +108,13 @@ pub fn picker_region(chat: String) -> HostNode {
 
 /// A chat button or the pane background received the click.
 pub fn finish_picker_click(s: &mut State, tx: &mut rune::Tx) {
-    if tx.press_point().is_some() && let Some(dismiss) = s.picker_dismissal.take() {
+    if tx.press_point().is_some() {
+        dismiss_picker(s, tx);
+    }
+}
+
+pub fn dismiss_picker(s: &mut State, tx: &mut rune::Tx) {
+    if let Some(dismiss) = s.picker_dismissal.take() {
         dismiss.run(s, tx, vec![]);
     }
 }
@@ -333,13 +339,20 @@ pub fn message(default_size: f32) -> HostNode {
         let size = a.number("size").map_or(default_size, |n| n as f32);
         let style = TextStyle { line_height: (size * 1.5).round(), ..TextStyle::new(size, 400.) };
         let color = a.color("color").or_else(|| a.palette("text")).unwrap_or(rune::Color::WHITE);
-        Ok(rune::text(a.content().unwrap_or("").to_owned())
+        let source = a.content().unwrap_or("");
+        let mut message = rune::text(source.to_owned())
             .font(if a.flag("mono") { style.mono() } else { style })
             .color(color)
             .w_full()
             .wrap_anywhere()
             .selectable(true)
-            .preserve_focus_on_press(true))
+            .preserve_focus_on_press(true);
+        // Literal messages (including tool output) must not interpret Markdown or change copy ranges.
+        for range in crate::links::plain_links(source) {
+            let target = &source[range.clone()];
+            message = message.link(rune::Link::new(range, target));
+        }
+        Ok(message.link_menu(false).on_link(crate::links::activate).on_link_hover(crate::links::hover))
     })
     .props(|p| matches!(p, "key" | "size" | "mono" | "color"))
 }
@@ -355,6 +368,16 @@ pub fn markdown(size: f32, chat: bool) -> HostNode {
         // Chat has a separate Markdown button. A drag must not expand to whole source blocks.
         let mut md = rune_kit::Markdown::new(source).wrap_anywhere(true).streaming(a.flag("streaming"))
             .selectable(selectable).copy_source(!chat);
+        if chat {
+            // Match whole schemes as in literal messages, not the https suffix of git+https.
+            let accent = a.palette("accent").unwrap_or(rune::Color::WHITE);
+            md = md.autolink(false).text_links("web", |run| {
+                crate::links::plain_links(run).into_iter().map(|r| rune_kit::TextLink::new(r.clone(), &run[r])).collect()
+            }).code_link(accent, |code| {
+                (!code.contains(char::is_whitespace) && crate::links::web_url(code)).then(|| code.to_owned())
+            }).link_targets(crate::links::web_url).link_menu(false)
+                .on_link_tx(crate::links::activate).on_link_hover(crate::links::hover);
+        }
         if let Some(copy) = a.press_later("onCopyCode") {
             let color = |name| a.palette(name).unwrap_or(rune::Color::WHITE);
             let (fill, border, hover, pressed) = (color("surface"), color("border"), color("raised"), color("selected"));

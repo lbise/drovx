@@ -4,6 +4,10 @@ use crate::State;
 use rune::{AppSpec, Key, KeyEvent, Mods, Runtime};
 
 fn chat(source: &str, test: impl FnOnce(&mut Runtime<State>, &rune::clipboard::MemoryClipboard, &Conversation)) {
+    exchange("hi", source, test);
+}
+
+fn exchange(user: &str, source: &str, test: impl FnOnce(&mut Runtime<State>, &rune::clipboard::MemoryClipboard, &Conversation)) {
     // Isolate the app's process-wide recording, settings, and request queue.
     if std::env::var_os("DROVX_CLIPBOARD_TEST").is_none() {
         let home = tempfile::tempdir().unwrap();
@@ -16,7 +20,7 @@ fn chat(source: &str, test: impl FnOnce(&mut Runtime<State>, &rune::clipboard::M
     }
     let lines = [
         snapshot(),
-        action(4, started("t1", "hi"), None),
+        action(4, started("t1", user), None),
         action(5, json!({ "type": "chat/responsePart", "turnId": "t1",
             "part": { "kind": "markdown", "id": "p", "content": source } }), None),
     ].map(|v| v.to_string()).join("\n");
@@ -42,7 +46,8 @@ fn chat(source: &str, test: impl FnOnce(&mut Runtime<State>, &rune::clipboard::M
         poll: Some(crate::poll), on_key: Some(crate::on_key),
         ..AppSpec::new("Test", size, crate::init, crate::view)
     };
-    let mut rt = rune::App::new(spec).on_key_capture(crate::on_key_capture).headless_runtime(size, rune::Env::new(true, 1.));
+    let mut rt = rune::App::new(spec).on_key_capture(crate::on_key_capture)
+        .on_modifiers(crate::links::modifiers).headless_runtime(size, rune::Env::new(true, 1.));
     let clip = rune::clipboard::memory();
     rt.use_clipboard(&clip);
     rt.window_focus(true);
@@ -50,6 +55,224 @@ fn chat(source: &str, test: impl FnOnce(&mut Runtime<State>, &rune::clipboard::M
     rt.click("composer:check");
     settle(&mut rt);
     test(&mut rt, &clip, &conv);
+}
+
+#[test]
+fn ctrl_click_chat_links() {
+    let user = "Try (http://localhost:8080#start). git+https://git.example /tmp/https://path.example";
+    let reply = "[guide](https://docs.example/path) or https://plain.example#test. view-source:https://outer.example [file](file:///tmp/x) [mail](mailto:a@example.org) git+https://repo.example `http://localhost:3000` `/tmp/a` `https://ignore.example and more`";
+    exchange(user, reply, |rt, clip, _| {
+        let guide = "https://docs.example/path";
+        let plain = "https://plain.example#test";
+        let local = "http://localhost:8080#start";
+        let (x, y) = rt.find(guide).unwrap();
+        let (px, py) = rt.find(plain).unwrap();
+        let (ux, uy) = rt.find(local).unwrap();
+        for excluded in ["file:///tmp/x", "mailto:a@example.org", "https://git.example", "https://repo.example", "https://path.example", "https://outer.example", "/tmp/a", "https://ignore.example and more"] {
+            assert!(rt.find(excluded).is_none(), "{excluded}");
+        }
+        let ctrl = |rt: &mut Runtime<State>, ctrl| {
+            rt.physical_input(rune::PhysicalInput::Modifiers(Mods { ctrl, ..Default::default() }));
+            settle(rt);
+        };
+        rt.pointer_move(x, y);
+        settle(rt);
+        assert!(rt.find("link-preview").is_none());
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        settle(rt);
+        ctrl(rt, true);
+        assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("https://docs.example")));
+        rt.pointer_down(x, y);
+        settle(rt);
+        assert!(rt.state.links.opened.is_empty());
+        rt.pointer_up(x, y);
+        rt.pointer_move(0., 0.);
+        ctrl(rt, false); // Ctrl-up can arrive after the click but before Rune dispatches it.
+        assert_eq!(rt.state.links.opened, [guide]);
+        ctrl(rt, true);
+        rt.pointer_down(x, y);
+        rt.pointer_up(px, py);
+        settle(rt);
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        settle(rt);
+        rt.pointer_leave();
+        rt.pointer_up(x, y);
+        settle(rt);
+        assert_eq!(rt.state.links.opened, [guide]);
+        rt.pointer_move(x, y);
+        rt.button_down(x, y, rune::PointerButton::Middle);
+        rt.button_up(x, y, rune::PointerButton::Middle);
+        settle(rt);
+        rt.pointer_down(px, py);
+        ctrl(rt, false);
+        rt.pointer_up(px, py);
+        settle(rt);
+        assert!(rt.find("link-preview").is_none());
+        rt.pointer_down(px, py);
+        ctrl(rt, true);
+        rt.pointer_up(px, py);
+        settle(rt);
+        for (x, y) in [(px, py), (ux, uy)] {
+            rt.pointer_move(x, y);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            settle(rt);
+        }
+        let inline = "http://localhost:3000";
+        let (ix, iy) = rt.find(inline).unwrap();
+        rt.pointer_move(ix, iy);
+        settle(rt);
+        assert!(rt.find("link-preview").is_some());
+        // Native PointerDispatch::Immediate drains button edges before later motion.
+        // The headless driver needs explicit zero-time steps for that policy.
+        rt.pointer_down(ix, iy);
+        rt.frame(0.);
+        rt.physical_input(rune::PhysicalInput::Modifiers(Mods { ctrl: true, ..Default::default() }));
+        rt.pointer_up(ix, iy);
+        rt.frame(0.);
+        rt.pointer_move(0., 0.);
+        settle(rt);
+        assert_eq!(rt.state.links.opened, [guide, plain, local, inline]);
+
+        ctrl(rt, false);
+        rt.pointer_down(ux, uy);
+        rt.pointer_move(ux + 45., uy);
+        rt.pointer_up(ux + 45., uy);
+        settle(rt);
+        let selected = rt.selected_text().unwrap();
+        assert!(!selected.is_empty() && user.contains(&selected));
+        rt.key_with(KeyEvent { key: Key::Command('c'), mods: Mods { ctrl: true, ..Default::default() } },
+            rune::PhysicalKeyCode::KeyC, Some('c'));
+        settle(rt);
+        assert_eq!(clip.text().unwrap().as_str(), selected);
+        assert_eq!(rt.state.links.opened.len(), 4);
+    });
+}
+
+#[test]
+fn plain_urls_keep_login_details_and_skip_nested_schemes() {
+    let address = "https://public.example%40mail.example@private.example/path";
+    let line = format!("data:text/plain,https://data.example magnet:?xs=https://other.example URL=https://docs.example ({address}) \
+            ║https://x.io║ 'https://a.io' https://b.io/O'Reilly https://public.example'john@private.example/path");
+    exchange(&line, &line, |rt, _, _| {
+        let elements = rt.elements();
+        let count = |key| elements.iter().filter(|e| e.key.as_deref() == Some(key)).count();
+        for key in [address, "https://docs.example", "https://x.io", "https://a.io", "https://b.io/O'Reilly", "https://public.example'john@private.example/path"] {
+            assert_eq!(count(key), 2, "{key}");
+        }
+        for key in ["https://public.example", "https://data.example", "https://other.example"] {
+            assert_eq!(count(key), 0, "{key}");
+        }
+    });
+}
+
+#[test]
+fn chat_links_preserve_wildcards_and_separate_origins() {
+    let line = "URL=https://a.test,https://b.test:8443,http://localhost:8080 https://search.test/q?q=* https://x.test/a,https://x.test/b \
+            https://a.example,file:///tmp/report ASPNETCORE_URLS=https://localhost:5001;http://localhost:5000";
+    exchange(line, line, |rt, _, _| {
+        let elements = rt.elements();
+        for key in ["https://a.test", "https://b.test:8443", "http://localhost:8080", "https://search.test/q?q=*", "https://x.test/a,https://x.test/b",
+            "https://a.example", "https://localhost:5001", "http://localhost:5000"] {
+            assert_eq!(elements.iter().filter(|e| e.key.as_deref() == Some(key)).count(), 2, "{key}");
+        }
+    });
+}
+
+#[test]
+fn ordinary_link_click_dismisses_the_picker() {
+    exchange("https://example.org", "[guide](https://docs.example)", |rt, _, _| {
+        for url in ["https://example.org", "https://docs.example"] {
+            open_model_picker(rt);
+            rt.physical_input(rune::PhysicalInput::Modifiers(Mods::default()));
+            settle(rt);
+            rt.click(url);
+            settle(rt);
+            assert!(rt.find("picker-model").is_none());
+        }
+        assert!(rt.state.links.opened.is_empty());
+    });
+}
+
+#[test]
+fn streaming_a_different_host_under_a_held_click_cancels_it() {
+    chat("See https://one.example", |rt, _, conv| {
+        let (x, y) = rt.find("https://one.example").unwrap();
+        rt.physical_input(rune::PhysicalInput::Modifiers(Mods { ctrl: true, ..Default::default() }));
+        rt.pointer_move(x, y);
+        settle(rt);
+        rt.pointer_down(x, y);
+        settle(rt);
+        let delta = json!({ "type": "chat/delta", "turnId": "t1", "partId": "p", "content": ".org/path" });
+        conv.view.lock().unwrap().take(&action(6, delta, None), &conv.client_id);
+        conv.news.store(true, Ordering::SeqCst);
+        settle(rt);
+        assert!(rt.find("https://one.example.org/path").is_some());
+        rt.pointer_up(x, y);
+        settle(rt);
+        assert!(rt.state.links.opened.is_empty());
+    });
+}
+
+#[test]
+fn ctrl_hover_shows_the_host_before_long_login_details() {
+    let url = format!("https://docs.example:{}@other.example/path", "x".repeat(500));
+    chat(&format!("[guide]({url})"), |rt, _, _| {
+        let (x, y) = rt.find(&url).unwrap();
+        rt.physical_input(rune::PhysicalInput::Modifiers(Mods { ctrl: true, ..Default::default() }));
+        rt.pointer_move(x, y);
+        settle(rt);
+        assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("https://other.example")));
+    });
+}
+
+#[test]
+fn link_preview_fits_a_narrow_pane() {
+    if !crate::shard_tabs::isolated() { return; }
+    let size = (320., 200.);
+    let mut rt = Runtime::new(crate::init(), |s, _| {
+        rune::el().w_full().h_full().child(crate::links::preview(s,
+            "https://docs.example.account.login.support.example.net:8080/path?query#fragment"))
+    }, size, rune::Env::new(true, 1.));
+    settle(&mut rt);
+    let elements = rt.elements();
+    let origin = elements.iter().find(|e| e.text.as_deref().is_some_and(|t| t.ends_with("example.net:8080"))).unwrap();
+    assert!(origin.rect[0] >= 8. && origin.rect[0] + origin.rect[2] <= size.0 - 8., "{:?}", origin.rect);
+}
+
+#[test]
+fn browser_start_failure_is_visible() {
+    chat("reply", |rt, _, _| {
+        let message = "Could not start xdg-open: No such file or directory";
+        crate::request(crate::Request::OpenFailed(message.into()));
+        settle(rt);
+        assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some(message)));
+    });
+}
+
+#[test]
+fn ordinary_link_click_focuses_the_chat_pane() {
+    use rex_rune::connection::{Connection, HostCommand, TerminalSender};
+    exchange("http://user.example", "[docs](https://docs.example)", |rt, _, _| {
+        let (send, recv) = flume::unbounded();
+        let term = crate::rex::term::Term::new(Connection {
+            model: Default::default(), commands: TerminalSender::new(send, "session".into(), "check".into()),
+            wake: flume::unbounded().1,
+        });
+        rt.state.rex.terms.insert("check".into(), term);
+        rt.state.rex.model.views.get_mut("session").unwrap().windows[0].focused_block_id = Some("other".into());
+        for url in ["http://user.example", "https://docs.example"] {
+            let (x, y) = rt.find(url).unwrap();
+            rt.pointer_move(x, y);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            settle(rt);
+            assert!(recv.try_iter().any(|cmd| matches!(cmd, HostCommand::Request { method, .. } if method == "session.focus_block")));
+        }
+        assert!(rt.state.links.opened.is_empty());
+    });
 }
 
 fn open_model_picker(rt: &mut Runtime<State>) {
