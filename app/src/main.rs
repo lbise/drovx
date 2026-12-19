@@ -82,8 +82,8 @@ pub struct State {
     picker_dismissal: Option<rune_psychoscript::Press>,
     picker_released: bool,
     links: links::Links,
-    /// Clipboard feedback and its expiry on Rune's clock.
-    copy_toast: Option<(String, f64)>,
+    /// Brief feedback and its expiry on Rune's clock.
+    toast: Option<(String, f64)>,
     /// The leader was pressed: the next key is a leader sequence's (`keymap.rs`).
     pub leader: bool,
 }
@@ -290,6 +290,7 @@ pub enum Request {
     Workspace(String, rex::client::Action),
     /// Put this text on the clipboard.
     Copy(String, rune_psychoscript::Completer),
+    OpenFailed(String),
     PickImages(String),
     CopyImage(String, String),
     /// Glide the scroll viewport keyed so (or holding the element keyed so) to its end.
@@ -376,7 +377,7 @@ fn init() -> State {
         picker_dismissal: None,
         picker_released: false,
         links: Default::default(),
-        copy_toast: None,
+        toast: None,
         leader: false,
     };
     s.rex.restyle(s.settings.font_size, s.looks.for_dark(s.dark));
@@ -596,7 +597,7 @@ fn copy_text(text: String, done: Option<rune_psychoscript::Completer>, tx: &mut 
                 ("Copied to clipboard".to_owned(), 1.5)
             }
             Err(e) => {
-                s.copy_toast = None;
+                s.toast = None;
                 if let Some(done) = done {
                     // The chat button already displays the error inline.
                     done.reject(e.to_string());
@@ -606,11 +607,15 @@ fn copy_text(text: String, done: Option<rune_psychoscript::Completer>, tx: &mut 
                 (format!("Could not copy: {e}. Try copying again."), 5.)
             }
         };
-        let until = tx.clock() + seconds;
-        tx.announce(&message, rune::LiveRegion::Polite);
-        s.copy_toast = Some((message, until));
-        tx.wake_at(until);
+        toast(s, message, seconds, tx);
     });
+}
+
+fn toast(s: &mut State, message: String, seconds: f64, tx: &mut Tx) {
+    let until = tx.clock() + seconds;
+    tx.announce(&message, rune::LiveRegion::Polite);
+    s.toast = Some((message, until));
+    tx.wake_at(until);
 }
 
 fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
@@ -624,8 +629,8 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         dismiss.run(s, tx, vec![("cancelled", rune_psychoscript::Data::Bool(true))]);
         changed = true;
     }
-    if s.copy_toast.as_ref().is_some_and(|(_, until)| now >= *until) {
-        s.copy_toast = None;
+    if s.toast.as_ref().is_some_and(|(_, until)| now >= *until) {
+        s.toast = None;
         changed = true;
     }
     let requests = std::mem::take(&mut *REQUESTS.lock().unwrap());
@@ -642,6 +647,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 }
             }
             Request::Copy(text, done) => copy_text(text, Some(done), tx),
+            Request::OpenFailed(message) => toast(s, message, 5., tx),
             Request::Skills(target, op, done) => s.skills(&target, op, done),
             Request::PickImages(id) => {
                 let options = rune::FileDialogOptions { title: "Attach images".into(), ..Default::default() }
@@ -1275,6 +1281,8 @@ fn main() {
     let app = rune::App::new(spec)
         .on_key_capture(on_key_capture)
         .on_modifiers(links::modifiers)
+        // Resolve clicks before later motion or modifier changes in the same display frame.
+        .pointer_dispatch(rune::PointerDispatch::Immediate)
         .args(rune_args)
         .color_scheme(settings.scheme())
         .window_options(rune::WindowOptions { borderless: own_frame(), ..Default::default() })
