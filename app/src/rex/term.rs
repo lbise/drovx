@@ -801,6 +801,15 @@ impl Term {
         // Rex can find the https suffix of git+https. OSC 8 labels aren't URL text.
         let cols = usize::from(frame.cols);
         if frame.cells[link.start / cols][link.start % cols].link.is_none() {
+            // The next row could change even the hostname. OSC 8 already supplied its full target.
+            if frame.wrapped.last() == Some(&true) && link.end / cols + 1 == frame.cells.len()
+                && frame.cells[link.end / cols][link.end % cols + 1..].iter().all(|c| {
+                    // Rex trims trailing punctuation, including a dot before the next domain label.
+                    c.spacer_tail || matches!(c.text.as_str(), "." | "," | ";" | ":" | "!" | "?" | ")" | "]" | "}")
+                })
+            {
+                return None;
+            }
             let before = (0..link.start).rev()
                 .take_while(|i| i % cols != cols - 1 || frame.wrapped.get(i / cols) == Some(&true))
                 .map(|i| &frame.cells[i / cols][i % cols])

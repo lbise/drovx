@@ -20,25 +20,55 @@ pub fn web_url(url: &str) -> bool {
     }) && !url.contains(char::is_control) && Url::parse(url).is_ok()
 }
 
-/// Characters immediately before a plain-text match, nearest first. Don't treat a
-/// suffix of a path or another scheme (view-source:https, git+https) as a URL.
-pub fn standalone(mut before: impl Iterator<Item = char>) -> bool {
-    match before.next() {
-        Some('/' | '\\' | ':' | '@') => false,
-        Some('+' | '-' | '.') => !before.find(|c| !c.is_ascii_digit() && !matches!(c, '+' | '-' | '.'))
-            .is_some_and(|c| c.is_ascii_alphabetic()),
-        _ => true,
+fn boundary(c: char) -> bool {
+    c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"' | '\'' | '`' | '│' | '┃')
+}
+
+/// Read the surrounding token backwards. Don't take the suffix of a path or a
+/// different scheme, even after a separator like the '=' in magnet:?xs=https://…
+pub fn standalone(before: impl Iterator<Item = char>) -> bool {
+    let mut token = before.take_while(|c| !boundary(*c));
+    match token.next() {
+        None => true,
+        Some('=' | ',' | '(' | '[' | '{' | '*' | ';' | '|') => !token.any(|c| matches!(c, ':' | '/' | '\\')),
+        _ => false,
     }
 }
 
+/// Validate the whole token, not an apparent hostname that could be part of
+/// login details. Keep balanced brackets in paths, but not enclosing punctuation.
 pub fn plain_links(text: &str) -> Vec<std::ops::Range<usize>> {
-    // linkify stops at a fragment directly after the authority. A slash has the
-    // same byte width and lets its path scanner find the end, punctuation included.
-    let scan = text.contains('#').then(|| text.replace('#', "/"));
-    linkify::LinkFinder::new().kinds(&[linkify::LinkKind::Url]).links(scan.as_deref().unwrap_or(text))
-        .map(|l| l.start()..l.end())
-        .filter(|r| standalone(text[..r.start].chars().rev()) && web_url(&text[r.clone()]))
-        .collect()
+    let mut ranges = Vec::new();
+    let mut scanned = 0;
+    for (colon, _) in text.match_indices("://") {
+        if colon < scanned {
+            continue;
+        }
+        let Some(start) = ["https", "http"].into_iter().find_map(|scheme| {
+            let start = colon.checked_sub(scheme.len())?;
+            text.get(start..colon)?.eq_ignore_ascii_case(scheme).then_some(start)
+        }) else { continue };
+        if !standalone(text[..start].chars().rev()) {
+            continue;
+        }
+        scanned = start + text[start..].find(boundary).unwrap_or(text.len() - start);
+        let raw = &text[start..scanned];
+        let excess = |open, close| raw.matches(close).count().saturating_sub(raw.matches(open).count());
+        let mut extra = [excess('(', ')'), excess('[', ']'), excess('{', '}')];
+        let url = raw.trim_end_matches(|c| {
+            let index = match c {
+                ')' => 0, ']' => 1, '}' => 2,
+                _ => return matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | '*'),
+            };
+            if extra[index] == 0 { return false; }
+            extra[index] -= 1;
+            true
+        });
+        if web_url(url) {
+            ranges.push(start..start + url.len());
+        }
+    }
+    ranges
 }
 
 impl Links {

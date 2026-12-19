@@ -1446,14 +1446,36 @@ mod tests {
     }
 
     #[test]
+    fn terminal_never_opens_the_visible_prefix_of_a_wrapped_host() {
+        use ghostty_vt::terminal::ScrollViewport;
+        use rex_rune::connection::{Connection, TerminalSender};
+        let mut vt = ghostty_vt::Terminal::new(ghostty_vt::TerminalOptions { cols: 19, rows: 2, max_scrollback: 100 }).unwrap();
+        vt.vt_write(b"above\r\nhttps://example.com.au/path");
+        let mut renderer = rex_rune::terminal::Renderer::new().unwrap();
+        let mut term = Term::new(Connection {
+            model: Default::default(),
+            commands: TerminalSender::new(flume::unbounded().0, "session".into(), "test".into()),
+            wake: flume::unbounded().1,
+        });
+        term.rect = [0., 0., 190., 40.];
+        vt.scroll_viewport(ScrollViewport::Top);
+        term.frame = Some(Arc::new(renderer.frame(&vt).unwrap()));
+        assert!(term.link_at(5., 25., (10., 20.)).is_none());
+        vt.scroll_viewport(ScrollViewport::Bottom);
+        term.frame = Some(Arc::new(renderer.frame(&vt).unwrap()));
+        assert_eq!(term.link_at(5., 5., (10., 20.)).unwrap().uri, "https://example.com.au/path");
+    }
+
+    #[test]
     fn ctrl_click_in_a_terminal_preempts_mouse_tracking() {
         use rex_rune::connection::{Connection, Model, TerminalSender};
         if !crate::shard_tabs::isolated() { return; }
-        let mut vt = ghostty_vt::Terminal::new(ghostty_vt::TerminalOptions { cols: 24, rows: 10, ..Default::default() }).unwrap();
+        let mut vt = ghostty_vt::Terminal::new(ghostty_vt::TerminalOptions { cols: 24, rows: 13, ..Default::default() }).unwrap();
         vt.vt_write(b"see https://example.org/long-path\r\n\
             \x1b]8;;http://site.example/doc\x1b\\here\x1b]8;;\x1b\\\r\n\
             ftp://files.example\r\nhttp://plain.example\r\ngit+https://example.org\r\n\
-            /tmp/https://site.test\r\nview-source:https://x.io\r\n\x1b[?1000h\x1b[?1006h");
+            /tmp/https://site.test\r\nview-source:https://x.io\r\n\
+            data:text/plain,https://data.example\r\nmagnet:?xs=https://other.example\r\n\x1b[?1000h\x1b[?1006h");
         let frame = rex_rune::terminal::Renderer::new().unwrap().frame(&vt).unwrap();
         let (send, recv) = flume::unbounded();
         let term = Term::new(Connection {
@@ -1526,7 +1548,7 @@ mod tests {
         }).collect::<Vec<_>>();
         assert!(mouse().is_empty());
         // A non-web URL with Ctrl, and a normal press on a web link, still belong to the program.
-        for (row, offset) in [(3, 0.), (5, 4.), (6, 5.), (7, 12.), (2, 0.)] {
+        for (row, offset) in [(3, 0.), (5, 4.), (6, 5.), (7, 12.), (8, 16.), (10, 11.), (2, 0.)] {
             ctrl(&mut rt, row != 2);
             let hit = x + offset * cw;
             rt.pointer_down(hit, y(row));
