@@ -1008,6 +1008,23 @@ fn slash_model_opens_the_picker_and_with_a_name_picks_it() {
 }
 
 #[test]
+fn slash_model_matches_user_names_not_escaped_host_ids() {
+    let mut lines = models_lines("ahp-chat:/x", "high");
+    lines[0]["params"]["action"]["agents"][0]["models"].as_array_mut().unwrap().extend([
+        json!({"id":"team/server/m","name":"First","provider":"pi","vendor":"team"}),
+        json!({"id":"team%2Fserver/m","name":"Second","provider":"pi","vendor":"team/server"}),
+        json!({"id":"team%252Fserver/m","name":"Third","provider":"pi","vendor":"team%2Fserver"}),
+    ]);
+    let rec = recording("model-ids", "conversation.jsonl", None, &lines);
+    let (stdout, tree) = play("model-ambiguous", &rec, &[typed("/model team/server/m"), key("Enter")]);
+    assert!(actions(&stdout).is_empty(), "two matching providers: {stdout}");
+    in_order(&tree, &["picker-model", "First", "Second"]);
+    let (stdout, _) = play("model-percent", &rec, &[typed("/model team%2Fserver/m"), key("Enter")]);
+    let _ = std::fs::remove_file(rec);
+    assert_eq!(configs(&stdout), [json!({"model":"team%252Fserver/m"})]);
+}
+
+#[test]
 fn the_model_and_thinking_keys_rebind_in_settings_json() {
     let dir = std::env::temp_dir().join(format!("drovx-check-chat-{}-rebind-model", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

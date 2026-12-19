@@ -326,7 +326,7 @@ function modelsMatching(filter, stars = []) {
   for (const m of legacy.values()) if (m) m.starred = true;
   return models.filter((m) => {
     m.starred ||= stars.includes(m.starId);
-    return !filter || matches(`${m.name} ${m.id} ${m.raw}`, filter);
+    return !filter || matches(`${m.name} ${m.raw}`, filter);
   });
 }
 
@@ -565,9 +565,10 @@ const BUILTINS = {
   model(arg) {
     if (!arg) return openPicker("model");
     const q = arg.toLowerCase();
-    const exact = chat.models().filter((m) => m.id.toLowerCase() === q || m.name.toLowerCase() === q);
-    const found = exact.length === 1 ? exact : modelsMatching(arg);
-    if (found.length === 1) chooseModel(found[0]);
+    const found = modelsMatching(arg);
+    const exact = found.filter((m) => m.raw.toLowerCase() === q || m.name.toLowerCase() === q);
+    if (exact.length === 1) chooseModel(exact[0]);
+    else if (found.length === 1) chooseModel(found[0]);
     else openPicker("model", arg);
   },
 };
