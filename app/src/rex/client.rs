@@ -1447,19 +1447,24 @@ mod tests {
         assert_eq!(tabs[2]["icon"], "terminal");
     }
 
-    #[test]
-    fn terminal_never_opens_the_visible_prefix_of_a_wrapped_host() {
-        use ghostty_vt::terminal::ScrollViewport;
+    fn link_term(width: f32, height: f32) -> Term {
         use rex_rune::connection::{Connection, TerminalSender};
-        let mut vt = ghostty_vt::Terminal::new(ghostty_vt::TerminalOptions { cols: 19, rows: 2, max_scrollback: 100 }).unwrap();
-        vt.vt_write(b"above\r\nhttps://example.com.au/path");
-        let mut renderer = rex_rune::terminal::Renderer::new().unwrap();
         let mut term = Term::new(Connection {
             model: Default::default(),
             commands: TerminalSender::new(flume::unbounded().0, "session".into(), "test".into()),
             wake: flume::unbounded().1,
         });
-        term.rect = [0., 0., 190., 40.];
+        term.rect = [0., 0., width, height];
+        term
+    }
+
+    #[test]
+    fn terminal_never_opens_the_visible_prefix_of_a_wrapped_host() {
+        use ghostty_vt::terminal::ScrollViewport;
+        let mut vt = ghostty_vt::Terminal::new(ghostty_vt::TerminalOptions { cols: 19, rows: 2, max_scrollback: 100 }).unwrap();
+        vt.vt_write(b"above\r\nhttps://example.com.au/path");
+        let mut renderer = rex_rune::terminal::Renderer::new().unwrap();
+        let mut term = link_term(190., 40.);
         vt.scroll_viewport(ScrollViewport::Top);
         term.frame = Some(Arc::new(renderer.frame(&vt).unwrap()));
         assert!(term.link_at(5., 25., (10., 20.)).is_none());
@@ -1469,18 +1474,27 @@ mod tests {
     }
 
     #[test]
+    fn wide_glyphs_do_not_split_a_wrapped_host() {
+        let mut term = link_term(220., 40.);
+        for cols in [21, 22] {
+            let mut vt = ghostty_vt::Terminal::new(ghostty_vt::TerminalOptions { cols, rows: 2, ..Default::default() }).unwrap();
+            vt.vt_write("https://example.com.中国/path".as_bytes());
+            term.frame = Some(Arc::new(rex_rune::terminal::Renderer::new().unwrap().frame(&vt).unwrap()));
+            for (x, y) in [(5., 5.), (5., 25.), (15., 25.)] {
+                assert_eq!(term.link_at(x, y, (10., 20.)).unwrap().uri, "https://example.com.xn--fiqs8s/path");
+            }
+        }
+    }
+
+    #[test]
     fn terminal_separates_origins_and_never_borrows_an_osc_label() {
-        use rex_rune::connection::{Connection, TerminalSender};
-        let mut vt = ghostty_vt::Terminal::new(ghostty_vt::TerminalOptions { cols: 60, rows: 3, ..Default::default() }).unwrap();
+        let mut vt = ghostty_vt::Terminal::new(ghostty_vt::TerminalOptions { cols: 60, rows: 5, ..Default::default() }).unwrap();
         vt.vt_write(b"ALLOWED_ORIGINS=https://one.example,https://two.example\r\n\
             /tmp/\x1b]8;;file:///tmp/x\x1b\\https://x.io\x1b]8;;\x1b\\/doc\r\n\
-            https://good.example/\x1b]8;;https://label.example\x1b\\end\x1b]8;;\x1b\\");
-        let mut term = Term::new(Connection {
-            model: Default::default(),
-            commands: TerminalSender::new(flume::unbounded().0, "session".into(), "test".into()),
-            wake: flume::unbounded().1,
-        });
-        term.rect = [0., 0., 600., 60.];
+            https://good.example/\x1b]8;;https://label.example\x1b\\end\x1b]8;;\x1b\\\r\n\
+            https://a.example,file:///tmp/report\r\n\
+            ASPNETCORE_URLS=https://localhost:5001;http://localhost:5000");
+        let mut term = link_term(600., 100.);
         term.frame = Some(Arc::new(rex_rune::terminal::Renderer::new().unwrap().frame(&vt).unwrap()));
         let hit = |col: u16, row: u16| term.link_at(f32::from(col) * 10., f32::from(row) * 20., (10., 20.)).map(|l| l.uri);
         assert_eq!(hit(17, 0).as_deref(), Some("https://one.example/"));
@@ -1489,6 +1503,10 @@ mod tests {
         assert_eq!(hit(19, 1), None);
         assert_eq!(hit(1, 2), None);
         assert_eq!(hit(22, 2).as_deref(), Some("https://label.example/"));
+        assert_eq!(hit(5, 3).as_deref(), Some("https://a.example/"));
+        assert_eq!(hit(30, 3), None);
+        assert_eq!(hit(20, 4).as_deref(), Some("https://localhost:5001/"));
+        assert_eq!(hit(45, 4).as_deref(), Some("http://localhost:5000/"));
     }
 
     #[test]
