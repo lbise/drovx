@@ -44,10 +44,11 @@ pub fn plain_links(text: &str) -> Vec<std::ops::Range<usize>> {
         if colon < scanned {
             continue;
         }
-        let Some(start) = ["https", "http"].into_iter().find_map(|scheme| {
-            let start = colon.checked_sub(scheme.len())?;
-            text.get(start..colon)?.eq_ignore_ascii_case(scheme).then_some(start)
-        }) else { continue };
+        let scheme_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.');
+        let start = text[..colon].trim_end_matches(scheme_char).len();
+        if start < scanned || !text[start..colon].starts_with(|c: char| c.is_ascii_alphabetic()) {
+            continue;
+        }
         if !standalone(text[scanned..start].chars().rev()) {
             continue;
         }
@@ -55,9 +56,11 @@ pub fn plain_links(text: &str) -> Vec<std::ops::Range<usize>> {
         // or query belong to that URL, even if another scheme follows them.
         let authority = colon + 3;
         let tail = &text[authority..];
-        let stop = tail.find(|c| boundary(c) || matches!(c, '/' | '?' | '#' | ',')).unwrap_or(tail.len());
+        let stop = tail.find(|c| boundary(c) || matches!(c, '/' | '?' | '#' | ',' | ';')).unwrap_or(tail.len());
         let next = &tail[stop..];
-        let origins = [",https://", ",http://"].iter().any(|p| next.get(..p.len()).is_some_and(|s| s.eq_ignore_ascii_case(p)));
+        let origins = next.strip_prefix([',', ';']).is_some_and(|rest| {
+            rest.starts_with(|c: char| c.is_ascii_alphabetic()) && rest.trim_start_matches(scheme_char).starts_with("://")
+        });
         let end = if origins { authority + stop } else { authority + stop + next.find(boundary).unwrap_or(next.len()) };
         let raw = &text[start..end];
         let mut stars = text[..start].chars().rev().take_while(|&c| c == '*').count();

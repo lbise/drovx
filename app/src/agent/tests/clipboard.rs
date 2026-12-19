@@ -170,10 +170,12 @@ fn plain_urls_keep_login_details_and_skip_nested_schemes() {
 
 #[test]
 fn chat_links_preserve_wildcards_and_separate_origins() {
-    let line = "URL=https://a.test,https://b.test:8443,http://localhost:8080 https://search.test/q?q=* https://x.test/a,https://x.test/b";
+    let line = "URL=https://a.test,https://b.test:8443,http://localhost:8080 https://search.test/q?q=* https://x.test/a,https://x.test/b \
+            https://a.example,file:///tmp/report ASPNETCORE_URLS=https://localhost:5001;http://localhost:5000";
     exchange(line, line, |rt, _, _| {
         let elements = rt.elements();
-        for key in ["https://a.test", "https://b.test:8443", "http://localhost:8080", "https://search.test/q?q=*", "https://x.test/a,https://x.test/b"] {
+        for key in ["https://a.test", "https://b.test:8443", "http://localhost:8080", "https://search.test/q?q=*", "https://x.test/a,https://x.test/b",
+            "https://a.example", "https://localhost:5001", "http://localhost:5000"] {
             assert_eq!(elements.iter().filter(|e| e.key.as_deref() == Some(key)).count(), 2, "{key}");
         }
     });

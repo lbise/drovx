@@ -808,15 +808,29 @@ impl Term {
         // Scan the same whole token as chat, not a substring of a path or another
         // scheme. Rex exposes outgoing wraps, not a continuation flag for row zero.
         let joins_next = |i: usize| i % cols != cols - 1 || frame.wrapped.get(i / cols) == Some(&true);
-        let boundary = |c: &Cell| !c.spacer_tail && (c.text.is_empty() || c.text.starts_with(crate::links::boundary));
+        if at(hit).text.is_empty() {
+            return None;
+        }
+        let boundary = |i| {
+            let c = at(i);
+            if c.spacer_tail {
+                return false;
+            }
+            if !c.text.is_empty() {
+                return c.text.starts_with(crate::links::boundary);
+            }
+            // Ghostty pads the last column when a wide glyph has to wrap.
+            !(i % cols == cols - 1 && joins_next(i)
+                && frame.cells.get(i / cols + 1).is_none_or(|row| row.get(1).is_some_and(|c| c.spacer_tail)))
+        };
         let mut start = hit;
-        while start > 0 && joins_next(start - 1) && !boundary(at(start - 1)) {
+        while start > 0 && joins_next(start - 1) && !boundary(start - 1) {
             start -= 1;
         }
         let mut token = String::new();
         let mut offsets = Vec::new();
         let mut i = start;
-        while !boundary(at(i)) {
+        while !boundary(i) {
             if at(i).spacer_tail {
                 offsets.push(*offsets.last()?);
             } else {
