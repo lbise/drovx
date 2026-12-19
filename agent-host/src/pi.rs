@@ -551,7 +551,7 @@ fn semver(word: &str) -> Option<(u64, u64, u64)> {
 
 /// Starts the agent, with a reader for its records and a watcher for its exit. A resumed
 /// conversation's history is loaded into the chat.
-pub fn start(shared: &Shared, launch: Launch) {
+pub fn start(shared: &Shared, launch: Launch, new_pane: bool) {
     let (argv, cwd, pi) = (launch.argv(), launch.cwd.clone(), launch.agent.is_empty());
     shared.lock().unwrap().agent.launch = launch;
     let failed = |why: String| {
@@ -565,7 +565,11 @@ pub fn start(shared: &Shared, launch: Launch) {
     if pi && let Err(why) = check_pi(&cwd, &path) {
         return failed(why);
     }
-    let child = Command::new(&argv[0]).args(&argv[1..]).env("PATH", &path).current_dir(&cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
+    let mut command = Command::new(&argv[0]);
+    if !new_pane {
+        command.env_remove("DROVX_DEFAULT_MODEL");
+    }
+    let child = command.args(&argv[1..]).env("PATH", &path).current_dir(&cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
     let mut child = match child {
         Ok(c) => c,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return failed(format!("`{}` is not installed on this machine (not found on PATH)", argv[0])),
@@ -758,7 +762,7 @@ impl Agent {
         hub.agent("starting", "");
         let Some(shared) = crate::HOST.get().cloned() else { return };
         // Off the lock: checking Pi takes a moment.
-        std::thread::spawn(move || start(&shared, launch));
+        std::thread::spawn(move || start(&shared, launch, false));
     }
 
     /// Why a new turn cannot start now, if it cannot.

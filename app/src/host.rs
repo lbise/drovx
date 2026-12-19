@@ -154,7 +154,7 @@ fn install_app(host: &mut Host<'_>) -> JsResult<()> {
             "mode": s.mode, "themeDark": s.theme_dark, "themeLight": s.theme_light, "fontSize": s.font_size, "zoom": s.zoom,
             "uiFont": s.ui_font, "monoFont": s.mono_font, "confirmClose": s.confirm_close, "fontsFound": { "ui": ui, "mono": mono },
             "hosts": s.hosts, "hostError": s.invalid_hosts.map(|(why, _)| why),
-            "modelCycle": s.model_cycle, "treeSummary": s.tree_summary, "path": Settings::path().display().to_string(),
+            "modelCycle": s.model_cycle, "defaultModel": s.default_model, "treeSummary": s.tree_summary, "path": Settings::path().display().to_string(),
         }))
     });
     let themes = ctx.new_local_fn("themes", move |ctx, _| {
@@ -192,6 +192,7 @@ fn install_app(host: &mut Host<'_>) -> JsResult<()> {
                     }
                     s.hosts = crate::ssh::hosts(&json_of(&value)).map_err(|e| ctx.error(e))?;
                 }
+                ("defaultModel", Data::String(id)) => s.default_model = (!id.is_empty()).then_some(id),
                 ("modelCycle", value) => {
                     s.model_cycle = serde_json::from_value(json_of(&value)).map_err(|_| ctx.error("modelCycle takes a list of model IDs"))?;
                 }

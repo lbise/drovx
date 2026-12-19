@@ -1397,6 +1397,29 @@ fn config(c: &mut Client, seq: i64, values: Value) {
 }
 
 #[test]
+#[ignore = "needs Pi with the built-in OpenAI models; sends no prompts"]
+fn real_pi_uses_the_pin_once_then_keeps_the_active_model_for_new_conversations() {
+    let dir = std::env::temp_dir().join(format!("drovx-pi-pin-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let h = launch(dir.clone(), true, &[], &[
+        ("PI_OFFLINE", "1"), ("PI_CODING_AGENT_DIR", dir.to_str().unwrap()),
+        ("OPENAI_API_KEY", "unused"), ("DROVX_DEFAULT_MODEL", "openai/gpt-4o-mini"),
+    ]);
+    let mut c = Client::connect(&h.socket, "pin");
+    c.open();
+    c.wait("initial model", |c| !selection(c.chat()).0.is_empty() && !models(c).is_empty());
+    assert_eq!(selection(c.chat()).0, "openai/gpt-4o-mini");
+    config(&mut c, 1, json!({ "model": "openai/gpt-4o" }));
+    c.wait("manual switch", |c| selection(c.chat()).0 == "openai/gpt-4o");
+    let echo = converse(&mut c, 2, json!({ "type": "drovx/newConversation" }));
+    assert!(echo.rejection_reason.is_none(), "{echo:?}");
+    c.until("new conversation", |e| kind(e) == "drovx/conversationChanged");
+    // listSessions waits for a fresh get_state from Pi.
+    conversations(&mut c);
+    assert_eq!(selection(c.chat()).0, "openai/gpt-4o");
+}
+
+#[test]
 fn the_agents_models_its_model_and_thinking_level_are_in_the_state() {
     let (_h, c) = configured(two_models(), "models");
     assert_eq!(models(&c), [

@@ -186,6 +186,8 @@ pub struct Settings {
     pub keys: serde_json::Value,
     /// Starred provider/model IDs. With no stars the composer cycles all available models.
     pub model_cycle: Vec<String>,
+    /// Provider/model ID pinned for new agent panes, independent of the cycle.
+    pub default_model: Option<String>,
     /// What `/tree` does with the branch it leaves ([`TREE_SUMMARY`]): ask each time, or the
     /// answer remembered.
     pub tree_summary: String,
@@ -210,6 +212,7 @@ impl Default for Settings {
             invalid_hosts: None,
             keys: serde_json::Value::Null,
             model_cycle: vec![],
+            default_model: None,
             tree_summary: "ask".into(),
         }
     }
@@ -250,6 +253,7 @@ impl Settings {
             shards: serde_json::from_value(j["shards"].clone()).unwrap_or_default(),
             keys: j["keys"].clone(),
             model_cycle: serde_json::from_value(j["model_cycle"].clone()).unwrap_or_default(),
+            default_model: j["default_model"].as_str().filter(|m| !m.is_empty()).map(str::to_owned),
             tree_summary: j["tree_summary"].as_str().filter(|t| TREE_SUMMARY.contains(t)).unwrap_or(&d.tree_summary).to_owned(),
         };
         *LAST.lock().unwrap() = Some(read.clone());
@@ -277,6 +281,9 @@ impl Settings {
         }
         if !self.model_cycle.is_empty() {
             json["model_cycle"] = serde_json::json!(self.model_cycle);
+        }
+        if let Some(model) = &self.default_model {
+            json["default_model"] = model.clone().into();
         }
         if self.tree_summary != "ask" {
             json["tree_summary"] = self.tree_summary.clone().into();

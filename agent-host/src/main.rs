@@ -174,7 +174,8 @@ fn main() {
     shared.lock().unwrap().hub.conversation(launch.session.as_deref(), &launch.cwd);
     log(&format!("drovx agent host {}: `{}` in {}", env!("CARGO_PKG_VERSION"), launch.argv().join(" "), launch.cwd.display()));
     log("this is an agent pane: drovx shows it as a chat");
-    pi::start(&shared, launch);
+    let new_pane = launch.session.is_none();
+    pi::start(&shared, launch, new_pane);
     for stream in listener.incoming().flatten() {
         let shared = shared.clone();
         std::thread::spawn(move || serve(shared, stream));

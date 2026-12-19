@@ -503,16 +503,12 @@ impl Client {
     }
 
     /// An agent pane's layout: the block runs drovx's agent host as drovx installed it on the
-    /// machine (`install.rs`), which starts Pi in it (on `conversation`, in `cwd`, when given);
+    /// machine (`install.rs`), which starts Pi in it (in `cwd`, when given);
     /// the pane shows the chat once the host is up. The block is labelled an agent pane, and
     /// stays when its host ends: the chat says the agent ended, and a host that could not start
     /// leaves what it said.
-    fn agent_layout(&self, program: String, conversation: Option<&str>, cwd: Option<&str>) -> Value {
+    fn agent_layout(&self, command: Vec<String>, cwd: Option<&str>) -> Value {
         let mut layout = self.new_terminal();
-        let mut command = vec![program];
-        if let Some(id) = conversation {
-            command.extend(["--session".to_owned(), id.to_owned()]);
-        }
         layout["block"]["label"] = json!(crate::agent::LABEL);
         layout["block"]["options"]["command"] = json!(command);
         layout["block"]["options"]["exit"] = json!({ "on_completion": false });
@@ -520,6 +516,16 @@ impl Client {
             layout::with_cwd(&mut layout, dir);
         }
         layout
+    }
+
+    fn new_agent_layout(&self, program: String) -> Value {
+        // An older host on the same Rex server ignores the environment variable; a new
+        // command-line flag would prevent it from starting.
+        let command = match crate::theme::Settings::read().default_model {
+            Some(model) => vec!["/usr/bin/env".into(), format!("DROVX_DEFAULT_MODEL={model}"), program],
+            None => vec![program],
+        };
+        self.agent_layout(command, None)
     }
 
     fn start_agent(&mut self, launch: Launch) {
@@ -538,8 +544,8 @@ impl Client {
 
     fn launch(&mut self, launch: Launch, program: String) {
         match launch {
-            Launch::Tab => self.open_terminal("session.new_window", json!({"window_label": DEFAULT_TAB_LABEL, "layout": self.agent_layout(program, None, None), "focus": true})),
-            Launch::Split(right) => self.split_layout(right, self.agent_layout(program, None, None)),
+            Launch::Tab => self.open_terminal("session.new_window", json!({"window_label": DEFAULT_TAB_LABEL, "layout": self.new_agent_layout(program), "focus": true})),
+            Launch::Split(right) => self.split_layout(right, self.new_agent_layout(program)),
             Launch::Restart { block, conversation, cwd } => self.restart_agent(program, block, conversation, cwd),
         }
     }
@@ -558,7 +564,11 @@ impl Client {
     /// pane closes. Rex cannot start a block's program again, so the pane is a new block.
     fn restart_agent(&self, program: String, block: String, conversation: Option<String>, cwd: Option<String>) {
         let Some(session) = self.session_of(&block) else { return };
-        let layout = self.agent_layout(program, conversation.as_deref(), cwd.as_deref());
+        let mut command = vec![program];
+        if let Some(id) = conversation {
+            command.extend(["--session".into(), id]);
+        }
+        let layout = self.agent_layout(command, cwd.as_deref());
         let split = json!({"session_id": session, "anchor_id": block, "direction": "horizontal", "side": "after", "layout": layout, "focus": true});
         self.send(HostCommand::Request { method: "session.new_split".into(), payload: split });
         self.send(close(HumanClose::Pane, json!({"session_id": session, "block_id": block})));

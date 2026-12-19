@@ -160,17 +160,52 @@ fn each_turn_shows_its_message_then_a_reply_with_the_work_folded_and_the_files_c
         "7 earlier", "trace:t1/c5", "Read", "trace:t1/c6", "Failed", "trace:t1/c7", "Passed",
         "48 s",
         "Fixed: ",
-        // Then the files the turn changed.
-        "1 FILE CHANGED",
-        "src/parse.c",
+        "files:t1", "1 file modified", "+1  −1",
         "Now run the benchmarks",
         "stopped",
         "trace:t2/s1", "Stopped",
         "9 s",
     ]);
+    assert!(!tree.contains("file:src/parse.c") && !tree.contains("files:t2"));
     for hidden in ["$ make test", "parse_line does not check", "I should run the tests"] {
         assert!(!tree.contains(hidden), "the steps stay folded until opened: {hidden}");
     }
+}
+
+#[test]
+fn the_file_summary_opens_to_paths_and_their_diffs() {
+    let (_, tree) = work("file-diff", &["files:t1", "diff:t1:src/parse.c"]);
+    in_order(&tree, &["1 file modified", "file:src/parse.c", "Copy the path", "Copy diff", "s == NULL"]);
+}
+
+#[test]
+fn file_totals_count_writes_once_and_sum_only_reported_edits() {
+    let change = |seq, tool: &str, path: &str| {
+        let id = format!("f{seq}");
+        let uri = format!("file:///{path}");
+        let content = if tool == "write" { json!([]) } else {
+            json!([{ "type": "fileEdit", "after": { "uri": uri, "content": { "uri": uri } }, "diff": { "added": 4, "removed": 1 } }])
+        };
+        [
+            host_action(seq, json!({"type":"chat/toolCallStart","turnId":"t1","toolCallId":id,"toolName":tool,"displayName":tool})),
+            host_action(seq + 1, json!({"type":"chat/toolCallReady","turnId":"t1","toolCallId":id,"confirmed":"not-needed","invocationMessage":tool,"toolInput":json!({"path":path}).to_string()})),
+            host_action(seq + 2, json!({"type":"chat/toolCallComplete","turnId":"t1","toolCallId":id,"result":{"success":true,"pastTenseMessage":tool,"content":content}})),
+        ]
+    };
+    let render = |name: &str, mut steps: Vec<Value>| {
+        steps.push(host_action(20, json!({"type":"chat/turnComplete","turnId":"t1","duration":100})));
+        let rec = recording(name, "work.jsonl", Some("chat/turnStarted"), &steps);
+        let (_, tree) = play(name, &rec, &[]);
+        let _ = std::fs::remove_file(rec);
+        tree
+    };
+    let writes = [change(3, "write", "a"), change(6, "write", "a")].concat();
+    let tree = render("only-writes", writes.clone());
+    assert!(tree.contains("1 file written") && !tree.contains("+0"));
+    let mut mixed = writes;
+    mixed.extend(change(9, "edit", "b"));
+    mixed.extend(change(12, "edit", "c"));
+    in_order(&render("mixed-edits", mixed), &["3 files modified · 1 written", "+8  −2"]);
 }
 
 #[test]
@@ -769,6 +804,30 @@ fn stars_in_the_full_picker_limit_the_cycle_across_restarts() {
     let _ = std::fs::remove_dir_all(dir);
     assert_eq!(code, 0, "{stdout}");
     assert_eq!(configs(&stdout), [json!({ "model": "google/gemini-3-pro" })], "skip unstarred models: {stdout}");
+}
+
+#[test]
+fn pinning_a_default_persists_without_switching_or_starring_and_can_be_cleared() {
+    let dir = std::env::temp_dir().join(format!("drovx-check-chat-{}-pin", std::process::id()));
+    let rec = idle_with_models("pin", &[]);
+    let pick = |steps: &[(Value, f64)]| {
+        let (script, end) = keys_script("pin", steps);
+        let (code, stdout, tree) = check_in(&dir, &rec, &["--script", script.to_str().unwrap(), "--wait", &end.to_string()]);
+        let _ = std::fs::remove_file(script);
+        assert_eq!(code, 0, "{stdout}");
+        assert!(actions(&stdout).is_empty(), "no model switch: {stdout}");
+        let settings: Value = serde_json::from_slice(&std::fs::read(dir.join(".config/drovx/settings.json")).unwrap()).unwrap();
+        assert!(settings["model_cycle"].is_null());
+        (settings, tree)
+    };
+    let click = (json!({"type":"click","key":"pin:model:google/gemini-3-pro"}), 0.5);
+    let (settings, tree) = pick(&[ctrl("l"), alt("Enter"), click]);
+    assert_eq!(settings["default_model"], "google/gemini-3-pro");
+    assert!(tree.contains("Clear default model for new panes"));
+    let (settings, tree) = pick(&[ctrl("l"), typed("gem"), alt("Enter")]);
+    assert!(settings["default_model"].is_null() && !tree.contains("Clear default model for new panes"));
+    let _ = std::fs::remove_file(rec);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
