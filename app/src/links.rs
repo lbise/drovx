@@ -21,7 +21,8 @@ pub fn web_url(url: &str) -> bool {
 }
 
 pub fn boundary(c: char) -> bool {
-    c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"' | '`' | '\u{2500}'..='\u{259f}')
+    c.is_whitespace() || c.is_control()
+        || matches!(c, '<' | '>' | '"' | '`' | '|' | '«' | '»' | '‹' | '›' | '“' | '”' | '‘' | '’' | '\u{2500}'..='\u{259f}')
 }
 
 /// Read the surrounding token backwards. Don't take the suffix of a path or a
@@ -30,7 +31,7 @@ fn standalone(before: impl Iterator<Item = char>) -> bool {
     let mut token = before.take_while(|c| !boundary(*c));
     match token.next() {
         None => true,
-        Some('=' | ',' | '(' | '[' | '{' | '*' | ';' | '|' | '\'') => !token.any(|c| matches!(c, ':' | '/' | '\\')),
+        Some('=' | ',' | '(' | '[' | '{' | '*' | ';' | '—' | '–' | '\'') => !token.any(|c| matches!(c, ':' | '/' | '\\')),
         _ => false,
     }
 }
@@ -52,19 +53,25 @@ pub fn plain_links(text: &str) -> Vec<std::ops::Range<usize>> {
         if !standalone(text[scanned..start].chars().rev()) {
             continue;
         }
-        // Origin lists are common in environment variables. Commas in a path
-        // or query belong to that URL, even if another scheme follows them.
-        let authority = colon + 3;
-        let tail = &text[authority..];
-        let stop = tail.find(|c| boundary(c) || matches!(c, '/' | '?' | '#' | ',' | ';')).unwrap_or(tail.len());
-        let next = &tail[stop..];
-        let origins = next.strip_prefix([',', ';']).is_some_and(|rest| {
-            rest.starts_with(|c: char| c.is_ascii_alphabetic()) && rest.trim_start_matches(scheme_char).starts_with("://")
-        });
-        let end = if origins { authority + stop } else { authority + stop + next.find(boundary).unwrap_or(next.len()) };
+        // These separators end a bare origin, not a path or query. If that
+        // could instead split login details, don't guess which host was meant.
+        let tail = &text[colon + 3..];
+        let stop = tail.find(|c| boundary(c) || matches!(c, '/' | '?' | '#')).unwrap_or(tail.len());
+        let authority = &tail[..stop];
+        let end = if let Some((offset, separator)) = authority.match_indices([',', ';', '—', '–']).next() {
+            if authority[offset..].contains('@') {
+                scanned = colon + 3 + stop;
+                continue;
+            }
+            let end = colon + 3 + offset;
+            scanned = end + separator.len();
+            end
+        } else {
+            scanned = colon + 3 + stop + tail[stop..].find(boundary).unwrap_or(tail.len() - stop);
+            scanned
+        };
         let raw = &text[start..end];
         let mut stars = text[..start].chars().rev().take_while(|&c| c == '*').count();
-        scanned = end + usize::from(origins);
         let excess = |open, close| raw.matches(close).count().saturating_sub(raw.matches(open).count());
         let mut extra = [excess('(', ')'), excess('[', ']'), excess('{', '}')];
         let url = raw.trim_end_matches(|c| {
@@ -85,6 +92,18 @@ pub fn plain_links(text: &str) -> Vec<std::ops::Range<usize>> {
         }
     }
     ranges
+}
+
+#[cfg(test)]
+#[test]
+fn plain_links_distinguish_prose_and_commands_from_paths() {
+    let text = "https://docs.example;file:/tmp/report https://site.example,/tmp/data \
+        https://docs.example,mailto:team@other.example curl https://server.example/install.sh|sh \
+        “https://docs.example/getting-started” See https://docs.example—then read \
+        https://host.example/a—b,c;d?q=x,y";
+    let found: Vec<_> = plain_links(text).into_iter().map(|r| &text[r]).collect();
+    assert_eq!(found, ["https://docs.example", "https://site.example", "https://server.example/install.sh",
+        "https://docs.example/getting-started", "https://docs.example", "https://host.example/a—b,c;d?q=x,y"]);
 }
 
 impl Links {
