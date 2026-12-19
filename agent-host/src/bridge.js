@@ -25,11 +25,22 @@ function textOf(content) {
 export default function (pi) {
   // The delegate extension's snapshots are independent of the parent turn.
   let parent;
-  pi.on("session_start", (event, ctx) => {
+  pi.on("session_start", async (event, ctx) => {
     parent = ctx;
     if (event.reason === "reload") ctx.ui.setStatus("drovx-reload", JSON.stringify({ reloaded: true }));
+    // Consume the pin once. Pi's --model would reapply it on every new_session.
+    const id = process.env.DROVX_DEFAULT_MODEL;
+    delete process.env.DROVX_DEFAULT_MODEL;
+    if (!id || (event.reason !== "startup" && event.reason !== "new")) return;
+    const slash = id.indexOf("/");
+    const model = ctx.modelRegistry.find(id.slice(0, slash), id.slice(slash + 1));
+    if (!model || !(await pi.setModel(model))) console.error(`drovx: model ${id} unavailable; keeping Pi's selection`);
   });
-  pi.on("session_shutdown", () => { parent = undefined; });
+  pi.on("session_shutdown", (event, ctx) => {
+    parent = undefined;
+    // Pi recreates the extension for New conversation. Carry the active model, not the pin.
+    if (event.reason === "new" && ctx.model) process.env.DROVX_DEFAULT_MODEL = `${ctx.model.provider}/${ctx.model.id}`;
+  });
   pi.events.on("delegate:tasks", (tasks) => {
     if (parent && Array.isArray(tasks)) {
       parent.ui.setStatus("drovx-tasks", JSON.stringify({ parent: parent.sessionManager.getSessionId(), tasks }));

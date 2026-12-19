@@ -284,8 +284,8 @@ fn summary(parts: &[ResponsePart]) -> String {
 }
 
 /// The files a turn's finished edits changed, in the order first edited: `{ path, added,
-/// removed }`, each file once with its lines summed; `added` and `removed` null when no edit of
-/// it counted lines (a file written whole).
+/// removed, written }`, each file once with its lines summed. A whole-file write can also
+/// have counted edits to the same path.
 fn files(steps: &[Value]) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
     for s in steps.iter().filter(|s| s["group"] == "edit" && s["state"] == "done") {
@@ -293,10 +293,13 @@ fn files(steps: &[Value]) -> Vec<Value> {
         let at = match out.iter().position(|f| f["path"] == path) {
             Some(at) => at,
             None => {
-                out.push(json!({ "path": path, "added": null, "removed": null }));
+                out.push(json!({ "path": path, "added": null, "removed": null, "written": false }));
                 out.len() - 1
             }
         };
+        if s["tool"].as_str().is_some_and(|tool| tool.eq_ignore_ascii_case("write")) {
+            out[at]["written"] = json!(true);
+        }
         for k in ["added", "removed"] {
             if let Some(n) = s[k].as_i64() {
                 out[at][k] = json!(out[at][k].as_i64().unwrap_or(0) + n);

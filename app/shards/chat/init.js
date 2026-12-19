@@ -12,7 +12,7 @@
 //
 // Ctrl+P (`chat.cycle_model`) cycles starred models, or all models if none are starred.
 // Ctrl+L (`chat.model`, or `/model`) opens the full picker. Type to filter, Shift+Enter to
-// star, Enter or Tab to pick, Esc to close. The draft comes back after.
+// star, Alt+Enter to pin the default for new panes, Enter or Tab to pick, Esc to close.
 // `/model NAME` picks the one model NAME matches, else opens the picker on what it matches.
 // Shift+Tab (`chat.thinking`) goes to the model's next thinking level. drovx's own `/` commands
 // (source `drovx`) run in the chat and never reach the agent.
@@ -94,6 +94,7 @@ let openReports = {};
 // the steps open (`turn/step`), and the changed files open to their diff (`turn:path`).
 let openWork = {};
 let openSteps = {};
+let openFileLists = {};
 let openFiles = {};
 // The agent's question open now, as the card has it: its ID, the question the keys go to, and
 // for each question the options chosen and Leo's words. Null when none is open.
@@ -297,7 +298,11 @@ function openPicker(kind, filter) {
     chat.listTree();
     picker.at = null;
   }
-  if (kind === "model") picker.stars = app.settings().modelCycle;
+  if (kind === "model") {
+    const settings = app.settings();
+    picker.stars = settings.modelCycle;
+    picker.defaultModel = settings.defaultModel;
+  }
 }
 
 // Whether `said` has every word of `filter`.
@@ -329,12 +334,18 @@ function cycleModel() {
   chooseModel(models[(at + 1) % models.length]);
 }
 
-function toggleStar(id) {
-  const stars = app.settings().modelCycle;
+function toggleModelPreference(id, pin) {
   try {
-    const modelCycle = stars.includes(id) ? stars.filter((s) => s !== id) : [...stars, id];
-    app.set({ modelCycle });
-    picker.stars = modelCycle;
+    const { modelCycle, defaultModel } = app.settings();
+    if (pin) {
+      const next = defaultModel === id ? "" : id;
+      app.set({ defaultModel: next });
+      picker.defaultModel = next;
+    } else {
+      const next = modelCycle.includes(id) ? modelCycle.filter((s) => s !== id) : [...modelCycle, id];
+      app.set({ modelCycle: next });
+      picker.stars = next;
+    }
     refused = null;
   } catch (e) {
     refused = String(e);
@@ -464,7 +475,8 @@ function pickerRows(st) {
   if (picker.kind === "model") {
     return modelsMatching(f).map((m) => ({
       key: `model:${m.id}`, label: m.name, aside: m.provider, current: m.current, run: () => chooseModel(m),
-      starred: picker.stars.includes(m.id), toggle: () => toggleStar(m.id),
+      starred: picker.stars.includes(m.id), toggle: () => toggleModelPreference(m.id, false),
+      pinned: picker.defaultModel === m.id, pin: () => toggleModelPreference(m.id, true),
     }));
   }
   if (picker.kind === "menu") return MENU.filter((m) => matches(m.label, f));
@@ -632,7 +644,7 @@ const MENU_KEYS = ["up", "down", "tab", "enter", "escape"];
 // The keys the composer handles itself, now (`K`: the keymap's, from chat.keys()).
 function composerKeys(st, items, K) {
   if (picker) {
-    const own = picker.kind === "model" ? ["shift+enter", ...K.cycleModel.keys] : picker.kind === "tree" ? ["shift+enter"] : [];
+    const own = picker.kind === "model" ? ["shift+enter", "alt+enter", ...K.cycleModel.keys] : picker.kind === "tree" ? ["shift+enter"] : [];
     return [...MENU_KEYS, ...K.model.keys, ...K.conversations.keys, ...own];
   }
   const keys = [...K.send.keys, ...K.followUp.keys, ...K.model.keys, ...K.cycleModel.keys, ...K.thinking.keys, ...K.conversations.keys,
@@ -666,6 +678,7 @@ function onPickerKey(e, st, K) {
   const at = pickedAt(rows);
   if (e.chord === "up" || e.chord === "down") picker.at = (at + (e.chord === "up" ? rows.length - 1 : 1)) % rows.length;
   else if (model && e.chord === "shift+enter") rows[at].toggle();
+  else if (model && e.chord === "alt+enter") rows[at].pin();
   else if (e.chord === "shift+enter") rows[at].ask();
   else rows[at].run();
 }
@@ -1470,23 +1483,45 @@ function workTrace(t, steps) {
   ]);
 }
 
+function lineCounts(added, removed, total) {
+  const runs = [{ text: `+${added}`, color: "success" }];
+  if (total || removed > 0) runs.push({ text: `  −${removed}`, color: "danger" });
+  return ui.rich(runs.map((r) => Object.assign({ size: kit.size.xs, mono: true }, r)), { key: "lines" });
+}
+
 // The files the turn changed; each opens to its diffs.
 function filesChanged(t) {
   const files = (t.work && t.work.files) || [];
   if (!files.length) return null;
+  const expanded = !!openFileLists[t.id];
+  let added = 0, removed = 0, written = 0, counted = false;
+  for (const f of files) {
+    if (f.written) written++;
+    if (f.added == null) continue;
+    counted = true;
+    added += f.added;
+    removed += f.removed;
+  }
+  const onlyWrites = !counted && written === files.length;
+  const title = `${files.length} file${files.length === 1 ? "" : "s"} ${onlyWrites ? "written" : "modified"}`;
   const diffs = (path) => t.work.steps.filter((s) => s.group === "edit" && s.target === path && s.state === "done")
     .map((s) => chat.step(t.id, s.id)).filter((d) => d && d.diff).map((d) => d.diff.replace(/\n$/, ""));
   return ui.col({ key: "files", w: "full", px: 8, pt: 8, pb: 8, gap: 0 }, [
-    ui.row({ key: "head", w: "full", px: 6, pb: 4, gap: 8, align: "center" }, [
-      kit.label(`${files.length} file${files.length === 1 ? "" : "s"} changed`, { grow: 1 }),
+    ui.row({
+      key: `files:${t.id}`, w: "full", minH: kit.CONTROL, px: 6, gap: 8, align: "center", radius: 6, hover: "hover", cursor: "pointer",
+      help: expanded ? "Hide changed files" : "Show changed files", onPress: () => { openFileLists[t.id] = !expanded; },
+    }, [
+      kit.icon(expanded ? "caret-down" : "caret-right", { size: kit.size.xs }),
+      kit.meta(written && !onlyWrites ? `${title} · ${written} written` : title, { grow: 1, minW: 0, noWrap: false, wrap: true, color: "text" }),
+      counted && lineCounts(added, removed, true),
     ]),
-    ...files.map((f) => {
+    expanded && files.map((f) => {
       const k = `${t.id}:${f.path}`;
       const open = !!openFiles[k];
       const diff = open ? diffs(f.path).join("\n") : "";
       return ui.col({ key: `file:${f.path}`, w: "full" }, [
         ui.row({
-          key: "row", w: "full", h: kit.CONTROL, px: 6, gap: 8, align: "center", radius: 6, hover: "hover", cursor: "pointer",
+          key: `diff:${k}`, w: "full", h: kit.CONTROL, px: 6, gap: 8, align: "center", radius: 6, hover: "hover", cursor: "pointer",
           help: open ? "Hide the diff" : `Show the diff of ${f.path}`, onPress: () => { openFiles[k] = !open; },
         }, [
           kit.icon(open ? "caret-down" : "caret-right", { key: "toggle", size: kit.size.xs }),
@@ -1495,8 +1530,7 @@ function filesChanged(t) {
           copyButton(`path:${k}`, "Copy the path", f.path),
           f.added == null
             ? kit.meta("written", { key: "lines", color: "dim", help: "Written whole: no lines counted" })
-            : ui.rich([{ text: `+${f.added}`, color: "success" }, f.removed > 0 && { text: `  −${f.removed}`, color: "danger" }].filter(Boolean)
-              .map((r) => Object.assign({ size: kit.size.xs, mono: true }, r)), { key: "lines" }),
+            : lineCounts(f.added, f.removed),
         ]),
         open && ui.col({ key: "diff", w: "full", pl: 6, pb: 6, enter: "fade" }, [
           diff ? ui.row({ w: "full", align: "center" }, [kit.meta("Diff", { grow: 1 }), copyButton(`diff:${k}`, "Copy diff", diff)]) : kit.meta("No diff reported for this file."),
@@ -1780,6 +1814,8 @@ function pickerView(st) {
     if (!r.toggle) return row;
     return ui.row({ key: `row:${r.key}`, w: "full", align: "center", pr: 4 }, [
       row,
+      kit.iconButton("push-pin", r.pin, { key: `pin:${r.key}`, active: r.pinned,
+        help: `${r.pinned ? "Clear" : "Set as"} default model for new panes (Alt+Enter)` }),
       kit.iconButton("star", r.toggle, { key: `star:${r.key}`, active: r.starred,
         help: `${r.starred ? "Remove from" : "Add to"} model cycle (Shift+Enter)` }),
     ]);
@@ -1816,7 +1852,7 @@ function pickerHint(K) {
   }
   if (picker && picker.kind === "model") {
     const cycle = picker.stars.length ? "starred models" : "all models";
-    return `Enter picks · Shift+Enter toggles a star · Esc closes${K.cycleModel.label ? `\n${K.cycleModel.label} cycles ${cycle}` : ""}`;
+    return `Enter picks · Shift+Enter stars · Alt+Enter pins default · Esc closes${K.cycleModel.label ? `\n${K.cycleModel.label} cycles ${cycle}` : ""}`;
   }
   return "Enter picks · Esc closes";
 }
@@ -1932,7 +1968,7 @@ module.exports = {
     return picker?.kind === "model" && !st.ask ? ui.pickerRegion({ pane: true }, [pane]) : pane;
   },
   saveHotState() {
-    return { draft, lastSent, editorHeight, viewing, choosing, openWork, openSteps, openCompactions, openReports, openFiles, atBottom };
+    return { draft, lastSent, editorHeight, viewing, choosing, openWork, openSteps, openCompactions, openReports, openFileLists, openFiles, atBottom };
   },
   loadHotState(s) {
     if (!s) return;
@@ -1945,6 +1981,7 @@ module.exports = {
     if (s.openSteps) openSteps = s.openSteps;
     if (s.openCompactions) openCompactions = s.openCompactions;
     if (s.openReports) openReports = s.openReports;
+    if (s.openFileLists) openFileLists = s.openFileLists;
     if (s.openFiles) openFiles = s.openFiles;
     if (typeof s.atBottom === "boolean") atBottom = s.atBottom;
   },
