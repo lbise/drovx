@@ -389,9 +389,95 @@ fn chat_keeps_its_place_across_tabs() {
         settle(rt);
         assert!(rt.find("pill").is_some());
         rt.key(KeyEvent { key: Key::End, mods: Mods { ctrl: true, ..Default::default() } });
+        for _ in 0..4 { rt.frame(0.05); }
+        visit(rt, Some(8));
         settle(rt);
-        assert_eq!(y(rt), following);
+        assert!(y(rt) < following, "leaving during Latest still follows new output");
         assert!(rt.find("pill").is_none());
+    });
+}
+
+#[test]
+fn a_dismissed_picker_reopens_at_the_selected_first_row() {
+    chat("reply", |rt, _, conv| {
+        let mut models = models_listed(6);
+        models["params"]["action"]["agents"][0]["models"] = (0..40)
+            .map(|i| json!({"id":format!("openai/{i}"), "provider":"pi", "name":format!("Model {i}"), "vendor":"openai"}))
+            .collect();
+        conv.view.lock().unwrap().take(&models, &conv.client_id);
+        open_model_picker(rt);
+        let first = |rt: &Runtime<State>| rt.find("model:openai/0").unwrap().1;
+        let start = first(rt);
+        let (x, y) = rt.find("picker-model").unwrap();
+        rt.wheel(x, y, -400.);
+        settle(rt);
+        assert!(first(rt) < start);
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        settle(rt);
+        open_model_picker(rt);
+        assert_eq!(first(rt), start);
+    });
+}
+
+#[test]
+fn a_reconnect_snapshot_can_extend_the_same_history_while_away() {
+    chat(&"line\n\n".repeat(60), |rt, _, conv| {
+        let y = |rt: &Runtime<State>| rt.find("u:check:t1").unwrap().1.round();
+        rt.wheel(400., 400., 360.);
+        settle(rt);
+        let reading = y(rt);
+        rt.update(|s, _| s.rex.toggle_settings());
+        settle(rt);
+        {
+            let mut view = conv.view.lock().unwrap();
+            view.instance = "run".into();
+            view.take(&action(6, json!({"type":"drovx/conversation", "id":"saved", "cwd":"/"}), None), &conv.client_id);
+            let mut state = serde_json::to_value(view.chat.as_ref().unwrap()).unwrap();
+            state["activeTurn"]["responseParts"][0]["content"] = json!("line\n\n".repeat(80));
+            view.take(&json!({"type":"snapshot","_meta":{"drovx/instance":"run"},
+                "snapshots":[{"resource":"ahp-chat:/x", "fromSeq":21000, "state":state}]}), &conv.client_id);
+            assert_eq!(view.seq, 21000);
+        }
+        conv.news.store(true, Ordering::SeqCst);
+        rt.update(|s, _| s.rex.close_settings());
+        settle(rt);
+        assert_eq!(y(rt), reading);
+        assert!(rt.find("pill").is_some());
+
+        // The same run may also have moved to another branch while disconnected.
+        let mut view = conv.view.lock().unwrap();
+        let mut state = serde_json::to_value(view.chat.as_ref().unwrap()).unwrap();
+        state["activeTurn"]["message"]["text"] = json!("different question");
+        view.take(&json!({"type":"snapshot","_meta":{"drovx/instance":"run"},
+            "snapshots":[{"resource":"ahp-chat:/x", "fromSeq":42000, "state":state}]}), &conv.client_id);
+        drop(view);
+        conv.news.store(true, Ordering::SeqCst);
+        settle(rt);
+        assert!(y(rt) < reading && rt.find("pill").is_none());
+    });
+}
+
+#[test]
+fn returning_from_settings_restores_at_the_pinned_width() {
+    chat(&"long wrapped text ".repeat(115), |rt, _, _| {
+        let dir = crate::shards_root().join("pin");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("init.js"), "module.exports={render(){return require('@rune/ui').text('pin')}}").unwrap();
+        std::fs::write(dir.join("shard.json"), r#"{"initialPlacement":"sidebar","width":400}"#).unwrap();
+        rt.set_viewport((1020., 900.), 1.);
+        rt.update(|s, _| s.discover_shards(vec!["pin".into()]));
+        settle(rt);
+        let y = |rt: &Runtime<State>| rt.find("u:check:t1").unwrap().1.round();
+        let bottom = y(rt);
+        rt.wheel(400., 400., 180.);
+        settle(rt);
+        let reading = y(rt);
+        assert!(reading > bottom);
+        rt.update(|s, _| s.rex.toggle_settings());
+        settle(rt);
+        rt.update(|s, _| s.rex.close_settings());
+        settle(rt);
+        assert_eq!(y(rt), reading);
     });
 }
 

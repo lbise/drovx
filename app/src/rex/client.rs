@@ -1195,10 +1195,13 @@ fn agent_pane(s: &State, p: &Placement, aw: f32, ah: f32, outlined: bool, agent:
     let t = s.theme();
     let [x, y, w, h] = p.rect.map(|v| v as f32);
     let block = p.block.clone();
+    let scrolls = agent.shard.scrolls.clone();
     let mut card = col()
-        .key(format!("pane:{}", p.block))
+        .key(format!("agent:{}", s.rex.agent_id(&p.block)))
+        .on_mount(move |_: &mut State, tx| scrolls.restore(tx))
         .absolute(x * aw, y * ah)
-        .size(w * aw, h * ah)
+        // Restore against this layout, not the previous tab's width without its sidebar.
+        .w_frac(w).h_frac(h)
         .min_h(0.)
         .clip_soft(0.)
         .fill(t.c("canvas"))

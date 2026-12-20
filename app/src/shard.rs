@@ -66,7 +66,7 @@ pub struct Shard {
     salt: u32,
     /// The chat shard's conversation (`@drovx/chat`): an agent pane's block, or `check`.
     pub chat: Option<String>,
-    scrolls: crate::nodes::Scrolls,
+    pub scrolls: crate::nodes::Scrolls,
     log: Rc<RefCell<Log>>,
     /// An error was logged since `probe` last looked (set by the log sink).
     errored: Rc<std::cell::Cell<bool>>,

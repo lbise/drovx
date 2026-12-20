@@ -72,6 +72,7 @@ struct ReadingPositions {
 }
 
 struct Page {
+    scope: String,
     viewport: Live<[f32; 4]>,
     rows: Vec<(String, Live<[f32; 4]>)>,
 }
@@ -103,14 +104,11 @@ impl Scrolls {
 
     fn watch(&self, viewport: rune::El, rows: Vec<(String, Live<[f32; 4]>)>, follow: bool) -> rune::El {
         let scope = viewport.key_ref().unwrap_or_default().to_owned();
-        let page = Rc::new(Page { viewport: Live::new([0.; 4]), rows });
-        let (read, write) = (self.0.clone(), self.0.clone());
+        let page = Rc::new(Page { scope, viewport: Live::new([0.; 4]), rows });
+        let write = self.0.clone();
         // A nested scroller's key (e.g. "scroll" on tool output) repeats across turns.
-        let path = Rc::new(RefCell::new(String::new()));
-        let mounted = path.clone();
         viewport.scroll_anchor().drawn_rect_into(&page.viewport)
             .bind_path(move |key, bind| {
-                key.clone_into(&mut path.borrow_mut());
                 let (write, page, key) = (write.clone(), page.clone(), key.to_owned());
                 bind.on_scroll_offset(move |at| {
                     let y = at.offset[1];
@@ -122,20 +120,23 @@ impl Scrolls {
                     }
                 });
             })
-            .on_mount(move |_: &mut State, tx| {
-                tx.live_only();
-                let key = mounted.borrow();
-                let Some((old, y)) = read.borrow_mut().positions.remove(&*key) else { return };
-                // Both requests land before paint. Use the old offset if the row disappeared.
-                tx.scroll_to_instant(&*key, 0., y);
-                let top = old.viewport.get()[1];
-                if let Some((row, rect)) = old.rows.iter().find(|(_, rect)| {
-                    let [_, y, _, h] = rect.get();
-                    y + h > top
-                }) {
-                    tx.scroll_key_to(format!("{scope}/{row}"), rect.get()[1] - top);
-                }
-            })
+    }
+
+    /// Restore only when the pane returns. A picker closing and reopening inside
+    /// a live pane is a new picker, with its selection back on the first row.
+    pub fn restore(&self, tx: &mut rune::Tx) {
+        tx.live_only();
+        for (path, (page, y)) in self.0.borrow_mut().positions.drain() {
+            // Both requests land before paint. Use the old offset if the row disappeared.
+            tx.scroll_to_instant(path, 0., y);
+            let top = page.viewport.get()[1];
+            if let Some((row, rect)) = page.rows.iter().find(|(_, rect)| {
+                let [_, y, _, h] = rect.get();
+                y + h > top
+            }) {
+                tx.scroll_key_to(format!("{}/{row}", page.scope), rect.get()[1] - top);
+            }
+        }
     }
 }
 

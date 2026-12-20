@@ -215,8 +215,8 @@ pub fn activate(s: &mut State, url: &str, tx: &mut Tx) {
         if s.links.ctrl && pressed == url {
             s.links.open(pressed);
         }
-    } else if !s.links.ctrl && let Some(pane) = s.agents.values().find(|a| {
-        a.target == s.rex.target() && tx.is_hovered(&format!("pane:{}", a.block))
+    } else if !s.links.ctrl && let Some((_, pane)) = s.agents.iter().find(|(id, a)| {
+        a.target == s.rex.target() && tx.is_hovered(&format!("agent:{id}"))
     }) {
         // Rune routes a link click here instead of to the pane's ordinary press handler.
         crate::rex::client::focus_agent(s, &pane.block, tx);

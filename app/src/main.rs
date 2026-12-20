@@ -293,7 +293,7 @@ pub enum Request {
     OpenFailed(String),
     PickImages(String),
     CopyImage(String, String),
-    /// Glide the scroll viewport keyed so (or holding the element keyed so) to its end.
+    /// Jump the scroll viewport keyed so (or holding the element keyed so) to its end.
     ScrollToBottom(String),
     /// Scroll the element keyed so into the middle of its viewport.
     ScrollCenter(String),
@@ -666,7 +666,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     tx.copy_image(&image);
                 }
             }
-            Request::ScrollToBottom(key) => tx.scroll_to_bottom(key),
+            Request::ScrollToBottom(key) => tx.scroll_to_bottom_instant(key),
             Request::ScrollCenter(key) => tx.scroll_center(key),
         }
         changed = true;

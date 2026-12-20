@@ -175,6 +175,8 @@ pub const LABEL: &str = "drovx agent";
 pub struct View {
     pub chat_uri: String,
     pub chat: Option<ChatState>,
+    /// Changes on history replacement, not a catch-up snapshot of the same turns.
+    history_revision: u64,
     /// The root channel: the agent and the models it can use.
     pub root: Option<RootState>,
     /// The last server sequence seen (for `reconnect`).
@@ -330,6 +332,7 @@ impl View {
             self.incompatible = None;
             self.images.supported = r["_meta"]["drovx/images"] == true;
         }
+        let same_run = r["type"] == "snapshot" && !self.instance.is_empty() && r["_meta"]["drovx/instance"] == self.instance;
         if let Some(run) = r["_meta"]["drovx/instance"].as_str() {
             self.instance = run.to_owned();
         }
@@ -337,7 +340,7 @@ impl View {
             self.seq = r["serverSeq"].as_i64().unwrap_or(0);
             // The root's, asked for at once.
             for s in r["snapshots"].as_array().into_iter().flatten() {
-                self.snapshot(s);
+                self.snapshot(s, false);
             }
             if self.chat_uri != chat {
                 self.chat = None;
@@ -351,10 +354,10 @@ impl View {
             self.pending = None;
         }
         if r.get("snapshot").is_some() {
-            self.snapshot(&r["snapshot"]);
+            self.snapshot(&r["snapshot"], same_run);
         }
         for s in r["snapshots"].as_array().into_iter().flatten() {
-            self.snapshot(s);
+            self.snapshot(s, same_run);
         }
         if r["type"] == "replay" {
             for a in r["actions"].as_array().into_iter().flatten() {
@@ -366,7 +369,25 @@ impl View {
         Next::Nothing
     }
 
-    fn snapshot(&mut self, s: &Value) {
+    // Reconnect can miss a conversation change or tree jump. IDs alone aren't
+    // enough: resumed turns can reuse them, even on a different branch.
+    fn continues_history(&self, next: &ChatState) -> bool {
+        let Some(old) = &self.chat else { return false };
+        fn id(chat: &ChatState) -> Option<&str> {
+            chat.meta.as_ref()?.get(CONVERSATION)?["id"].as_str()
+        }
+        if !id(old).is_some_and(|old| Some(old) == id(next)) {
+            return false;
+        }
+        fn turns(chat: &ChatState) -> impl Iterator<Item = (&str, &str, Option<&str>)> {
+            chat.turns.iter().map(|t| (t.id.as_str(), t.message.text.as_str(), t.started_at.as_deref()))
+                .chain(chat.active_turn.iter().map(|t| (t.id.as_str(), t.message.text.as_str(), Some(t.started_at.as_str()))))
+        }
+        let mut incoming = turns(next);
+        turns(old).all(|turn| incoming.next() == Some(turn))
+    }
+
+    fn snapshot(&mut self, s: &Value, same_run: bool) {
         if s["resource"] == ahp_types::ROOT_RESOURCE_URI {
             if let Ok(root) = serde_json::from_value::<RootState>(s["state"].clone()) {
                 self.root = Some(root);
@@ -377,6 +398,9 @@ impl View {
         if s["state"]["turns"].is_array()
             && let Ok(chat) = serde_json::from_value::<ChatState>(s["state"].clone())
         {
+            if !same_run || s["resource"] != self.chat_uri || !self.continues_history(&chat) {
+                self.history_revision += 1;
+            }
             self.chat_uri = s["resource"].as_str().unwrap_or(&self.chat_uri).to_owned();
             self.images.history = images::revision();
             self.chat = Some(chat);
@@ -442,6 +466,7 @@ impl View {
         if let StateAction::Unknown(raw) = &env.action {
             apply_drovx(chat, raw);
             if raw["type"] == "drovx/conversationChanged" {
+                self.history_revision += 1;
                 self.images.history = images::revision();
                 self.images.sending.clear();
                 // A prompt in flight went to the conversation left; the list's current one changed.
@@ -534,7 +559,7 @@ impl View {
         json!({
             "id": id, "title": title, "cwd": cwd, "connected": self.connected, "ended": self.ended, "status": self.status, "startAgain": self.can_start_again(),
             "loaded": self.chat.is_some(), "agent": agent, "agentStatus": agent_status, "notice": self.notice,
-            "working": working, "turns": turns, "historyRevision": self.images.history, "pending": pending, "subagents": subagents,
+            "working": working, "turns": turns, "historyRevision": self.history_revision, "pending": pending, "subagents": subagents,
             "completions": completions, "draft": self.draft, "images": self.images.refs("", &self.images.draft), "conversations": conversations, "compactions": compactions,
             "tree": tree, "moving": moving, "reload": reload,
             "contextWindow": context_window, "contextTokens": usage.and_then(|u| u["tokens"].as_u64()),

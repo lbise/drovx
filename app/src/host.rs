@@ -249,7 +249,7 @@ fn install_app(host: &mut Host<'_>) -> JsResult<()> {
         crate::request(crate::Request::Close);
         Ok(Val::UNDEFINED)
     });
-    // `scrollToBottom(key)`: glides the scroller keyed `key` to its end (a stickBottom one follows
+    // `scrollToBottom(key)`: jumps the scroller keyed `key` to its end (a stickBottom one follows
     // the end again); `scrollCenter(key)`: brings the element keyed `key` to the middle of its
     // scroller.
     let scroll_to_bottom = ctx.new_local_fn("scrollToBottom", move |ctx, args| {
