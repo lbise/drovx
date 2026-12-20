@@ -170,7 +170,7 @@ fn start(name: &str, chat: Option<&str>, scrolls: &crate::nodes::Scrolls, dir: &
         .text(base, [400., 500., 600., 700.])
         .shadows(Rc::new(shadows))
         .node(crate::icons::node(settings.font_size))
-        .node(crate::nodes::markdown(settings.font_size, chat.is_some()))
+        .node(crate::nodes::markdown(settings.font_size, chat.is_some(), scrolls.clone()))
         .node(crate::nodes::input(settings.font_size, script_name.clone(), chat.map(str::to_owned), scrolls.clone()))
         .node(crate::nodes::image(settings.font_size, chat.map(str::to_owned)));
     if app {

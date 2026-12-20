@@ -68,13 +68,20 @@ pub struct Scrolls(Rc<RefCell<ReadingPositions>>);
 #[derive(Default)]
 struct ReadingPositions {
     history: Option<f64>,
-    seq: Option<f64>,
+    streaming: Option<StreamEnd>,
     positions: HashMap<String, (Rc<Page>, rune::ScrollPos)>,
+}
+
+struct StreamEnd {
+    turn: String,
+    key: String,
+    bytes: usize,
+    rect: Live<[f32; 4]>,
 }
 
 struct Page {
     scope: String,
-    seq: Option<f64>,
+    streaming: Option<StreamEnd>,
     viewport: Live<[f32; 4]>,
     rows: Vec<(String, Live<[f32; 4]>)>,
 }
@@ -87,13 +94,14 @@ impl Scrolls {
         HostNode::new("rememberScroll", move |a| {
             let history = a.number("history");
             if saved.0.borrow().history != history {
-                *saved.0.borrow_mut() = ReadingPositions { history, ..Default::default() };
+                let mut saved = saved.0.borrow_mut();
+                saved.history = history;
+                saved.positions.clear();
             }
             let mut children = std::mem::take(&mut a.children).into_iter();
             let mut viewport = children.next().ok_or("rememberScroll needs a viewport")?;
             let mut rows = Vec::new();
             if let Some(column) = children.next() {
-                saved.0.borrow_mut().seq = a.number("seq");
                 viewport = viewport.child(column.key("rows").children(children.map(|row| {
                     let Some(key) = row.key_ref() else { return row };
                     let rect = Live::new([0.; 4]);
@@ -102,12 +110,13 @@ impl Scrolls {
                 })));
             }
             Ok(saved.watch(viewport, rows, a.flag("follow")))
-        }).props(|p| matches!(p, "follow" | "history" | "seq"))
+        }).props(|p| matches!(p, "follow" | "history"))
     }
 
     fn watch(&self, viewport: rune::El, rows: Vec<(String, Live<[f32; 4]>)>, follow: bool) -> rune::El {
         let scope = viewport.key_ref().unwrap_or_default().to_owned();
-        let page = Rc::new(Page { scope, seq: self.0.borrow().seq, viewport: Live::new([0.; 4]), rows });
+        let streaming = if rows.is_empty() { None } else { self.0.borrow_mut().streaming.take() };
+        let page = Rc::new(Page { scope, streaming, viewport: Live::new([0.; 4]), rows });
         let write = self.0.clone();
         // A nested scroller's key (e.g. "scroll" on tool output) repeats across turns.
         viewport.scroll_anchor().drawn_rect_into(&page.viewport)
@@ -129,18 +138,16 @@ impl Scrolls {
     /// a live pane is a new picker, with its selection back on the first row.
     pub fn restore(&self, tx: &mut rune::Tx) {
         tx.live_only();
-        let mut saved = self.0.borrow_mut();
-        let seq = saved.seq;
-        for (path, (page, at)) in saved.positions.drain() {
+        for (path, (page, at)) in self.0.borrow_mut().positions.drain() {
             // Both requests land before paint. Use the old offset if the row disappeared.
             tx.scroll_to_instant(path, 0., at.offset[1]);
-            page.restore_anchor(at.max[1] - at.offset[1], page.seq == seq, tx);
+            page.restore_anchor(at.max[1] - at.offset[1], tx);
         }
     }
 }
 
 impl Page {
-    fn restore_anchor(&self, remaining: f32, unchanged: bool, tx: &mut rune::Tx) {
+    fn restore_anchor(&self, remaining: f32, tx: &mut rune::Tx) {
         let top = self.viewport.get()[1];
         let Some((row, rect)) = self.rows.iter().find(|(_, rect)| {
             let [_, y, _, h] = rect.get();
@@ -163,12 +170,20 @@ impl Page {
         };
         let viewport = measure(self.scope.clone(), |r| r[3]);
         let bottom = measure(format!("{}/rows", self.scope), |r| r[1] + r[3]);
+        let end = self.streaming.as_ref().filter(|s| s.turn == *row).map(|s| {
+            let [_, y, _, h] = s.rect.get();
+            (measure(s.key.clone(), |r| r[1] + r[3]), old_y + height - y - h)
+        });
         tx.read_layout(key.clone(), move |_: &mut State, layout, tx| {
             if let Some([_, y, w, h]) = layout {
                 let limit = bottom.get() - y - viewport.get();
-                let range = h.min(limit);
-                // Growth may be new output, not wrapping, if the host advanced.
-                let reflow = (unchanged && w < width && h > height) || (w > width && h < height) || into >= range;
+                // Measure only text that was already there. Neither more paragraphs
+                // nor a later turn growing should change the wrapping correction.
+                let through = end.filter(|(mark, _)| mark.get() != 0.)
+                    .map_or(h, |(mark, after)| mark.get() - y + after);
+                let range = (old_range + through - height).min(limit);
+                // The glyph box can stop a few points short of its line box.
+                let reflow = (width != w && (through - height).abs() > 5.) || into >= limit;
                 let target = if reflow && into > 0. && range > 0. { into * range / old_range } else { into };
                 // A turn that now fits needs space above it. Stay outside the
                 // transcript's 48-point Latest threshold if the reader was there.
@@ -476,7 +491,7 @@ pub fn message(default_size: f32) -> HostNode {
 }
 
 /// `ui.markdown`, at the text size (`size`), in the settings' fonts.
-pub fn markdown(size: f32, chat: bool) -> HostNode {
+pub fn markdown(size: f32, chat: bool, scrolls: Scrolls) -> HostNode {
     HostNode::new("markdown", move |a| {
         let source = a.content().map(str::to_owned).or_else(|| a.string("source").map(str::to_owned)).unwrap_or_default();
         // drovx's mode, not the system's (`a.dark()`): the theme's canvas is dark or light.
@@ -484,8 +499,27 @@ pub fn markdown(size: f32, chat: bool) -> HostNode {
         let mut style = style(dark, size, &|name| a.palette(name));
         let selectable = !matches!(a.data("selectable"), Some(Data::Bool(false)));
         // Chat has a separate Markdown button. A drag must not expand to whole source blocks.
+        let mut mark = None;
+        let mut drawn = None;
+        if let (Some(turn), Some(key)) = (a.string("turn"), a.string("endMarker")) {
+            let mut saved = scrolls.0.borrow_mut();
+            // Mark a short suffix, not just the final byte: closing Markdown
+            // delimiters have no glyph. Rune expands partial UTF-8 boundaries.
+            let bytes = source.trim_end().len();
+            if let Some(old) = saved.positions.values().filter_map(|(page, _)| page.streaming.as_ref()).find(|s| s.key == key)
+                && old.bytes < bytes && old.bytes > 0
+            {
+                let range = old.bytes.saturating_sub(32)..old.bytes;
+                mark = Some((range, rune_kit::Highlight::new().key(key).bg(rune::Color::WHITE.alpha(0.))));
+            }
+            if a.flag("streaming") {
+                let rect = Live::new([0.; 4]);
+                saved.streaming = Some(StreamEnd { turn: turn.into(), key: key.into(), bytes, rect: rect.clone() });
+                drawn = Some(rect);
+            }
+        }
         let mut md = rune_kit::Markdown::new(source).wrap_anywhere(true).streaming(a.flag("streaming"))
-            .selectable(selectable).copy_source(!chat);
+            .highlights(mark).selectable(selectable).copy_source(!chat);
         if chat {
             // Match whole schemes as in literal messages, not the https suffix of git+https.
             let accent = a.palette("accent").unwrap_or(rune::Color::WHITE);
@@ -526,9 +560,11 @@ pub fn markdown(size: f32, chat: bool) -> HostNode {
                 .diagram_frame(move |card, d| diagram(card, "diagram", d.index, d.source));
         }
         // As for ui.message, refocusing the composer between down and drag loses the anchor.
-        Ok(md.render(&style).w_full().preserve_focus_on_press(chat && selectable))
+        let mut body = md.render(&style).w_full().preserve_focus_on_press(chat && selectable);
+        if let Some(rect) = drawn { body = body.drawn_rect_into(&rect); }
+        Ok(body)
     })
-    .props(|p| matches!(p, "source" | "streaming" | "selectable" | "onCopyCode" | "copiedCode" | "key"))
+    .props(|p| matches!(p, "source" | "streaming" | "turn" | "endMarker" | "selectable" | "onCopyCode" | "copiedCode" | "key"))
 }
 
 /// rune-kit's Markdown look in the theme's colours (by name) and the text size.

@@ -1101,7 +1101,7 @@ function childChat(st, t) {
           turn.user && userBox(st, turn),
           replyBox(st, turn),
           !turn.parts.length && !turn.work.steps.length && kit.meta(live ? "Waiting for the first message…" : "No messages were saved."),
-        ])), { w: "full", maxW: COLUMN, pad: kit.PAD, gap: 20 }, st.serverSeq),
+        ])), { w: "full", maxW: COLUMN, pad: kit.PAD, gap: 20 }),
     kit.rule(),
     kit.meta("Read-only · Pi can’t steer a running subagent.", { w: "full", px: kit.PAD, py: 12 }),
   ]);
@@ -1573,7 +1573,7 @@ function errorMessage(key, text, tone) {
 }
 
 // The answer: Markdown as it streams, errors in their colour.
-function answerParts(t) {
+function answerParts(st, t) {
   const running = t.state === "running";
   return t.parts.map((p, i) => {
     if (p.kind === "error") {
@@ -1581,7 +1581,7 @@ function answerParts(t) {
     }
     const prefix = `block:${t.id}:${p.id}:`;
     return ui.markdown(p.text, {
-      key: p.id, streaming: running && i === t.parts.length - 1,
+      key: p.id, turn: t.id, endMarker: `end:${st.id}:${t.id}:${p.id}`, streaming: running && i === t.parts.length - 1,
       onCopyCode: (e) => copy(prefix + e.block, e.text),
       copiedCode: copied?.startsWith(prefix) ? copied.slice(prefix.length) : null,
     });
@@ -1636,7 +1636,7 @@ function usageLine(t, live, spaced) {
 function replyBox(st, t) {
   const running = t.state === "running";
   const w = t.work;
-  const parts = answerParts(t);
+  const parts = answerParts(st, t);
   const live = running || t.state === "sending";
   const ms = w && w.duration != null ? w.duration : t.duration != null ? t.duration : live && t.at != null ? Date.now() - t.at : null;
   const failed = t.state === "error" || t.parts.some((p) => p.kind === "error");
@@ -1699,12 +1699,12 @@ function compactionLine(c) {
 
 // Long lists pass the column and its keyed rows separately so Rune can track
 // the first visible turn. Smaller, nested scroll regions need only an offset.
-function scrollCol(props, children, column, seq) {
+function scrollCol(props, children, column) {
   if (!props.scrollY) return ui.col(props, children);
   const views = column
     ? [ui.col(props, []), ui.col(column, []), ...children]
     : [ui.col(props, children)];
-  return ui.rememberScroll({ history: historyRevision, seq, follow: !!props.stickBottom }, views);
+  return ui.rememberScroll({ history: historyRevision, follow: !!props.stickBottom }, views);
 }
 
 // Cap the reading measure when a chat is zoomed to fill the workspace.
@@ -1765,7 +1765,7 @@ function transcript(st) {
       ]),
       // Any after the turns shown (a turn still on its way).
       ...compactions.filter((c) => c.turns > st.turns.length).map(compactionLine),
-    ], { w: "full", maxW: COLUMN, px: kit.PAD, py: 16, gap: 20 }, st.serverSeq),
+    ], { w: "full", maxW: COLUMN, px: kit.PAD, py: 16, gap: 20 }),
     !atBottom && ui.row({ key: "jump", pin: { bottom: 12, left: 0, right: 0 }, w: "full", justify: "center" }, [
       ui.row({
         key: "pill", h: kit.CONTROL, px: 12, gap: 6, radius: kit.CONTROL / 2, align: "center", fill: "raised", border: "input", borderWidth: 1,
