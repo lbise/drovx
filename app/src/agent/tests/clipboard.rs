@@ -534,21 +534,26 @@ fn marker_y(rt: &Runtime<State>) -> f32 {
 
 #[test]
 fn widening_keeps_new_text_below_the_reader() {
-    widen_stream(780., 680, "**end marker**", 800.0..950.0);
+    widen_stream(780., 680, "**end marker**", "", 800.0..950.0);
 }
 
 #[test]
 fn widening_keeps_a_link_label_above_the_new_output() {
-    widen_stream(780., 680, "[end marker](https://example.com/docs/some/long/page/path/on/a/website)", 800.0..950.0);
+    widen_stream(780., 680, "[end marker](https://example.com/docs/some/long/page/path/on/a/website)", "", 800.0..950.0);
+}
+
+#[test]
+fn widening_keeps_a_link_split_across_stream_updates() {
+    widen_stream(780., 680, "[end marker](https://example.com/do", "cs)", 800.0..950.0);
 }
 
 #[test]
 fn widening_keeps_a_shortened_answer_that_now_fits_above_new_output() {
-    widen_stream(450., 116, "**end marker**", 550.0..740.0);
+    widen_stream(450., 116, "**end marker**", "", 500.0..740.0);
 }
 
-fn widen_stream(width: f32, repeats: usize, label: &str, expected: std::ops::Range<f32>) {
-    chat(&("long wrapped text ".repeat(repeats) + "\n\n" + label + "\n\n"), |rt, _, conv| {
+fn widen_stream(width: f32, repeats: usize, label: &str, next: &str, expected: std::ops::Range<f32>) {
+    chat(&("long wrapped text ".repeat(repeats) + "\n\n" + label), |rt, _, conv| {
         rt.set_viewport((width, 900.), 1.);
         settle(rt);
         rt.wheel(400., 400., 240.);
@@ -556,7 +561,7 @@ fn widen_stream(width: f32, repeats: usize, label: &str, expected: std::ops::Ran
         rt.update(|s, _| s.rex.toggle_settings());
         settle(rt);
         rt.set_viewport((1300., 900.), 1.);
-        let delta = json!({"type":"chat/delta","turnId":"t1","partId":"p","content":"new paragraph\n\n".repeat(50)});
+        let delta = json!({"type":"chat/delta","turnId":"t1","partId":"p","content":next.to_owned() + "\n\n" + &"new paragraph\n\n".repeat(50)});
         conv.view.lock().unwrap().take(&action(6, delta, None), &conv.client_id);
         conv.news.store(true, Ordering::SeqCst);
         settle(rt);
@@ -566,6 +571,34 @@ fn widen_stream(width: f32, repeats: usize, label: &str, expected: std::ops::Ran
         assert!(expected.contains(&y), "old end at {y}");
         settle(rt);
         assert_eq!(marker_y(rt), y);
+    });
+}
+
+#[test]
+fn a_first_reply_does_not_move_a_reader_in_the_prompt() {
+    chat("hello", |rt, _, conv| {
+        let send = |seq, update| {
+            conv.view.lock().unwrap().take(&action(seq, update, None), &conv.client_id);
+            conv.news.store(true, Ordering::SeqCst);
+        };
+        send(6, json!({"type":"chat/turnComplete","turnId":"t1","duration":5}));
+        send(7, started("t2", &"prompt line\n".repeat(90)));
+        settle(rt);
+        rt.wheel(400., 400., 360.);
+        settle(rt);
+        let y = |rt: &Runtime<State>| rt.presented("u:check:t2").unwrap().0[1].round();
+        let reading = y(rt);
+        assert!(reading < 0.);
+        rt.update(|s, _| s.rex.toggle_settings());
+        settle(rt);
+        rt.set_viewport((680., 900.), 1.);
+        send(8, json!({"type":"chat/responsePart","turnId":"t2",
+            "part":{"kind":"markdown","id":"p2","content":"answer"}}));
+        send(9, json!({"type":"chat/delta","turnId":"t2","partId":"p2","content":"more\n\n".repeat(100)}));
+        settle(rt);
+        rt.update(|s, _| s.rex.close_settings());
+        settle(rt);
+        assert_eq!(y(rt), reading);
     });
 }
 

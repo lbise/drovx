@@ -73,7 +73,7 @@ struct ReadingPositions {
 }
 
 struct StreamEnd {
-    turn: String,
+    row: String,
     key: String,
     bytes: usize,
     rect: Live<[f32; 4]>,
@@ -170,7 +170,7 @@ impl Page {
         };
         let viewport = measure(self.scope.clone(), |r| r[3]);
         let bottom = measure(format!("{}/rows", self.scope), |r| r[1] + r[3]);
-        let end = self.streaming.as_ref().filter(|s| s.turn == *row).map(|s| {
+        let end = self.streaming.as_ref().filter(|s| s.row == *row).map(|s| {
             let [_, y, _, h] = s.rect.get();
             let part = measure(s.key.clone(), |r| r[1] + r[3]);
             let mark = measure(format!("end:{}", s.key), |r| r[1] + r[3]);
@@ -505,29 +505,22 @@ pub fn markdown(size: f32, chat: bool, scrolls: Scrolls) -> HostNode {
         // Chat has a separate Markdown button. A drag must not expand to whole source blocks.
         let mut mark = None;
         let mut drawn = None;
-        if let (Some(turn), Some(key)) = (a.string("turn"), a.string("partPath")) {
+        if let (Some(row), Some(key)) = (a.string("answerRow"), a.string("partPath")) {
             let mut saved = scrolls.0.borrow_mut();
             let bytes = source.trim_end().len();
-            // Only remeasure on reflow, not on every token. Map the old last
-            // visible glyph to source: a link destination can hide the entire suffix.
+            // Only remeasure on reflow, not on every token. Rune maps the old
+            // prefix through the *current* Markdown, including links completed
+            // since the last frame. The highlight rectangle ends at its last glyph.
             if let Some((page, old)) = saved.positions.values().find_map(|(page, _)| {
                 page.streaming.as_ref().filter(|s| s.key == key).map(|s| (page, s))
             }) && old.bytes < bytes
                 && rune::memo::layout_size(&page.scope).is_none_or(|size| size[0] != page.viewport.get()[2])
-                && let Some(prefix) = source.get(..old.bytes)
             {
-                let rendered = rune_kit::markdown::Rendered::new(prefix);
-                let last = rendered.texts().enumerate().filter_map(|(i, text)| {
-                    text.char_indices().next_back().map(|(start, _)| (i, start..text.len()))
-                }).last();
-                if let Some((i, range)) = last {
-                    let ranges = rendered.source_ranges(prefix, i, range);
-                    mark = Some((ranges, rune_kit::Highlight::new().key(format!("end:{key}")).bg(rune::Color::WHITE.alpha(0.))));
-                }
+                mark = Some((0..old.bytes, rune_kit::Highlight::new().key(format!("end:{key}")).bg(rune::Color::WHITE.alpha(0.))));
             }
             if a.flag("streaming") {
                 let rect = Live::new([0.; 4]);
-                saved.streaming = Some(StreamEnd { turn: turn.into(), key: key.into(), bytes, rect: rect.clone() });
+                saved.streaming = Some(StreamEnd { row: row.into(), key: key.into(), bytes, rect: rect.clone() });
                 drawn = Some(rect);
             }
         }
@@ -577,7 +570,7 @@ pub fn markdown(size: f32, chat: bool, scrolls: Scrolls) -> HostNode {
         if let Some(rect) = drawn { body = body.drawn_rect_into(&rect); }
         Ok(body)
     })
-    .props(|p| matches!(p, "source" | "streaming" | "turn" | "partPath" | "selectable" | "onCopyCode" | "copiedCode" | "key"))
+    .props(|p| matches!(p, "source" | "streaming" | "answerRow" | "partPath" | "selectable" | "onCopyCode" | "copiedCode" | "key"))
 }
 
 /// rune-kit's Markdown look in the theme's colours (by name) and the text size.

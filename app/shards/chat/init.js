@@ -1017,7 +1017,7 @@ function completionLine(t) {
   const open = report && openReports[key];
   const narrow = editorWidth < kit.size.md * 31;
   const action = open ? "Hide report" : "Show report";
-  return ui.col({ key: "completion", w: "full", gap: 8 }, [
+  return ui.col({ key: `completion:${t.id}`, w: "full", gap: 8 }, [
     ui.row({ key: `report:${t.id}`, w: "full", gap: 8, px: 6, py: 4, radius: 6, align: "center",
       ...(report && { hover: "hover", cursor: "pointer", help: action, onPress: () => { openReports[key] = !open; } }) }, [
       kit.icon(icon, { size: kit.size.md, color }),
@@ -1096,12 +1096,11 @@ function childChat(st, t) {
     ]),
     kit.rule(),
     scrollCol({ key: `child-log:${st.id}:${st.historyRevision}:${t.id}`, grow: 1, minH: 0, w: "full", scrollY: true, stickBottom: true, align: "center" },
-      turns.map((turn) =>
-        ui.col({ key: turn.id, w: "full", gap: 14 }, [
-          turn.user && userBox(st, turn),
-          replyBox(st, turn),
-          !turn.parts.length && !turn.work.steps.length && kit.meta(live ? "Waiting for the first message…" : "No messages were saved."),
-        ])), { w: "full", maxW: COLUMN, pad: kit.PAD, gap: 20 }),
+      turns.flatMap((turn) => [
+        turn.user && userBox(st, turn),
+        replyBox(st, turn),
+        !turn.parts.length && !turn.work.steps.length && kit.meta(live ? "Waiting for the first message…" : "No messages were saved."),
+      ]), { w: "full", maxW: COLUMN, pad: kit.PAD, gap: 20 }),
     kit.rule(),
     kit.meta("Read-only · Pi can’t steer a running subagent.", { w: "full", px: kit.PAD, py: 12 }),
   ]);
@@ -1573,7 +1572,7 @@ function errorMessage(key, text, tone) {
 }
 
 // The answer: Markdown as it streams, errors in their colour.
-function answerParts(st, t) {
+function answerParts(row, t) {
   const running = t.state === "running";
   return t.parts.map((p, i) => {
     if (p.kind === "error") {
@@ -1581,7 +1580,7 @@ function answerParts(st, t) {
     }
     const prefix = `block:${t.id}:${p.id}:`;
     return ui.markdown(p.text, {
-      key: p.id, turn: t.id, partPath: `r:${st.id}:${t.id}/answer/${p.id}`, streaming: running && i === t.parts.length - 1,
+      key: p.id, answerRow: row, partPath: `${row}/answer/${p.id}`, streaming: running && i === t.parts.length - 1,
       onCopyCode: (e) => copy(prefix + e.block, e.text),
       copiedCode: copied?.startsWith(prefix) ? copied.slice(prefix.length) : null,
     });
@@ -1636,7 +1635,8 @@ function usageLine(t, live, spaced) {
 function replyBox(st, t) {
   const running = t.state === "running";
   const w = t.work;
-  const parts = answerParts(st, t);
+  const row = `r:${st.id}:${t.id}`;
+  const parts = answerParts(row, t);
   const live = running || t.state === "sending";
   const ms = w && w.duration != null ? w.duration : t.duration != null ? t.duration : live && t.at != null ? Date.now() - t.at : null;
   const failed = t.state === "error" || t.parts.some((p) => p.kind === "error");
@@ -1656,7 +1656,8 @@ function replyBox(st, t) {
   for (const child of children) sections.push(delegation(t, child));
   const body = sections.filter(Boolean);
   // Inset by the border width: a filled section (the work trace) would paint over the border.
-  return ui.col({ key: `r:${st.id}:${t.id}`, w: "full", px: 1, py: 1, fill: "card", border: "border", borderWidth: 1, radius: 12, clip: 12, layout: true, enter: "fade slide-up" }, [
+  // The answer follows the prompt by 14 points, versus 20 between turns.
+  return ui.col({ key: row, mt: t.child && !t.user ? 0 : -6, w: "full", px: 1, py: 1, fill: "card", border: "border", borderWidth: 1, radius: 12, clip: 12, layout: true, enter: "fade slide-up" }, [
     replyStrip(st, t, { live, ms, failed, answer }),
     // A hairline between each part of the box.
     ...body.flatMap((b, i) => [ui.box({ key: `rule-${i}`, w: "full", h: 1, fill: "border" }, []), b]),
@@ -1757,10 +1758,9 @@ function transcript(st) {
     }, [
       ...compactions.filter((c) => !c.turns).map(compactionLine),
       ...st.turns.flatMap((t, i) => [
-        ui.col({ key: t.id, w: "full", gap: 14, layout: true }, [
-          t.notification ? completionLine(t) : userBox(st, t),
-          (!t.notification || t.state === "running" || t.parts.length || t.work) && replyBox(st, t),
-        ]),
+        // Separate anchors: the first reply must not reflow a long prompt.
+        t.notification ? completionLine(t) : userBox(st, t),
+        (!t.notification || t.state === "running" || t.parts.length || t.work) && replyBox(st, t),
         ...compactions.filter((c) => c.turns === i + 1).map(compactionLine),
       ]),
       // Any after the turns shown (a turn still on its way).
