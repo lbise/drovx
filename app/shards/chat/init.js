@@ -1649,7 +1649,8 @@ function replyBox(st, t) {
     return !child;
   });
   const trace = steps.length ? workTrace(t, steps) : null;
-  if (trace) sections.push(trace);
+  // Until the first answer arrives, the work log is the old end of this reply.
+  if (trace) sections.push(running && !parts.length ? ui.rememberScroll({ workRow: row }, [trace]) : trace);
   for (const a of t.asks || []) sections.push(askLine(a));
   if (parts.length) sections.push(ui.col({ key: "answer", w: "full", px: 16, py: 14, gap: 10, enter: "fade" }, parts));
   if (!running) sections.push(filesChanged(t));

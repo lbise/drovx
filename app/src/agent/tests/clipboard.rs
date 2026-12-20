@@ -851,6 +851,108 @@ fn widen_turn(away: bool) {
     });
 }
 
+fn commands(turn: &str, mut send: impl FnMut(Value)) {
+    for i in 0..4 {
+        let id = format!("cmd{i}");
+        send(json!({"type":"chat/toolCallStart","turnId":turn,"toolCallId":id,"toolName":"bash","displayName":"bash"}));
+        send(json!({"type":"chat/toolCallReady","turnId":turn,"toolCallId":id,"confirmed":"not-needed","invocationMessage":"bash","toolInput":r#"{"command":"seq 80"}"#}));
+        send(json!({"type":"chat/toolCallComplete","turnId":turn,"toolCallId":id,"result":{"success":true,"pastTenseMessage":"ran","content":[{"type":"text","text":"output\n".repeat(80)}]}}));
+    }
+}
+
+#[test]
+fn a_first_answer_does_not_move_the_open_work_log() {
+    chat("done", |rt, _, conv| {
+        let mut seq = 5;
+        let mut send = |update| {
+            seq += 1;
+            conv.view.lock().unwrap().take(&action(seq, update, None), &conv.client_id);
+            conv.news.store(true, Ordering::SeqCst);
+        };
+        send(json!({"type":"chat/turnComplete","turnId":"t1","duration":5}));
+        send(started("t2", "show me the logs"));
+        commands("t2", &mut send);
+        settle(rt);
+        rt.click("work:t2");
+        settle(rt);
+        for i in 0..4 {
+            rt.click(&format!("step:t2/cmd{i}"));
+            settle(rt);
+        }
+        rt.wheel(235., 400., 120.);
+        settle(rt);
+        let y = |rt: &Runtime<State>| rt.presented("step:t2/cmd2").unwrap().0[1].round();
+        let reading = y(rt);
+        assert!((0.0..700.0).contains(&reading), "third command at {reading}");
+        for append in [false, true] {
+            rt.update(|s, _| s.rex.toggle_settings());
+            settle(rt);
+            rt.set_viewport((680., 900.), 1.);
+            if append {
+                send(json!({"type":"chat/responsePart","turnId":"t2",
+                    "part":{"kind":"markdown","id":"p2","content":"answer\n\n".repeat(90)}}));
+            }
+            settle(rt);
+            rt.update(|s, _| s.rex.close_settings());
+            settle(rt);
+            assert_eq!(y(rt), reading);
+            rt.set_viewport((780., 900.), 1.);
+            settle(rt);
+        }
+    });
+}
+
+#[test]
+fn a_draft_keeps_its_offset_while_it_temporarily_fits() {
+    chat("answer", |rt, _, _| {
+        rt.set_viewport((450., 900.), 1.);
+        settle(rt);
+        rt.paste("long wrapped text ".repeat(54));
+        settle(rt);
+        let (x, y) = rt.find("editor-viewport").unwrap();
+        rt.wheel(x, y, 120.);
+        settle(rt);
+        let offset = |rt: &Runtime<State>| {
+            rt.presented("editor-viewport").unwrap().0[1] - rt.presented("composer:check").unwrap().0[1]
+        };
+        let reading = offset(rt);
+        assert!(reading > 0.);
+        for width in [1300., 450.] {
+            rt.update(|s, _| s.rex.toggle_settings());
+            settle(rt);
+            rt.set_viewport((width, 900.), 1.);
+            settle(rt);
+            rt.update(|s, _| s.rex.close_settings());
+            settle(rt);
+        }
+        assert_eq!(offset(rt), reading);
+    });
+}
+
+#[test]
+fn changing_font_family_reflows_the_old_reply() {
+    if !crate::font_installed("DejaVu Serif") || !crate::font_installed("FreeSerif") { return; }
+    chat(&("long wrapped text ".repeat(680) + "\n\nend marker\n\n"), |rt, _, conv| {
+        let font = |rt: &mut Runtime<State>, name: &str| {
+            rt.update(|s, tx| crate::change_settings(s, tx, |next| next.ui_font = name.into()));
+            settle(rt);
+        };
+        font(rt, "DejaVu Serif");
+        rt.wheel(400., 400., 240.);
+        settle(rt);
+        rt.update(|s, _| s.rex.toggle_settings());
+        settle(rt);
+        font(rt, "FreeSerif");
+        let delta = json!({"type":"chat/delta","turnId":"t1","partId":"p","content":"more\n\n".repeat(51)});
+        conv.view.lock().unwrap().take(&action(6, delta, None), &conv.client_id);
+        conv.news.store(true, Ordering::SeqCst);
+        rt.update(|s, _| s.rex.close_settings());
+        settle(rt);
+        let y = marker_y(rt);
+        assert!((800.0..1050.0).contains(&y), "old end at {y}");
+    });
+}
+
 #[test]
 fn open_tool_output_keeps_its_scroll_when_the_turn_finishes_while_away() {
     chat("working", |rt, _, conv| {
@@ -860,12 +962,7 @@ fn open_tool_output_keeps_its_scroll_when_the_turn_finishes_while_away() {
             conv.view.lock().unwrap().take(&action(seq, update, None), &conv.client_id);
             conv.news.store(true, Ordering::SeqCst);
         };
-        for i in 0..4 {
-            let id = format!("cmd{i}");
-            send(json!({"type":"chat/toolCallStart","turnId":"t1","toolCallId":id,"toolName":"bash","displayName":"bash"}));
-            send(json!({"type":"chat/toolCallReady","turnId":"t1","toolCallId":id,"confirmed":"not-needed","invocationMessage":"bash","toolInput":r#"{"command":"seq 80"}"#}));
-            send(json!({"type":"chat/toolCallComplete","turnId":"t1","toolCallId":id,"result":{"success":true,"pastTenseMessage":"ran","content":[{"type":"text","text":"output\n".repeat(80)}]}}));
-        }
+        commands("t1", &mut send);
         settle(rt);
         rt.click("work:t1");
         settle(rt);

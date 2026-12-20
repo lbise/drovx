@@ -67,7 +67,7 @@ pub struct Scrolls(Rc<RefCell<ReadingPositions>>);
 
 #[derive(Default)]
 struct ReadingPositions {
-    size: f32,
+    text_revision: u64,
     history: Option<f64>,
     streaming: Option<StreamEnd>,
     positions: HashMap<String, (Rc<Page>, rune::ScrollPos)>,
@@ -82,7 +82,7 @@ struct StreamEnd {
 }
 
 struct Page {
-    size: f32,
+    text_revision: u64,
     scope: String,
     streaming: Option<StreamEnd>,
     viewport: Live<[f32; 4]>,
@@ -90,12 +90,25 @@ struct Page {
 }
 
 impl Scrolls {
+    pub fn text_changed(&self) {
+        self.0.borrow_mut().text_revision += 1;
+    }
+
+    pub fn text_revision(&self) -> u64 {
+        self.0.borrow().text_revision
+    }
+
     /// A viewport, optionally followed by a column and its keyed rows. Keep only
     /// geometry from the last drawn frame, not the off-screen element tree.
-    pub fn node(&self, size: f32) -> HostNode {
-        self.0.borrow_mut().size = size;
+    pub fn node(&self) -> HostNode {
         let saved = self.clone();
         HostNode::new("rememberScroll", move |a| {
+            if let Some(row) = a.string("workRow").map(str::to_owned) {
+                let [trace] = std::mem::take(&mut a.children).try_into().map_err(|_| "expected a work log")?;
+                let rect = Live::new([0.; 4]);
+                saved.0.borrow_mut().streaming = Some(StreamEnd { key: format!("{row}/trace"), row, bytes: 0, rect: rect.clone() });
+                return Ok(trace.drawn_rect_into(&rect));
+            }
             let history = a.number("history");
             if saved.0.borrow().history != history {
                 let mut saved = saved.0.borrow_mut();
@@ -114,13 +127,13 @@ impl Scrolls {
                 })));
             }
             Ok(saved.watch(viewport, rows, a.flag("follow")))
-        }).props(|p| matches!(p, "follow" | "history"))
+        }).props(|p| matches!(p, "follow" | "history" | "workRow"))
     }
 
     fn watch(&self, viewport: rune::El, rows: Vec<(String, Live<[f32; 4]>)>, follow: bool) -> rune::El {
         let scope = viewport.key_ref().unwrap_or_default().to_owned();
         let streaming = if rows.is_empty() { None } else { self.0.borrow_mut().streaming.take() };
-        let page = Rc::new(Page { size: self.0.borrow().size, scope, streaming, viewport: Live::new([0.; 4]), rows });
+        let page = Rc::new(Page { text_revision: self.text_revision(), scope, streaming, viewport: Live::new([0.; 4]), rows });
         let write = self.0.clone();
         let mut viewport = viewport;
         if !page.rows.is_empty() {
@@ -142,15 +155,15 @@ impl Scrolls {
                     let remember = if follow { at.max[1] - y > 0.5 } else { y > 0. };
                     if remember {
                         write.borrow_mut().positions.insert(key.clone(), (page.clone(), at));
-                    } else if page.rows.is_empty() || at.max[1] > 0. {
+                    } else if at.max[1] > 0. || (page.rows.is_empty() && page.scope != "editor-viewport") {
                         write.borrow_mut().positions.remove(&key);
                     }
                 });
             })
     }
 
-    /// Latest is explicit even if everything currently fits and Rune won't scroll.
-    pub fn follow(&self, key: &str) {
+    /// Latest and draft edits invalidate an offset even when everything fits.
+    pub fn forget(&self, key: &str) {
         self.0.borrow_mut().positions.retain(|_, (page, _)| page.scope != key);
     }
 
@@ -158,17 +171,19 @@ impl Scrolls {
     /// a live pane is a new picker, with its selection back on the first row.
     pub fn restore(&self, tx: &mut rune::Tx) {
         tx.live_only();
-        let size = self.0.borrow().size;
-        for (path, (page, at)) in self.0.borrow_mut().positions.drain() {
-            page.restore_anchor(path, at, size, self.clone(), tx);
-        }
+        let revision = self.text_revision();
+        self.0.borrow_mut().positions.retain(|path, (page, at)| {
+            page.clone().restore_anchor(path.clone(), *at, revision, self.clone(), tx);
+            // A draft can temporarily fit. Keep its offset until it scrolls or changes.
+            page.scope == "editor-viewport"
+        });
     }
 }
 
 impl Page {
-    fn restore_anchor(self: Rc<Self>, path: String, at: rune::ScrollPos, size: f32, saved: Scrolls, tx: &mut rune::Tx) {
+    fn restore_anchor(self: Rc<Self>, path: String, at: rune::ScrollPos, revision: u64, saved: Scrolls, tx: &mut rune::Tx) {
         let remaining = at.max[1] - at.offset[1];
-        let resized_text = size != self.size;
+        let resized_text = revision != self.text_revision;
         let top = self.viewport.get()[1];
         let Some((row, rect)) = self.rows.iter().find(|(_, rect)| {
             let [_, y, _, h] = rect.get();
@@ -213,7 +228,7 @@ impl Page {
                 let mut streaming = page.streaming.clone();
                 if let Some(s) = &mut streaming { s.rect = Live::new(s.rect.get()); }
                 let frozen = Page {
-                    scope: page.scope.clone(), size: page.size, streaming,
+                    scope: page.scope.clone(), text_revision: page.text_revision, streaming,
                     viewport: Live::new(page.viewport.get()), rows: vec![(row_key, Live::new(anchor))],
                 };
                 tx.release_stick_bottom(page.scope.clone());
@@ -312,6 +327,7 @@ pub fn input(size: f32, owner: String, chat: Option<String>, scrolls: Scrolls) -
         if let Some(value) = a.string("value")
             && edit.text != value
         {
+            scrolls.forget("editor-viewport");
             let mut fresh = TextEdit::new(value);
             fresh.focused = edit.focused;
             edit = fresh;
@@ -331,6 +347,7 @@ pub fn input(size: f32, owner: String, chat: Option<String>, scrolls: Scrolls) -
             }
         };
         let selection = redraw.clone();
+        let draft = scrolls.clone();
         let change = a.press_later("onChange");
         let submit = a.press_later("onSubmit");
         let placeholder = a.string("placeholder").unwrap_or("").to_owned();
@@ -357,6 +374,7 @@ pub fn input(size: f32, owner: String, chat: Option<String>, scrolls: Scrolls) -
                 }
             })
             .on_input_change(move |s: &mut State, tx| {
+                draft.forget("editor-viewport");
                 mirror(s, &k3);
                 if let Some(p) = &change {
                     let value = s.inputs.get(&k3).map(|e| e.text.clone()).unwrap_or_default();
@@ -563,7 +581,7 @@ pub fn markdown(size: f32, chat: bool, scrolls: Scrolls) -> HostNode {
             if let Some((page, old)) = saved.positions.values().find_map(|(page, _)| {
                 page.streaming.as_ref().filter(|s| s.key == key).map(|s| (page, s))
             }) && old.bytes < bytes
-                && (page.size != size || rune::memo::layout_size(&page.scope).is_none_or(|size| size[0] != page.viewport.get()[2]))
+                && (page.text_revision != saved.text_revision || rune::memo::layout_size(&page.scope).is_none_or(|size| size[0] != page.viewport.get()[2]))
             {
                 // A rendered diagram has no glyphs. Its fence index stays stable
                 // as more Markdown arrives, even across chunk boundaries.

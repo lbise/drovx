@@ -414,11 +414,13 @@ pub fn apply(s: &mut State, settings: Settings, themes: BTreeMap<String, Theme>,
     if mode_changed {
         tx.set_color_scheme(settings.scheme());
     }
-    if (&settings.ui_font, &settings.mono_font) != (&s.settings.ui_font, &s.settings.mono_font) {
+    let fonts_changed = (&settings.ui_font, &settings.mono_font) != (&s.settings.ui_font, &s.settings.mono_font);
+    if fonts_changed {
         let (sans, mono) = families(&settings);
         tx.set_font_families(sans, mono);
     }
     let looks = Looks::pick(&settings, &themes);
+    let text_changed = fonts_changed || settings.font_size != s.settings.font_size;
     let restyle = looks != s.looks || settings.font_size != s.settings.font_size;
     let rekey = settings.keys != s.settings.keys;
     let models_changed = settings.default_model != s.settings.default_model || settings.model_cycle != s.settings.model_cycle;
@@ -436,10 +438,11 @@ pub fn apply(s: &mut State, settings: Settings, themes: BTreeMap<String, Theme>,
         // The workspace list's and tab bar's tooltips name keys.
         refresh(s, &["workspaces", "tabs"]);
     }
-    if rekey || models_changed {
+    if rekey || models_changed || text_changed {
         let (looks, dark) = (s.looks.clone(), s.dark);
         for sh in s.agents.values_mut().map(|p| &mut p.shard).chain(s.shards.iter_mut().filter(|sh| sh.chat.is_some())) {
-            sh.refresh(&looks, dark);
+            if text_changed { sh.scrolls.text_changed(); }
+            if !restyle { sh.refresh(&looks, dark); }
         }
     }
     s.themes = themes;
@@ -668,7 +671,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             }
             Request::ScrollToBottom(key) => {
                 for agent in s.agents.values() {
-                    agent.shard.scrolls.follow(&key);
+                    agent.shard.scrolls.forget(&key);
                 }
                 tx.scroll_to_bottom_instant(key);
             }
