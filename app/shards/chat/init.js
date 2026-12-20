@@ -1581,7 +1581,7 @@ function answerParts(st, t) {
     }
     const prefix = `block:${t.id}:${p.id}:`;
     return ui.markdown(p.text, {
-      key: p.id, turn: t.id, endMarker: `end:${st.id}:${t.id}:${p.id}`, streaming: running && i === t.parts.length - 1,
+      key: p.id, turn: t.id, partPath: `r:${st.id}:${t.id}/answer/${p.id}`, streaming: running && i === t.parts.length - 1,
       onCopyCode: (e) => copy(prefix + e.block, e.text),
       copiedCode: copied?.startsWith(prefix) ? copied.slice(prefix.length) : null,
     });

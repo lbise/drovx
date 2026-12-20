@@ -172,19 +172,23 @@ impl Page {
         let bottom = measure(format!("{}/rows", self.scope), |r| r[1] + r[3]);
         let end = self.streaming.as_ref().filter(|s| s.turn == *row).map(|s| {
             let [_, y, _, h] = s.rect.get();
-            (measure(s.key.clone(), |r| r[1] + r[3]), old_y + height - y - h)
+            let part = measure(s.key.clone(), |r| r[1] + r[3]);
+            let mark = measure(format!("end:{}", s.key), |r| r[1] + r[3]);
+            (part, mark, old_y + height - y - h)
         });
         tx.read_layout(key.clone(), move |_: &mut State, layout, tx| {
             if let Some([_, y, w, h]) = layout {
                 let limit = bottom.get() - y - viewport.get();
                 // Measure only text that was already there. Neither more paragraphs
                 // nor a later turn growing should change the wrapping correction.
-                let through = end.filter(|(mark, _)| mark.get() != 0.)
-                    .map_or(h, |(mark, after)| mark.get() - y + after);
+                let through = end.and_then(|(part, mark, after)| {
+                    let edge = if mark.get() != 0. { mark.get() } else { part.get() };
+                    (edge != 0.).then_some(edge - y + after)
+                }).unwrap_or(h);
                 let range = (old_range + through - height).min(limit);
                 // The glyph box can stop a few points short of its line box.
                 let reflow = (width != w && (through - height).abs() > 5.) || into >= limit;
-                let target = if reflow && into > 0. && range > 0. { into * range / old_range } else { into };
+                let target = if reflow && into > 0. { into * range.max(0.) / old_range } else { into };
                 // A turn that now fits needs space above it. Stay outside the
                 // transcript's 48-point Latest threshold if the reader was there.
                 tx.scroll_key_to(key, -target.min(limit - remaining.min(48.)));
@@ -501,16 +505,25 @@ pub fn markdown(size: f32, chat: bool, scrolls: Scrolls) -> HostNode {
         // Chat has a separate Markdown button. A drag must not expand to whole source blocks.
         let mut mark = None;
         let mut drawn = None;
-        if let (Some(turn), Some(key)) = (a.string("turn"), a.string("endMarker")) {
+        if let (Some(turn), Some(key)) = (a.string("turn"), a.string("partPath")) {
             let mut saved = scrolls.0.borrow_mut();
-            // Mark a short suffix, not just the final byte: closing Markdown
-            // delimiters have no glyph. Rune expands partial UTF-8 boundaries.
             let bytes = source.trim_end().len();
-            if let Some(old) = saved.positions.values().filter_map(|(page, _)| page.streaming.as_ref()).find(|s| s.key == key)
-                && old.bytes < bytes && old.bytes > 0
+            // Only remeasure on reflow, not on every token. Map the old last
+            // visible glyph to source: a link destination can hide the entire suffix.
+            if let Some((page, old)) = saved.positions.values().find_map(|(page, _)| {
+                page.streaming.as_ref().filter(|s| s.key == key).map(|s| (page, s))
+            }) && old.bytes < bytes
+                && rune::memo::layout_size(&page.scope).is_none_or(|size| size[0] != page.viewport.get()[2])
+                && let Some(prefix) = source.get(..old.bytes)
             {
-                let range = old.bytes.saturating_sub(32)..old.bytes;
-                mark = Some((range, rune_kit::Highlight::new().key(key).bg(rune::Color::WHITE.alpha(0.))));
+                let rendered = rune_kit::markdown::Rendered::new(prefix);
+                let last = rendered.texts().enumerate().filter_map(|(i, text)| {
+                    text.char_indices().next_back().map(|(start, _)| (i, start..text.len()))
+                }).last();
+                if let Some((i, range)) = last {
+                    let ranges = rendered.source_ranges(prefix, i, range);
+                    mark = Some((ranges, rune_kit::Highlight::new().key(format!("end:{key}")).bg(rune::Color::WHITE.alpha(0.))));
+                }
             }
             if a.flag("streaming") {
                 let rect = Live::new([0.; 4]);
@@ -564,7 +577,7 @@ pub fn markdown(size: f32, chat: bool, scrolls: Scrolls) -> HostNode {
         if let Some(rect) = drawn { body = body.drawn_rect_into(&rect); }
         Ok(body)
     })
-    .props(|p| matches!(p, "source" | "streaming" | "turn" | "endMarker" | "selectable" | "onCopyCode" | "copiedCode" | "key"))
+    .props(|p| matches!(p, "source" | "streaming" | "turn" | "partPath" | "selectable" | "onCopyCode" | "copiedCode" | "key"))
 }
 
 /// rune-kit's Markdown look in the theme's colours (by name) and the text size.

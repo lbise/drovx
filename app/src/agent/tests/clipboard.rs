@@ -534,7 +534,23 @@ fn marker_y(rt: &Runtime<State>) -> f32 {
 
 #[test]
 fn widening_keeps_new_text_below_the_reader() {
-    chat(&("long wrapped text ".repeat(680) + "\n\n**end marker**\n\n"), |rt, _, conv| {
+    widen_stream(780., 680, "**end marker**", 800.0..950.0);
+}
+
+#[test]
+fn widening_keeps_a_link_label_above_the_new_output() {
+    widen_stream(780., 680, "[end marker](https://example.com/docs/some/long/page/path/on/a/website)", 800.0..950.0);
+}
+
+#[test]
+fn widening_keeps_a_shortened_answer_that_now_fits_above_new_output() {
+    widen_stream(450., 116, "**end marker**", 550.0..740.0);
+}
+
+fn widen_stream(width: f32, repeats: usize, label: &str, expected: std::ops::Range<f32>) {
+    chat(&("long wrapped text ".repeat(repeats) + "\n\n" + label + "\n\n"), |rt, _, conv| {
+        rt.set_viewport((width, 900.), 1.);
+        settle(rt);
         rt.wheel(400., 400., 240.);
         settle(rt);
         rt.update(|s, _| s.rex.toggle_settings());
@@ -547,7 +563,7 @@ fn widening_keeps_new_text_below_the_reader() {
         rt.update(|s, _| s.rex.close_settings());
         rt.frame(0.016);
         let y = marker_y(rt);
-        assert!(y > 800. && y < 950., "old end at {y}");
+        assert!(expected.contains(&y), "old end at {y}");
         settle(rt);
         assert_eq!(marker_y(rt), y);
     });
@@ -593,13 +609,15 @@ fn narrowing_does_not_treat_new_paragraphs_as_wrapping() {
         rt.wheel(400., 400., 360.);
         settle(rt);
         let reading = y(rt);
-        for append in [false, true] {
+        let more = "more\n\n".repeat(100);
+        let delta = json!({"type":"chat/delta","turnId":"t1","partId":"p","content":more});
+        let part = json!({"type":"chat/responsePart","turnId":"t1","part":{"kind":"markdown","id":"p2","content":more}});
+        for (seq, update) in [(5, None), (6, Some(delta)), (7, Some(part))] {
             rt.update(|s, _| s.rex.toggle_settings());
             settle(rt);
             rt.set_viewport((680., 900.), 1.);
-            if append {
-                let delta = json!({"type":"chat/delta","turnId":"t1","partId":"p","content":"more\n\n".repeat(100)});
-                conv.view.lock().unwrap().take(&action(6, delta, None), &conv.client_id);
+            if let Some(update) = update {
+                conv.view.lock().unwrap().take(&action(seq, update, None), &conv.client_id);
                 conv.news.store(true, Ordering::SeqCst);
             }
             settle(rt);
