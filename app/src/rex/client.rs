@@ -1167,7 +1167,9 @@ fn panes(s: &State, cx: &mut Cx<State>) -> El {
     };
     let preview = c.drag.as_ref().map(|d| (d.divider.key(), d.ratio));
     let (placements, dividers) = layout::placements(window, preview.as_ref().map(|(k, r)| (k.as_str(), *r)));
-    let [_, _, aw, ah] = c.area;
+    // Rune repeats a layout read before paint. The previous tab's width may
+    // include space now taken by a pin, even when the window hasn't resized.
+    let [aw, ah] = cx.layout_size("rex-area").unwrap_or([c.area[2], c.area[3]]);
     let focused = c.focused();
     let several = placements.len() > 1;
     for p in &placements {
@@ -1200,8 +1202,7 @@ fn agent_pane(s: &State, p: &Placement, aw: f32, ah: f32, outlined: bool, agent:
         .key(format!("agent:{}", s.rex.agent_id(&p.block)))
         .on_mount(move |_: &mut State, tx| scrolls.restore(tx))
         .absolute(x * aw, y * ah)
-        // Restore against this layout, not the previous tab's width without its sidebar.
-        .w_frac(w).h_frac(h)
+        .size(w * aw, h * ah)
         .min_h(0.)
         .clip_soft(0.)
         .fill(t.c("canvas"))

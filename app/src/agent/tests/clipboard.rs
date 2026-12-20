@@ -426,30 +426,34 @@ fn a_reconnect_snapshot_can_extend_the_same_history_while_away() {
         rt.wheel(400., 400., 360.);
         settle(rt);
         let reading = y(rt);
-        rt.update(|s, _| s.rex.toggle_settings());
-        settle(rt);
-        {
+        // The first long answer may outgrow replay before Pi publishes a saved ID.
+        for (seq, lines) in [(21000, 80), (42000, 100)] {
+            rt.update(|s, _| s.rex.toggle_settings());
+            settle(rt);
             let mut view = conv.view.lock().unwrap();
             view.instance = "run".into();
-            view.take(&action(6, json!({"type":"drovx/conversation", "id":"saved", "cwd":"/"}), None), &conv.client_id);
+            if seq == 42000 {
+                view.take(&action(21001, json!({"type":"drovx/conversation", "id":"saved", "cwd":"/"}), None), &conv.client_id);
+            }
             let mut state = serde_json::to_value(view.chat.as_ref().unwrap()).unwrap();
-            state["activeTurn"]["responseParts"][0]["content"] = json!("line\n\n".repeat(80));
+            state["activeTurn"]["responseParts"][0]["content"] = json!("line\n\n".repeat(lines));
             view.take(&json!({"type":"snapshot","_meta":{"drovx/instance":"run"},
-                "snapshots":[{"resource":"ahp-chat:/x", "fromSeq":21000, "state":state}]}), &conv.client_id);
-            assert_eq!(view.seq, 21000);
+                "snapshots":[{"resource":"ahp-chat:/x", "fromSeq":seq, "state":state}]}), &conv.client_id);
+            assert_eq!(view.seq, seq);
+            drop(view);
+            conv.news.store(true, Ordering::SeqCst);
+            rt.update(|s, _| s.rex.close_settings());
+            settle(rt);
+            assert_eq!(y(rt), reading);
+            assert!(rt.find("pill").is_some());
         }
-        conv.news.store(true, Ordering::SeqCst);
-        rt.update(|s, _| s.rex.close_settings());
-        settle(rt);
-        assert_eq!(y(rt), reading);
-        assert!(rt.find("pill").is_some());
 
         // The same run may also have moved to another branch while disconnected.
         let mut view = conv.view.lock().unwrap();
         let mut state = serde_json::to_value(view.chat.as_ref().unwrap()).unwrap();
         state["activeTurn"]["message"]["text"] = json!("different question");
         view.take(&json!({"type":"snapshot","_meta":{"drovx/instance":"run"},
-            "snapshots":[{"resource":"ahp-chat:/x", "fromSeq":42000, "state":state}]}), &conv.client_id);
+            "snapshots":[{"resource":"ahp-chat:/x", "fromSeq":63000, "state":state}]}), &conv.client_id);
         drop(view);
         conv.news.store(true, Ordering::SeqCst);
         settle(rt);
@@ -459,23 +463,35 @@ fn a_reconnect_snapshot_can_extend_the_same_history_while_away() {
 
 #[test]
 fn returning_from_settings_restores_at_the_pinned_width() {
-    chat(&"long wrapped text ".repeat(115), |rt, _, _| {
+    chat(&"long wrapped text ".repeat(70), |rt, _, _| {
         let dir = crate::shards_root().join("pin");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("init.js"), "module.exports={render(){return require('@rune/ui').text('pin')}}").unwrap();
         std::fs::write(dir.join("shard.json"), r#"{"initialPlacement":"sidebar","width":400}"#).unwrap();
-        rt.set_viewport((1020., 900.), 1.);
-        rt.update(|s, _| s.discover_shards(vec!["pin".into()]));
+        rt.set_viewport((1150., 900.), 1.);
+        rt.update(|s, _| {
+            s.discover_shards(vec!["pin".into()]);
+            s.rex.model.views.insert("session".into(), serde_json::from_value(json!({
+                "revision": 2, "windows": [{"window_id":"one","focused_block_id":"check",
+                    "layers":[{"kind":"tiled","layout":{"split":{"direction":"horizontal","ratio":0.5,
+                        "before":{"block_id":"shell"},"after":{"block_id":"check"}}},
+                        "blocks":[{"block_id":"shell"},{"block_id":"check"}]}]}]
+            })).unwrap());
+        });
         settle(rt);
         let y = |rt: &Runtime<State>| rt.find("u:check:t1").unwrap().1.round();
         let bottom = y(rt);
-        rt.wheel(400., 400., 180.);
+        let bounds = rt.presented("agent:check").unwrap().0;
+        rt.wheel(600., 400., 180.);
         settle(rt);
         let reading = y(rt);
         assert!(reading > bottom);
         rt.update(|s, _| s.rex.toggle_settings());
         settle(rt);
         rt.update(|s, _| s.rex.close_settings());
+        rt.frame(0.016);
+        assert_eq!(rt.presented("agent:check").unwrap().0, bounds);
+        assert_eq!(y(rt), reading);
         settle(rt);
         assert_eq!(y(rt), reading);
     });

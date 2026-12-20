@@ -376,8 +376,12 @@ impl View {
         fn id(chat: &ChatState) -> Option<&str> {
             chat.meta.as_ref()?.get(CONVERSATION)?["id"].as_str()
         }
-        if !id(old).is_some_and(|old| Some(old) == id(next)) {
-            return false;
+        // Before the first answer completes Pi may not have a saved ID yet.
+        // Only a live turn identifies that history; past-N is reused on resume.
+        match id(old) {
+            Some(saved) if id(next) != Some(saved) => return false,
+            None if !turns(old).any(|(id, _, at)| !id.starts_with("past-") && at.is_some()) => return false,
+            _ => {}
         }
         fn turns(chat: &ChatState) -> impl Iterator<Item = (&str, &str, Option<&str>)> {
             chat.turns.iter().map(|t| (t.id.as_str(), t.message.text.as_str(), t.started_at.as_deref()))
@@ -1575,6 +1579,20 @@ mod tests {
         wait("the replay", || conv.view.lock().unwrap().chat.as_ref().is_some_and(|c| c.turns.len() == 1));
         conv.close();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn matching_loaded_turn_numbers_alone_do_not_identify_a_history() {
+        let mut v = View::default();
+        v.take(&snapshot(), "me");
+        act(&mut v, 4, started("past-1", "same prompt"));
+        act(&mut v, 5, json!({"type":"chat/turnComplete", "turnId":"past-1", "duration":5}));
+        assert!(!v.continues_history(v.chat.as_ref().unwrap()));
+        act(&mut v, 6, json!({"type":CONVERSATION, "id":"first", "cwd":"/"}));
+        let first = v.chat.clone().unwrap();
+        assert!(v.continues_history(&first));
+        act(&mut v, 7, json!({"type":CONVERSATION, "id":"other", "cwd":"/"}));
+        assert!(!v.continues_history(&first));
     }
 
     #[test]
