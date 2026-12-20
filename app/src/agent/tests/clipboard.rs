@@ -529,6 +529,79 @@ fn switching_hosts_keeps_the_draft_and_transcript_scrolled_independently() {
 }
 
 #[test]
+fn widening_a_long_turn_does_not_scroll_past_it_into_the_streaming_answer() {
+    chat(&"long wrapped text ".repeat(680), |rt, _, conv| {
+        let send = |seq, update| {
+            conv.view.lock().unwrap().take(&action(seq, update, None), &conv.client_id);
+            conv.news.store(true, Ordering::SeqCst);
+        };
+        send(6, json!({"type":"chat/turnComplete","turnId":"t1","duration":5}));
+        send(7, started("t2", "second question"));
+        send(8, json!({"type":"chat/responsePart","turnId":"t2",
+            "part":{"kind":"markdown","id":"p2","content":"line\n\n".repeat(20)}}));
+        settle(rt);
+        let y = |rt: &Runtime<State>| rt.find("u:check:t2").unwrap().1.round();
+        rt.wheel(400., 400., 1800.);
+        settle(rt);
+        assert!(y(rt) > 900.);
+        rt.update(|s, _| s.rex.toggle_settings());
+        settle(rt);
+        rt.set_viewport((1300., 900.), 1.);
+        settle(rt);
+        rt.update(|s, _| s.rex.close_settings());
+        rt.frame(0.016);
+        let reading = y(rt);
+        assert!(reading > 730., "second question at {reading}");
+        send(9, json!({"type":"chat/delta","turnId":"t2","partId":"p2","content":"more\n\n".repeat(10)}));
+        settle(rt);
+        assert_eq!(y(rt), reading);
+        assert!(rt.find("pill").is_some());
+    });
+}
+
+#[test]
+fn open_tool_output_keeps_its_scroll_when_the_turn_finishes_while_away() {
+    chat("working", |rt, _, conv| {
+        let mut seq = 5;
+        let mut send = |update| {
+            seq += 1;
+            conv.view.lock().unwrap().take(&action(seq, update, None), &conv.client_id);
+            conv.news.store(true, Ordering::SeqCst);
+        };
+        for i in 0..4 {
+            let id = format!("cmd{i}");
+            send(json!({"type":"chat/toolCallStart","turnId":"t1","toolCallId":id,"toolName":"bash","displayName":"bash"}));
+            send(json!({"type":"chat/toolCallReady","turnId":"t1","toolCallId":id,"confirmed":"not-needed","invocationMessage":"bash","toolInput":r#"{"command":"seq 80"}"#}));
+            send(json!({"type":"chat/toolCallComplete","turnId":"t1","toolCallId":id,"result":{"success":true,"pastTenseMessage":"ran","content":[{"type":"text","text":"output\n".repeat(80)}]}}));
+        }
+        settle(rt);
+        rt.click("work:t1");
+        settle(rt);
+        rt.click("step:t1/cmd0");
+        settle(rt);
+        // Element offsets include the outer transcript, which can move on completion.
+        let output = |rt: &Runtime<State>| {
+            let nodes = rt.elements();
+            let text = nodes.iter().find(|e| e.text.as_deref().is_some_and(|s| s.starts_with("output\n"))).unwrap();
+            let viewport = nodes.iter().find(|e| e.path.ends_with("/output/scroll")).unwrap();
+            text.scrolled[1] - viewport.scrolled[1]
+        };
+        let (x, y) = rt.find("output/scroll").unwrap();
+        let before = output(rt);
+        rt.wheel(x, y, -180.);
+        settle(rt);
+        let reading = output(rt);
+        assert_eq!(reading - before, 180.);
+        rt.update(|s, _| s.rex.toggle_settings());
+        settle(rt);
+        send(json!({"type":"chat/turnComplete","turnId":"t1","duration":5}));
+        rt.update(|s, _| s.rex.close_settings());
+        settle(rt);
+        assert_eq!(output(rt), reading);
+    });
+}
+
+#[test]
 fn chat_restores_the_turn_after_reflow_but_not_in_a_different_history() {
     chat(&"long wrapped text ".repeat(240), |rt, _, conv| {
         let mut seq = 5;

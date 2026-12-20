@@ -134,7 +134,17 @@ impl Scrolls {
                 let [_, y, _, h] = rect.get();
                 y + h > top
             }) {
-                tx.scroll_key_to(format!("{}/{row}", page.scope), rect.get()[1] - top);
+                let key = format!("{}/{row}", page.scope);
+                let [_, old_y, width, height] = rect.get();
+                let offset = old_y - top;
+                tx.read_layout(key.clone(), move |_: &mut State, layout, tx| {
+                    if let Some([_, _, w, h]) = layout {
+                        // A wider pane can wrap the entire turn above the old offset.
+                        // Scale within a shortened turn, never when streaming adds lines.
+                        let reflow = offset < 0. && h < height && (w > width || -offset >= h);
+                        tx.scroll_key_to(key, if reflow { offset * h / height } else { offset });
+                    }
+                });
             }
         }
     }

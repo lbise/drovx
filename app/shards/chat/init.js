@@ -1462,7 +1462,7 @@ function workTrace(t, steps) {
     kit.icon(expanded ? "caret-down" : "caret-right", { size: kit.size.sm, color: failures > shown.filter(failedStep).length ? "warning" : "muted" }),
     (hidden > 0 || expanded) && kit.meta(expanded ? `${steps.length} steps` : `${hidden} earlier`, { color: "text" }),
   ]);
-  if (live) return ui.col({ key: "live", w: "full", px: 8, py: 6, fill: "canvas", layout: true }, [
+  if (live) return ui.col({ key: "trace", w: "full", px: 8, py: 6, fill: "canvas", layout: true }, [
     (hidden > 0 || expanded) && history,
     expanded ? stepLog(t, steps, state) : shown.map((s, i) => step(t, s, i === 0, i === shown.length - 1)),
   ]);
