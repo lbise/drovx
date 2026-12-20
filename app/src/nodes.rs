@@ -29,9 +29,10 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use rex_rune::keymap::Chord;
-use rune::{TextEdit, TextStyle};
+use rune::{Live, TextEdit, TextStyle};
 use rune_kit::{Kit, MarkdownStyle};
 use rune_psychoscript::{Data, HostNode};
 
@@ -58,6 +59,84 @@ pub fn edit<'a>(s: &'a mut State, key: &str) -> &'a mut TextEdit {
 fn mirror(s: &mut State, key: &str) {
     let e = edit(s, key).clone();
     EDITS.with(|m| m.borrow_mut().insert(key.to_owned(), e));
+}
+
+/// One chat shard's positions. Restyling rebuilds the VM, not the pane.
+#[derive(Clone, Default)]
+pub struct Scrolls(Rc<RefCell<ReadingPositions>>);
+
+#[derive(Default)]
+struct ReadingPositions {
+    history: Option<f64>,
+    positions: HashMap<String, (Rc<Page>, f32)>,
+}
+
+struct Page {
+    viewport: Live<[f32; 4]>,
+    rows: Vec<(String, Live<[f32; 4]>)>,
+}
+
+impl Scrolls {
+    /// A viewport, optionally followed by a column and its keyed rows. Keep only
+    /// geometry from the last drawn frame, not the off-screen element tree.
+    pub fn node(&self) -> HostNode {
+        let saved = self.clone();
+        HostNode::new("rememberScroll", move |a| {
+            let history = a.number("history");
+            if saved.0.borrow().history != history {
+                *saved.0.borrow_mut() = ReadingPositions { history, ..Default::default() };
+            }
+            let mut children = std::mem::take(&mut a.children).into_iter();
+            let mut viewport = children.next().ok_or("rememberScroll needs a viewport")?;
+            let mut rows = Vec::new();
+            if let Some(column) = children.next() {
+                viewport = viewport.child(column.children(children.map(|row| {
+                    let Some(key) = row.key_ref() else { return row };
+                    let rect = Live::new([0.; 4]);
+                    rows.push((key.to_owned(), rect.clone()));
+                    row.drawn_rect_into(&rect)
+                })));
+            }
+            Ok(saved.watch(viewport, rows, a.flag("follow")))
+        }).props(|p| matches!(p, "follow" | "history"))
+    }
+
+    fn watch(&self, viewport: rune::El, rows: Vec<(String, Live<[f32; 4]>)>, follow: bool) -> rune::El {
+        let scope = viewport.key_ref().unwrap_or_default().to_owned();
+        let page = Rc::new(Page { viewport: Live::new([0.; 4]), rows });
+        let (read, write) = (self.0.clone(), self.0.clone());
+        // A nested scroller's key (e.g. "scroll" on tool output) repeats across turns.
+        let path = Rc::new(RefCell::new(String::new()));
+        let mounted = path.clone();
+        viewport.scroll_anchor().drawn_rect_into(&page.viewport)
+            .bind_path(move |key, bind| {
+                key.clone_into(&mut path.borrow_mut());
+                let (write, page, key) = (write.clone(), page.clone(), key.to_owned());
+                bind.on_scroll_offset(move |at| {
+                    let y = at.offset[1];
+                    let remember = if follow { at.max[1] - y > 0.5 } else { y > 0. };
+                    if remember {
+                        write.borrow_mut().positions.insert(key.clone(), (page.clone(), y));
+                    } else {
+                        write.borrow_mut().positions.remove(&key);
+                    }
+                });
+            })
+            .on_mount(move |_: &mut State, tx| {
+                tx.live_only();
+                let key = mounted.borrow();
+                let Some((old, y)) = read.borrow_mut().positions.remove(&*key) else { return };
+                // Both requests land before paint. Use the old offset if the row disappeared.
+                tx.scroll_to_instant(&*key, 0., y);
+                let top = old.viewport.get()[1];
+                if let Some((row, rect)) = old.rows.iter().find(|(_, rect)| {
+                    let [_, y, _, h] = rect.get();
+                    y + h > top
+                }) {
+                    tx.scroll_key_to(format!("{scope}/{row}"), rect.get()[1] - top);
+                }
+            })
+    }
 }
 
 /// Mark the list and filter without adding a layout element or intercepting the target's click.
@@ -120,7 +199,7 @@ pub fn dismiss_picker(s: &mut State, tx: &mut rune::Tx) {
 }
 
 /// `ui.input`, in the settings' interface font at the text size.
-pub fn input(size: f32, owner: String, chat: Option<String>) -> HostNode {
+pub fn input(size: f32, owner: String, chat: Option<String>, scrolls: Scrolls) -> HostNode {
     HostNode::new("input", move |a| {
         let key = a.string("key").filter(|k| !k.is_empty()).ok_or("ui.input needs a `key`, unique in the window")?.to_owned();
         let mut edit = EDITS.with(|m| m.borrow().get(&key).cloned()).unwrap_or_default();
@@ -231,9 +310,9 @@ pub fn input(size: f32, owner: String, chat: Option<String>) -> HostNode {
         }
         if chat.is_some() {
             // Measure the viewport for the resize grip, but let the input fill it or grow beyond it.
-            field = rune::col().key("editor-viewport").w_full()
+            field = scrolls.watch(rune::col().key("editor-viewport").w_full()
                 .scroll(rune::ScrollSpec { stick_bottom: false })
-                .child(field.grow(1.));
+                .child(field.grow(1.)), Vec::new(), false);
         }
         if let Some(report) = a.press_later("onHeight") {
             field = field.on_layout_tx(move |s: &mut State, [_, _, w, h], tx| {

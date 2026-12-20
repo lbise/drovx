@@ -923,9 +923,13 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     // Keep the zoom control reachable even when zoomed in on a narrow window.
     let min_width = if c.local_active() { 300. } else { 0. };
     let mut main = row().key("work-area").grow(1.).min_w(min_width).h_full().min_h(0.).clip_soft(0.);
-    if c.local.active_shard().is_none() {
-        main = main.child(col().key("panes").grow(1.).min_w(240.).h_full().min_h(0.).child(panes(s, cx)));
-    }
+    let mut stack = col().key("panes").h_full().min_h(0.);
+    stack = if c.local.active_shard().is_some() {
+        stack.absolute(0., 0.).w_full().inert().a11y_hidden().opacity(0.)
+    } else {
+        stack.grow(1.).min_w(240.)
+    };
+    main = main.child(stack.child(panes(s, cx)));
     main = shards::views(main, s, cx);
     if s.leader && c.dialog.is_none() {
         main = main.child(leader_bar(s));
@@ -1124,15 +1128,30 @@ fn empty(s: &State, line: &str, hint: &str) -> El {
 fn panes(s: &State, cx: &mut Cx<State>) -> El {
     let t = s.theme();
     let c = &s.rex;
-    let area = el().key("rex-area").grow(1.).w_full().min_h(0.).fill(t.c("canvas")).clip_soft(0.).on_layout(|s: &mut State, r| s.rex.area = r);
-    if c.settings_active() {
-        return area.child(crate::settings::pane(s, cx));
+    let mut area = el().key("rex-area").grow(1.).w_full().min_h(0.).fill(t.c("canvas")).clip_soft(0.).on_layout(|s: &mut State, r| s.rex.area = r);
+    // Like user shards, keep open built-ins at their last size until their tab closes.
+    for &id in &c.local.builtins {
+        let key = format!("builtin:{id}");
+        let size = cx.layout_size(&key);
+        let panel = col().key(key).motion(STILL).min_h(0.).min_w(0.).clip_soft(0.);
+        let panel = if c.local.active.as_deref() == Some(id) {
+            panel.grow(1.).h_full()
+        } else if let Some([w, h]) = size {
+            panel.absolute(0., 0.).size(w, h).opacity(0.).inert().a11y_hidden()
+        } else {
+            continue;
+        };
+        area = area.child(panel.child(if id == SETTINGS_ID {
+            crate::settings::pane(s, cx)
+        } else {
+            match s.builtin("usage") {
+                Some(sh) if sh.failure().is_none() => col().w_full().h_full().child(sh.script.view(cx)),
+                other => empty(s, "Usage could not load", &other.and_then(|sh| sh.failure()).unwrap_or_default()),
+            }
+        }));
     }
-    if c.local.active.as_deref() == Some(USAGE_ID) {
-        return area.child(match s.builtin("usage") {
-            Some(sh) if sh.failure().is_none() => col().w_full().h_full().child(sh.script.view(cx)),
-            other => empty(s, "Usage could not load", &other.and_then(|sh| sh.failure()).unwrap_or_default()),
-        });
+    if c.local_active() {
+        return area;
     }
     let Some(window) = c.model.window() else {
         let new = match s.keymap.label(keymap::Action::NewWorkspace) {
@@ -1151,7 +1170,6 @@ fn panes(s: &State, cx: &mut Cx<State>) -> El {
     let [_, _, aw, ah] = c.area;
     let focused = c.focused();
     let several = placements.len() > 1;
-    let mut area = area;
     for p in &placements {
         let outlined = several && focused.as_deref() == Some(p.block.as_str());
         area = area.child(match s.agents.get(&c.agent_id(&p.block)) {

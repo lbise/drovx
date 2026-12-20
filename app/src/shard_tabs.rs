@@ -126,6 +126,44 @@ fn moves_close_and_reopen_go_through_the_window_not_rex() {
 }
 
 #[test]
+fn settings_and_usage_keep_independent_scroll_until_closed() {
+    if !isolated() { return; }
+    let providers: Vec<_> = (0..20).map(|i| json!({"id":format!("provider-{i}"), "name":"Example", "windows":[]})).collect();
+    *usage::SNAPSHOT.lock().unwrap() = json!({"providers":providers});
+    let mut rt = window();
+    let show = |rt: &mut Runtime<State>, id: &str| {
+        rt.update(|s, _| s.rex.act(rex::client::Action::ShowTab(id.into())));
+        settle(rt);
+    };
+    // Providers also appear in the workspace sidebar.
+    let y = |rt: &Runtime<State>, key: &str| rt.elements().into_iter()
+        .find(|e| e.key.as_deref() == Some(key) && e.rect[0] >= 220.).unwrap().rect[1];
+    let scroll = |rt: &mut Runtime<State>, key: &str| {
+        let before = y(rt, key);
+        rt.wheel(600., 350., -180.);
+        settle(rt);
+        let after = y(rt, key);
+        assert!(after < before, "{key}: {before} -> {after}");
+        after
+    };
+    show(&mut rt, "drovx:settings");
+    rt.click("section-keys");
+    settle(&mut rt);
+    let settings = scroll(&mut rt, "app.settings");
+    show(&mut rt, "drovx:usage");
+    let usage = scroll(&mut rt, "provider-0");
+    show(&mut rt, "drovx:settings");
+    assert_eq!(y(&rt, "app.settings"), settings);
+    show(&mut rt, "drovx:usage");
+    assert_eq!(y(&rt, "provider-0"), usage);
+    rt.update(|s, _| s.rex.close_settings());
+    settle(&mut rt);
+    assert!(rt.find("app.settings").is_none());
+    show(&mut rt, "drovx:settings");
+    assert!(y(&rt, "app.settings") > settings);
+}
+
+#[test]
 fn pin_switch_hide_and_return_keep_the_live_view_and_scroll_position() {
     if !isolated() { return; }
     install("prs", json!({"width":420}));

@@ -345,6 +345,124 @@ fn reused_turn_ids_do_not_reopen_a_previous_conversations_files() {
 }
 
 #[test]
+fn chat_keeps_its_place_across_tabs() {
+    chat(&"a long answer\n\n".repeat(60), |rt, _, conv| {
+        let y = |rt: &Runtime<State>| rt.find("u:check:t1").unwrap().1.round();
+        let bottom = y(rt);
+        rt.wheel(400., 400., 360.);
+        settle(rt);
+        let reading = y(rt);
+        assert!(reading > bottom && rt.find("pill").is_some());
+
+        let visit = |rt: &mut Runtime<State>, seq: Option<u64>| {
+            rt.update(|s, _| s.rex.toggle_settings());
+            settle(rt);
+            assert!(rt.find("composer:check").is_none());
+            if let Some(seq) = seq {
+                let delta = json!({"type":"chat/delta", "turnId":"t1", "partId":"p", "content":"streaming\n\n".repeat(10)});
+                conv.view.lock().unwrap().take(&action(seq, delta, None), &conv.client_id);
+                conv.news.store(true, Ordering::SeqCst);
+                settle(rt);
+            }
+            rt.update(|s, _| s.rex.show("session".into(), Some("one".into())));
+            rt.frame(0.016);
+        };
+        for seq in [None, Some(6)] {
+            visit(rt, seq);
+            assert_eq!(y(rt), reading, "first frame back");
+            settle(rt);
+            assert_eq!(y(rt), reading);
+            assert!(rt.find("pill").is_some());
+        }
+        rt.click("pill");
+        settle(rt);
+        let latest = y(rt);
+        assert!(latest < bottom && rt.find("pill").is_none());
+        visit(rt, Some(7));
+        settle(rt);
+        let following = y(rt);
+        assert!(following < latest && rt.find("pill").is_none());
+
+        rt.wheel(400., 400., 360.);
+        settle(rt);
+        visit(rt, None);
+        settle(rt);
+        assert!(rt.find("pill").is_some());
+        rt.key(KeyEvent { key: Key::End, mods: Mods { ctrl: true, ..Default::default() } });
+        settle(rt);
+        assert_eq!(y(rt), following);
+        assert!(rt.find("pill").is_none());
+    });
+}
+
+#[test]
+fn switching_hosts_keeps_the_draft_and_transcript_scrolled_independently() {
+    chat(&"line\n\n".repeat(50), |rt, _, _| {
+        rt.paste("draft\n".repeat(40));
+        settle(rt);
+        let positions = |rt: &Runtime<State>| {
+            (rt.find("u:check:t1").unwrap().1.round(), rt.find("composer:check").unwrap().1.round())
+        };
+        let bottom = positions(rt);
+        rt.wheel(400., 200., 300.);
+        settle(rt);
+        let (x, y) = rt.find("editor-viewport").unwrap();
+        rt.wheel(x, y, 160.);
+        settle(rt);
+        let reading = positions(rt);
+        assert!(reading.0 > bottom.0 && reading.1 > bottom.1);
+        rt.update(|s, _| {
+            let local = s.rex.switch_to(crate::rex::client::Client::new());
+            s.background.insert(String::new(), local);
+        });
+        settle(rt);
+        assert!(rt.find("composer:check").is_none());
+        rt.update(|s, _| {
+            let local = s.background.remove("").unwrap();
+            s.rex.switch_to(local);
+        });
+        settle(rt);
+        assert_eq!(positions(rt), reading);
+    });
+}
+
+#[test]
+fn chat_restores_the_turn_after_reflow_but_not_in_a_different_history() {
+    chat(&"long wrapped text ".repeat(240), |rt, _, conv| {
+        let mut seq = 5;
+        let mut send = |update| {
+            seq += 1;
+            conv.view.lock().unwrap().take(&action(seq, update, None), &conv.client_id);
+            conv.news.store(true, Ordering::SeqCst);
+        };
+        let answer = json!({"type":"chat/responsePart", "turnId":"t2",
+            "part":{"kind":"markdown","id":"p2","content":"second answer\n\n".repeat(45)}});
+        send(json!({"type":"chat/turnComplete","turnId":"t1","duration":5}));
+        send(started("t2", "second question"));
+        send(answer.clone());
+        settle(rt);
+        let y = |rt: &Runtime<State>| rt.find("u:check:t2").unwrap().1.round();
+        rt.wheel(400., 400., 380.);
+        settle(rt);
+        let reading = y(rt);
+        assert!(reading < 0. && rt.find("pill").is_some());
+        rt.update(|s, _| s.rex.model.selected = None);
+        settle(rt);
+        rt.set_viewport((1150., 900.), 1.);
+        settle(rt);
+        rt.update(|s, _| s.rex.model.selected = Some("session".into()));
+        settle(rt);
+        assert_eq!(y(rt), reading);
+
+        send(json!({"type":"drovx/conversationChanged","reason":"resume"}));
+        send(started("t2", "another conversation"));
+        send(answer);
+        settle(rt);
+        assert!(y(rt) < reading && rt.find("pill").is_none());
+    });
+}
+
+#[test]
 fn tab_click_dismisses_the_model_picker() {
     chat("a reply", |rt, _, _| {
         rt.update(|s, _| {
