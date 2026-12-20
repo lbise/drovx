@@ -1200,7 +1200,6 @@ fn agent_pane(s: &State, p: &Placement, aw: f32, ah: f32, outlined: bool, agent:
     let scrolls = agent.shard.scrolls.clone();
     let mut card = col()
         .key(format!("agent:{}", s.rex.agent_id(&p.block)))
-        .on_mount(move |_: &mut State, tx| scrolls.restore(tx))
         .absolute(x * aw, y * ah)
         .size(w * aw, h * ah)
         .min_h(0.)
@@ -1212,7 +1211,12 @@ fn agent_pane(s: &State, p: &Placement, aw: f32, ah: f32, outlined: bool, agent:
             crate::nodes::finish_picker_click(s, tx);
             focus_agent(s, &block, tx);
         })
-        .child(agent.shard.script.view(cx));
+        .child(agent.shard.script.view(cx))
+        // Mount just this hook on resize. Rune reports on_layout a frame too
+        // late to correct reflow, and remounting the chat would drop focus.
+        .child(el().absolute(0., 0.).size(0., 0.)
+            .key(format!("restore:{}:{}", w * aw, h * ah))
+            .on_mount(move |_: &mut State, tx| scrolls.restore(tx)));
     if outlined {
         card = card.outline(1., -1., t.c("accent").alpha(0.7));
     }

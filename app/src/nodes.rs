@@ -68,7 +68,7 @@ pub struct Scrolls(Rc<RefCell<ReadingPositions>>);
 #[derive(Default)]
 struct ReadingPositions {
     history: Option<f64>,
-    positions: HashMap<String, (Rc<Page>, f32)>,
+    positions: HashMap<String, (Rc<Page>, rune::ScrollPos)>,
 }
 
 struct Page {
@@ -91,7 +91,7 @@ impl Scrolls {
             let mut viewport = children.next().ok_or("rememberScroll needs a viewport")?;
             let mut rows = Vec::new();
             if let Some(column) = children.next() {
-                viewport = viewport.child(column.children(children.map(|row| {
+                viewport = viewport.child(column.key("rows").children(children.map(|row| {
                     let Some(key) = row.key_ref() else { return row };
                     let rect = Live::new([0.; 4]);
                     rows.push((key.to_owned(), rect.clone()));
@@ -114,7 +114,7 @@ impl Scrolls {
                     let y = at.offset[1];
                     let remember = if follow { at.max[1] - y > 0.5 } else { y > 0. };
                     if remember {
-                        write.borrow_mut().positions.insert(key.clone(), (page.clone(), y));
+                        write.borrow_mut().positions.insert(key.clone(), (page.clone(), at));
                     } else {
                         write.borrow_mut().positions.remove(&key);
                     }
@@ -122,31 +122,54 @@ impl Scrolls {
             })
     }
 
-    /// Restore only when the pane returns. A picker closing and reopening inside
+    /// Restore when the pane returns or resizes. A picker closing and reopening inside
     /// a live pane is a new picker, with its selection back on the first row.
     pub fn restore(&self, tx: &mut rune::Tx) {
         tx.live_only();
-        for (path, (page, y)) in self.0.borrow_mut().positions.drain() {
+        for (path, (page, at)) in self.0.borrow_mut().positions.drain() {
             // Both requests land before paint. Use the old offset if the row disappeared.
-            tx.scroll_to_instant(path, 0., y);
-            let top = page.viewport.get()[1];
-            if let Some((row, rect)) = page.rows.iter().find(|(_, rect)| {
-                let [_, y, _, h] = rect.get();
-                y + h > top
-            }) {
-                let key = format!("{}/{row}", page.scope);
-                let [_, old_y, width, height] = rect.get();
-                let offset = old_y - top;
-                tx.read_layout(key.clone(), move |_: &mut State, layout, tx| {
-                    if let Some([_, _, w, h]) = layout {
-                        // A wider pane can wrap the entire turn above the old offset.
-                        // Scale within a shortened turn, never when streaming adds lines.
-                        let reflow = offset < 0. && h < height && (w > width || -offset >= h);
-                        tx.scroll_key_to(key, if reflow { offset * h / height } else { offset });
-                    }
-                });
-            }
+            tx.scroll_to_instant(path, 0., at.offset[1]);
+            page.restore_anchor(at.max[1] - at.offset[1], tx);
         }
+    }
+}
+
+impl Page {
+    fn restore_anchor(&self, remaining: f32, tx: &mut rune::Tx) {
+        let top = self.viewport.get()[1];
+        let Some((row, rect)) = self.rows.iter().find(|(_, rect)| {
+            let [_, y, _, h] = rect.get();
+            y + h > top
+        }) else { return };
+        let key = format!("{}/rows/{row}", self.scope);
+        let [_, old_y, width, height] = rect.get();
+        let into = top - old_y;
+        if into <= 0. {
+            tx.scroll_key_to(key, -into);
+            return;
+        }
+
+        // Near the end only part of a turn can scroll above the viewport.
+        // Rune delivers these layout reads in order, before applying the scroll.
+        let old_range = height.min(into + remaining);
+        let mut measure = |key: String, get: fn([f32; 4]) -> f32| {
+            let value = Live::new(0.);
+            let out = value.clone();
+            tx.read_layout(key, move |_: &mut State, rect, _| {
+                if let Some(rect) = rect { out.set(get(rect)); }
+            });
+            value
+        };
+        let viewport = measure(self.scope.clone(), |r| r[3]);
+        let bottom = measure(format!("{}/rows", self.scope), |r| r[1] + r[3]);
+        tx.read_layout(key.clone(), move |_: &mut State, layout, tx| {
+            if let Some([_, y, w, h]) = layout {
+                let range = h.min(bottom.get() - y - viewport.get()).max(0.);
+                // Scale with wrapping, not when streaming adds lines below the reader.
+                let reflow = (w < width && h > height) || (w > width && h < height) || into >= range;
+                tx.scroll_key_to(key, if reflow { -into * range / old_range } else { -into });
+            }
+        });
     }
 }
 

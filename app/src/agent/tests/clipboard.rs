@@ -529,7 +529,44 @@ fn switching_hosts_keeps_the_draft_and_transcript_scrolled_independently() {
 }
 
 #[test]
-fn widening_a_long_turn_does_not_scroll_past_it_into_the_streaming_answer() {
+fn widening_the_last_answer_does_not_resume_following() {
+    chat(&"long wrapped text ".repeat(680), |rt, _, conv| {
+        let append = |seq| {
+            let delta = json!({"type":"chat/delta","turnId":"t1","partId":"p","content":"more\n\n".repeat(10)});
+            conv.view.lock().unwrap().take(&action(seq, delta, None), &conv.client_id);
+            conv.news.store(true, Ordering::SeqCst);
+        };
+        rt.wheel(400., 400., 240.);
+        settle(rt);
+        assert!(rt.find("pill").is_some());
+        rt.update(|s, _| s.rex.toggle_settings());
+        settle(rt);
+        rt.set_viewport((1300., 900.), 1.);
+        append(6);
+        settle(rt);
+        rt.update(|s, _| s.rex.close_settings());
+        rt.frame(0.016);
+        let y = |rt: &Runtime<State>| rt.find("u:check:t1").unwrap().1.round();
+        let reading = y(rt);
+        settle(rt);
+        assert!(rt.find("pill").is_some());
+        append(7);
+        settle(rt);
+        assert_eq!(y(rt), reading);
+    });
+}
+
+#[test]
+fn widening_a_visible_turn_keeps_it_on_screen() {
+    widen_turn(false);
+}
+
+#[test]
+fn widening_a_turn_while_away_keeps_it_on_screen() {
+    widen_turn(true);
+}
+
+fn widen_turn(away: bool) {
     chat(&"long wrapped text ".repeat(680), |rt, _, conv| {
         let send = |seq, update| {
             conv.view.lock().unwrap().take(&action(seq, update, None), &conv.client_id);
@@ -541,17 +578,29 @@ fn widening_a_long_turn_does_not_scroll_past_it_into_the_streaming_answer() {
             "part":{"kind":"markdown","id":"p2","content":"line\n\n".repeat(20)}}));
         settle(rt);
         let y = |rt: &Runtime<State>| rt.find("u:check:t2").unwrap().1.round();
-        rt.wheel(400., 400., 1800.);
+        rt.wheel(400., 400., if away { 1800. } else { 1200. });
         settle(rt);
-        assert!(y(rt) > 900.);
-        rt.update(|s, _| s.rex.toggle_settings());
-        settle(rt);
+        let before = y(rt);
+        assert!(before > 900.);
+        if away {
+            rt.update(|s, _| s.rex.toggle_settings());
+            settle(rt);
+        }
         rt.set_viewport((1300., 900.), 1.);
-        settle(rt);
-        rt.update(|s, _| s.rex.close_settings());
+        if away {
+            settle(rt);
+            rt.update(|s, _| s.rex.close_settings());
+        }
         rt.frame(0.016);
         let reading = y(rt);
-        assert!(reading > 730., "second question at {reading}");
+        assert!(reading > 500., "second question at {reading}");
+        if !away {
+            rt.set_viewport((780., 900.), 1.);
+            settle(rt);
+            assert!((y(rt) - before).abs() < 2.);
+            rt.set_viewport((1300., 900.), 1.);
+            settle(rt);
+        }
         send(9, json!({"type":"chat/delta","turnId":"t2","partId":"p2","content":"more\n\n".repeat(10)}));
         settle(rt);
         assert_eq!(y(rt), reading);
