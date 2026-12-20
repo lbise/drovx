@@ -67,11 +67,13 @@ pub struct Scrolls(Rc<RefCell<ReadingPositions>>);
 
 #[derive(Default)]
 struct ReadingPositions {
+    size: f32,
     history: Option<f64>,
     streaming: Option<StreamEnd>,
     positions: HashMap<String, (Rc<Page>, rune::ScrollPos)>,
 }
 
+#[derive(Clone)]
 struct StreamEnd {
     row: String,
     key: String,
@@ -80,6 +82,7 @@ struct StreamEnd {
 }
 
 struct Page {
+    size: f32,
     scope: String,
     streaming: Option<StreamEnd>,
     viewport: Live<[f32; 4]>,
@@ -89,7 +92,8 @@ struct Page {
 impl Scrolls {
     /// A viewport, optionally followed by a column and its keyed rows. Keep only
     /// geometry from the last drawn frame, not the off-screen element tree.
-    pub fn node(&self) -> HostNode {
+    pub fn node(&self, size: f32) -> HostNode {
+        self.0.borrow_mut().size = size;
         let saved = self.clone();
         HostNode::new("rememberScroll", move |a| {
             let history = a.number("history");
@@ -116,8 +120,19 @@ impl Scrolls {
     fn watch(&self, viewport: rune::El, rows: Vec<(String, Live<[f32; 4]>)>, follow: bool) -> rune::El {
         let scope = viewport.key_ref().unwrap_or_default().to_owned();
         let streaming = if rows.is_empty() { None } else { self.0.borrow_mut().streaming.take() };
-        let page = Rc::new(Page { scope, streaming, viewport: Live::new([0.; 4]), rows });
+        let page = Rc::new(Page { size: self.0.borrow().size, scope, streaming, viewport: Live::new([0.; 4]), rows });
         let write = self.0.clone();
+        let mut viewport = viewport;
+        if !page.rows.is_empty() {
+            let (saved, scope) = (self.0.clone(), page.scope.clone());
+            // Rune may pin again while settling a resize that made everything fit.
+            viewport = viewport.chain_on_layout_tx(move |_: &mut State, _, tx| {
+                tx.live_only();
+                if saved.borrow().positions.values().any(|(p, _)| p.scope == scope) {
+                    tx.release_stick_bottom(scope.clone());
+                }
+            });
+        }
         // A nested scroller's key (e.g. "scroll" on tool output) repeats across turns.
         viewport.scroll_anchor().drawn_rect_into(&page.viewport)
             .bind_path(move |key, bind| {
@@ -127,32 +142,41 @@ impl Scrolls {
                     let remember = if follow { at.max[1] - y > 0.5 } else { y > 0. };
                     if remember {
                         write.borrow_mut().positions.insert(key.clone(), (page.clone(), at));
-                    } else {
+                    } else if page.rows.is_empty() || at.max[1] > 0. {
                         write.borrow_mut().positions.remove(&key);
                     }
                 });
             })
     }
 
+    /// Latest is explicit even if everything currently fits and Rune won't scroll.
+    pub fn follow(&self, key: &str) {
+        self.0.borrow_mut().positions.retain(|_, (page, _)| page.scope != key);
+    }
+
     /// Restore when the pane returns or resizes. A picker closing and reopening inside
     /// a live pane is a new picker, with its selection back on the first row.
     pub fn restore(&self, tx: &mut rune::Tx) {
         tx.live_only();
+        let size = self.0.borrow().size;
         for (path, (page, at)) in self.0.borrow_mut().positions.drain() {
-            // Both requests land before paint. Use the old offset if the row disappeared.
-            tx.scroll_to_instant(path, 0., at.offset[1]);
-            page.restore_anchor(at.max[1] - at.offset[1], tx);
+            page.restore_anchor(path, at, size, self.clone(), tx);
         }
     }
 }
 
 impl Page {
-    fn restore_anchor(&self, remaining: f32, tx: &mut rune::Tx) {
+    fn restore_anchor(self: Rc<Self>, path: String, at: rune::ScrollPos, size: f32, saved: Scrolls, tx: &mut rune::Tx) {
+        let remaining = at.max[1] - at.offset[1];
+        let resized_text = size != self.size;
         let top = self.viewport.get()[1];
         let Some((row, rect)) = self.rows.iter().find(|(_, rect)| {
             let [_, y, _, h] = rect.get();
             y + h > top
-        }) else { return };
+        }) else {
+            tx.scroll_to_instant(path, 0., at.offset[1]);
+            return;
+        };
         let key = format!("{}/rows/{row}", self.scope);
         let [_, old_y, width, height] = rect.get();
         let into = top - old_y;
@@ -169,15 +193,39 @@ impl Page {
             value
         };
         let viewport = measure(self.scope.clone(), |r| r[3]);
-        let bottom = measure(format!("{}/rows", self.scope), |r| r[1] + r[3]);
         let end = self.streaming.as_ref().filter(|s| s.row == *row).map(|s| {
             let [_, y, _, h] = s.rect.get();
             let part = measure(s.key.clone(), |r| r[1] + r[3]);
             let mark = measure(format!("end:{}", s.key), |r| r[1] + r[3]);
             (part, mark, old_y + height - y - h)
         });
+        let bottom = Live::new(0.);
+        let edge = bottom.clone();
+        let view = viewport.clone();
+        let page = self.clone();
+        let row_key = row.clone();
+        let anchor = rect.get();
+        tx.read_layout(format!("{}/rows", self.scope), move |_: &mut State, column, tx| {
+            let Some([_, y, _, h]) = column else { return };
+            if h <= view.get() {
+                // A temporary fit isn't a jump to Latest. Freeze the old geometry:
+                // the live rectangles are about to be overwritten by this frame.
+                let mut streaming = page.streaming.clone();
+                if let Some(s) = &mut streaming { s.rect = Live::new(s.rect.get()); }
+                let frozen = Page {
+                    scope: page.scope.clone(), size: page.size, streaming,
+                    viewport: Live::new(page.viewport.get()), rows: vec![(row_key, Live::new(anchor))],
+                };
+                tx.release_stick_bottom(page.scope.clone());
+                saved.0.borrow_mut().positions.insert(path, (Rc::new(frozen), at));
+            } else {
+                edge.set(y + h);
+                tx.scroll_to_instant(path, 0., at.offset[1]);
+            }
+        });
+
         tx.read_layout(key.clone(), move |_: &mut State, layout, tx| {
-            if let Some([_, y, w, h]) = layout {
+            if bottom.get() != 0. && let Some([_, y, w, h]) = layout {
                 let limit = bottom.get() - y - viewport.get();
                 // Measure only text that was already there. Neither more paragraphs
                 // nor a later turn growing should change the wrapping correction.
@@ -187,7 +235,7 @@ impl Page {
                 }).unwrap_or(h);
                 let range = (old_range + through - height).min(limit);
                 // The glyph box can stop a few points short of its line box.
-                let reflow = (width != w && (through - height).abs() > 5.) || into >= limit;
+                let reflow = ((resized_text || width != w) && (through - height).abs() > 5.) || into >= limit;
                 let target = if reflow && into > 0. { into * range.max(0.) / old_range } else { into };
                 // A turn that now fits needs space above it. Stay outside the
                 // transcript's 48-point Latest threshold if the reader was there.
@@ -504,6 +552,7 @@ pub fn markdown(size: f32, chat: bool, scrolls: Scrolls) -> HostNode {
         let selectable = !matches!(a.data("selectable"), Some(Data::Bool(false)));
         // Chat has a separate Markdown button. A drag must not expand to whole source blocks.
         let mut mark = None;
+        let mut diagram_end = None;
         let mut drawn = None;
         if let (Some(row), Some(key)) = (a.string("answerRow"), a.string("partPath")) {
             let mut saved = scrolls.0.borrow_mut();
@@ -514,8 +563,18 @@ pub fn markdown(size: f32, chat: bool, scrolls: Scrolls) -> HostNode {
             if let Some((page, old)) = saved.positions.values().find_map(|(page, _)| {
                 page.streaming.as_ref().filter(|s| s.key == key).map(|s| (page, s))
             }) && old.bytes < bytes
-                && rune::memo::layout_size(&page.scope).is_none_or(|size| size[0] != page.viewport.get()[2])
+                && (page.size != size || rune::memo::layout_size(&page.scope).is_none_or(|size| size[0] != page.viewport.get()[2]))
             {
+                // A rendered diagram has no glyphs. Its fence index stays stable
+                // as more Markdown arrives, even across chunk boundaries.
+                if let Some(prefix) = source.get(..old.bytes).filter(|p| p.contains("mermaid")) {
+                    use rune_kit::markdown::Block;
+                    let blocks = rune_kit::markdown::parse_cached(prefix);
+                    if matches!(blocks.last(), Some(Block::Mermaid(_))) {
+                        let index = blocks.iter().filter(|b| matches!(b, Block::Code(_) | Block::Diff(_) | Block::Mermaid(_))).count() - 1;
+                        diagram_end = Some((index, format!("end:{key}")));
+                    }
+                }
                 mark = Some((0..old.bytes, rune_kit::Highlight::new().key(format!("end:{key}")).bg(rune::Color::WHITE.alpha(0.))));
             }
             if a.flag("streaming") {
@@ -563,7 +622,10 @@ pub fn markdown(size: f32, chat: bool, scrolls: Scrolls) -> HostNode {
             let diagram = frame.clone();
             md = md.code_frame(move |card, c| frame(card, "code", c.index, c.source))
                 .diff_frame(move |card, d| diff(card, "diff", d.index, d.source))
-                .diagram_frame(move |card, d| diagram(card, "diagram", d.index, d.source));
+                .diagram_frame(move |mut card, d| {
+                    if let Some((index, key)) = &diagram_end && *index == d.index { card.set_key(key.clone()); }
+                    diagram(card, "diagram", d.index, d.source)
+                });
         }
         // As for ui.message, refocusing the composer between down and drag loses the anchor.
         let mut body = md.render(&style).w_full().preserve_focus_on_press(chat && selectable);

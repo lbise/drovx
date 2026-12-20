@@ -533,6 +533,84 @@ fn marker_y(rt: &Runtime<State>) -> f32 {
 }
 
 #[test]
+fn fitting_temporarily_does_not_lose_the_reader_or_prevent_latest() {
+    chat(&("long wrapped text ".repeat(116) + "\n\nend marker"), |rt, _, conv| {
+        let resize = |rt: &mut Runtime<State>, width| {
+            rt.set_viewport((width, 900.), 1.);
+            settle(rt);
+        };
+        let y = |rt: &Runtime<State>| rt.presented("r:check:t1").unwrap().0[1].round();
+        resize(rt, 450.);
+        let bottom = y(rt);
+        rt.wheel(300., 400., 1000.);
+        settle(rt);
+        let reading = y(rt);
+        assert!(reading > bottom);
+        resize(rt, 1300.);
+        resize(rt, 450.);
+        assert_eq!(y(rt), reading);
+        assert!(rt.find("pill").is_some());
+        resize(rt, 1300.);
+        rt.key(KeyEvent { key: Key::End, mods: Mods { ctrl: true, ..Default::default() } });
+        settle(rt);
+        resize(rt, 450.);
+        assert_eq!(y(rt), bottom);
+        rt.wheel(300., 400., 1000.);
+        settle(rt);
+        resize(rt, 1300.);
+        let delta = json!({"type":"chat/delta","turnId":"t1","partId":"p","content":"more\n\n".repeat(10)});
+        conv.view.lock().unwrap().take(&action(6, delta, None), &conv.client_id);
+        conv.news.store(true, Ordering::SeqCst);
+        settle(rt);
+        assert!(rt.find("pill").is_some(), "growth after a temporary fit must not rearm following");
+        rt.key(KeyEvent { key: Key::End, mods: Mods { ctrl: true, ..Default::default() } });
+        settle(rt);
+        assert!(rt.find("pill").is_none());
+    });
+}
+
+#[test]
+fn a_diagram_is_the_end_of_the_old_reply_even_without_text() {
+    let edges = (0..18).map(|i| format!("A{i} --> A{}\n", i + 1)).collect::<String>();
+    chat(&format!("```mermaid\nflowchart TD\n{edges}```\n\n"), |rt, _, conv| {
+        let y = |rt: &Runtime<State>| rt.presented("r:check:t1").unwrap().0[1].round();
+        rt.wheel(400., 400., 240.);
+        settle(rt);
+        let reading = y(rt);
+        assert!(rt.find("pill").is_some());
+        rt.update(|s, _| s.rex.toggle_settings());
+        settle(rt);
+        rt.set_viewport((680., 900.), 1.);
+        let delta = json!({"type":"chat/delta","turnId":"t1","partId":"p","content":"more\n\n".repeat(51)});
+        conv.view.lock().unwrap().take(&action(6, delta, None), &conv.client_id);
+        conv.news.store(true, Ordering::SeqCst);
+        settle(rt);
+        rt.update(|s, _| s.rex.close_settings());
+        settle(rt);
+        assert_eq!(y(rt), reading);
+    });
+}
+
+#[test]
+fn resizing_text_reflows_only_the_old_reply() {
+    chat(&("long wrapped text ".repeat(680) + "\n\nend marker\n\n"), |rt, _, conv| {
+        rt.wheel(400., 400., 240.);
+        settle(rt);
+        rt.update(|s, _| s.rex.toggle_settings());
+        settle(rt);
+        rt.update(|s, tx| crate::change_settings(s, tx, |next| next.font_size = 11.));
+        let delta = json!({"type":"chat/delta","turnId":"t1","partId":"p","content":"more\n\n".repeat(51)});
+        conv.view.lock().unwrap().take(&action(6, delta, None), &conv.client_id);
+        conv.news.store(true, Ordering::SeqCst);
+        settle(rt);
+        rt.update(|s, _| s.rex.close_settings());
+        settle(rt);
+        let y = marker_y(rt);
+        assert!((800.0..1000.0).contains(&y), "old end at {y}");
+    });
+}
+
+#[test]
 fn widening_keeps_new_text_below_the_reader() {
     widen_stream(780., 680, "**end marker**", "", 800.0..950.0);
 }

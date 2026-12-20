@@ -666,7 +666,12 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     tx.copy_image(&image);
                 }
             }
-            Request::ScrollToBottom(key) => tx.scroll_to_bottom_instant(key),
+            Request::ScrollToBottom(key) => {
+                for agent in s.agents.values() {
+                    agent.shard.scrolls.follow(&key);
+                }
+                tx.scroll_to_bottom_instant(key);
+            }
             Request::ScrollCenter(key) => tx.scroll_center(key),
         }
         changed = true;
