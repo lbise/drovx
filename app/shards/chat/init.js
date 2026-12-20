@@ -1101,7 +1101,7 @@ function childChat(st, t) {
           turn.user && userBox(st, turn),
           replyBox(st, turn),
           !turn.parts.length && !turn.work.steps.length && kit.meta(live ? "Waiting for the first message…" : "No messages were saved."),
-        ])), { w: "full", maxW: COLUMN, pad: kit.PAD, gap: 20 }),
+        ])), { w: "full", maxW: COLUMN, pad: kit.PAD, gap: 20 }, st.serverSeq),
     kit.rule(),
     kit.meta("Read-only · Pi can’t steer a running subagent.", { w: "full", px: kit.PAD, py: 12 }),
   ]);
@@ -1699,12 +1699,12 @@ function compactionLine(c) {
 
 // Long lists pass the column and its keyed rows separately so Rune can track
 // the first visible turn. Smaller, nested scroll regions need only an offset.
-function scrollCol(props, children, column) {
+function scrollCol(props, children, column, seq) {
   if (!props.scrollY) return ui.col(props, children);
   const views = column
     ? [ui.col(props, []), ui.col(column, []), ...children]
     : [ui.col(props, children)];
-  return ui.rememberScroll({ history: historyRevision, follow: !!props.stickBottom }, views);
+  return ui.rememberScroll({ history: historyRevision, seq, follow: !!props.stickBottom }, views);
 }
 
 // Cap the reading measure when a chat is zoomed to fill the workspace.
@@ -1765,7 +1765,7 @@ function transcript(st) {
       ]),
       // Any after the turns shown (a turn still on its way).
       ...compactions.filter((c) => c.turns > st.turns.length).map(compactionLine),
-    ], { w: "full", maxW: COLUMN, px: kit.PAD, py: 16, gap: 20 }),
+    ], { w: "full", maxW: COLUMN, px: kit.PAD, py: 16, gap: 20 }, st.serverSeq),
     !atBottom && ui.row({ key: "jump", pin: { bottom: 12, left: 0, right: 0 }, w: "full", justify: "center" }, [
       ui.row({
         key: "pill", h: kit.CONTROL, px: 12, gap: 6, radius: kit.CONTROL / 2, align: "center", fill: "raised", border: "input", borderWidth: 1,

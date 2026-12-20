@@ -563,7 +563,7 @@ impl View {
         json!({
             "id": id, "title": title, "cwd": cwd, "connected": self.connected, "ended": self.ended, "status": self.status, "startAgain": self.can_start_again(),
             "loaded": self.chat.is_some(), "agent": agent, "agentStatus": agent_status, "notice": self.notice,
-            "working": working, "turns": turns, "historyRevision": self.history_revision, "pending": pending, "subagents": subagents,
+            "working": working, "turns": turns, "historyRevision": self.history_revision, "serverSeq": self.seq, "pending": pending, "subagents": subagents,
             "completions": completions, "draft": self.draft, "images": self.images.refs("", &self.images.draft), "conversations": conversations, "compactions": compactions,
             "tree": tree, "moving": moving, "reload": reload,
             "contextWindow": context_window, "contextTokens": usage.and_then(|u| u["tokens"].as_u64()),

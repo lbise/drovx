@@ -68,11 +68,13 @@ pub struct Scrolls(Rc<RefCell<ReadingPositions>>);
 #[derive(Default)]
 struct ReadingPositions {
     history: Option<f64>,
+    seq: Option<f64>,
     positions: HashMap<String, (Rc<Page>, rune::ScrollPos)>,
 }
 
 struct Page {
     scope: String,
+    seq: Option<f64>,
     viewport: Live<[f32; 4]>,
     rows: Vec<(String, Live<[f32; 4]>)>,
 }
@@ -91,6 +93,7 @@ impl Scrolls {
             let mut viewport = children.next().ok_or("rememberScroll needs a viewport")?;
             let mut rows = Vec::new();
             if let Some(column) = children.next() {
+                saved.0.borrow_mut().seq = a.number("seq");
                 viewport = viewport.child(column.key("rows").children(children.map(|row| {
                     let Some(key) = row.key_ref() else { return row };
                     let rect = Live::new([0.; 4]);
@@ -99,12 +102,12 @@ impl Scrolls {
                 })));
             }
             Ok(saved.watch(viewport, rows, a.flag("follow")))
-        }).props(|p| matches!(p, "follow" | "history"))
+        }).props(|p| matches!(p, "follow" | "history" | "seq"))
     }
 
     fn watch(&self, viewport: rune::El, rows: Vec<(String, Live<[f32; 4]>)>, follow: bool) -> rune::El {
         let scope = viewport.key_ref().unwrap_or_default().to_owned();
-        let page = Rc::new(Page { scope, viewport: Live::new([0.; 4]), rows });
+        let page = Rc::new(Page { scope, seq: self.0.borrow().seq, viewport: Live::new([0.; 4]), rows });
         let write = self.0.clone();
         // A nested scroller's key (e.g. "scroll" on tool output) repeats across turns.
         viewport.scroll_anchor().drawn_rect_into(&page.viewport)
@@ -126,16 +129,18 @@ impl Scrolls {
     /// a live pane is a new picker, with its selection back on the first row.
     pub fn restore(&self, tx: &mut rune::Tx) {
         tx.live_only();
-        for (path, (page, at)) in self.0.borrow_mut().positions.drain() {
+        let mut saved = self.0.borrow_mut();
+        let seq = saved.seq;
+        for (path, (page, at)) in saved.positions.drain() {
             // Both requests land before paint. Use the old offset if the row disappeared.
             tx.scroll_to_instant(path, 0., at.offset[1]);
-            page.restore_anchor(at.max[1] - at.offset[1], tx);
+            page.restore_anchor(at.max[1] - at.offset[1], page.seq == seq, tx);
         }
     }
 }
 
 impl Page {
-    fn restore_anchor(&self, remaining: f32, tx: &mut rune::Tx) {
+    fn restore_anchor(&self, remaining: f32, unchanged: bool, tx: &mut rune::Tx) {
         let top = self.viewport.get()[1];
         let Some((row, rect)) = self.rows.iter().find(|(_, rect)| {
             let [_, y, _, h] = rect.get();
@@ -144,10 +149,6 @@ impl Page {
         let key = format!("{}/rows/{row}", self.scope);
         let [_, old_y, width, height] = rect.get();
         let into = top - old_y;
-        if into <= 0. {
-            tx.scroll_key_to(key, -into);
-            return;
-        }
 
         // Near the end only part of a turn can scroll above the viewport.
         // Rune delivers these layout reads in order, before applying the scroll.
@@ -164,10 +165,14 @@ impl Page {
         let bottom = measure(format!("{}/rows", self.scope), |r| r[1] + r[3]);
         tx.read_layout(key.clone(), move |_: &mut State, layout, tx| {
             if let Some([_, y, w, h]) = layout {
-                let range = h.min(bottom.get() - y - viewport.get()).max(0.);
-                // Scale with wrapping, not when streaming adds lines below the reader.
-                let reflow = (w < width && h > height) || (w > width && h < height) || into >= range;
-                tx.scroll_key_to(key, if reflow { -into * range / old_range } else { -into });
+                let limit = bottom.get() - y - viewport.get();
+                let range = h.min(limit);
+                // Growth may be new output, not wrapping, if the host advanced.
+                let reflow = (unchanged && w < width && h > height) || (w > width && h < height) || into >= range;
+                let target = if reflow && into > 0. && range > 0. { into * range / old_range } else { into };
+                // A turn that now fits needs space above it. Stay outside the
+                // transcript's 48-point Latest threshold if the reader was there.
+                tx.scroll_key_to(key, -target.min(limit - remaining.min(48.)));
             }
         });
     }

@@ -529,6 +529,62 @@ fn switching_hosts_keeps_the_draft_and_transcript_scrolled_independently() {
 }
 
 #[test]
+fn narrowing_does_not_treat_new_paragraphs_as_wrapping() {
+    chat(&"short\n\n".repeat(60), |rt, _, conv| {
+        let y = |rt: &Runtime<State>| rt.find("u:check:t1").unwrap().1.round();
+        rt.wheel(400., 400., 360.);
+        settle(rt);
+        let reading = y(rt);
+        for append in [false, true] {
+            rt.update(|s, _| s.rex.toggle_settings());
+            settle(rt);
+            rt.set_viewport((680., 900.), 1.);
+            if append {
+                let delta = json!({"type":"chat/delta","turnId":"t1","partId":"p","content":"more\n\n".repeat(100)});
+                conv.view.lock().unwrap().take(&action(6, delta, None), &conv.client_id);
+                conv.news.store(true, Ordering::SeqCst);
+            }
+            settle(rt);
+            rt.update(|s, _| s.rex.close_settings());
+            settle(rt);
+            assert_eq!(y(rt), reading);
+            rt.set_viewport((780., 900.), 1.);
+            settle(rt);
+        }
+    });
+}
+
+#[test]
+fn a_last_turn_that_now_fits_does_not_resume_following() {
+    chat(&"short\n\n".repeat(60), |rt, _, conv| {
+        let send = |seq, update| {
+            conv.view.lock().unwrap().take(&action(seq, update, None), &conv.client_id);
+            conv.news.store(true, Ordering::SeqCst);
+        };
+        send(6, json!({"type":"chat/turnComplete","turnId":"t1","duration":5}));
+        send(7, started("t2", "second question"));
+        send(8, json!({"type":"chat/responsePart","turnId":"t2",
+            "part":{"kind":"markdown","id":"p2","content":"long wrapped text ".repeat(116)}}));
+        settle(rt);
+        rt.wheel(400., 400., 60.);
+        settle(rt);
+        assert!(rt.find("pill").is_some());
+        rt.update(|s, _| s.rex.toggle_settings());
+        settle(rt);
+        rt.set_viewport((1300., 900.), 1.);
+        settle(rt);
+        rt.update(|s, _| s.rex.close_settings());
+        settle(rt);
+        let y = |rt: &Runtime<State>| rt.find("u:check:t2").unwrap().1.round();
+        let reading = y(rt);
+        assert!(rt.find("pill").is_some());
+        send(9, json!({"type":"chat/delta","turnId":"t2","partId":"p2","content":"more\n\n".repeat(10)}));
+        settle(rt);
+        assert_eq!(y(rt), reading);
+    });
+}
+
+#[test]
 fn widening_the_last_answer_does_not_resume_following() {
     chat(&"long wrapped text ".repeat(680), |rt, _, conv| {
         let append = |seq| {
