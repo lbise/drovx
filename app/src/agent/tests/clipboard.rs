@@ -1465,21 +1465,39 @@ fn an_empty_streaming_part_marks_the_start_not_the_end_of_new_text() {
 // Element offsets include the outer transcript, which can move independently.
 fn tool_offset(rt: &Runtime<State>) -> f32 {
     let nodes = rt.elements();
-    let text = nodes.iter().find(|e| e.text.as_deref().is_some_and(|s| s.starts_with("output"))).unwrap();
+    let text = nodes.iter().find(|e| e.path.contains("/output/scroll/") && e.text.as_deref().is_some_and(|s| s.starts_with("output"))).unwrap();
     let viewport = nodes.iter().find(|e| e.path.ends_with("/output/scroll")).unwrap();
     text.scrolled[1] - viewport.scrolled[1]
 }
 
 #[test]
-fn a_tool_call_keeps_the_answer_being_read_open() {
+fn a_tool_call_keeps_the_old_prefix_of_a_growing_answer() {
+    move_answer(true);
+}
+
+#[test]
+fn a_tool_call_keeps_the_earlier_part_of_a_multi_part_answer() {
+    move_answer(false);
+}
+
+fn move_answer(growing: bool) {
     chat(&"old paragraph\n\n".repeat(100), |rt, _, conv| {
+        if !growing {
+            append(conv, 6, json!({"type":"chat/responsePart","turnId":"t1",
+                "part":{"kind":"markdown","id":"short","content":"next part"}}));
+            settle(rt);
+        }
         rt.wheel(400., 400., 360.);
         settle(rt);
-        let y = |rt: &Runtime<State>| rt.elements().into_iter().find(|e| e.text.as_deref() == Some("old paragraph") && !e.path.ends_with("/target")).unwrap().rect[1];
+        let y = |rt: &Runtime<State>| rt.elements().into_iter()
+            .find(|e| e.text.as_deref() == Some("old paragraph") && !e.path.ends_with("/target")).unwrap().rect[1];
         let reading = y(rt);
         rt.update(|s, _| s.rex.toggle_settings());
         settle(rt);
-        let mut seq = 5;
+        if growing {
+            append(conv, 6, json!({"type":"chat/delta","turnId":"t1","partId":"p","content":"more\n\n".repeat(100)}));
+        }
+        let mut seq = 6;
         command("t1", "cmd", "ok", |update| {
             seq += 1;
             append(conv, seq, update);
@@ -1491,6 +1509,69 @@ fn a_tool_call_keeps_the_answer_being_read_open() {
         let new_text = rt.elements().into_iter().find(|e| e.text.as_deref() == Some("new paragraph")).unwrap();
         assert!(new_text.rect[1] > 700., "new text at {}", new_text.rect[1]);
         assert!((y(rt) - reading).abs() < 30., "old text at {}, was {reading}", y(rt));
+    });
+}
+
+#[test]
+fn finishing_a_turn_preserves_multiple_open_previews_after_show_all_and_hide() {
+    chat("working", |rt, _, conv| {
+        let mut seq = 5;
+        commands("t1", |update| {
+            seq += 1;
+            append(conv, seq, update);
+        });
+        rt.set_viewport((780., 1600.), 1.);
+        settle(rt);
+        for step in ["step:t1/cmd1", "step:t1/cmd2", "work:t1", "work:t1"] {
+            rt.click(step);
+            settle(rt);
+        }
+        let outputs = |rt: &Runtime<State>| rt.elements().iter().filter(|e| e.path.ends_with("/output/scroll")).count();
+        assert_eq!(outputs(rt), 2);
+        rt.update(|s, _| s.rex.toggle_settings());
+        settle(rt);
+        append(conv, seq + 1, json!({"type":"chat/turnComplete","turnId":"t1","duration":5}));
+        rt.update(|s, _| s.rex.close_settings());
+        settle(rt);
+        assert_eq!(outputs(rt), 2);
+    });
+}
+
+#[test]
+fn growing_a_tool_result_during_resize_keeps_the_original_lines() {
+    live_output(false);
+}
+
+#[test]
+fn completing_a_tool_result_restores_the_matching_preview_lines() {
+    live_output(true);
+}
+
+fn live_output(tail: bool) {
+    chat("working", |rt, _, conv| {
+        rt.set_viewport((if tail { 1300. } else { 780. }, 900.), 1.);
+        let lines = |from, to| (from..to).map(|i| format!("output {i:03} {}\n", "x".repeat(if tail { 52 } else { 3 }))).collect::<String>();
+        let preview = if tail { lines(58, 121) } else { lines(1, 61) };
+        append(conv, 6, json!({"type":"chat/toolCallStart","turnId":"t1","toolCallId":"cmd","toolName":"bash","displayName":"bash"}));
+        append(conv, 7, json!({"type":"chat/toolCallReady","turnId":"t1","toolCallId":"cmd","confirmed":"not-needed","invocationMessage":"bash","toolInput":r#"{"command":"test"}"#}));
+        append(conv, 8, json!({"type":"chat/toolCallContentChanged","turnId":"t1","toolCallId":"cmd","content":[{"type":"text","text":preview}]}));
+        settle(rt);
+        rt.click("step:t1/cmd");
+        settle(rt);
+        let (x, y) = rt.find("output/scroll").unwrap();
+        rt.wheel(x, y, -340.);
+        settle(rt);
+        assert_eq!(tool_offset(rt), 340.);
+        rt.update(|s, _| s.rex.toggle_settings());
+        settle(rt);
+        if !tail { rt.set_viewport((680., 900.), 1.); }
+        let result = lines(1, if tail { 121 } else { 241 });
+        append(conv, 9, json!({"type":"chat/toolCallComplete","turnId":"t1","toolCallId":"cmd","result":{"success":true,
+            "pastTenseMessage":"ran","content":[{"type":"text","text":result}]}}));
+        rt.update(|s, _| s.rex.close_settings());
+        settle(rt);
+        let expected = 340. + if tail { 57. * 17. } else { 0. };
+        assert!((tool_offset(rt) - expected).abs() < 2., "offset {}, expected {expected}", tool_offset(rt));
     });
 }
 

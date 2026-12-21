@@ -71,6 +71,8 @@ struct ReadingPositions {
     history: Option<f64>,
     streaming: Option<StreamEnd>,
     thought: Option<StreamEnd>,
+    answers: Vec<StreamEnd>,
+    preview: Option<String>,
     commands: Option<String>,
     request: Option<String>,
     positions: HashMap<String, (Rc<Page>, rune::ScrollPos)>,
@@ -92,6 +94,8 @@ struct StreamEnd {
 struct Page {
     text_revision: u64,
     wrapped: Option<String>,
+    preview: Option<String>,
+    answers: Vec<StreamEnd>,
     scope: String,
     streaming: Option<StreamEnd>,
     viewport: Live<[f32; 4]>,
@@ -100,11 +104,12 @@ struct Page {
 
 impl Page {
     fn reading_answer(&self) -> Option<(&StreamEnd, &str, f32)> {
-        let part = self.streaming.as_ref()?;
-        let id = part.key.strip_prefix(&part.row)?.strip_prefix("/answer/")?;
-        let [_, y, _, h] = part.rect.get();
-        let into = self.viewport.get()[1] - y;
-        (0. <= into && into < h).then(|| (part, id, into / h))
+        self.answers.iter().find_map(|part| {
+            let id = part.key.strip_prefix(&part.row)?.strip_prefix("/answer/")?;
+            let [_, y, _, h] = part.rect.get();
+            let into = self.viewport.get()[1] - y;
+            (0. <= into && into < h).then(|| (part, id, into / h))
+        })
     }
 
     fn keep_while_fitting(&self) -> bool {
@@ -212,12 +217,14 @@ impl Scrolls {
         } else {
             viewport.key_ref().unwrap_or_default().to_owned()
         };
-        let streaming = if rows.is_empty() || !follow { None } else {
-            let mut saved = self.0.borrow_mut();
+        let mut saved = self.0.borrow_mut();
+        let (streaming, answers) = if rows.is_empty() || !follow { (None, Vec::new()) } else {
             saved.thought = None;
-            saved.streaming.take()
+            (saved.streaming.take(), std::mem::take(&mut saved.answers))
         };
-        let page = Rc::new(Page { text_revision: self.0.borrow().text_revision, wrapped, scope, streaming, viewport: Live::new([0.; 4]), rows });
+        let preview = if tool.is_some() { saved.preview.take() } else { None };
+        let page = Rc::new(Page { text_revision: saved.text_revision, wrapped, preview, answers, scope, streaming, viewport: Live::new([0.; 4]), rows });
+        drop(saved);
         let write = self.0.clone();
         let mut viewport = viewport;
         if page.scope.starts_with("child-log:") || (page.keep_while_fitting() && page.scope != "editor-viewport") {
@@ -319,21 +326,32 @@ impl Page {
                 // Rune layout selectors omit anonymous segments of a bound path.
                 (path.split('/').filter(|s| !s.starts_with('#')).collect::<Vec<_>>().join("/"), wrapped.clone())
             };
-            let height = Live::new(0.);
-            let measured = height.clone();
+            let bounds = Live::new([0.; 4]);
+            let measured = bounds.clone();
             tx.read_layout(content, move |_: &mut State, rect, _| {
-                if let Some(rect) = rect { measured.set(rect[3]); }
+                if let Some(rect) = rect { measured.set(rect); }
             });
+            let matched = Rc::new(std::cell::Cell::new(None));
+            if self.preview.is_some() {
+                let mark = matched.clone();
+                tx.read_layout(format!("preview:{wrapped}"), move |_: &mut State, rect, _| mark.set(rect));
+            }
             tx.read_layout(viewport, move |_: &mut State, rect, tx| {
                 let Some([_, _, w, h]) = rect else {
                     tx.scroll_to_instant(path, 0., at.offset[1]);
                     return;
                 };
-                let range = height.get() - h;
+                let [_, y, _, height] = bounds.get();
+                // The live preview can be a tail of the completed output. The
+                // text sits six points inside each edge of its content column.
+                let (start, range) = match matched.get() {
+                    Some([_, top, _, lines]) => (top - y - 6., lines + 12. - h),
+                    None => (0., height - h),
+                };
                 let offset = if (resized_text || w != at.viewport[0]) && range > 0. {
                     at.offset[1] * range / at.max[1]
                 } else { at.offset[1] };
-                tx.scroll_to_instant(path, 0., offset);
+                tx.scroll_to_instant(path, 0., start + offset);
             });
             return;
         }
@@ -372,8 +390,10 @@ impl Page {
         // can change wrapping even when the pane width has not changed.
         let moved = self.reading_answer().map(|(part, id, fraction)| {
             let key = format!("prose:{}:{id}", part.row);
+            let start = measure(key.clone(), |r| r[1]);
             let height = measure(key.clone(), |r| r[3]);
-            (key, height, fraction)
+            let mark = measure(format!("end:{key}"), |r| r[1] + r[3]);
+            (key, start, height, mark, fraction)
         });
         let bottom = Live::new(0.);
         let edge = bottom.clone();
@@ -395,7 +415,8 @@ impl Page {
                 let mut streaming = page.streaming.clone();
                 if let Some(s) = &mut streaming { s.rect = Live::new(s.rect.get()); }
                 let frozen = Page {
-                    scope: page.scope.clone(), text_revision: page.text_revision, wrapped: None, streaming,
+                    scope: page.scope.clone(), text_revision: page.text_revision, wrapped: None, preview: None, streaming,
+                    answers: page.answers.iter().cloned().map(|mut a| { a.rect = Live::new(a.rect.get()); a }).collect(),
                     viewport: Live::new(page.viewport.get()), rows: vec![(row_key, Live::new(anchor))],
                 };
                 tx.release_stick_bottom(page.scope.clone());
@@ -408,8 +429,9 @@ impl Page {
 
         tx.read_layout(key.clone(), move |_: &mut State, layout, tx| {
             if bottom.get() != 0. && let Some([_, y, w, h]) = layout {
-                if let Some((prose, height, fraction)) = moved && height.get() > 0. {
-                    tx.scroll_key_to(prose, -height.get() * fraction);
+                if let Some((prose, start, height, mark, fraction)) = moved && height.get() > 0. {
+                    let through = if mark.get() != 0. { mark.get() - start.get() } else { height.get() };
+                    tx.scroll_key_to(prose, -through * fraction);
                     return;
                 }
                 let limit = bottom.get() - y - viewport.get();
@@ -740,6 +762,20 @@ pub fn message(default_size: f32, scrolls: Scrolls) -> HostNode {
             .wrap_anywhere()
             .selectable(true)
             .preserve_focus_on_press(true);
+        if let Some(id) = a.string("output") {
+            let mut saved = scrolls.0.borrow_mut();
+            let scope = format!("tool:{id}");
+            if let Some((page, _)) = saved.positions.values().find(|(page, _)| page.scope == scope)
+                && let (Some(old), Some(path)) = (&page.preview, &page.wrapped)
+                && old != source && let Some(start) = source.find(old)
+            {
+                let mut end = start + old.len();
+                if old.ends_with('\n') && end < source.len() { end = source.ceil_char_boundary(end + 1); }
+                message = message.text_highlight(rune::TextHighlight::new(start..end, rune::Color::WHITE.alpha(0.)).key(format!("preview:{path}")));
+            }
+            // The host sends a small rolling tail, not the whole live result.
+            if a.flag("streaming") { saved.preview = Some(source.to_owned()); }
+        }
         // Reading a host prop consumes it; leave ordinary message keys to Rune.
         if let Some(row) = a.string("answerRow") && let Some(key) = a.string("key") {
             let mut saved = scrolls.0.borrow_mut();
@@ -764,7 +800,7 @@ pub fn message(default_size: f32, scrolls: Scrolls) -> HostNode {
         }
         Ok(message.link_menu(false).on_link(crate::links::activate).on_link_hover(crate::links::hover))
     })
-    .props(|p| matches!(p, "key" | "size" | "mono" | "color" | "answerRow" | "streaming"))
+    .props(|p| matches!(p, "key" | "size" | "mono" | "color" | "answerRow" | "streaming" | "output"))
 }
 
 // Rune numbers code and diagram sources together, but numbers diffs separately.
@@ -804,9 +840,14 @@ pub fn markdown(size: f32, chat: bool, scrolls: Scrolls) -> HostNode {
             // prefix through the *current* Markdown, including links completed
             // since the last frame. The highlight rectangle ends at its last glyph.
             if let Some((page, old)) = saved.positions.values().find_map(|(page, _)| {
+                if a.flag("step") && let Some((part, id, _)) = page.reading_answer()
+                    && key == format!("prose:{}:{id}", part.row)
+                {
+                    return Some((page, part));
+                }
                 page.streaming.as_ref().filter(|s| s.key == key).map(|s| (page, s))
             }) && let Some(end) = old.bytes && end > 0 && end < bytes
-                && (page.text_revision != saved.text_revision || rune::memo::layout_size(&page.scope).is_none_or(|size| size[0] != page.viewport.get()[2]))
+                && (a.flag("step") || page.text_revision != saved.text_revision || rune::memo::layout_size(&page.scope).is_none_or(|size| size[0] != page.viewport.get()[2]))
             {
                 // A rendered diagram has no glyphs. Its fence index stays stable
                 // as more Markdown arrives, even across chunk boundaries.
@@ -817,10 +858,15 @@ pub fn markdown(size: f32, chat: bool, scrolls: Scrolls) -> HostNode {
                 }
                 mark = Some((0..end, rune_kit::Highlight::new().key(format!("end:{key}")).bg(rune::Color::WHITE.alpha(0.))));
             }
-            if a.flag("streaming") || a.flag("step") {
+            if a.flag("active") || a.flag("step") {
                 let rect = Live::new([0.; 4]);
                 let end = StreamEnd { row: row.into(), key: key.into(), bytes: Some(bytes), rect: rect.clone() };
-                if a.flag("streaming") { saved.streaming = Some(end); } else { saved.thought = Some(end); }
+                if a.flag("step") {
+                    saved.thought = Some(end);
+                } else {
+                    if a.flag("streaming") { saved.streaming = Some(end.clone()); }
+                    saved.answers.push(end);
+                }
                 drawn = Some(rect);
             }
         }
@@ -873,7 +919,7 @@ pub fn markdown(size: f32, chat: bool, scrolls: Scrolls) -> HostNode {
         if let Some(rect) = drawn { body = body.drawn_rect_into(&rect); }
         Ok(body)
     })
-    .props(|p| matches!(p, "source" | "streaming" | "step" | "answerRow" | "partPath" | "selectable" | "onCopyCode" | "copiedCode" | "key"))
+    .props(|p| matches!(p, "source" | "streaming" | "active" | "step" | "answerRow" | "partPath" | "selectable" | "onCopyCode" | "copiedCode" | "key"))
 }
 
 /// rune-kit's Markdown look in the theme's colours (by name) and the text size.

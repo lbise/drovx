@@ -1311,11 +1311,14 @@ function cut(text) {
 
 // A block of monospaced text (a step's input or output), selectable, scrolling when long, with
 // its copy button.
-function codeBlock(body, key, text, color, copyKey, copyHelp, source) {
+function codeBlock(body, key, text, color, copyKey, copyHelp, source, live) {
   return ui.box({ key, w: "full", fill: "surface", radius: 6, hoverGroup: true }, [
     scrollCol({ key: "scroll", w: "full", px: 10, maxH: 320, scrollY: true }, [
       ui.col({ key: "content", w: "full", py: 6 }, [
-        ui.message(cut(text), { size: kit.size.xs, mono: true, color: color || "text" }),
+        ui.message(cut(text), {
+          size: kit.size.xs, mono: true, color: color || "text",
+          output: key === "output" ? copyKey : null, streaming: !!live,
+        }),
       ]),
     ], null, copyKey, `${body}/${key}/scroll`),
     ui.box({ key: "copy", pin: { top: 4, right: 4 }, fill: "surface", radius: 4, revealOnHover: true }, [copyButton(copyKey, copyHelp || "Copy", source || text)]),
@@ -1350,7 +1353,7 @@ function stepBody(t, s, indent) {
     if (d.diff) parts.push(ui.row({ key: "diff-label", w: "full", align: "center" }, [
       kit.label("Diff", { grow: 1 }), copyButton(`${k}:diff`, "Copy diff", d.diff),
     ]), ui.markdown("```diff\n" + d.diff.replace(/\n$/, "") + "\n```", { key: "diff" }));
-    if (d.output) parts.push(kit.label("Output", { key: "output-label" }), codeBlock(body, "output", d.output, d.state === "failed" ? "danger" : "text", `${k}:out`, "Copy the output"));
+    if (d.output) parts.push(kit.label("Output", { key: "output-label" }), codeBlock(body, "output", d.output, d.state === "failed" ? "danger" : "text", `${k}:out`, "Copy the output", null, s.state === "running"));
     if (d.error) parts.push(codeBlock(body, "error", d.error, "danger", `${k}:err`, "Copy the error"));
   }
   return ui.col({ key: body, w: "full", pl: indent, pr: 4, pt: 2, pb: 8, gap: 6, enter: "fade" }, parts);
@@ -1382,18 +1385,7 @@ function step(t, s, first, last) {
   return ui.col({ key: s.id, w: "full", enter: "fade slide-up", exit: "fade" }, [
     ui.row({
       key: `step:${key}`, w: "full", minH: kit.CONTROL, pr: 6, gap: 8, align: "center", radius: 6, hover: "hover", cursor: "pointer",
-      help: open ? "Close the step" : "Open the step", onPress: () => {
-        openSteps[key] = !open;
-        // Keep an explicitly opened live preview as the finished rail's detail.
-        const state = openWork[t.id];
-        if (!state || state.detail) {
-          if (!open) openWork[t.id] = { detail: s.id };
-          else if (state?.detail === s.id) {
-            const other = t.work.steps.find((step) => openSteps[`${t.id}/${step.id}`]);
-            openWork[t.id] = other ? { detail: other.id } : null;
-          }
-        }
-      },
+      help: open ? "Close the step" : "Open the step", onPress: () => { openSteps[key] = !open; },
     }, [
       ui.col({ key: "node", w: 22, h: kit.CONTROL, align: "center" }, [
         ui.box({ key: "up", w: 1, grow: 1, fill: first ? null : "border" }, []),
@@ -1485,6 +1477,7 @@ function workTrace(t, steps) {
   ]);
 
   const detail = state && steps.find((s) => s.id === state.detail);
+  const previews = expanded ? [] : steps.filter((s) => s !== detail && openSteps[`${t.id}/${s.id}`]);
   const rail = [history];
   for (const s of shown) {
     const failed = failedStep(s);
@@ -1509,6 +1502,7 @@ function workTrace(t, steps) {
   return ui.col({ key: "trace", w: "full", fill: "canvas", enter: "fade", layout: true }, [
     ui.row({ key: "rail", w: "full", px: narrow ? 6 : 14, py: 7, gap: narrow ? 2 : 6, align: "center" }, rail),
     expanded && stepLog(t, steps, state),
+    ...previews.map((s, i) => step(t, s, i === 0, i === previews.length - 1)),
     detail && stepBody(t, detail, 12),
   ]);
 }
@@ -1598,7 +1592,7 @@ function answerParts(row, t) {
     }
     const prefix = `block:${t.id}:${p.id}:`;
     return ui.markdown(p.text, {
-      key: p.id, answerRow: row, partPath: `${row}/answer/${p.id}`, streaming: running && i === t.parts.length - 1,
+      key: p.id, answerRow: row, partPath: `${row}/answer/${p.id}`, streaming: running && i === t.parts.length - 1, active: running,
       onCopyCode: (e) => copy(prefix + e.block, e.text),
       copiedCode: copied?.startsWith(prefix) ? copied.slice(prefix.length) : null,
     });
