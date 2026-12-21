@@ -1471,6 +1471,114 @@ fn tool_offset(rt: &Runtime<State>) -> f32 {
 }
 
 #[test]
+fn a_tool_call_keeps_the_answer_being_read_open() {
+    chat(&"old paragraph\n\n".repeat(100), |rt, _, conv| {
+        rt.wheel(400., 400., 360.);
+        settle(rt);
+        let y = |rt: &Runtime<State>| rt.elements().into_iter().find(|e| e.text.as_deref() == Some("old paragraph") && !e.path.ends_with("/target")).unwrap().rect[1];
+        let reading = y(rt);
+        rt.update(|s, _| s.rex.toggle_settings());
+        settle(rt);
+        let mut seq = 5;
+        command("t1", "cmd", "ok", |update| {
+            seq += 1;
+            append(conv, seq, update);
+        });
+        append(conv, seq + 1, json!({"type":"chat/responsePart","turnId":"t1",
+            "part":{"kind":"markdown","id":"next","content":"new paragraph\n\n".repeat(110)}}));
+        rt.update(|s, _| s.rex.close_settings());
+        settle(rt);
+        let new_text = rt.elements().into_iter().find(|e| e.text.as_deref() == Some("new paragraph")).unwrap();
+        assert!(new_text.rect[1] > 700., "new text at {}", new_text.rect[1]);
+        assert!((y(rt) - reading).abs() < 30., "old text at {}, was {reading}", y(rt));
+    });
+}
+
+#[test]
+fn an_open_preview_survives_new_commands() {
+    chat("working", |rt, _, conv| {
+        let mut seq = 5;
+        let mut add = |id| command("t1", id, &"output\n".repeat(80), |update| {
+            seq += 1;
+            append(conv, seq, update);
+        });
+        for id in ["a", "b", "c"] { add(id); }
+        rt.set_viewport((780., 1300.), 1.);
+        settle(rt);
+        rt.click("step:t1/a");
+        settle(rt);
+        let (x, y) = rt.find("output/scroll").unwrap();
+        rt.wheel(x, y, -180.);
+        settle(rt);
+        assert_eq!(tool_offset(rt), 180.);
+        rt.update(|s, _| s.rex.toggle_settings());
+        settle(rt);
+        add("d");
+        rt.update(|s, _| s.rex.close_settings());
+        settle(rt);
+        assert_eq!(tool_offset(rt), 180.);
+    });
+}
+
+#[test]
+fn closing_a_sibling_does_not_close_the_selected_preview() {
+    chat("working", |rt, _, conv| {
+        let mut seq = 5;
+        for id in ["a", "b"] {
+            command("t1", id, &"output\n".repeat(80), |update| {
+                seq += 1;
+                append(conv, seq, update);
+            });
+        }
+        rt.set_viewport((780., 1500.), 1.);
+        settle(rt);
+        for step in ["step:t1/a", "step:t1/b", "step:t1/a"] {
+            rt.click(step);
+            settle(rt);
+        }
+        let (x, y) = rt.find("output/scroll").unwrap();
+        rt.wheel(x, y, -180.);
+        settle(rt);
+        assert_eq!(tool_offset(rt), 180.);
+        rt.update(|s, _| s.rex.toggle_settings());
+        settle(rt);
+        append(conv, seq + 1, json!({"type":"chat/turnComplete","turnId":"t1","duration":5}));
+        rt.update(|s, _| s.rex.close_settings());
+        settle(rt);
+        assert_eq!(tool_offset(rt), 180.);
+    });
+}
+
+#[test]
+fn widening_a_wrapped_tool_result_keeps_the_same_fraction() {
+    chat("working", |rt, _, conv| {
+        let mut seq = 5;
+        command("t1", "cmd", &"output long wrapped text long wrapped text long wrapped text\n".repeat(100), |update| {
+            seq += 1;
+            append(conv, seq, update);
+        });
+        rt.set_viewport((520., 900.), 1.);
+        settle(rt);
+        rt.click("step:t1/cmd");
+        settle(rt);
+        let (x, y) = rt.find("output/scroll").unwrap();
+        rt.wheel(x, y, -2000.);
+        settle(rt);
+        assert_eq!(tool_offset(rt), 2000.);
+        for width in [1300., 520.] {
+            rt.update(|s, _| s.rex.toggle_settings());
+            settle(rt);
+            rt.set_viewport((width, 900.), 1.);
+            settle(rt);
+            rt.update(|s, _| s.rex.close_settings());
+            settle(rt);
+            assert!(tool_offset(rt) > 0.);
+        }
+        assert!((tool_offset(rt) - 2000.).abs() < 2., "offset {}", tool_offset(rt));
+    });
+}
+
+#[test]
 fn showing_all_steps_keeps_the_same_tool_result() {
     chat("working", |rt, _, conv| {
         let mut seq = 5;

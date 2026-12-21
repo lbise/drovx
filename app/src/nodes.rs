@@ -91,7 +91,7 @@ struct StreamEnd {
 
 struct Page {
     text_revision: u64,
-    editor: Option<String>,
+    wrapped: Option<String>,
     scope: String,
     streaming: Option<StreamEnd>,
     viewport: Live<[f32; 4]>,
@@ -99,6 +99,14 @@ struct Page {
 }
 
 impl Page {
+    fn reading_answer(&self) -> Option<(&StreamEnd, &str, f32)> {
+        let part = self.streaming.as_ref()?;
+        let id = part.key.strip_prefix(&part.row)?.strip_prefix("/answer/")?;
+        let [_, y, _, h] = part.rect.get();
+        let into = self.viewport.get()[1] - y;
+        (0. <= into && into < h).then(|| (part, id, into / h))
+    }
+
     fn keep_while_fitting(&self) -> bool {
         matches!(self.scope.as_str(), "editor-viewport" | "attachments" | "commands" | "questions") || self.scope.starts_with("tool:")
             || self.scope.starts_with("field:") || self.scope.starts_with("picker-")
@@ -113,6 +121,12 @@ fn step_id(tool: &str) -> &str {
 impl Scrolls {
     pub fn text_changed(&self) {
         self.0.borrow_mut().text_revision += 1;
+    }
+
+    pub fn reading_answer(&self, history: Option<f64>) -> Option<String> {
+        let saved = self.0.borrow();
+        if saved.history != history { return None; }
+        saved.positions.values().find_map(|(page, _)| page.reading_answer().map(|(part, _, _)| part.key.clone()))
     }
 
     pub fn layout_revision(&self) -> (u64, bool) {
@@ -186,11 +200,11 @@ impl Scrolls {
                     row.drawn_rect_into(&rect)
                 })));
             }
-            Ok(saved.watch(viewport, rows, a.flag("follow"), a.string("tool"), None))
-        }).props(|p| matches!(p, "follow" | "history" | "workRow" | "pane" | "tool" | "attachments" | "openSteps" | "picker" | "request" | "commands" | "pending"))
+            Ok(saved.watch(viewport, rows, a.flag("follow"), a.string("tool"), a.string("toolPath").map(str::to_owned)))
+        }).props(|p| matches!(p, "follow" | "history" | "workRow" | "pane" | "tool" | "toolPath" | "attachments" | "openSteps" | "picker" | "request" | "commands" | "pending"))
     }
 
-    fn watch(&self, viewport: rune::El, rows: Vec<(String, Live<[f32; 4]>)>, follow: bool, tool: Option<&str>, editor: Option<String>) -> rune::El {
+    fn watch(&self, viewport: rune::El, rows: Vec<(String, Live<[f32; 4]>)>, follow: bool, tool: Option<&str>, wrapped: Option<String>) -> rune::El {
         let scope = if let Some(id) = tool {
             format!("tool:{id}")
         } else if viewport.key_ref() == Some("editor-viewport") {
@@ -203,7 +217,7 @@ impl Scrolls {
             saved.thought = None;
             saved.streaming.take()
         };
-        let page = Rc::new(Page { text_revision: self.0.borrow().text_revision, editor, scope, streaming, viewport: Live::new([0.; 4]), rows });
+        let page = Rc::new(Page { text_revision: self.0.borrow().text_revision, wrapped, scope, streaming, viewport: Live::new([0.; 4]), rows });
         let write = self.0.clone();
         let mut viewport = viewport;
         if page.scope.starts_with("child-log:") || (page.keep_while_fitting() && page.scope != "editor-viewport") {
@@ -296,16 +310,20 @@ impl Page {
     fn restore_anchor(self: Rc<Self>, path: String, at: rune::ScrollPos, revision: u64, saved: Scrolls, tx: &mut rune::Tx) {
         let remaining = at.max[1] - at.offset[1];
         let resized_text = revision != self.text_revision;
-        if let Some(editor) = &self.editor {
-            // The editor can still overflow after widening. Restore the same
-            // fraction of the wrapped text rather than clamping to the bottom.
+        if let Some(wrapped) = &self.wrapped {
+            // Preserve the fraction of wrapped text on reflow, but the exact
+            // offset when only the text grew.
+            let (viewport, content) = if self.scope.starts_with("tool:") {
+                (wrapped.clone(), format!("{wrapped}/content"))
+            } else {
+                // Rune layout selectors omit anonymous segments of a bound path.
+                (path.split('/').filter(|s| !s.starts_with('#')).collect::<Vec<_>>().join("/"), wrapped.clone())
+            };
             let height = Live::new(0.);
             let measured = height.clone();
-            tx.read_layout(editor.clone(), move |_: &mut State, rect, _| {
+            tx.read_layout(content, move |_: &mut State, rect, _| {
                 if let Some(rect) = rect { measured.set(rect[3]); }
             });
-            // Rune layout selectors omit the anonymous segments of a bound path.
-            let viewport = path.split('/').filter(|s| !s.starts_with('#')).collect::<Vec<_>>().join("/");
             tx.read_layout(viewport, move |_: &mut State, rect, tx| {
                 let Some([_, _, w, h]) = rect else {
                     tx.scroll_to_instant(path, 0., at.offset[1]);
@@ -350,6 +368,13 @@ impl Page {
             let mark = measure(format!("end:{}", s.key), |r| r[1] + r[3]);
             (part, mark, old_y + height - y - if empty { 0. } else { h }, s.bytes.is_none())
         });
+        // A tool can move this answer under the work log. Its new indentation
+        // can change wrapping even when the pane width has not changed.
+        let moved = self.reading_answer().map(|(part, id, fraction)| {
+            let key = format!("prose:{}:{id}", part.row);
+            let height = measure(key.clone(), |r| r[3]);
+            (key, height, fraction)
+        });
         let bottom = Live::new(0.);
         let edge = bottom.clone();
         let view = viewport.clone();
@@ -370,7 +395,7 @@ impl Page {
                 let mut streaming = page.streaming.clone();
                 if let Some(s) = &mut streaming { s.rect = Live::new(s.rect.get()); }
                 let frozen = Page {
-                    scope: page.scope.clone(), text_revision: page.text_revision, editor: None, streaming,
+                    scope: page.scope.clone(), text_revision: page.text_revision, wrapped: None, streaming,
                     viewport: Live::new(page.viewport.get()), rows: vec![(row_key, Live::new(anchor))],
                 };
                 tx.release_stick_bottom(page.scope.clone());
@@ -383,6 +408,10 @@ impl Page {
 
         tx.read_layout(key.clone(), move |_: &mut State, layout, tx| {
             if bottom.get() != 0. && let Some([_, y, w, h]) = layout {
+                if let Some((prose, height, fraction)) = moved && height.get() > 0. {
+                    tx.scroll_key_to(prose, -height.get() * fraction);
+                    return;
+                }
                 let limit = bottom.get() - y - viewport.get();
                 // Measure only text that was already there. Neither more paragraphs
                 // nor a later turn growing should change the wrapping correction.

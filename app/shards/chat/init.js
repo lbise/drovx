@@ -1311,11 +1311,13 @@ function cut(text) {
 
 // A block of monospaced text (a step's input or output), selectable, scrolling when long, with
 // its copy button.
-function codeBlock(key, text, color, copyKey, copyHelp, source) {
+function codeBlock(body, key, text, color, copyKey, copyHelp, source) {
   return ui.box({ key, w: "full", fill: "surface", radius: 6, hoverGroup: true }, [
-    scrollCol({ key: "scroll", w: "full", px: 10, py: 6, maxH: 320, scrollY: true }, [
-      ui.message(cut(text), { size: kit.size.xs, mono: true, color: color || "text" }),
-    ], null, copyKey),
+    scrollCol({ key: "scroll", w: "full", px: 10, maxH: 320, scrollY: true }, [
+      ui.col({ key: "content", w: "full", py: 6 }, [
+        ui.message(cut(text), { size: kit.size.xs, mono: true, color: color || "text" }),
+      ]),
+    ], null, copyKey, `${body}/${key}/scroll`),
     ui.box({ key: "copy", pin: { top: 4, right: 4 }, fill: "surface", radius: 4, revealOnHover: true }, [copyButton(copyKey, copyHelp || "Copy", source || text)]),
   ]);
 }
@@ -1326,6 +1328,7 @@ function stepBody(t, s, indent) {
   const d = t.child ? s : chat.step(t.id, s.id);
   if (!d) return null;
   const k = `${t.id}/${s.id}`;
+  const body = `body:${t.row}:${s.id}`;
   const parts = [];
   if (d.kind === "thinking") {
     // Thinking reads quieter than the answer.
@@ -1338,8 +1341,8 @@ function stepBody(t, s, indent) {
     parts.push(ui.markdown(d.text || "", { key, answerRow: t.row, partPath: key, step: true }));
   } else {
     // A command shows as its command line, an edit as its diff; other tools as their input.
-    if (d.input && s.group !== "command" && !(s.group === "edit" && d.diff)) parts.push(kit.label("Input", { key: "input-label" }), codeBlock("input", d.input, null, `${k}:in`, "Copy the input"));
-    if (s.group === "command" && d.input) parts.push(codeBlock("command", `$ ${d.input}`, null, `${k}:cmd`, "Copy the command", d.input));
+    if (d.input && s.group !== "command" && !(s.group === "edit" && d.diff)) parts.push(kit.label("Input", { key: "input-label" }), codeBlock(body, "input", d.input, null, `${k}:in`, "Copy the input"));
+    if (s.group === "command" && d.input) parts.push(codeBlock(body, "command", `$ ${d.input}`, null, `${k}:cmd`, "Copy the command", d.input));
     (d.images || []).forEach((src, i) => parts.push(ui.col({ key: `image-${i}`, w: "full" }, [
       ui.image({ src, label: `Picture the agent read (${s.label})`, maxW: 480, maxH: 360, radius: 6 }),
       kit.iconButton("copy", () => chat.copyImage(src), { key: "copy", help: "Copy image" }),
@@ -1347,10 +1350,10 @@ function stepBody(t, s, indent) {
     if (d.diff) parts.push(ui.row({ key: "diff-label", w: "full", align: "center" }, [
       kit.label("Diff", { grow: 1 }), copyButton(`${k}:diff`, "Copy diff", d.diff),
     ]), ui.markdown("```diff\n" + d.diff.replace(/\n$/, "") + "\n```", { key: "diff" }));
-    if (d.output) parts.push(kit.label("Output", { key: "output-label" }), codeBlock("output", d.output, d.state === "failed" ? "danger" : "text", `${k}:out`, "Copy the output"));
-    if (d.error) parts.push(codeBlock("error", d.error, "danger", `${k}:err`, "Copy the error"));
+    if (d.output) parts.push(kit.label("Output", { key: "output-label" }), codeBlock(body, "output", d.output, d.state === "failed" ? "danger" : "text", `${k}:out`, "Copy the output"));
+    if (d.error) parts.push(codeBlock(body, "error", d.error, "danger", `${k}:err`, "Copy the error"));
   }
-  return ui.col({ key: `body:${k}`, w: "full", pl: indent, pr: 4, pt: 2, pb: 8, gap: 6, enter: "fade" }, parts);
+  return ui.col({ key: body, w: "full", pl: indent, pr: 4, pt: 2, pb: 8, gap: 6, enter: "fade" }, parts);
 }
 
 // The running step's last lines: a command's output, the thinking as it comes.
@@ -1382,7 +1385,14 @@ function step(t, s, first, last) {
       help: open ? "Close the step" : "Open the step", onPress: () => {
         openSteps[key] = !open;
         // Keep an explicitly opened live preview as the finished rail's detail.
-        if (!openWork[t.id] || openWork[t.id].detail) openWork[t.id] = open ? null : { detail: s.id };
+        const state = openWork[t.id];
+        if (!state || state.detail) {
+          if (!open) openWork[t.id] = { detail: s.id };
+          else if (state?.detail === s.id) {
+            const other = t.work.steps.find((step) => openSteps[`${t.id}/${step.id}`]);
+            openWork[t.id] = other ? { detail: other.id } : null;
+          }
+        }
       },
     }, [
       ui.col({ key: "node", w: 22, h: kit.CONTROL, align: "center" }, [
@@ -1457,7 +1467,7 @@ function workTrace(t, steps) {
   const expanded = state && !state.detail;
   const narrow = editorWidth < kit.size.md * 38;
   const limit = live || steps.length > 5 || editorWidth < kit.size.md * 22 ? 3 : 5;
-  const shown = steps.slice(-limit);
+  const shown = live ? steps.filter((s, i) => i >= steps.length - limit || openSteps[`${t.id}/${s.id}`]) : steps.slice(-limit);
   const hidden = steps.length - shown.length;
   const failures = steps.filter(failedStep).length;
   const title = `${steps.length} step${steps.length === 1 ? "" : "s"}${failures ? ` · ${failures} failed` : ""}`;
@@ -1656,6 +1666,16 @@ function replyBox(st, t) {
     if (child) children.push(child);
     return !child;
   });
+  // A tool call turns the preceding answer into a normally folded Text step.
+  if (st.readingAnswer && !t.child) {
+    const i = steps.findIndex((s) => `${row}/answer/${s.id}` === st.readingAnswer);
+    if (i >= 0) {
+      const id = steps[i].id;
+      openSteps[`${t.id}/${id}`] = true;
+      openWork[t.id] = openWork[t.id] && !openWork[t.id].detail
+        ? { filter: "all", page: Math.floor(i / PAGE) } : { detail: id };
+    }
+  }
   const trace = steps.length ? workTrace({ ...t, row }, steps) : null;
   // Until the first answer arrives, the work log is the old end of this reply.
   if (trace) sections.push(running && !parts.length ? ui.rememberScroll({ workRow: row }, [trace]) : trace);
@@ -1709,12 +1729,12 @@ function compactionLine(c) {
 
 // Long lists pass the column and its keyed rows separately so Rune can track
 // the first visible turn. Smaller, nested scroll regions need only an offset.
-function scrollCol(props, children, column, tool) {
+function scrollCol(props, children, column, tool, toolPath) {
   if (!props.scrollY) return ui.col(props, children);
   const views = column
     ? [ui.col(props, []), ui.col(column, []), ...children]
     : [ui.col(props, children)];
-  return ui.rememberScroll({ tool, follow: !!props.stickBottom }, views);
+  return ui.rememberScroll({ tool, toolPath, follow: !!props.stickBottom }, views);
 }
 
 // Cap the reading measure when a chat is zoomed to fill the workspace.

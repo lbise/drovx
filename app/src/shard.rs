@@ -186,9 +186,9 @@ fn start(name: &str, chat: Option<&str>, scrolls: &crate::nodes::Scrolls, dir: &
                 }
             });
     }
-    let chat = chat.map(str::to_owned);
+    let chat = chat.map(|id| (id.to_owned(), scrolls.clone()));
     let options = options
-        .setup(move |host| crate::host::install(host, &host_dir, &theme, app, chat.as_deref()))
+        .setup(move |host| crate::host::install(host, &host_dir, &theme, app, chat.clone()))
         .on_log(move |level, line| {
             if level == LogLevel::Error {
                 errored.set(true);
