@@ -1472,15 +1472,20 @@ fn tool_offset(rt: &Runtime<State>) -> f32 {
 
 #[test]
 fn a_tool_call_keeps_the_old_prefix_of_a_growing_answer() {
-    move_answer(true);
+    move_answer(true, false);
 }
 
 #[test]
 fn a_tool_call_keeps_the_earlier_part_of_a_multi_part_answer() {
-    move_answer(false);
+    move_answer(false, false);
 }
 
-fn move_answer(growing: bool) {
+#[test]
+fn a_tool_call_keeps_an_answer_starting_below_the_top_edge() {
+    move_answer(false, true);
+}
+
+fn move_answer(growing: bool, beginning: bool) {
     chat(&"old paragraph\n\n".repeat(100), |rt, _, conv| {
         if !growing {
             append(conv, 6, json!({"type":"chat/responsePart","turnId":"t1",
@@ -1491,6 +1496,12 @@ fn move_answer(growing: bool) {
         settle(rt);
         let y = |rt: &Runtime<State>| rt.elements().into_iter()
             .find(|e| e.text.as_deref() == Some("old paragraph") && !e.path.ends_with("/target")).unwrap().rect[1];
+        if beginning {
+            let top = rt.presented("transcript-frame").unwrap().0[1];
+            rt.wheel(400., 400., top + 10. - y(rt));
+            settle(rt);
+            assert!((y(rt) - top - 10.).abs() < 1.);
+        }
         let reading = y(rt);
         rt.update(|s, _| s.rex.toggle_settings());
         settle(rt);
@@ -1508,7 +1519,44 @@ fn move_answer(growing: bool) {
         settle(rt);
         let new_text = rt.elements().into_iter().find(|e| e.text.as_deref() == Some("new paragraph")).unwrap();
         assert!(new_text.rect[1] > 700., "new text at {}", new_text.rect[1]);
-        assert!((y(rt) - reading).abs() < 30., "old text at {}, was {reading}", y(rt));
+        assert!((y(rt) - reading).abs() < 3., "old text at {}, was {reading}", y(rt));
+    });
+}
+
+#[test]
+fn a_hidden_child_does_not_supply_the_parent_answer_or_reopen_closed_steps() {
+    chat(&"parent line\n\n".repeat(90), |rt, _, conv| {
+        conv.view.lock().unwrap().connected = true;
+        append(conv, 6, json!({"type":"drovx/subagent","task":{"id":"run","title":"Inspect","status":"running","model":"sample/fast"},
+            "append":[{"role":"assistant","text":"child line\n\n".repeat(80)}]}));
+        settle(rt);
+        rt.key_with(KeyEvent { key: Key::Command('s'), mods: Mods { alt: true, ..Default::default() } },
+            rune::PhysicalKeyCode::KeyS, Some('s'));
+        settle(rt);
+        assert!(rt.find("back-parent").is_some());
+        rt.wheel(400., 400., 360.);
+        settle(rt);
+        rt.click("back-parent");
+        settle(rt);
+        let history = conv.describe()["historyRevision"].as_f64();
+        assert_eq!(rt.state.agents["check"].shard.scrolls.reading_answer(history), None);
+        rt.wheel(400., 400., 360.);
+        settle(rt);
+        assert_eq!(rt.state.agents["check"].shard.scrolls.reading_answer(history).as_deref(), Some("r:check:t1/answer/p"));
+        rt.update(|s, _| s.rex.toggle_settings());
+        settle(rt);
+        append(conv, 7, json!({"type":"chat/toolCallStart","turnId":"t1","toolCallId":"cmd","toolName":"bash","displayName":"bash"}));
+        rt.update(|s, _| s.rex.close_settings());
+        settle(rt);
+        assert!(rt.find("prose:r:check:t1:p").is_some());
+        rt.update(|_, tx| tx.scroll_key_to("step:t1/p", 40.));
+        settle(rt);
+        rt.click("step:t1/p");
+        settle(rt);
+        assert!(rt.find("prose:r:check:t1:p").is_none());
+        append(conv, 8, json!({"type":"chat/turnComplete","turnId":"t1","duration":5}));
+        settle(rt);
+        assert!(rt.find("prose:r:check:t1:p").is_none());
     });
 }
 
@@ -1539,15 +1587,20 @@ fn finishing_a_turn_preserves_multiple_open_previews_after_show_all_and_hide() {
 
 #[test]
 fn growing_a_tool_result_during_resize_keeps_the_original_lines() {
-    live_output(false);
+    live_output(false, false);
 }
 
 #[test]
 fn completing_a_tool_result_restores_the_matching_preview_lines() {
-    live_output(true);
+    live_output(true, false);
 }
 
-fn live_output(tail: bool) {
+#[test]
+fn rolling_a_live_tool_preview_keeps_the_overlapping_lines() {
+    live_output(true, true);
+}
+
+fn live_output(tail: bool, rolling: bool) {
     chat("working", |rt, _, conv| {
         rt.set_viewport((if tail { 1300. } else { 780. }, 900.), 1.);
         let lines = |from, to| (from..to).map(|i| format!("output {i:03} {}\n", "x".repeat(if tail { 52 } else { 3 }))).collect::<String>();
@@ -1559,11 +1612,19 @@ fn live_output(tail: bool) {
         rt.click("step:t1/cmd");
         settle(rt);
         let (x, y) = rt.find("output/scroll").unwrap();
-        rt.wheel(x, y, -340.);
+        let reading = if rolling { 510. } else { 340. };
+        rt.wheel(x, y, -reading);
         settle(rt);
-        assert_eq!(tool_offset(rt), 340.);
+        assert_eq!(tool_offset(rt), reading);
         rt.update(|s, _| s.rex.toggle_settings());
         settle(rt);
+        if rolling {
+            append(conv, 9, json!({"type":"chat/toolCallContentChanged","turnId":"t1","toolCallId":"cmd","content":[{"type":"text","text":lines(78, 141)}]}));
+            rt.update(|s, _| s.rex.close_settings());
+            settle(rt);
+            assert_eq!(tool_offset(rt), 170.);
+            return;
+        }
         if !tail { rt.set_viewport((680., 900.), 1.); }
         let result = lines(1, if tail { 121 } else { 241 });
         append(conv, 9, json!({"type":"chat/toolCallComplete","turnId":"t1","toolCallId":"cmd","result":{"success":true,

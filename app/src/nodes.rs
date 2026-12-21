@@ -107,8 +107,11 @@ impl Page {
         self.answers.iter().find_map(|part| {
             let id = part.key.strip_prefix(&part.row)?.strip_prefix("/answer/")?;
             let [_, y, _, h] = part.rect.get();
-            let into = self.viewport.get()[1] - y;
-            (0. <= into && into < h).then(|| (part, id, into / h))
+            let [_, top, _, viewport] = self.viewport.get();
+            let into = top - y;
+            // A header can leave the start of the first visible part below the top.
+            // Preserve that gap in points; scale only positions inside the text.
+            (h > 0. && into > -viewport && into < h).then(|| (part, id, if into < 0. { into } else { into / h }))
         })
     }
 
@@ -131,7 +134,8 @@ impl Scrolls {
     pub fn reading_answer(&self, history: Option<f64>) -> Option<String> {
         let saved = self.0.borrow();
         if saved.history != history { return None; }
-        saved.positions.values().find_map(|(page, _)| page.reading_answer().map(|(part, _, _)| part.key.clone()))
+        saved.positions.values().find(|(page, _)| page.scope.starts_with("transcript:"))
+            .and_then(|(page, _)| page.reading_answer().map(|(part, _, _)| part.key.clone()))
     }
 
     pub fn layout_revision(&self) -> (u64, bool) {
@@ -334,7 +338,11 @@ impl Page {
             let matched = Rc::new(std::cell::Cell::new(None));
             if self.preview.is_some() {
                 let mark = matched.clone();
-                tx.read_layout(format!("preview:{wrapped}"), move |_: &mut State, rect, _| mark.set(rect));
+                tx.read_layout(format!("preview:{wrapped}"), move |_: &mut State, rect, _| mark.set(rect.map(|r| (r, false))));
+                let mark = matched.clone();
+                tx.read_layout(format!("overlap:{wrapped}"), move |_: &mut State, rect, _| {
+                    if let Some(rect) = rect { mark.set(Some((rect, true))); }
+                });
             }
             tx.read_layout(viewport, move |_: &mut State, rect, tx| {
                 let Some([_, _, w, h]) = rect else {
@@ -345,7 +353,14 @@ impl Page {
                 // The live preview can be a tail of the completed output. The
                 // text sits six points inside each edge of its content column.
                 let (start, range) = match matched.get() {
-                    Some([_, top, _, lines]) => (top - y - 6., lines + 12. - h),
+                    Some(([_, _, _, lines], true)) => {
+                        // A rolling tail lost its first lines. Measure the remaining
+                        // suffix, not the new lines below it, and anchor from its end.
+                        let dropped = at.max[1] + at.viewport[1] - (lines + 12.);
+                        tx.scroll_to_instant(path, 0., (at.offset[1] - dropped).max(0.));
+                        return;
+                    }
+                    Some(([_, top, _, lines], false)) => (top - y - 6., lines + 12. - h),
                     None => (0., height - h),
                 };
                 let offset = if (resized_text || w != at.viewport[0]) && range > 0. {
@@ -431,7 +446,7 @@ impl Page {
             if bottom.get() != 0. && let Some([_, y, w, h]) = layout {
                 if let Some((prose, start, height, mark, fraction)) = moved && height.get() > 0. {
                     let through = if mark.get() != 0. { mark.get() - start.get() } else { height.get() };
-                    tx.scroll_key_to(prose, -through * fraction);
+                    tx.scroll_key_to(prose, if fraction < 0. { -fraction } else { -through * fraction });
                     return;
                 }
                 let limit = bottom.get() - y - viewport.get();
@@ -767,11 +782,19 @@ pub fn message(default_size: f32, scrolls: Scrolls) -> HostNode {
             let scope = format!("tool:{id}");
             if let Some((page, _)) = saved.positions.values().find(|(page, _)| page.scope == scope)
                 && let (Some(old), Some(path)) = (&page.preview, &page.wrapped)
-                && old != source && let Some(start) = source.find(old)
+                && old != source
             {
-                let mut end = start + old.len();
-                if old.ends_with('\n') && end < source.len() { end = source.ceil_char_boundary(end + 1); }
-                message = message.text_highlight(rune::TextHighlight::new(start..end, rune::Color::WHITE.alpha(0.)).key(format!("preview:{path}")));
+                // Prefer the entire preview in a completed result. When the
+                // 4 KiB live tail rolls, its longest surviving suffix starts a line.
+                let full = source.find(old).map(|start| ("preview", start, start + old.len()));
+                let overlap = || old.match_indices('\n').find_map(|(i, _)| {
+                    let rest = &old[i + 1..];
+                    (!rest.is_empty() && source.starts_with(rest)).then_some(("overlap", 0, rest.len()))
+                });
+                if let Some((kind, start, mut end)) = full.or_else(overlap) {
+                    if old.ends_with('\n') && end < source.len() { end = source.ceil_char_boundary(end + 1); }
+                    message = message.text_highlight(rune::TextHighlight::new(start..end, rune::Color::WHITE.alpha(0.)).key(format!("{kind}:{path}")));
+                }
             }
             // The host sends a small rolling tail, not the whole live result.
             if a.flag("streaming") { saved.preview = Some(source.to_owned()); }

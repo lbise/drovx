@@ -1666,8 +1666,9 @@ function replyBox(st, t) {
     if (i >= 0) {
       const id = steps[i].id;
       openSteps[`${t.id}/${id}`] = true;
-      openWork[t.id] = openWork[t.id] && !openWork[t.id].detail
-        ? { filter: "all", page: Math.floor(i / PAGE) } : { detail: id };
+      if (openWork[t.id] && !openWork[t.id].detail) {
+        openWork[t.id] = { filter: "all", page: Math.floor(i / PAGE) };
+      }
     }
   }
   const trace = steps.length ? workTrace({ ...t, row }, steps) : null;
