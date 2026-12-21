@@ -1315,7 +1315,7 @@ function codeBlock(key, text, color, copyKey, copyHelp, source) {
   return ui.box({ key, w: "full", fill: "surface", radius: 6, hoverGroup: true }, [
     scrollCol({ key: "scroll", w: "full", px: 10, py: 6, maxH: 320, scrollY: true }, [
       ui.message(cut(text), { size: kit.size.xs, mono: true, color: color || "text" }),
-    ]),
+    ], null, copyKey),
     ui.box({ key: "copy", pin: { top: 4, right: 4 }, fill: "surface", radius: 4, revealOnHover: true }, [copyButton(copyKey, copyHelp || "Copy", source || text)]),
   ]);
 }
@@ -1701,12 +1701,12 @@ function compactionLine(c) {
 
 // Long lists pass the column and its keyed rows separately so Rune can track
 // the first visible turn. Smaller, nested scroll regions need only an offset.
-function scrollCol(props, children, column) {
+function scrollCol(props, children, column, tool) {
   if (!props.scrollY) return ui.col(props, children);
   const views = column
     ? [ui.col(props, []), ui.col(column, []), ...children]
     : [ui.col(props, children)];
-  return ui.rememberScroll({ history: historyRevision, follow: !!props.stickBottom }, views);
+  return ui.rememberScroll({ history: historyRevision, tool, follow: !!props.stickBottom }, views);
 }
 
 // Cap the reading measure when a chat is zoomed to fill the workspace.
@@ -2006,7 +2006,9 @@ module.exports = {
       ticking = true;
       setTimeout(tick, 1000);
     }
-    const pane = ui.col({ w: "full", h: "full", align: "center", fill: "canvas" }, [header(st), transcript(st), composer(st), viewing && childChat(st, st.children.get(viewing))]);
+    const pane = ui.rememberScroll({ pane: true }, [
+      ui.col({ w: "full", h: "full", align: "center", fill: "canvas" }, [header(st), transcript(st), composer(st), viewing && childChat(st, st.children.get(viewing))]),
+    ]);
     return picker?.kind === "model" && !st.ask ? ui.pickerRegion({ pane: true }, [pane]) : pane;
   },
   saveHotState() {

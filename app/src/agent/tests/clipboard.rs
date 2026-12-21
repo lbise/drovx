@@ -397,14 +397,43 @@ fn chat_keeps_its_place_across_tabs() {
     });
 }
 
+fn many_models(conv: &Conversation) {
+    let mut models = models_listed(6);
+    models["params"]["action"]["agents"][0]["models"] = (0..40)
+        .map(|i| json!({"id":format!("openai/{i}"), "provider":"pi", "name":format!("Model {i}"), "vendor":"openai"}))
+        .collect();
+    conv.view.lock().unwrap().take(&models, &conv.client_id);
+}
+
+#[test]
+fn closing_a_tall_picker_does_not_resume_following() {
+    chat(&"line\n\n".repeat(60), |rt, _, conv| {
+        many_models(conv);
+        open_model_picker(rt);
+        rt.wheel(400., 200., 120.);
+        settle(rt);
+        assert!(rt.find("pill").is_some());
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        settle(rt);
+        assert!(rt.find("picker-model").is_none());
+        assert!(rt.find("pill").is_some());
+        let y = |rt: &Runtime<State>| rt.presented("r:check:t1").unwrap().0[1].round();
+        let reading = y(rt);
+        rt.update(|s, _| s.rex.toggle_settings());
+        settle(rt);
+        let delta = json!({"type":"chat/delta","turnId":"t1","partId":"p","content":"more\n\n".repeat(20)});
+        conv.view.lock().unwrap().take(&action(7, delta, None), &conv.client_id);
+        conv.news.store(true, Ordering::SeqCst);
+        rt.update(|s, _| s.rex.close_settings());
+        settle(rt);
+        assert_eq!(y(rt), reading);
+    });
+}
+
 #[test]
 fn a_dismissed_picker_reopens_at_the_selected_first_row() {
     chat("reply", |rt, _, conv| {
-        let mut models = models_listed(6);
-        models["params"]["action"]["agents"][0]["models"] = (0..40)
-            .map(|i| json!({"id":format!("openai/{i}"), "provider":"pi", "name":format!("Model {i}"), "vendor":"openai"}))
-            .collect();
-        conv.view.lock().unwrap().take(&models, &conv.client_id);
+        many_models(conv);
         open_model_picker(rt);
         let first = |rt: &Runtime<State>| rt.find("model:openai/0").unwrap().1;
         let start = first(rt);
@@ -851,17 +880,29 @@ fn widen_turn(away: bool) {
     });
 }
 
+fn command(turn: &str, id: &str, output: &str, mut send: impl FnMut(Value)) {
+    send(json!({"type":"chat/toolCallStart","turnId":turn,"toolCallId":id,"toolName":"bash","displayName":"bash"}));
+    send(json!({"type":"chat/toolCallReady","turnId":turn,"toolCallId":id,"confirmed":"not-needed","invocationMessage":"bash","toolInput":r#"{"command":"seq 80"}"#}));
+    send(json!({"type":"chat/toolCallComplete","turnId":turn,"toolCallId":id,"result":{"success":true,"pastTenseMessage":"ran","content":[{"type":"text","text":output}]}}));
+}
+
 fn commands(turn: &str, mut send: impl FnMut(Value)) {
     for i in 0..4 {
-        let id = format!("cmd{i}");
-        send(json!({"type":"chat/toolCallStart","turnId":turn,"toolCallId":id,"toolName":"bash","displayName":"bash"}));
-        send(json!({"type":"chat/toolCallReady","turnId":turn,"toolCallId":id,"confirmed":"not-needed","invocationMessage":"bash","toolInput":r#"{"command":"seq 80"}"#}));
-        send(json!({"type":"chat/toolCallComplete","turnId":turn,"toolCallId":id,"result":{"success":true,"pastTenseMessage":"ran","content":[{"type":"text","text":"output\n".repeat(80)}]}}));
+        command(turn, &format!("cmd{i}"), &"output\n".repeat(80), &mut send);
     }
 }
 
 #[test]
 fn a_first_answer_does_not_move_the_open_work_log() {
+    read_open_log(false);
+}
+
+#[test]
+fn a_later_tool_call_does_not_move_the_open_work_log() {
+    read_open_log(true);
+}
+
+fn read_open_log(later_tool: bool) {
     chat("done", |rt, _, conv| {
         let mut seq = 5;
         let mut send = |update| {
@@ -872,6 +913,10 @@ fn a_first_answer_does_not_move_the_open_work_log() {
         send(json!({"type":"chat/turnComplete","turnId":"t1","duration":5}));
         send(started("t2", "show me the logs"));
         commands("t2", &mut send);
+        if later_tool {
+            send(json!({"type":"chat/responsePart","turnId":"t2",
+                "part":{"kind":"markdown","id":"intro","content":"I’ll check that."}}));
+        }
         settle(rt);
         rt.click("work:t2");
         settle(rt);
@@ -889,6 +934,7 @@ fn a_first_answer_does_not_move_the_open_work_log() {
             settle(rt);
             rt.set_viewport((680., 900.), 1.);
             if append {
+                if later_tool { command("t2", "next", "done", &mut send); }
                 send(json!({"type":"chat/responsePart","turnId":"t2",
                     "part":{"kind":"markdown","id":"p2","content":"answer\n\n".repeat(90)}}));
             }
@@ -899,6 +945,77 @@ fn a_first_answer_does_not_move_the_open_work_log() {
             rt.set_viewport((780., 900.), 1.);
             settle(rt);
         }
+    });
+}
+
+#[test]
+fn an_empty_streaming_part_marks_the_start_not_the_end_of_new_text() {
+    chat(&"line\n\n".repeat(60), |rt, _, conv| {
+        let part = json!({"type":"chat/responsePart","turnId":"t1","part":{"kind":"markdown","id":"empty","content":""}});
+        conv.view.lock().unwrap().take(&action(6, part, None), &conv.client_id);
+        conv.news.store(true, Ordering::SeqCst);
+        settle(rt);
+        rt.wheel(400., 400., 360.);
+        settle(rt);
+        let y = |rt: &Runtime<State>| rt.presented("r:check:t1").unwrap().0[1].round();
+        let reading = y(rt);
+        rt.update(|s, _| s.rex.toggle_settings());
+        settle(rt);
+        rt.set_viewport((680., 900.), 1.);
+        let delta = json!({"type":"chat/delta","turnId":"t1","partId":"empty","content":"more\n\n".repeat(90)});
+        conv.view.lock().unwrap().take(&action(7, delta, None), &conv.client_id);
+        conv.news.store(true, Ordering::SeqCst);
+        rt.update(|s, _| s.rex.close_settings());
+        settle(rt);
+        assert_eq!(y(rt), reading);
+    });
+}
+
+// Element offsets include the outer transcript, which can move independently.
+fn tool_offset(rt: &Runtime<State>) -> f32 {
+    let nodes = rt.elements();
+    let text = nodes.iter().find(|e| e.text.as_deref().is_some_and(|s| s.starts_with("output"))).unwrap();
+    let viewport = nodes.iter().find(|e| e.path.ends_with("/output/scroll")).unwrap();
+    text.scrolled[1] - viewport.scrolled[1]
+}
+
+#[test]
+fn a_tool_result_keeps_its_offset_while_it_fits_but_not_after_closing() {
+    chat("working", |rt, _, conv| {
+        let mut seq = 5;
+        command("t1", "cmd", &"output long wrapped text ".repeat(60), |update| {
+            seq += 1;
+            conv.view.lock().unwrap().take(&action(seq, update, None), &conv.client_id);
+        });
+        conv.news.store(true, Ordering::SeqCst);
+        rt.set_viewport((600., 900.), 1.);
+        settle(rt);
+        rt.click("step:t1/cmd");
+        settle(rt);
+
+        let visit = |rt: &mut Runtime<State>, width| {
+            rt.update(|s, _| s.rex.toggle_settings());
+            settle(rt);
+            rt.set_viewport((width, 900.), 1.);
+            settle(rt);
+            rt.update(|s, _| s.rex.close_settings());
+            settle(rt);
+        };
+        let (x, y) = rt.find("output/scroll").unwrap();
+        rt.wheel(x, y, -180.);
+        settle(rt);
+        assert_eq!(tool_offset(rt), 180.);
+        visit(rt, 1300.);
+        assert_eq!(tool_offset(rt), 0.);
+        visit(rt, 600.);
+        assert_eq!(tool_offset(rt), 180.);
+        visit(rt, 1300.);
+        for _ in 0..2 {
+            rt.click("step:t1/cmd");
+            settle(rt);
+        }
+        visit(rt, 600.);
+        assert_eq!(tool_offset(rt), 0.);
     });
 }
 
@@ -968,25 +1085,18 @@ fn open_tool_output_keeps_its_scroll_when_the_turn_finishes_while_away() {
         settle(rt);
         rt.click("step:t1/cmd0");
         settle(rt);
-        // Element offsets include the outer transcript, which can move on completion.
-        let output = |rt: &Runtime<State>| {
-            let nodes = rt.elements();
-            let text = nodes.iter().find(|e| e.text.as_deref().is_some_and(|s| s.starts_with("output\n"))).unwrap();
-            let viewport = nodes.iter().find(|e| e.path.ends_with("/output/scroll")).unwrap();
-            text.scrolled[1] - viewport.scrolled[1]
-        };
         let (x, y) = rt.find("output/scroll").unwrap();
-        let before = output(rt);
+        let before = tool_offset(rt);
         rt.wheel(x, y, -180.);
         settle(rt);
-        let reading = output(rt);
+        let reading = tool_offset(rt);
         assert_eq!(reading - before, 180.);
         rt.update(|s, _| s.rex.toggle_settings());
         settle(rt);
         send(json!({"type":"chat/turnComplete","turnId":"t1","duration":5}));
         rt.update(|s, _| s.rex.close_settings());
         settle(rt);
-        assert_eq!(output(rt), reading);
+        assert_eq!(tool_offset(rt), reading);
     });
 }
 

@@ -28,7 +28,7 @@
 //! shard changes (cleared after a send) replaces the field's text at its next edit or focus.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use rex_rune::keymap::Chord;
@@ -71,13 +71,15 @@ struct ReadingPositions {
     history: Option<f64>,
     streaming: Option<StreamEnd>,
     positions: HashMap<String, (Rc<Page>, rune::ScrollPos)>,
+    open_tools: HashSet<String>,
 }
 
 #[derive(Clone)]
 struct StreamEnd {
     row: String,
     key: String,
-    bytes: usize,
+    // None for the work log; Some(0) between text_start and the first delta.
+    bytes: Option<usize>,
     rect: Live<[f32; 4]>,
 }
 
@@ -87,6 +89,12 @@ struct Page {
     streaming: Option<StreamEnd>,
     viewport: Live<[f32; 4]>,
     rows: Vec<(String, Live<[f32; 4]>)>,
+}
+
+impl Page {
+    fn keep_while_fitting(&self) -> bool {
+        self.scope == "editor-viewport" || self.scope.starts_with("tool:")
+    }
 }
 
 impl Scrolls {
@@ -103,10 +111,20 @@ impl Scrolls {
     pub fn node(&self) -> HostNode {
         let saved = self.clone();
         HostNode::new("rememberScroll", move |a| {
+            if a.flag("pane") {
+                let [pane] = std::mem::take(&mut a.children).try_into().map_err(|_| "expected a chat pane")?;
+                // All children have rendered. Forget tools that closed, not tools
+                // that stayed open and temporarily have no scroll range.
+                let mut saved = saved.0.borrow_mut();
+                let ReadingPositions { positions, open_tools, .. } = &mut *saved;
+                positions.retain(|_, (p, _)| !p.scope.starts_with("tool:") || open_tools.contains(&p.scope));
+                open_tools.clear();
+                return Ok(pane);
+            }
             if let Some(row) = a.string("workRow").map(str::to_owned) {
                 let [trace] = std::mem::take(&mut a.children).try_into().map_err(|_| "expected a work log")?;
                 let rect = Live::new([0.; 4]);
-                saved.0.borrow_mut().streaming = Some(StreamEnd { key: format!("{row}/trace"), row, bytes: 0, rect: rect.clone() });
+                saved.0.borrow_mut().streaming = Some(StreamEnd { key: format!("{row}/trace"), row, bytes: None, rect: rect.clone() });
                 return Ok(trace.drawn_rect_into(&rect));
             }
             let history = a.number("history");
@@ -126,12 +144,18 @@ impl Scrolls {
                     row.drawn_rect_into(&rect)
                 })));
             }
-            Ok(saved.watch(viewport, rows, a.flag("follow")))
-        }).props(|p| matches!(p, "follow" | "history" | "workRow"))
+            Ok(saved.watch(viewport, rows, a.flag("follow"), a.string("tool")))
+        }).props(|p| matches!(p, "follow" | "history" | "workRow" | "pane" | "tool"))
     }
 
-    fn watch(&self, viewport: rune::El, rows: Vec<(String, Live<[f32; 4]>)>, follow: bool) -> rune::El {
-        let scope = viewport.key_ref().unwrap_or_default().to_owned();
+    fn watch(&self, viewport: rune::El, rows: Vec<(String, Live<[f32; 4]>)>, follow: bool, tool: Option<&str>) -> rune::El {
+        let scope = if let Some(id) = tool {
+            let scope = format!("tool:{id}");
+            self.0.borrow_mut().open_tools.insert(scope.clone());
+            scope
+        } else {
+            viewport.key_ref().unwrap_or_default().to_owned()
+        };
         let streaming = if rows.is_empty() { None } else { self.0.borrow_mut().streaming.take() };
         let page = Rc::new(Page { text_revision: self.text_revision(), scope, streaming, viewport: Live::new([0.; 4]), rows });
         let write = self.0.clone();
@@ -155,7 +179,7 @@ impl Scrolls {
                     let remember = if follow { at.max[1] - y > 0.5 } else { y > 0. };
                     if remember {
                         write.borrow_mut().positions.insert(key.clone(), (page.clone(), at));
-                    } else if at.max[1] > 0. || (page.rows.is_empty() && page.scope != "editor-viewport") {
+                    } else if at.max[1] > 0. || (page.rows.is_empty() && !page.keep_while_fitting()) {
                         write.borrow_mut().positions.remove(&key);
                     }
                 });
@@ -174,8 +198,7 @@ impl Scrolls {
         let revision = self.text_revision();
         self.0.borrow_mut().positions.retain(|path, (page, at)| {
             page.clone().restore_anchor(path.clone(), *at, revision, self.clone(), tx);
-            // A draft can temporarily fit. Keep its offset until it scrolls or changes.
-            page.scope == "editor-viewport"
+            page.keep_while_fitting()
         });
     }
 }
@@ -210,9 +233,10 @@ impl Page {
         let viewport = measure(self.scope.clone(), |r| r[3]);
         let end = self.streaming.as_ref().filter(|s| s.row == *row).map(|s| {
             let [_, y, _, h] = s.rect.get();
-            let part = measure(s.key.clone(), |r| r[1] + r[3]);
+            let empty = s.bytes == Some(0);
+            let part = measure(s.key.clone(), if empty { |r| r[1] } else { |r| r[1] + r[3] });
             let mark = measure(format!("end:{}", s.key), |r| r[1] + r[3]);
-            (part, mark, old_y + height - y - h)
+            (part, mark, old_y + height - y - if empty { 0. } else { h })
         });
         let bottom = Live::new(0.);
         let edge = bottom.clone();
@@ -244,10 +268,12 @@ impl Page {
                 let limit = bottom.get() - y - viewport.get();
                 // Measure only text that was already there. Neither more paragraphs
                 // nor a later turn growing should change the wrapping correction.
-                let through = end.and_then(|(part, mark, after)| {
+                let through = end.map_or(h, |(part, mark, after)| {
                     let edge = if mark.get() != 0. { mark.get() } else { part.get() };
-                    (edge != 0.).then_some(edge - y + after)
-                }).unwrap_or(h);
+                    // A later tool can move the old answer into the log. Keep
+                    // the offset rather than scaling by the new answer's height.
+                    if edge == 0. { height } else { edge - y + after }
+                });
                 let range = (old_range + through - height).min(limit);
                 // The glyph box can stop a few points short of its line box.
                 let reflow = ((resized_text || width != w) && (through - height).abs() > 5.) || into >= limit;
@@ -436,7 +462,7 @@ pub fn input(size: f32, owner: String, chat: Option<String>, scrolls: Scrolls) -
             // Measure the viewport for the resize grip, but let the input fill it or grow beyond it.
             field = scrolls.watch(rune::col().key("editor-viewport").w_full()
                 .scroll(rune::ScrollSpec { stick_bottom: false })
-                .child(field.grow(1.)), Vec::new(), false);
+                .child(field.grow(1.)), Vec::new(), false, None);
         }
         if let Some(report) = a.press_later("onHeight") {
             field = field.on_layout_tx(move |s: &mut State, [_, _, w, h], tx| {
@@ -580,12 +606,12 @@ pub fn markdown(size: f32, chat: bool, scrolls: Scrolls) -> HostNode {
             // since the last frame. The highlight rectangle ends at its last glyph.
             if let Some((page, old)) = saved.positions.values().find_map(|(page, _)| {
                 page.streaming.as_ref().filter(|s| s.key == key).map(|s| (page, s))
-            }) && old.bytes < bytes
+            }) && let Some(end) = old.bytes && end > 0 && end < bytes
                 && (page.text_revision != saved.text_revision || rune::memo::layout_size(&page.scope).is_none_or(|size| size[0] != page.viewport.get()[2]))
             {
                 // A rendered diagram has no glyphs. Its fence index stays stable
                 // as more Markdown arrives, even across chunk boundaries.
-                if let Some(prefix) = source.get(..old.bytes).filter(|p| p.contains("mermaid")) {
+                if let Some(prefix) = source.get(..end).filter(|p| p.contains("mermaid")) {
                     use rune_kit::markdown::Block;
                     let blocks = rune_kit::markdown::parse_cached(prefix);
                     if matches!(blocks.last(), Some(Block::Mermaid(_))) {
@@ -593,11 +619,11 @@ pub fn markdown(size: f32, chat: bool, scrolls: Scrolls) -> HostNode {
                         diagram_end = Some((index, format!("end:{key}")));
                     }
                 }
-                mark = Some((0..old.bytes, rune_kit::Highlight::new().key(format!("end:{key}")).bg(rune::Color::WHITE.alpha(0.))));
+                mark = Some((0..end, rune_kit::Highlight::new().key(format!("end:{key}")).bg(rune::Color::WHITE.alpha(0.))));
             }
             if a.flag("streaming") {
                 let rect = Live::new([0.; 4]);
-                saved.streaming = Some(StreamEnd { row: row.into(), key: key.into(), bytes, rect: rect.clone() });
+                saved.streaming = Some(StreamEnd { row: row.into(), key: key.into(), bytes: Some(bytes), rect: rect.clone() });
                 drawn = Some(rect);
             }
         }

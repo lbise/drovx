@@ -1198,8 +1198,11 @@ fn agent_pane(s: &State, p: &Placement, aw: f32, ah: f32, outlined: bool, agent:
     let [x, y, w, h] = p.rect.map(|v| v as f32);
     let block = p.block.clone();
     let scrolls = agent.shard.scrolls.clone();
+    let pane_key = format!("agent:{}", s.rex.agent_id(&p.block));
+    // Composer and picker changes resize the transcript without resizing its pane.
+    let transcript = cx.layout_size_in(&pane_key, "transcript-frame");
     let mut card = col()
-        .key(format!("agent:{}", s.rex.agent_id(&p.block)))
+        .key(pane_key)
         .absolute(x * aw, y * ah)
         .size(w * aw, h * ah)
         .min_h(0.)
@@ -1215,7 +1218,7 @@ fn agent_pane(s: &State, p: &Placement, aw: f32, ah: f32, outlined: bool, agent:
         // Mount just this hook on resize. Rune reports on_layout a frame too
         // late to correct reflow, and remounting the chat would drop focus.
         .child(el().absolute(0., 0.).size(0., 0.)
-            .key(format!("restore:{}:{}:{}", w * aw, h * ah, scrolls.text_revision()))
+            .key(format!("restore:{}:{}:{}:{transcript:?}", w * aw, h * ah, scrolls.text_revision()))
             .on_mount(move |_: &mut State, tx| scrolls.restore(tx)));
     if outlined {
         card = card.outline(1., -1., t.c("accent").alpha(0.7));
