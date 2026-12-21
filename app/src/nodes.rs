@@ -28,7 +28,7 @@
 //! shard changes (cleared after a send) replaces the field's text at its next edit or focus.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use rex_rune::keymap::Chord;
@@ -71,7 +71,6 @@ struct ReadingPositions {
     history: Option<f64>,
     streaming: Option<StreamEnd>,
     positions: HashMap<String, (Rc<Page>, rune::ScrollPos)>,
-    open_tools: HashSet<String>,
     latest: Option<String>,
     held_draft: Option<String>,
     temporary_field: Option<String>,
@@ -97,8 +96,14 @@ struct Page {
 
 impl Page {
     fn keep_while_fitting(&self) -> bool {
-        matches!(self.scope.as_str(), "editor-viewport" | "attachments") || self.scope.starts_with("tool:") || self.scope.starts_with("field:")
+        matches!(self.scope.as_str(), "editor-viewport" | "attachments") || self.scope.starts_with("tool:")
+            || self.scope.starts_with("field:") || self.scope.starts_with("picker-")
     }
+}
+
+// A tool block's copy key is "turn/step:in", "turn/step:out", etc.
+fn step_id(tool: &str) -> &str {
+    tool.rsplit_once(':').map_or(tool, |(step, _)| step)
 }
 
 impl Scrolls {
@@ -118,8 +123,6 @@ impl Scrolls {
         HostNode::new("rememberScroll", move |a| {
             if a.flag("pane") {
                 let [pane] = std::mem::take(&mut a.children).try_into().map_err(|_| "expected a chat pane")?;
-                // All children have rendered. Forget tools that closed, not tools
-                // that stayed open and temporarily have no scroll range.
                 let mut saved = saved.0.borrow_mut();
                 // The empty conversation has no transcript node, but its first
                 // draft already belongs to this history.
@@ -133,9 +136,15 @@ impl Scrolls {
                     saved.attachments = a.string("attachments").map(str::to_owned);
                     saved.positions.retain(|_, (p, _)| p.scope != "attachments");
                 }
-                let ReadingPositions { positions, open_tools, .. } = &mut *saved;
-                positions.retain(|_, (p, _)| !p.scope.starts_with("tool:") || open_tools.contains(&p.scope));
-                open_tools.clear();
+                // Steps on other pages and a picker under a question are still open.
+                let steps = a.data("openSteps");
+                let picker = a.string("picker");
+                saved.positions.retain(|_, (p, _)| {
+                    if let Some(tool) = p.scope.strip_prefix("tool:") {
+                        return matches!(&steps, Some(Data::Map(open)) if open.get(step_id(tool)) == Some(&Data::Bool(true)));
+                    }
+                    !p.scope.starts_with("picker-") || picker == Some(&p.scope)
+                });
                 return Ok(pane);
             }
             if let Some(row) = a.string("workRow").map(str::to_owned) {
@@ -159,14 +168,12 @@ impl Scrolls {
                 })));
             }
             Ok(saved.watch(viewport, rows, a.flag("follow"), a.string("tool")))
-        }).props(|p| matches!(p, "follow" | "history" | "workRow" | "pane" | "tool" | "attachments"))
+        }).props(|p| matches!(p, "follow" | "history" | "workRow" | "pane" | "tool" | "attachments" | "openSteps" | "picker"))
     }
 
     fn watch(&self, viewport: rune::El, rows: Vec<(String, Live<[f32; 4]>)>, follow: bool, tool: Option<&str>) -> rune::El {
         let scope = if let Some(id) = tool {
-            let scope = format!("tool:{id}");
-            self.0.borrow_mut().open_tools.insert(scope.clone());
-            scope
+            format!("tool:{id}")
         } else if viewport.key_ref() == Some("editor-viewport") {
             self.0.borrow().temporary_field.clone().unwrap_or_else(|| "editor-viewport".to_owned())
         } else {
@@ -176,7 +183,7 @@ impl Scrolls {
         let page = Rc::new(Page { text_revision: self.0.borrow().text_revision, scope, streaming, viewport: Live::new([0.; 4]), rows });
         let write = self.0.clone();
         let mut viewport = viewport;
-        if page.scope.starts_with("child-log:") || page.scope.starts_with("field:") || page.scope == "attachments" {
+        if page.scope.starts_with("child-log:") || (page.keep_while_fitting() && page.scope != "editor-viewport") {
             // Overlays and temporary fields can return without remounting the pane.
             let (saved, scope) = (self.clone(), page.scope.clone());
             viewport = viewport.on_mount(move |_: &mut State, tx| saved.restore_scope(Some(&scope), tx));
@@ -676,6 +683,17 @@ pub fn message(default_size: f32, scrolls: Scrolls) -> HostNode {
     .props(|p| matches!(p, "key" | "size" | "mono" | "color" | "answerRow" | "streaming"))
 }
 
+// Rune numbers code and diagram sources together, but numbers diffs separately.
+fn source_count(block: &rune_kit::markdown::Block) -> usize {
+    use rune_kit::markdown::Block;
+    match block {
+        Block::Code(_) | Block::Mermaid(_) => 1,
+        Block::List { items, .. } => items.iter().flatten().map(source_count).sum(),
+        Block::Quote(inner) => inner.iter().map(source_count).sum(),
+        _ => 0,
+    }
+}
+
 /// `ui.markdown`, at the text size (`size`), in the settings' fonts.
 pub fn markdown(size: f32, chat: bool, scrolls: Scrolls) -> HostNode {
     HostNode::new("markdown", move |a| {
@@ -705,7 +723,7 @@ pub fn markdown(size: f32, chat: bool, scrolls: Scrolls) -> HostNode {
                     use rune_kit::markdown::Block;
                     let blocks = rune_kit::markdown::parse_cached(prefix);
                     if matches!(blocks.last(), Some(Block::Mermaid(_))) {
-                        let index = blocks.iter().filter(|b| matches!(b, Block::Code(_) | Block::Diff(_) | Block::Mermaid(_))).count() - 1;
+                        let index = blocks.iter().map(source_count).sum::<usize>() - 1;
                         diagram_end = Some((index, format!("end:{key}")));
                     }
                 }

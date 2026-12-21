@@ -1709,7 +1709,7 @@ function scrollCol(props, children, column, tool) {
   const views = column
     ? [ui.col(props, []), ui.col(column, []), ...children]
     : [ui.col(props, children)];
-  return ui.rememberScroll({ history: historyRevision, tool, follow: !!props.stickBottom }, views);
+  return ui.rememberScroll({ tool, follow: !!props.stickBottom }, views);
 }
 
 // Cap the reading measure when a chat is zoomed to fill the workspace.
@@ -1996,6 +1996,8 @@ module.exports = {
       focusTurn = null;
       openFileLists = {};
       openFiles = {};
+      openSteps = {};
+      openWork = {};
     }
     st.subagents ||= [];
     if (!st.connected) {
@@ -2011,7 +2013,15 @@ module.exports = {
       ticking = true;
       setTimeout(tick, 1000);
     }
-    const pane = ui.rememberScroll({ pane: true, history: historyRevision, attachments: st.images[0]?.src }, [
+    // A step can be open on another page or selected directly on the rail.
+    const expanded = { ...openSteps };
+    for (const [turn, work] of Object.entries(openWork)) {
+      if (work?.detail) expanded[`${turn}/${work.detail}`] = true;
+    }
+    const pane = ui.rememberScroll({
+      pane: true, history: historyRevision, attachments: st.images[0]?.src,
+      picker: picker && `picker-${picker.kind}`, openSteps: expanded,
+    }, [
       ui.col({ w: "full", h: "full", align: "center", fill: "canvas" }, [header(st), transcript(st), composer(st), viewing && childChat(st, st.children.get(viewing))]),
     ]);
     return picker?.kind === "model" && !st.ask ? ui.pickerRegion({ pane: true }, [pane]) : pane;

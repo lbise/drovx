@@ -496,10 +496,10 @@ fn widen_thought(finished: bool) {
     });
 }
 
-fn ask_editor(conv: &Conversation, words: &str) {
+fn ask_editor(conv: &Conversation, seq: u64, words: &str) {
     let request = json!({"type":"chat/inputRequested","request":{"id":"q","questions":[
         {"kind":"text","id":"answer","title":"Continue?","message":"","defaultValue":words}]}});
-    conv.view.lock().unwrap().take(&action(6, request, None), &conv.client_id);
+    conv.view.lock().unwrap().take(&action(seq, request, None), &conv.client_id);
     conv.news.store(true, Ordering::SeqCst);
 }
 
@@ -510,7 +510,7 @@ fn editor_offset(rt: &Runtime<State>) -> f32 {
 #[test]
 fn the_question_editor_has_its_own_scroll_position() {
     chat("working", |rt, _, conv| {
-        ask_editor(conv, &"answer\n".repeat(50));
+        ask_editor(conv, 6, &"answer\n".repeat(50));
         settle(rt);
         let (x, y) = rt.find("editor-viewport").unwrap();
         rt.wheel(x, y, -200.);
@@ -606,7 +606,7 @@ fn a_question_hides_but_does_not_reset_the_draft_attachments() {
         assert!(reading > 0.);
         rt.update(|s, _| s.rex.toggle_settings());
         settle(rt);
-        ask_editor(conv, "");
+        ask_editor(conv, 6, "");
         rt.update(|s, _| s.rex.close_settings());
         settle(rt);
         assert!(rt.find("attachments").is_none());
@@ -635,7 +635,7 @@ fn a_question_and_a_picker_leave_the_draft_offset_alone() {
         assert_eq!(offset(rt), reading);
         rt.update(|s, _| s.rex.toggle_settings());
         settle(rt);
-        ask_editor(conv, "");
+        ask_editor(conv, 6, "");
         rt.update(|s, _| s.rex.close_settings());
         settle(rt);
         assert_eq!(offset(rt), 0.);
@@ -706,16 +706,26 @@ fn closing_a_tall_picker_does_not_resume_following() {
 }
 
 #[test]
-fn a_dismissed_picker_reopens_at_the_selected_first_row() {
+fn a_question_hides_the_picker_until_it_is_dismissed_and_a_new_picker_starts_fresh() {
     chat("reply", |rt, _, conv| {
         many_models(conv);
         open_model_picker(rt);
-        let first = |rt: &Runtime<State>| rt.find("model:openai/0").unwrap().1;
+        let first = |rt: &Runtime<State>| rt.find("model:openai/0").unwrap().1.round();
         let start = first(rt);
         let (x, y) = rt.find("picker-model").unwrap();
         rt.wheel(x, y, -400.);
         settle(rt);
-        assert!(first(rt) < start);
+        let reading = first(rt);
+        assert!(reading < start);
+        rt.update(|s, _| s.rex.toggle_settings());
+        settle(rt);
+        ask_editor(conv, 7, "");
+        rt.update(|s, _| s.rex.close_settings());
+        settle(rt);
+        assert!(rt.find("picker-model").is_none());
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        settle(rt);
+        assert_eq!(first(rt), reading);
         rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
         settle(rt);
         open_model_picker(rt);
@@ -876,7 +886,7 @@ fn fitting_temporarily_does_not_lose_the_reader_or_prevent_latest() {
 #[test]
 fn a_diagram_is_the_end_of_the_old_reply_even_without_text() {
     let edges = (0..18).map(|i| format!("A{i} --> A{}\n", i + 1)).collect::<String>();
-    chat(&format!("```mermaid\nflowchart TD\n{edges}```\n\n"), |rt, _, conv| {
+    chat(&format!("```diff\n-old\n+new\n```\n\n> ```text\n> code\n> ```\n\n```mermaid\nflowchart TD\n{edges}```\n\n"), |rt, _, conv| {
         let y = |rt: &Runtime<State>| rt.presented("r:check:t1").unwrap().0[1].round();
         rt.wheel(400., 400., 240.);
         settle(rt);
@@ -1252,6 +1262,36 @@ fn tool_offset(rt: &Runtime<State>) -> f32 {
     let text = nodes.iter().find(|e| e.text.as_deref().is_some_and(|s| s.starts_with("output"))).unwrap();
     let viewport = nodes.iter().find(|e| e.path.ends_with("/output/scroll")).unwrap();
     text.scrolled[1] - viewport.scrolled[1]
+}
+
+#[test]
+fn paging_the_work_log_keeps_an_open_tool_result() {
+    chat("working", |rt, _, conv| {
+        let mut seq = 5;
+        for i in 0..9 {
+            command("t1", &format!("cmd{i}"), &"output\n".repeat(80), |update| {
+                seq += 1;
+                conv.view.lock().unwrap().take(&action(seq, update, None), &conv.client_id);
+            });
+        }
+        conv.news.store(true, Ordering::SeqCst);
+        rt.set_viewport((780., 1300.), 1.);
+        settle(rt);
+        rt.click("work:t1");
+        settle(rt);
+        rt.click("step:t1/cmd0");
+        settle(rt);
+        let (x, y) = rt.find("output/scroll").unwrap();
+        rt.wheel(x, y, -180.);
+        settle(rt);
+        assert_eq!(tool_offset(rt), 180.);
+        rt.click("log:t1:caret-right");
+        settle(rt);
+        assert!(rt.find("step:t1/cmd0").is_none());
+        rt.click("log:t1:caret-left");
+        settle(rt);
+        assert_eq!(tool_offset(rt), 180.);
+    });
 }
 
 #[test]
