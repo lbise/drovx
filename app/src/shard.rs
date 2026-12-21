@@ -66,6 +66,7 @@ pub struct Shard {
     salt: u32,
     /// The chat shard's conversation (`@drovx/chat`): an agent pane's block, or `check`.
     pub chat: Option<String>,
+    pub scrolls: crate::nodes::Scrolls,
     log: Rc<RefCell<Log>>,
     /// An error was logged since `probe` last looked (set by the log sink).
     errored: Rc<std::cell::Cell<bool>>,
@@ -85,8 +86,9 @@ impl Shard {
         let log = Rc::new(RefCell::new(Log::new(log_dir.join(format!("{name}.log")))));
         let errored = Rc::new(std::cell::Cell::new(false));
         let chat = chat.map(str::to_owned);
-        let script = start(name, chat.as_deref(), dir, &log, &errored, looks, settings, dark, kit);
-        Shard { name: name.to_owned(), dir: dir.to_path_buf(), manifest: Manifest::read(dir), script, logged_error: None, salt: 0, chat, log, errored, render_error: None }
+        let scrolls = crate::nodes::Scrolls::default();
+        let script = start(name, chat.as_deref(), &scrolls, dir, &log, &errored, looks, settings, dark, kit);
+        Shard { name: name.to_owned(), dir: dir.to_path_buf(), manifest: Manifest::read(dir), script, logged_error: None, salt: 0, chat, scrolls, log, errored, render_error: None }
     }
 
     /// Why the shard shows no working view: it did not load, or its `render` throws.
@@ -115,7 +117,7 @@ impl Shard {
     /// one's `saveHotState()` into `loadHotState`, as a hot reload does.
     pub fn restyle(&mut self, looks: &Looks, settings: &Settings, dark: bool, kit: &Rc<str>, waker: Option<&rune::Waker>) {
         let hot = self.script.query("saveHotState", []).ok();
-        self.script = start(&self.name, self.chat.as_deref(), &self.dir, &self.log, &self.errored, looks, settings, dark, kit);
+        self.script = start(&self.name, self.chat.as_deref(), &self.scrolls, &self.dir, &self.log, &self.errored, looks, settings, dark, kit);
         // Rune memoizes a script's view by its name, render count and a salt, and a new VM starts
         // the first two over: without this, the new VM's first renders would show the old VM's
         // cached views (in the old theme). Each `set_palette` moves the salt one step; the new VM's
@@ -155,7 +157,7 @@ impl Shard {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn start(name: &str, chat: Option<&str>, dir: &Path, log: &Rc<RefCell<Log>>, errored: &Rc<std::cell::Cell<bool>>, looks: &Looks, settings: &Settings, dark: bool, kit: &Rc<str>) -> Script {
+fn start(name: &str, chat: Option<&str>, scrolls: &crate::nodes::Scrolls, dir: &Path, log: &Rc<RefCell<Log>>, errored: &Rc<std::cell::Cell<bool>>, looks: &Looks, settings: &Settings, dark: bool, kit: &Rc<str>) -> Script {
     let (sink, errored) = (log.clone(), errored.clone());
     let host_dir = dir.to_path_buf();
     let theme = crate::host::ThemeInfo::new(looks, settings, dark, kit.clone());
@@ -168,14 +170,15 @@ fn start(name: &str, chat: Option<&str>, dir: &Path, log: &Rc<RefCell<Log>>, err
         .text(base, [400., 500., 600., 700.])
         .shadows(Rc::new(shadows))
         .node(crate::icons::node(settings.font_size))
-        .node(crate::nodes::markdown(settings.font_size, chat.is_some()))
-        .node(crate::nodes::input(settings.font_size, script_name.clone(), chat.map(str::to_owned)))
+        .node(crate::nodes::markdown(settings.font_size, chat.is_some(), scrolls.clone()))
+        .node(crate::nodes::input(settings.font_size, script_name.clone(), chat.map(str::to_owned), scrolls.clone()))
         .node(crate::nodes::image(settings.font_size, chat.map(str::to_owned)));
     if app {
         options = options.node(crate::host::font_text_node(settings.font_size));
     }
     if let Some(id) = chat {
-        options = options.node(crate::nodes::message(settings.font_size)).node(crate::nodes::picker_region(id.to_owned()))
+        options = options.node(crate::nodes::message(settings.font_size, scrolls.clone())).node(crate::nodes::picker_region(id.to_owned()))
+            .node(scrolls.node())
             .around(|state, mut tx, run| {
                 run(tx.as_deref_mut());
                 if let (Some(s), Some(tx)) = (state.downcast_mut::<crate::State>(), tx) {
@@ -183,9 +186,9 @@ fn start(name: &str, chat: Option<&str>, dir: &Path, log: &Rc<RefCell<Log>>, err
                 }
             });
     }
-    let chat = chat.map(str::to_owned);
+    let chat = chat.map(|id| (id.to_owned(), scrolls.clone()));
     let options = options
-        .setup(move |host| crate::host::install(host, &host_dir, &theme, app, chat.as_deref()))
+        .setup(move |host| crate::host::install(host, &host_dir, &theme, app, chat.clone()))
         .on_log(move |level, line| {
             if level == LogLevel::Error {
                 errored.set(true);

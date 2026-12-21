@@ -94,7 +94,7 @@ let openReports = {};
 // the steps open (`turn/step`), and the changed files open to their diff (`turn:path`).
 let openWork = {};
 let openSteps = {};
-let fileHistory;
+let historyRevision;
 let openFileLists = {};
 let openFiles = {};
 // The agent's question open now, as the card has it: its ID, the question the keys go to, and
@@ -259,7 +259,7 @@ function askCard(ask) {
       kit.icon("question", { size: kit.size.sm, color: "accent" }),
       kit.meta(ask.questions.length > 1 ? `The agent asks ${ask.questions.length} questions` : "The agent asks", { color: "muted", grow: 1 }),
     ]),
-    ui.col({ key: "questions", w: "full", maxH: 420, minH: 0, shrink: true, scrollY: true, px: 12, pt: 8, pb: 4, gap: 16 }, ask.questions.map((q, i) => askQuestion(ask, q, i))),
+    scrollCol({ key: "questions", w: "full", maxH: 420, minH: 0, shrink: true, scrollY: true, px: 12, pt: 8, pb: 4, gap: 16 }, ask.questions.map((q, i) => askQuestion(ask, q, i))),
     kit.rule(),
     ui.row({ key: "actions", w: "full", px: 12, py: 8, gap: 8, align: "center", wrap: true, justify: "end" }, [
       kit.meta(hint, { key: "hint", grow: 1, minW: kit.CONTROL * 3, noWrap: false, wrap: true }),
@@ -950,7 +950,7 @@ function childBar(st, K) {
       kit.meta(choosing ? "Esc" : K.subagents.label || ""),
       kit.icon(choosing ? "caret-up" : live.length === 1 ? "caret-right" : "caret-down", { size: kit.size.sm }),
     ]),
-    choosing && ui.col({ key: "children", w: "full", maxH: 240, scrollY: true }, choosing.ids.map((id, i) => {
+    choosing && scrollCol({ key: "children", w: "full", maxH: 240, scrollY: true }, choosing.ids.map((id, i) => {
       const t = st.children.get(id);
       const model = childModel(t);
       return ui.col({ key: `child:${st.id}:${id}`, w: "full", px: kit.PAD, py: 6, gap: 4, fill: choosing.at === i ? "selected" : null,
@@ -1017,7 +1017,7 @@ function completionLine(t) {
   const open = report && openReports[key];
   const narrow = editorWidth < kit.size.md * 31;
   const action = open ? "Hide report" : "Show report";
-  return ui.col({ key: "completion", w: "full", gap: 8 }, [
+  return ui.col({ key: `completion:${t.id}`, w: "full", gap: 8 }, [
     ui.row({ key: `report:${t.id}`, w: "full", gap: 8, px: 6, py: 4, radius: 6, align: "center",
       ...(report && { hover: "hover", cursor: "pointer", help: action, onPress: () => { openReports[key] = !open; } }) }, [
       kit.icon(icon, { size: kit.size.md, color }),
@@ -1095,14 +1095,12 @@ function childChat(st, t) {
       copyFailure(),
     ]),
     kit.rule(),
-    ui.col({ key: `child-log:${t.id}`, grow: 1, minH: 0, w: "full", scrollY: true, stickBottom: true, align: "center" }, [
-      ui.col({ w: "full", maxW: COLUMN, pad: kit.PAD, gap: 20 }, turns.map((turn) =>
-        ui.col({ key: turn.id, w: "full", gap: 14 }, [
-          turn.user && userBox(st, turn),
-          replyBox(st, turn),
-          !turn.parts.length && !turn.work.steps.length && kit.meta(live ? "Waiting for the first message…" : "No messages were saved."),
-        ]))),
-    ]),
+    scrollCol({ key: `child-log:${st.id}:${st.historyRevision}:${t.id}`, grow: 1, minH: 0, w: "full", scrollY: true, stickBottom: true, align: "center" },
+      turns.flatMap((turn) => [
+        turn.user && userBox(st, turn),
+        replyBox(st, turn),
+        !turn.parts.length && !turn.work.steps.length && kit.meta(live ? "Waiting for the first message…" : "No messages were saved."),
+      ]), { w: "full", maxW: COLUMN, pad: kit.PAD, gap: 20 }),
     kit.rule(),
     kit.meta("Read-only · Pi can’t steer a running subagent.", { w: "full", px: kit.PAD, py: 12 }),
   ]);
@@ -1313,11 +1311,16 @@ function cut(text) {
 
 // A block of monospaced text (a step's input or output), selectable, scrolling when long, with
 // its copy button.
-function codeBlock(key, text, color, copyKey, copyHelp, source) {
+function codeBlock(body, key, text, color, copyKey, copyHelp, source, live) {
   return ui.box({ key, w: "full", fill: "surface", radius: 6, hoverGroup: true }, [
-    ui.box({ key: "scroll", w: "full", px: 10, py: 6, maxH: 320, scrollY: true }, [
-      ui.message(cut(text), { size: kit.size.xs, mono: true, color: color || "text" }),
-    ]),
+    scrollCol({ key: "scroll", w: "full", px: 10, maxH: 320, scrollY: true }, [
+      ui.col({ key: "content", w: "full", py: 6 }, [
+        ui.message(cut(text), {
+          size: kit.size.xs, mono: true, color: color || "text",
+          output: key === "output" ? copyKey : null, streaming: !!live,
+        }),
+      ]),
+    ], null, copyKey, `${body}/${key}/scroll`),
     ui.box({ key: "copy", pin: { top: 4, right: 4 }, fill: "surface", radius: 4, revealOnHover: true }, [copyButton(copyKey, copyHelp || "Copy", source || text)]),
   ]);
 }
@@ -1328,16 +1331,21 @@ function stepBody(t, s, indent) {
   const d = t.child ? s : chat.step(t.id, s.id);
   if (!d) return null;
   const k = `${t.id}/${s.id}`;
+  const body = `body:${t.row}:${s.id}`;
   const parts = [];
   if (d.kind === "thinking") {
     // Thinking reads quieter than the answer.
-    parts.push(ui.message(d.text || "", { key: "text", size: kit.size.sm, color: "muted" }));
+    parts.push(ui.message(d.text || "", {
+      key: `thought:${t.row}:${s.id}`, answerRow: t.row, streaming: s.state === "running",
+      size: kit.size.sm, color: "muted",
+    }));
   } else if (d.kind === "text") {
-    parts.push(ui.markdown(d.text || "", { key: "text" }));
+    const key = `prose:${t.row}:${s.id}`;
+    parts.push(ui.markdown(d.text || "", { key, answerRow: t.row, partPath: key, step: true }));
   } else {
     // A command shows as its command line, an edit as its diff; other tools as their input.
-    if (d.input && s.group !== "command" && !(s.group === "edit" && d.diff)) parts.push(kit.label("Input", { key: "input-label" }), codeBlock("input", d.input, null, `${k}:in`, "Copy the input"));
-    if (s.group === "command" && d.input) parts.push(codeBlock("command", `$ ${d.input}`, null, `${k}:cmd`, "Copy the command", d.input));
+    if (d.input && s.group !== "command" && !(s.group === "edit" && d.diff)) parts.push(kit.label("Input", { key: "input-label" }), codeBlock(body, "input", d.input, null, `${k}:in`, "Copy the input"));
+    if (s.group === "command" && d.input) parts.push(codeBlock(body, "command", `$ ${d.input}`, null, `${k}:cmd`, "Copy the command", d.input));
     (d.images || []).forEach((src, i) => parts.push(ui.col({ key: `image-${i}`, w: "full" }, [
       ui.image({ src, label: `Picture the agent read (${s.label})`, maxW: 480, maxH: 360, radius: 6 }),
       kit.iconButton("copy", () => chat.copyImage(src), { key: "copy", help: "Copy image" }),
@@ -1345,10 +1353,10 @@ function stepBody(t, s, indent) {
     if (d.diff) parts.push(ui.row({ key: "diff-label", w: "full", align: "center" }, [
       kit.label("Diff", { grow: 1 }), copyButton(`${k}:diff`, "Copy diff", d.diff),
     ]), ui.markdown("```diff\n" + d.diff.replace(/\n$/, "") + "\n```", { key: "diff" }));
-    if (d.output) parts.push(kit.label("Output", { key: "output-label" }), codeBlock("output", d.output, d.state === "failed" ? "danger" : "text", `${k}:out`, "Copy the output"));
-    if (d.error) parts.push(codeBlock("error", d.error, "danger", `${k}:err`, "Copy the error"));
+    if (d.output) parts.push(kit.label("Output", { key: "output-label" }), codeBlock(body, "output", d.output, d.state === "failed" ? "danger" : "text", `${k}:out`, "Copy the output", null, s.state === "running"));
+    if (d.error) parts.push(codeBlock(body, "error", d.error, "danger", `${k}:err`, "Copy the error"));
   }
-  return ui.col({ key: "body", w: "full", pl: indent, pr: 4, pt: 2, pb: 8, gap: 6, enter: "fade" }, parts);
+  return ui.col({ key: body, w: "full", pl: indent, pr: 4, pt: 2, pb: 8, gap: 6, enter: "fade" }, parts);
 }
 
 // The running step's last lines: a command's output, the thinking as it comes.
@@ -1451,7 +1459,7 @@ function workTrace(t, steps) {
   const expanded = state && !state.detail;
   const narrow = editorWidth < kit.size.md * 38;
   const limit = live || steps.length > 5 || editorWidth < kit.size.md * 22 ? 3 : 5;
-  const shown = steps.slice(-limit);
+  const shown = live ? steps.filter((s, i) => i >= steps.length - limit || openSteps[`${t.id}/${s.id}`]) : steps.slice(-limit);
   const hidden = steps.length - shown.length;
   const failures = steps.filter(failedStep).length;
   const title = `${steps.length} step${steps.length === 1 ? "" : "s"}${failures ? ` · ${failures} failed` : ""}`;
@@ -1463,12 +1471,13 @@ function workTrace(t, steps) {
     kit.icon(expanded ? "caret-down" : "caret-right", { size: kit.size.sm, color: failures > shown.filter(failedStep).length ? "warning" : "muted" }),
     (hidden > 0 || expanded) && kit.meta(expanded ? `${steps.length} steps` : `${hidden} earlier`, { color: "text" }),
   ]);
-  if (live) return ui.col({ key: "live", w: "full", px: 8, py: 6, fill: "canvas", layout: true }, [
+  if (live) return ui.col({ key: "trace", w: "full", px: 8, py: 6, fill: "canvas", layout: true }, [
     (hidden > 0 || expanded) && history,
     expanded ? stepLog(t, steps, state) : shown.map((s, i) => step(t, s, i === 0, i === shown.length - 1)),
   ]);
 
   const detail = state && steps.find((s) => s.id === state.detail);
+  const previews = expanded ? [] : steps.filter((s) => s !== detail && openSteps[`${t.id}/${s.id}`]);
   const rail = [history];
   for (const s of shown) {
     const failed = failedStep(s);
@@ -1493,6 +1502,7 @@ function workTrace(t, steps) {
   return ui.col({ key: "trace", w: "full", fill: "canvas", enter: "fade", layout: true }, [
     ui.row({ key: "rail", w: "full", px: narrow ? 6 : 14, py: 7, gap: narrow ? 2 : 6, align: "center" }, rail),
     expanded && stepLog(t, steps, state),
+    ...previews.map((s, i) => step(t, s, i === 0, i === previews.length - 1)),
     detail && stepBody(t, detail, 12),
   ]);
 }
@@ -1564,7 +1574,7 @@ function errorMessage(key, text, tone) {
   const size = tone ? kit.size.sm : kit.size.md;
   const details = !!openErrors[key];
   return ui.row({ key, w: "full", minW: 0, gap: 6, align: "start" }, [
-    ui.col({ grow: 1, minW: 0, gap: 6, ...(tone && { maxH: 160, scrollY: true }) }, [
+    scrollCol({ grow: 1, minW: 0, gap: 6, ...(tone && { maxH: 160, scrollY: true }) }, [
       expired && ui.message("Your Anthropic login expired. Run pi auth login anthropic in a terminal on the agent’s machine, then resend your message.", { key: "login", color: "text", size }),
       expired && kit.button(details ? "Hide details" : "Show details", () => { openErrors[key] = !details; }, { key: `details:${key}` }),
       (!expired || details) && ui.message(text, { key: `error-text:${key}`, color, size }),
@@ -1574,7 +1584,7 @@ function errorMessage(key, text, tone) {
 }
 
 // The answer: Markdown as it streams, errors in their colour.
-function answerParts(t) {
+function answerParts(row, t) {
   const running = t.state === "running";
   return t.parts.map((p, i) => {
     if (p.kind === "error") {
@@ -1582,7 +1592,7 @@ function answerParts(t) {
     }
     const prefix = `block:${t.id}:${p.id}:`;
     return ui.markdown(p.text, {
-      key: p.id, streaming: running && i === t.parts.length - 1,
+      key: p.id, answerRow: row, partPath: `${row}/answer/${p.id}`, streaming: running && i === t.parts.length - 1, active: running,
       onCopyCode: (e) => copy(prefix + e.block, e.text),
       copiedCode: copied?.startsWith(prefix) ? copied.slice(prefix.length) : null,
     });
@@ -1637,7 +1647,8 @@ function usageLine(t, live, spaced) {
 function replyBox(st, t) {
   const running = t.state === "running";
   const w = t.work;
-  const parts = answerParts(t);
+  const row = `r:${st.id}:${t.id}`;
+  const parts = answerParts(row, t);
   const live = running || t.state === "sending";
   const ms = w && w.duration != null ? w.duration : t.duration != null ? t.duration : live && t.at != null ? Date.now() - t.at : null;
   const failed = t.state === "error" || t.parts.some((p) => p.kind === "error");
@@ -1649,15 +1660,28 @@ function replyBox(st, t) {
     if (child) children.push(child);
     return !child;
   });
-  const trace = steps.length ? workTrace(t, steps) : null;
-  if (trace) sections.push(trace);
+  // A tool call turns the preceding answer into a normally folded Text step.
+  if (st.readingAnswer && !t.child) {
+    const i = steps.findIndex((s) => `${row}/answer/${s.id}` === st.readingAnswer);
+    if (i >= 0) {
+      const id = steps[i].id;
+      openSteps[`${t.id}/${id}`] = true;
+      if (openWork[t.id] && !openWork[t.id].detail) {
+        openWork[t.id] = { filter: "all", page: Math.floor(i / PAGE) };
+      }
+    }
+  }
+  const trace = steps.length ? workTrace({ ...t, row }, steps) : null;
+  // Until the first answer arrives, the work log is the old end of this reply.
+  if (trace) sections.push(running && !parts.length ? ui.rememberScroll({ workRow: row }, [trace]) : trace);
   for (const a of t.asks || []) sections.push(askLine(a));
   if (parts.length) sections.push(ui.col({ key: "answer", w: "full", px: 16, py: 14, gap: 10, enter: "fade" }, parts));
   if (!running) sections.push(filesChanged(t));
   for (const child of children) sections.push(delegation(t, child));
   const body = sections.filter(Boolean);
   // Inset by the border width: a filled section (the work trace) would paint over the border.
-  return ui.col({ key: `r:${st.id}:${t.id}`, w: "full", px: 1, py: 1, fill: "card", border: "border", borderWidth: 1, radius: 12, clip: 12, layout: true, enter: "fade slide-up" }, [
+  // The answer follows the prompt by 14 points, versus 20 between turns.
+  return ui.col({ key: row, mt: t.child && !t.user ? 0 : -6, w: "full", px: 1, py: 1, fill: "card", border: "border", borderWidth: 1, radius: 12, clip: 12, layout: true, enter: "fade slide-up" }, [
     replyStrip(st, t, { live, ms, failed, answer }),
     // A hairline between each part of the box.
     ...body.flatMap((b, i) => [ui.box({ key: `rule-${i}`, w: "full", h: 1, fill: "border" }, []), b]),
@@ -1698,13 +1722,23 @@ function compactionLine(c) {
   ]);
 }
 
+// Long lists pass the column and its keyed rows separately so Rune can track
+// the first visible turn. Smaller, nested scroll regions need only an offset.
+function scrollCol(props, children, column, tool, toolPath) {
+  if (!props.scrollY) return ui.col(props, children);
+  const views = column
+    ? [ui.col(props, []), ui.col(column, []), ...children]
+    : [ui.col(props, children)];
+  return ui.rememberScroll({ tool, toolPath, follow: !!props.stickBottom }, views);
+}
+
 // Cap the reading measure when a chat is zoomed to fill the workspace.
 const COLUMN = kit.size.md * 66;
 
 // Whether the transcript shows its end (it follows the answer then); else "Jump to latest" shows.
 let atBottom = true;
 
-const scrollerKey = (st) => `transcript:${st.id}`;
+const scrollerKey = (st) => `transcript:${st.id}:${st.historyRevision}`;
 
 function jumpToLatest(st) {
   focusTurn = null;
@@ -1737,27 +1771,25 @@ function transcript(st) {
   }
   const K = chat.keys();
   return ui.box({ key: "transcript-frame", w: "full", grow: 1, minH: 0 }, [
-    ui.col({
+    scrollCol({
       key: scrollerKey(st), w: "full", h: "full", align: "center", scrollY: true, stickBottom: true,
       onScroll: (e) => {
+        if (st.historyRevision !== historyRevision) return;
         const bottom = e.maxY - e.y < 48;
         if (bottom !== atBottom) atBottom = bottom;
         if (bottom) focusTurn = null;
       },
     }, [
-      ui.col({ w: "full", maxW: COLUMN, px: kit.PAD, py: 16, gap: 20 }, [
-        ...compactions.filter((c) => !c.turns).map(compactionLine),
-        ...st.turns.flatMap((t, i) => [
-          ui.col({ key: t.id, w: "full", gap: 14, layout: true }, [
-            t.notification ? completionLine(t) : userBox(st, t),
-            (!t.notification || t.state === "running" || t.parts.length || t.work) && replyBox(st, t),
-          ]),
-          ...compactions.filter((c) => c.turns === i + 1).map(compactionLine),
-        ]),
-        // Any after the turns shown (a turn still on its way).
-        ...compactions.filter((c) => c.turns > st.turns.length).map(compactionLine),
+      ...compactions.filter((c) => !c.turns).map(compactionLine),
+      ...st.turns.flatMap((t, i) => [
+        // Separate anchors: the first reply must not reflow a long prompt.
+        t.notification ? completionLine(t) : userBox(st, t),
+        (!t.notification || t.state === "running" || t.parts.length || t.work) && replyBox(st, t),
+        ...compactions.filter((c) => c.turns === i + 1).map(compactionLine),
       ]),
-    ]),
+      // Any after the turns shown (a turn still on its way).
+      ...compactions.filter((c) => c.turns > st.turns.length).map(compactionLine),
+    ], { w: "full", maxW: COLUMN, px: kit.PAD, py: 16, gap: 20 }),
     !atBottom && ui.row({ key: "jump", pin: { bottom: 12, left: 0, right: 0 }, w: "full", justify: "center" }, [
       ui.row({
         key: "pill", h: kit.CONTROL, px: 12, gap: 6, radius: kit.CONTROL / 2, align: "center", fill: "raised", border: "input", borderWidth: 1,
@@ -1773,7 +1805,7 @@ function transcript(st) {
 // The messages sent while the agent works, until it takes them: steering first.
 function pendingList(st) {
   if (!st.pending || st.pending.length === 0) return null;
-  return ui.col({ key: "pending", w: "full", gap: 4, maxH: 120, scrollY: true }, st.pending.map((p) => {
+  return scrollCol({ key: `pending:${st.id}`, w: "full", maxH: 120, scrollY: true }, st.pending.map((p) => {
     const steering = p.kind === "steering";
     return ui.row({ key: p.id, w: "full", gap: 8, align: "center", px: 10, py: 4, radius: 6, fill: "surface", enter: "fade" }, [
       kit.icon(steering ? "arrow-bend-down-right" : "clock", { size: kit.size.sm, color: "dim" }),
@@ -1781,14 +1813,14 @@ function pendingList(st) {
       p.images.length > 0 && kit.meta(`${p.images.length} image${p.images.length === 1 ? "" : "s"}`, { key: "images" }),
       kit.chip(steering ? "after this step" : "when done", steering ? "accent" : "neutral"),
     ]);
-  }));
+  }), { w: "full", gap: 4 });
 }
 
 // The picker over the composer: its rows (each with what it is, and the current one checked),
 // the one Enter takes raised; compact's says what Enter does instead.
 function pickerView(st) {
   // The tree opens at its end: the branch the conversation is on.
-  const box = (children) => ui.col({ key: `picker-${picker.kind}`, w: "full", fill: "popover", border: "border", borderWidth: 1, radius: 6, py: 4, maxH: 280, shrink: true, minH: 0, scrollY: true, stickBottom: picker.kind === "tree" }, children);
+  const box = (children) => scrollCol({ key: `picker-${picker.kind}`, w: "full", fill: "popover", border: "border", borderWidth: 1, radius: 6, py: 4, maxH: 280, shrink: true, minH: 0, scrollY: true, stickBottom: picker.kind === "tree" }, children);
   const note = (key, icon, words) => box([ui.row({ key, w: "full", px: 10, py: 6, gap: 8, align: "center" }, [
     kit.icon(icon, { size: kit.size.sm, color: "muted" }),
     kit.meta(words, { grow: 1, minW: 0, noWrap: false, wrap: true }),
@@ -1839,7 +1871,7 @@ function pickerView(st) {
 // The `/` menu: each command, skill or prompt template with what it does.
 function commandMenu(items) {
   const at = Math.min(picked, items.length - 1);
-  return ui.col({ key: "commands", w: "full", fill: "popover", border: "border", borderWidth: 1, radius: 6, py: 4, maxH: 240, scrollY: true },
+  return scrollCol({ key: "commands", w: "full", fill: "popover", border: "border", borderWidth: 1, radius: 6, py: 4, maxH: 240, scrollY: true },
     // The one Tab or Enter takes is raised, with the accent band of a picked row.
     items.map((it, i) => ui.row(Object.assign({
       key: `cmd:${it.label}`, w: "full", minH: kit.CONTROL, align: "center", cursor: "pointer", hover: "raised",
@@ -1883,15 +1915,15 @@ function resizeEditor(e) {
   }
 }
 
-function composer(st) {
+function composer(st, items) {
   const notice = refused || st.notice;
-  const items = menuItems(st);
   const K = chat.keys();
   // While the agent asks, the card is over the field, which takes Leo's words for the question.
   const ask = askState(st.ask) ? st.ask : null;
   // Plain Enter sends when it is the send key; else it breaks the line.
   const enterSends = K.send.keys.includes("enter");
   const resizable = !ask && !picker;
+  const temporary = ask ? `field:ask:${ask.id}:${ask.questions[asking.at].id}` : picker ? `field:picker:${picker.kind}` : null;
   const model = !ask && picker?.kind === "model" ? picker : null;
   const modelRegion = (child) => model ? ui.pickerRegion({}, [child]) : child;
   const popup = ask ? askCard(ask) : picker ? pickerView(st) : items.length > 0 && commandMenu(items);
@@ -1925,10 +1957,11 @@ function composer(st) {
         key: "resize-editor", w: "full", h: 12, center: true, cursor: "row-resize", onDrag: resizeEditor,
         help: "Drag to resize · Click to fit the draft",
       }, [ui.box({ w: 36, h: 3, radius: 2, fill: "input" }, [])]),
-      resizable && st.images.length > 0 && ui.col({ key: "attachments", w: "full", px: 12, pb: 6, maxH: 192, scrollY: true }, [pictures(st.images, true)]),
-      modelRegion(ui.box({ key: "editor", w: "full", px: 12, pt: resizable ? 0 : 10, pb: 8, minH: kit.CONTROL, shrink: true, ...height }, [
+      resizable && st.images.length > 0 && scrollCol({ key: "attachments", w: "full", px: 12, pb: 6, maxH: 192, scrollY: true }, [pictures(st.images, true)]),
+      modelRegion(ui.box({ key: temporary || "editor", w: "full", px: 12, pt: resizable ? 0 : 10, pb: 8, minH: kit.CONTROL, shrink: true, ...height }, [
         ui.input({
           key: `composer:${st.id}`,
+          temporary,
           acceptImages: resizable && !browsing,
           onHeight: (e) => { viewportHeight = e.height; editorWidth = e.width; },
           value: ask ? asking.replies[asking.at].words : picker ? picker.filter : draft,
@@ -1976,10 +2009,14 @@ module.exports = {
   render() {
     const st = chat.state();
     // Resumed histories reuse turn IDs, even for different conversations.
-    if (fileHistory !== st.historyRevision) {
-      fileHistory = st.historyRevision;
+    if (historyRevision !== st.historyRevision) {
+      historyRevision = st.historyRevision;
+      atBottom = true;
+      focusTurn = null;
       openFileLists = {};
       openFiles = {};
+      openSteps = {};
+      openWork = {};
     }
     st.subagents ||= [];
     if (!st.connected) {
@@ -1995,11 +2032,23 @@ module.exports = {
       ticking = true;
       setTimeout(tick, 1000);
     }
-    const pane = ui.col({ w: "full", h: "full", align: "center", fill: "canvas" }, [header(st), transcript(st), composer(st), viewing && childChat(st, st.children.get(viewing))]);
+    // A step can be open on another page or selected directly on the rail.
+    const items = menuItems(st);
+    const expanded = { ...openSteps };
+    for (const [turn, work] of Object.entries(openWork)) {
+      if (work?.detail) expanded[`${turn}/${work.detail}`] = true;
+    }
+    const pane = ui.rememberScroll({
+      pane: true, history: historyRevision, attachments: st.images[0]?.src,
+      picker: picker?.kind, openSteps: expanded, pending: !!st.pending?.length,
+      request: st.ask?.id, commands: items.length ? draft : null,
+    }, [
+      ui.col({ w: "full", h: "full", align: "center", fill: "canvas" }, [header(st), transcript(st), composer(st, items), viewing && childChat(st, st.children.get(viewing))]),
+    ]);
     return picker?.kind === "model" && !st.ask ? ui.pickerRegion({ pane: true }, [pane]) : pane;
   },
   saveHotState() {
-    return { draft, lastSent, editorHeight, viewing, choosing, openWork, openSteps, openCompactions, openReports, fileHistory, openFileLists, openFiles, atBottom };
+    return { draft, lastSent, editorHeight, viewing, choosing, openWork, openSteps, openCompactions, openReports, historyRevision, openFileLists, openFiles, atBottom };
   },
   loadHotState(s) {
     if (!s) return;
@@ -2012,7 +2061,7 @@ module.exports = {
     if (s.openSteps) openSteps = s.openSteps;
     if (s.openCompactions) openCompactions = s.openCompactions;
     if (s.openReports) openReports = s.openReports;
-    fileHistory = s.fileHistory;
+    historyRevision = s.historyRevision;
     if (s.openFileLists) openFileLists = s.openFileLists;
     if (s.openFiles) openFiles = s.openFiles;
     if (typeof s.atBottom === "boolean") atBottom = s.atBottom;

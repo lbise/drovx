@@ -249,7 +249,7 @@ fn install_app(host: &mut Host<'_>) -> JsResult<()> {
         crate::request(crate::Request::Close);
         Ok(Val::UNDEFINED)
     });
-    // `scrollToBottom(key)`: glides the scroller keyed `key` to its end (a stickBottom one follows
+    // `scrollToBottom(key)`: jumps the scroller keyed `key` to its end (a stickBottom one follows
     // the end again); `scrollCenter(key)`: brings the element keyed `key` to the middle of its
     // scroller.
     let scroll_to_bottom = ctx.new_local_fn("scrollToBottom", move |ctx, args| {
@@ -458,13 +458,16 @@ fn json_of(d: &Data) -> serde_json::Value {
 /// - `state().subagents` lists delegated runs by tool call ID. `subagent(id)` reads only that run's messages and steps.
 /// - `keys()` → `{ send, followUp, stop, recall, model, cycleModel, thinking, conversations, subagents }`, each `{ keys: [chord], label: "Alt+Enter" | null }`:
 ///   the composer's keys as the keymap has them (`chat.*` in `settings.json`'s `keys`)
-fn install_chat(host: &mut Host<'_>, id: &str) -> JsResult<()> {
+fn install_chat(host: &mut Host<'_>, id: &str, scrolls: crate::nodes::Scrolls) -> JsResult<()> {
     let ctx = host.ctx();
     let (a, b, c, d) = (id.to_owned(), id.to_owned(), id.to_owned(), id.to_owned());
     let (e, f, g, h) = (id.to_owned(), id.to_owned(), id.to_owned(), id.to_owned());
     let missing = |id: &str| format!("no conversation {id}");
     let state = ctx.new_local_fn("state", move |ctx, _| {
-        let value = crate::agent::get(&a).map(|c| c.describe()).unwrap_or_else(|| serde_json::json!({ "id": a, "loaded": false, "connected": false, "status": missing(&a), "turns": [] }));
+        let mut value = crate::agent::get(&a).map(|c| c.describe()).unwrap_or_else(|| serde_json::json!({ "id": a, "loaded": false, "connected": false, "status": missing(&a), "turns": [] }));
+        if let Some(part) = scrolls.reading_answer(value["historyRevision"].as_f64()) {
+            value["readingAnswer"] = part.into();
+        }
         ctx.parse_json(&value.to_string())
     });
     let parent = id.to_owned();
@@ -654,12 +657,12 @@ fn install_chat(host: &mut Host<'_>, id: &str) -> JsResult<()> {
 
 /// `app`: the shard is built in and gets `@drovx/app`; `chat`: it shows that conversation
 /// (`@drovx/chat`).
-pub fn install(host: &mut Host<'_>, dir: &Path, theme: &ThemeInfo, app: bool, chat: Option<&str>) -> JsResult<()> {
+pub fn install(host: &mut Host<'_>, dir: &Path, theme: &ThemeInfo, app: bool, chat: Option<(String, crate::nodes::Scrolls)>) -> JsResult<()> {
     if app {
         install_app(host)?;
     }
-    if let Some(id) = chat {
-        install_chat(host, id)?;
+    if let Some((id, scrolls)) = chat {
+        install_chat(host, &id, scrolls)?;
     }
     let info = host.ctx().parse_json(&theme.0).map_err(|_| rune_psychoscript::JsError::runtime("theme info"))?;
     host.register_module("@drovx/theme", info);

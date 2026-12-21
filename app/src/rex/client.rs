@@ -923,9 +923,13 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     // Keep the zoom control reachable even when zoomed in on a narrow window.
     let min_width = if c.local_active() { 300. } else { 0. };
     let mut main = row().key("work-area").grow(1.).min_w(min_width).h_full().min_h(0.).clip_soft(0.);
-    if c.local.active_shard().is_none() {
-        main = main.child(col().key("panes").grow(1.).min_w(240.).h_full().min_h(0.).child(panes(s, cx)));
-    }
+    let mut stack = col().key("panes").h_full().min_h(0.);
+    stack = if c.local.active_shard().is_some() {
+        stack.absolute(0., 0.).w_full().inert().a11y_hidden().opacity(0.)
+    } else {
+        stack.grow(1.).min_w(240.)
+    };
+    main = main.child(stack.child(panes(s, cx)));
     main = shards::views(main, s, cx);
     if s.leader && c.dialog.is_none() {
         main = main.child(leader_bar(s));
@@ -1124,15 +1128,30 @@ fn empty(s: &State, line: &str, hint: &str) -> El {
 fn panes(s: &State, cx: &mut Cx<State>) -> El {
     let t = s.theme();
     let c = &s.rex;
-    let area = el().key("rex-area").grow(1.).w_full().min_h(0.).fill(t.c("canvas")).clip_soft(0.).on_layout(|s: &mut State, r| s.rex.area = r);
-    if c.settings_active() {
-        return area.child(crate::settings::pane(s, cx));
+    let mut area = el().key("rex-area").grow(1.).w_full().min_h(0.).fill(t.c("canvas")).clip_soft(0.).on_layout(|s: &mut State, r| s.rex.area = r);
+    // Like user shards, keep open built-ins at their last size until their tab closes.
+    for &id in &c.local.builtins {
+        let key = format!("builtin:{id}");
+        let size = cx.layout_size(&key);
+        let panel = col().key(key).motion(STILL).min_h(0.).min_w(0.).clip_soft(0.);
+        let panel = if c.local.active.as_deref() == Some(id) {
+            panel.grow(1.).h_full()
+        } else if let Some([w, h]) = size {
+            panel.absolute(0., 0.).size(w, h).opacity(0.).inert().a11y_hidden()
+        } else {
+            continue;
+        };
+        area = area.child(panel.child(if id == SETTINGS_ID {
+            crate::settings::pane(s, cx)
+        } else {
+            match s.builtin("usage") {
+                Some(sh) if sh.failure().is_none() => col().w_full().h_full().child(sh.script.view(cx)),
+                other => empty(s, "Usage could not load", &other.and_then(|sh| sh.failure()).unwrap_or_default()),
+            }
+        }));
     }
-    if c.local.active.as_deref() == Some(USAGE_ID) {
-        return area.child(match s.builtin("usage") {
-            Some(sh) if sh.failure().is_none() => col().w_full().h_full().child(sh.script.view(cx)),
-            other => empty(s, "Usage could not load", &other.and_then(|sh| sh.failure()).unwrap_or_default()),
-        });
+    if c.local_active() {
+        return area;
     }
     let Some(window) = c.model.window() else {
         let new = match s.keymap.label(keymap::Action::NewWorkspace) {
@@ -1148,10 +1167,11 @@ fn panes(s: &State, cx: &mut Cx<State>) -> El {
     };
     let preview = c.drag.as_ref().map(|d| (d.divider.key(), d.ratio));
     let (placements, dividers) = layout::placements(window, preview.as_ref().map(|(k, r)| (k.as_str(), *r)));
-    let [_, _, aw, ah] = c.area;
+    // Rune repeats a layout read before paint. The previous tab's width may
+    // include space now taken by a pin, even when the window hasn't resized.
+    let [aw, ah] = cx.layout_size("rex-area").unwrap_or([c.area[2], c.area[3]]);
     let focused = c.focused();
     let several = placements.len() > 1;
-    let mut area = area;
     for p in &placements {
         let outlined = several && focused.as_deref() == Some(p.block.as_str());
         area = area.child(match s.agents.get(&c.agent_id(&p.block)) {
@@ -1177,8 +1197,12 @@ fn agent_pane(s: &State, p: &Placement, aw: f32, ah: f32, outlined: bool, agent:
     let t = s.theme();
     let [x, y, w, h] = p.rect.map(|v| v as f32);
     let block = p.block.clone();
+    let scrolls = agent.shard.scrolls.clone();
+    let pane_key = format!("agent:{}", s.rex.agent_id(&p.block));
+    // Composer and picker changes resize the transcript without resizing its pane.
+    let transcript = cx.layout_size_in(&pane_key, "transcript-frame");
     let mut card = col()
-        .key(format!("pane:{}", p.block))
+        .key(pane_key)
         .absolute(x * aw, y * ah)
         .size(w * aw, h * ah)
         .min_h(0.)
@@ -1190,7 +1214,12 @@ fn agent_pane(s: &State, p: &Placement, aw: f32, ah: f32, outlined: bool, agent:
             crate::nodes::finish_picker_click(s, tx);
             focus_agent(s, &block, tx);
         })
-        .child(agent.shard.script.view(cx));
+        .child(agent.shard.script.view(cx))
+        // Mount just this hook on resize. Rune reports on_layout a frame too
+        // late to correct reflow, and remounting the chat would drop focus.
+        .child(el().absolute(0., 0.).size(0., 0.)
+            .key(format!("restore:{}:{}:{:?}:{transcript:?}", w * aw, h * ah, scrolls.layout_revision()))
+            .on_mount(move |_: &mut State, tx| scrolls.restore(tx)));
     if outlined {
         card = card.outline(1., -1., t.c("accent").alpha(0.7));
     }
