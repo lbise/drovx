@@ -1349,7 +1349,7 @@ function stepBody(t, s, indent) {
     if (d.output) parts.push(kit.label("Output", { key: "output-label" }), codeBlock("output", d.output, d.state === "failed" ? "danger" : "text", `${k}:out`, "Copy the output"));
     if (d.error) parts.push(codeBlock("error", d.error, "danger", `${k}:err`, "Copy the error"));
   }
-  return ui.col({ key: "body", w: "full", pl: indent, pr: 4, pt: 2, pb: 8, gap: 6, enter: "fade" }, parts);
+  return ui.col({ key: `body:${k}`, w: "full", pl: indent, pr: 4, pt: 2, pb: 8, gap: 6, enter: "fade" }, parts);
 }
 
 // The running step's last lines: a command's output, the thinking as it comes.
@@ -1895,9 +1895,8 @@ function resizeEditor(e) {
   }
 }
 
-function composer(st) {
+function composer(st, items) {
   const notice = refused || st.notice;
-  const items = menuItems(st);
   const K = chat.keys();
   // While the agent asks, the card is over the field, which takes Leo's words for the question.
   const ask = askState(st.ask) ? st.ask : null;
@@ -2014,6 +2013,7 @@ module.exports = {
       setTimeout(tick, 1000);
     }
     // A step can be open on another page or selected directly on the rail.
+    const items = menuItems(st);
     const expanded = { ...openSteps };
     for (const [turn, work] of Object.entries(openWork)) {
       if (work?.detail) expanded[`${turn}/${work.detail}`] = true;
@@ -2021,8 +2021,9 @@ module.exports = {
     const pane = ui.rememberScroll({
       pane: true, history: historyRevision, attachments: st.images[0]?.src,
       picker: picker && `picker-${picker.kind}`, openSteps: expanded,
+      request: st.ask?.id, commands: items.length ? draft : null,
     }, [
-      ui.col({ w: "full", h: "full", align: "center", fill: "canvas" }, [header(st), transcript(st), composer(st), viewing && childChat(st, st.children.get(viewing))]),
+      ui.col({ w: "full", h: "full", align: "center", fill: "canvas" }, [header(st), transcript(st), composer(st, items), viewing && childChat(st, st.children.get(viewing))]),
     ]);
     return picker?.kind === "model" && !st.ask ? ui.pickerRegion({ pane: true }, [pane]) : pane;
   },

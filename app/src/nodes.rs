@@ -70,6 +70,9 @@ struct ReadingPositions {
     text_revision: u64,
     history: Option<f64>,
     streaming: Option<StreamEnd>,
+    thought: Option<StreamEnd>,
+    commands: Option<String>,
+    request: Option<String>,
     positions: HashMap<String, (Rc<Page>, rune::ScrollPos)>,
     latest: Option<String>,
     held_draft: Option<String>,
@@ -96,7 +99,7 @@ struct Page {
 
 impl Page {
     fn keep_while_fitting(&self) -> bool {
-        matches!(self.scope.as_str(), "editor-viewport" | "attachments") || self.scope.starts_with("tool:")
+        matches!(self.scope.as_str(), "editor-viewport" | "attachments" | "commands" | "questions") || self.scope.starts_with("tool:")
             || self.scope.starts_with("field:") || self.scope.starts_with("picker-")
     }
 }
@@ -136,6 +139,14 @@ impl Scrolls {
                     saved.attachments = a.string("attachments").map(str::to_owned);
                     saved.positions.retain(|_, (p, _)| p.scope != "attachments");
                 }
+                if saved.commands.as_deref() != a.string("commands") {
+                    saved.commands = a.string("commands").map(str::to_owned);
+                    saved.positions.retain(|_, (p, _)| p.scope != "commands");
+                }
+                if saved.request.as_deref() != a.string("request") {
+                    saved.request = a.string("request").map(str::to_owned);
+                    saved.positions.retain(|_, (p, _)| p.scope != "questions" && !p.scope.starts_with("field:ask:"));
+                }
                 // Steps on other pages and a picker under a question are still open.
                 let steps = a.data("openSteps");
                 let picker = a.string("picker");
@@ -150,8 +161,12 @@ impl Scrolls {
             if let Some(row) = a.string("workRow").map(str::to_owned) {
                 let [trace] = std::mem::take(&mut a.children).try_into().map_err(|_| "expected a work log")?;
                 let rect = Live::new([0.; 4]);
-                // An expanded, streaming thought already supplied a more precise end.
-                saved.0.borrow_mut().streaming.get_or_insert_with(|| StreamEnd {
+                // Prefer live text, then an expanded thought whose lines can rewrap.
+                let mut saved = saved.0.borrow_mut();
+                if saved.streaming.is_none() {
+                    saved.streaming = saved.thought.take().filter(|s| s.row == row);
+                }
+                saved.streaming.get_or_insert_with(|| StreamEnd {
                     key: format!("{row}/trace"), row, bytes: None, rect: rect.clone(),
                 });
                 return Ok(trace.drawn_rect_into(&rect));
@@ -168,7 +183,7 @@ impl Scrolls {
                 })));
             }
             Ok(saved.watch(viewport, rows, a.flag("follow"), a.string("tool")))
-        }).props(|p| matches!(p, "follow" | "history" | "workRow" | "pane" | "tool" | "attachments" | "openSteps" | "picker"))
+        }).props(|p| matches!(p, "follow" | "history" | "workRow" | "pane" | "tool" | "attachments" | "openSteps" | "picker" | "request" | "commands"))
     }
 
     fn watch(&self, viewport: rune::El, rows: Vec<(String, Live<[f32; 4]>)>, follow: bool, tool: Option<&str>) -> rune::El {
@@ -179,7 +194,11 @@ impl Scrolls {
         } else {
             viewport.key_ref().unwrap_or_default().to_owned()
         };
-        let streaming = if rows.is_empty() { None } else { self.0.borrow_mut().streaming.take() };
+        let streaming = if rows.is_empty() { None } else {
+            let mut saved = self.0.borrow_mut();
+            saved.thought = None;
+            saved.streaming.take()
+        };
         let page = Rc::new(Page { text_revision: self.0.borrow().text_revision, scope, streaming, viewport: Live::new([0.; 4]), rows });
         let write = self.0.clone();
         let mut viewport = viewport;
@@ -202,6 +221,16 @@ impl Scrolls {
         viewport.scroll_anchor().drawn_rect_into(&page.viewport)
             .bind_path(move |key, bind| {
                 let (write, page, key) = (write.clone(), page.clone(), key.to_owned());
+                // Show all moves the same open tool between the preview and log.
+                if page.scope.starts_with("tool:") {
+                    let mut saved = write.borrow_mut();
+                    if !saved.positions.contains_key(&key)
+                        && let Some(old) = saved.positions.iter().find_map(|(k, (p, _))| (p.scope == page.scope).then(|| k.clone()))
+                        && let Some(position) = saved.positions.remove(&old)
+                    {
+                        saved.positions.insert(key.clone(), position);
+                    }
+                }
                 bind.on_scroll_offset(move |at| {
                     let y = at.offset[1];
                     let remember = if follow { at.max[1] - y > 0.5 } else { y > 0. };
@@ -248,7 +277,7 @@ impl Scrolls {
         let ReadingPositions { positions, temporary_field, .. } = &mut *saved;
         positions.retain(|path, (page, at)| {
             if scope.is_some_and(|s| page.scope != s)
-                || (temporary && matches!(page.scope.as_str(), "editor-viewport" | "attachments"))
+                || (temporary && matches!(page.scope.as_str(), "editor-viewport" | "attachments" | "commands"))
                 || (page.scope.starts_with("field:") && Some(&page.scope) != temporary_field.as_ref())
             {
                 return true;
@@ -667,11 +696,10 @@ pub fn message(default_size: f32, scrolls: Scrolls) -> HostNode {
                 message = message.text_highlight(rune::TextHighlight::new(0..end, rune::Color::WHITE.alpha(0.)).key(format!("end:{key}")));
             }
             message = message.key(key.to_owned());
-            if a.flag("streaming") {
-                let rect = Live::new([0.; 4]);
-                saved.streaming = Some(StreamEnd { row: row.into(), key: key.into(), bytes: Some(source.len()), rect: rect.clone() });
-                message = message.drawn_rect_into(&rect);
-            }
+            let rect = Live::new([0.; 4]);
+            let end = StreamEnd { row: row.into(), key: key.into(), bytes: Some(source.len()), rect: rect.clone() };
+            if a.flag("streaming") { saved.streaming = Some(end); } else { saved.thought = Some(end); }
+            message = message.drawn_rect_into(&rect);
         }
         // Literal messages (including tool output) must not interpret Markdown or change copy ranges.
         for range in crate::links::plain_links(source) {
@@ -684,14 +712,21 @@ pub fn message(default_size: f32, scrolls: Scrolls) -> HostNode {
 }
 
 // Rune numbers code and diagram sources together, but numbers diffs separately.
-fn source_count(block: &rune_kit::markdown::Block) -> usize {
+fn trailing_diagram(source: &str) -> Option<usize> {
     use rune_kit::markdown::Block;
-    match block {
-        Block::Code(_) | Block::Mermaid(_) => 1,
-        Block::List { items, .. } => items.iter().flatten().map(source_count).sum(),
-        Block::Quote(inner) => inner.iter().map(source_count).sum(),
-        _ => 0,
+    let blocks = rune_kit::markdown::parse_cached(source);
+    let mut stack: Vec<_> = blocks.iter().rev().collect();
+    let mut sources = 0;
+    while let Some(block) = stack.pop() {
+        match block {
+            Block::Mermaid(_) if stack.is_empty() => return Some(sources),
+            Block::Code(_) | Block::Mermaid(_) => sources += 1,
+            Block::List { items, .. } => stack.extend(items.iter().flatten().rev()),
+            Block::Quote(inner) => stack.extend(inner.iter().rev()),
+            _ => {}
+        }
     }
+    None
 }
 
 /// `ui.markdown`, at the text size (`size`), in the settings' fonts.
@@ -719,13 +754,10 @@ pub fn markdown(size: f32, chat: bool, scrolls: Scrolls) -> HostNode {
             {
                 // A rendered diagram has no glyphs. Its fence index stays stable
                 // as more Markdown arrives, even across chunk boundaries.
-                if let Some(prefix) = source.get(..end).filter(|p| p.contains("mermaid")) {
-                    use rune_kit::markdown::Block;
-                    let blocks = rune_kit::markdown::parse_cached(prefix);
-                    if matches!(blocks.last(), Some(Block::Mermaid(_))) {
-                        let index = blocks.iter().map(source_count).sum::<usize>() - 1;
-                        diagram_end = Some((index, format!("end:{key}")));
-                    }
+                if let Some(prefix) = source.get(..end).filter(|p| p.contains("```") || p.contains("~~~"))
+                    && let Some(index) = trailing_diagram(prefix)
+                {
+                    diagram_end = Some((index, format!("end:{key}")));
                 }
                 mark = Some((0..end, rune_kit::Highlight::new().key(format!("end:{key}")).bg(rune::Color::WHITE.alpha(0.))));
             }

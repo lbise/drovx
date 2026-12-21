@@ -456,6 +456,36 @@ fn a_growing_thinking_step_keeps_the_same_reading_offset() {
 }
 
 #[test]
+fn narrowing_a_finished_thought_reflows_its_old_lines() {
+    chat("working", |rt, _, conv| {
+        rt.set_viewport((1300., 900.), 1.);
+        let mut seq = 5;
+        let mut send = |update| {
+            seq += 1;
+            conv.view.lock().unwrap().take(&action(seq, update, None), &conv.client_id);
+            conv.news.store(true, Ordering::SeqCst);
+        };
+        send(json!({"type":"chat/responsePart","turnId":"t1",
+            "part":{"kind":"reasoning","id":"thought","startedAt":"2026-12-10T10:00:00Z","content":"long wrapped text ".repeat(350)}}));
+        send(json!({"type":"chat/reasoning","turnId":"t1","partId":"thought","content":"","duration":2000}));
+        send(json!({"type":"chat/toolCallStart","turnId":"t1","toolCallId":"cmd","toolName":"bash","displayName":"bash"}));
+        settle(rt);
+        rt.click("step:t1/thought");
+        settle(rt);
+        rt.wheel(600., 400., 100.);
+        settle(rt);
+        assert!(rt.find("pill").is_some());
+        rt.update(|s, _| s.rex.toggle_settings());
+        settle(rt);
+        rt.set_viewport((480., 900.), 1.);
+        rt.update(|s, _| s.rex.close_settings());
+        settle(rt);
+        let end = rt.presented("step:t1/cmd").unwrap().0[1];
+        assert!((400.0..1800.0).contains(&end), "next step at {end}");
+    });
+}
+
+#[test]
 fn widening_a_growing_thinking_step_keeps_the_old_text_in_view() {
     widen_thought(false);
 }
@@ -505,6 +535,58 @@ fn ask_editor(conv: &Conversation, seq: u64, words: &str) {
 
 fn editor_offset(rt: &Runtime<State>) -> f32 {
     rt.presented("editor-viewport").unwrap().0[1] - rt.presented("composer:check").unwrap().0[1]
+}
+
+#[test]
+fn a_question_can_cover_the_open_slash_menu() {
+    chat("working", |rt, _, conv| {
+        conv.view.lock().unwrap().recorded_items = (0..40).map(|i| json!({
+            "insertText":format!("/cmd{i} "), "attachment":{"type":"simple","label":format!("/cmd{i}")}
+        })).collect();
+        rt.paste("/");
+        settle(rt);
+        let (x, y) = rt.find("commands").unwrap();
+        rt.wheel(x, y, -200.);
+        settle(rt);
+        let first = |rt: &Runtime<State>| rt.find("cmd:/cmd0").unwrap().1.round();
+        let reading = first(rt);
+        rt.update(|s, _| s.rex.toggle_settings());
+        settle(rt);
+        ask_editor(conv, 6, "");
+        rt.update(|s, _| s.rex.close_settings());
+        settle(rt);
+        assert!(rt.find("commands").is_none());
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        settle(rt);
+        assert_eq!(first(rt), reading);
+    });
+}
+
+#[test]
+fn a_question_list_keeps_its_offset_while_it_fits() {
+    chat("working", |rt, _, conv| {
+        rt.set_viewport((450., 900.), 1.);
+        let options: Vec<_> = (0..4).map(|i| json!({"id":i.to_string(),"label":"Option","description":"words ".repeat(62)})).collect();
+        let request = json!({"type":"chat/inputRequested","request":{"id":"q","questions":[
+            {"kind":"single-select","id":"answer","title":"Pick","message":"","options":options}]}});
+        conv.view.lock().unwrap().take(&action(6, request, None), &conv.client_id);
+        conv.news.store(true, Ordering::SeqCst);
+        settle(rt);
+        let (x, y) = rt.find("questions").unwrap();
+        rt.wheel(x, y, -80.);
+        settle(rt);
+        let offset = |rt: &Runtime<State>| rt.elements().into_iter().find(|e| e.path.ends_with("/option:answer:0")).unwrap().scrolled[1];
+        let reading = offset(rt);
+        assert!(reading > 0.);
+        for (width, expected) in [(1300., 0.), (450., reading)] {
+            rt.update(|s, _| s.rex.toggle_settings());
+            settle(rt);
+            rt.set_viewport((width, 900.), 1.);
+            rt.update(|s, _| s.rex.close_settings());
+            settle(rt);
+            assert_eq!(offset(rt), expected, "width {width}");
+        }
+    });
 }
 
 #[test]
@@ -885,8 +967,8 @@ fn fitting_temporarily_does_not_lose_the_reader_or_prevent_latest() {
 
 #[test]
 fn a_diagram_is_the_end_of_the_old_reply_even_without_text() {
-    let edges = (0..18).map(|i| format!("A{i} --> A{}\n", i + 1)).collect::<String>();
-    chat(&format!("```diff\n-old\n+new\n```\n\n> ```text\n> code\n> ```\n\n```mermaid\nflowchart TD\n{edges}```\n\n"), |rt, _, conv| {
+    let edges = (0..18).map(|i| format!("> A{i} --> A{}\n", i + 1)).collect::<String>();
+    chat(&format!("```diff\n-old\n+new\n```\n\n> ```text\n> code\n> ```\n\n> ```Mermaid\n> flowchart TD\n{edges}> ```\n\n"), |rt, _, conv| {
         let y = |rt: &Runtime<State>| rt.presented("r:check:t1").unwrap().0[1].round();
         rt.wheel(400., 400., 240.);
         settle(rt);
@@ -1262,6 +1344,33 @@ fn tool_offset(rt: &Runtime<State>) -> f32 {
     let text = nodes.iter().find(|e| e.text.as_deref().is_some_and(|s| s.starts_with("output"))).unwrap();
     let viewport = nodes.iter().find(|e| e.path.ends_with("/output/scroll")).unwrap();
     text.scrolled[1] - viewport.scrolled[1]
+}
+
+#[test]
+fn showing_all_steps_keeps_the_same_tool_result() {
+    chat("working", |rt, _, conv| {
+        let mut seq = 5;
+        commands("t1", |update| {
+            seq += 1;
+            conv.view.lock().unwrap().take(&action(seq, update, None), &conv.client_id);
+        });
+        conv.news.store(true, Ordering::SeqCst);
+        rt.set_viewport((780., 1300.), 1.);
+        settle(rt);
+        rt.click("step:t1/cmd3");
+        settle(rt);
+        let (x, y) = rt.find("output/scroll").unwrap();
+        rt.wheel(x, y, -180.);
+        settle(rt);
+        assert_eq!(tool_offset(rt), 180.);
+        rt.click("work:t1");
+        settle(rt);
+        assert!(rt.find("step:t1/cmd0").is_some());
+        assert_eq!(tool_offset(rt), 180.);
+        rt.click("work:t1");
+        settle(rt);
+        assert_eq!(tool_offset(rt), 180.);
+    });
 }
 
 #[test]
