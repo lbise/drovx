@@ -74,6 +74,8 @@ struct ReadingPositions {
     open_tools: HashSet<String>,
     latest: Option<String>,
     held_draft: Option<String>,
+    question: Option<String>,
+    attachments: Option<String>,
 }
 
 #[derive(Clone)]
@@ -95,7 +97,7 @@ struct Page {
 
 impl Page {
     fn keep_while_fitting(&self) -> bool {
-        self.scope == "editor-viewport" || self.scope.starts_with("tool:")
+        matches!(self.scope.as_str(), "editor-viewport" | "attachments") || self.scope.starts_with("tool:") || self.scope.starts_with("question:")
     }
 }
 
@@ -104,8 +106,9 @@ impl Scrolls {
         self.0.borrow_mut().text_revision += 1;
     }
 
-    pub fn text_revision(&self) -> u64 {
-        self.0.borrow().text_revision
+    pub fn layout_revision(&self) -> (u64, bool) {
+        let saved = self.0.borrow();
+        (saved.text_revision, saved.held_draft.is_some())
     }
 
     /// A viewport, optionally followed by a column and its keyed rows. Keep only
@@ -118,6 +121,18 @@ impl Scrolls {
                 // All children have rendered. Forget tools that closed, not tools
                 // that stayed open and temporarily have no scroll range.
                 let mut saved = saved.0.borrow_mut();
+                // The empty conversation has no transcript node, but its first
+                // draft already belongs to this history.
+                let history = a.number("history");
+                if saved.history != history {
+                    saved.history = history;
+                    saved.latest = None;
+                    saved.positions.clear();
+                }
+                if saved.attachments.as_deref() != a.string("attachments") {
+                    saved.attachments = a.string("attachments").map(str::to_owned);
+                    saved.positions.retain(|_, (p, _)| p.scope != "attachments");
+                }
                 let ReadingPositions { positions, open_tools, .. } = &mut *saved;
                 positions.retain(|_, (p, _)| !p.scope.starts_with("tool:") || open_tools.contains(&p.scope));
                 open_tools.clear();
@@ -126,15 +141,11 @@ impl Scrolls {
             if let Some(row) = a.string("workRow").map(str::to_owned) {
                 let [trace] = std::mem::take(&mut a.children).try_into().map_err(|_| "expected a work log")?;
                 let rect = Live::new([0.; 4]);
-                saved.0.borrow_mut().streaming = Some(StreamEnd { key: format!("{row}/trace"), row, bytes: None, rect: rect.clone() });
+                // An expanded, streaming thought already supplied a more precise end.
+                saved.0.borrow_mut().streaming.get_or_insert_with(|| StreamEnd {
+                    key: format!("{row}/trace"), row, bytes: None, rect: rect.clone(),
+                });
                 return Ok(trace.drawn_rect_into(&rect));
-            }
-            let history = a.number("history");
-            if saved.0.borrow().history != history {
-                let mut saved = saved.0.borrow_mut();
-                saved.history = history;
-                saved.latest = None;
-                saved.positions.clear();
             }
             let mut children = std::mem::take(&mut a.children).into_iter();
             let mut viewport = children.next().ok_or("rememberScroll needs a viewport")?;
@@ -148,7 +159,7 @@ impl Scrolls {
                 })));
             }
             Ok(saved.watch(viewport, rows, a.flag("follow"), a.string("tool")))
-        }).props(|p| matches!(p, "follow" | "history" | "workRow" | "pane" | "tool"))
+        }).props(|p| matches!(p, "follow" | "history" | "workRow" | "pane" | "tool" | "attachments"))
     }
 
     fn watch(&self, viewport: rune::El, rows: Vec<(String, Live<[f32; 4]>)>, follow: bool, tool: Option<&str>) -> rune::El {
@@ -156,15 +167,17 @@ impl Scrolls {
             let scope = format!("tool:{id}");
             self.0.borrow_mut().open_tools.insert(scope.clone());
             scope
+        } else if viewport.key_ref() == Some("editor-viewport") {
+            self.0.borrow().question.clone().unwrap_or_else(|| "editor-viewport".to_owned())
         } else {
             viewport.key_ref().unwrap_or_default().to_owned()
         };
         let streaming = if rows.is_empty() { None } else { self.0.borrow_mut().streaming.take() };
-        let page = Rc::new(Page { text_revision: self.text_revision(), scope, streaming, viewport: Live::new([0.; 4]), rows });
+        let page = Rc::new(Page { text_revision: self.0.borrow().text_revision, scope, streaming, viewport: Live::new([0.; 4]), rows });
         let write = self.0.clone();
         let mut viewport = viewport;
-        if page.scope.starts_with("child-log:") {
-            // Returning from the parent remounts only this log, not the pane.
+        if page.scope.starts_with("child-log:") || page.scope.starts_with("question:") || page.scope == "attachments" {
+            // Overlays and temporary fields can return without remounting the pane.
             let (saved, scope) = (self.clone(), page.scope.clone());
             viewport = viewport.on_mount(move |_: &mut State, tx| saved.restore_scope(Some(&scope), tx));
         }
@@ -225,8 +238,12 @@ impl Scrolls {
         }
         let revision = saved.text_revision;
         let temporary = saved.held_draft.is_some();
-        saved.positions.retain(|path, (page, at)| {
-            if scope.is_some_and(|s| page.scope != s) || (temporary && page.scope == "editor-viewport") {
+        let ReadingPositions { positions, question, .. } = &mut *saved;
+        positions.retain(|path, (page, at)| {
+            if scope.is_some_and(|s| page.scope != s)
+                || (temporary && matches!(page.scope.as_str(), "editor-viewport" | "attachments"))
+                || (page.scope.starts_with("question:") && Some(&page.scope) != question.as_ref())
+            {
                 return true;
             }
             page.clone().restore_anchor(path.clone(), *at, revision, self.clone(), tx);
@@ -390,6 +407,14 @@ pub fn input(size: f32, owner: String, chat: Option<String>, scrolls: Scrolls) -
         let key = a.string("key").filter(|k| !k.is_empty()).ok_or("ui.input needs a `key`, unique in the window")?.to_owned();
         let mut edit = EDITS.with(|m| m.borrow().get(&key).cloned()).unwrap_or_default();
         let temporary = a.flag("temporary");
+        let question = a.string("question");
+        if chat.is_some() {
+            let mut saved = scrolls.0.borrow_mut();
+            if question.is_none() && saved.question.is_some() {
+                saved.positions.retain(|_, (p, _)| !p.scope.starts_with("question:"));
+            }
+            saved.question = question.map(str::to_owned);
+        }
         let held = if temporary {
             scrolls.0.borrow_mut().held_draft.get_or_insert_with(|| edit.text.clone());
             None
@@ -509,7 +534,7 @@ pub fn input(size: f32, owner: String, chat: Option<String>, scrolls: Scrolls) -
             let viewport = rune::col().key("editor-viewport").w_full()
                 .scroll(rune::ScrollSpec { stick_bottom: false })
                 .child(field.grow(1.));
-            field = if temporary { viewport } else { scrolls.watch(viewport, Vec::new(), false, None) };
+            field = if temporary && question.is_none() { viewport } else { scrolls.watch(viewport, Vec::new(), false, None) };
         }
         if let Some(report) = a.press_later("onHeight") {
             field = field.on_layout_tx(move |s: &mut State, [_, _, w, h], tx| {
@@ -518,7 +543,7 @@ pub fn input(size: f32, owner: String, chat: Option<String>, scrolls: Scrolls) -
         }
         Ok(field)
     })
-    .props(|p| matches!(p, "key" | "value" | "placeholder" | "label" | "onChange" | "onSubmit" | "onHeight" | "acceptImages" | "temporary" | "keys" | "onKey" | "newlineOnEnter" | "disabled"))
+    .props(|p| matches!(p, "key" | "value" | "placeholder" | "label" | "onChange" | "onSubmit" | "onHeight" | "acceptImages" | "temporary" | "question" | "keys" | "onKey" | "newlineOnEnter" | "disabled"))
 }
 
 /// Decoded pictures, by their `src`, so a redraw does not decode them again.
@@ -610,7 +635,7 @@ pub fn image(size: f32, chat: Option<String>) -> HostNode {
 }
 
 /// Selectable, literal chat text. PsychoScript's ui.text doesn't expose Rune's wrap_anywhere.
-pub fn message(default_size: f32) -> HostNode {
+pub fn message(default_size: f32, scrolls: Scrolls) -> HostNode {
     HostNode::new("message", move |a| {
         let size = a.number("size").map_or(default_size, |n| n as f32);
         let style = TextStyle { line_height: (size * 1.5).round(), ..TextStyle::new(size, 400.) };
@@ -623,6 +648,21 @@ pub fn message(default_size: f32) -> HostNode {
             .wrap_anywhere()
             .selectable(true)
             .preserve_focus_on_press(true);
+        // Reading a host prop consumes it; leave ordinary message keys to Rune.
+        if let Some(row) = a.string("answerRow") && let Some(key) = a.string("key") {
+            let mut saved = scrolls.0.borrow_mut();
+            if let Some(old) = saved.positions.values().filter_map(|(page, _)| page.streaming.as_ref()).find(|s| s.key == key)
+                && let Some(end) = old.bytes && end > 0 && end < source.len()
+            {
+                // A trailing newline already occupied a blank line. Include
+                // the first glyph on that line so the old height still counts it.
+                let end = if source.as_bytes()[end - 1] == b'\n' { source.ceil_char_boundary(end + 1) } else { end };
+                message = message.text_highlight(rune::TextHighlight::new(0..end, rune::Color::WHITE.alpha(0.)).key(format!("end:{key}")));
+            }
+            let rect = Live::new([0.; 4]);
+            saved.streaming = Some(StreamEnd { row: row.into(), key: key.into(), bytes: Some(source.len()), rect: rect.clone() });
+            message = message.key(key.to_owned()).drawn_rect_into(&rect);
+        }
         // Literal messages (including tool output) must not interpret Markdown or change copy ranges.
         for range in crate::links::plain_links(source) {
             let target = &source[range.clone()];
@@ -630,7 +670,7 @@ pub fn message(default_size: f32) -> HostNode {
         }
         Ok(message.link_menu(false).on_link(crate::links::activate).on_link_hover(crate::links::hover))
     })
-    .props(|p| matches!(p, "key" | "size" | "mono" | "color"))
+    .props(|p| matches!(p, "key" | "size" | "mono" | "color" | "answerRow"))
 }
 
 /// `ui.markdown`, at the text size (`size`), in the settings' fonts.

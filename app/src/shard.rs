@@ -177,7 +177,7 @@ fn start(name: &str, chat: Option<&str>, scrolls: &crate::nodes::Scrolls, dir: &
         options = options.node(crate::host::font_text_node(settings.font_size));
     }
     if let Some(id) = chat {
-        options = options.node(crate::nodes::message(settings.font_size)).node(crate::nodes::picker_region(id.to_owned()))
+        options = options.node(crate::nodes::message(settings.font_size, scrolls.clone())).node(crate::nodes::picker_region(id.to_owned()))
             .node(scrolls.node())
             .around(|state, mut tx, run| {
                 run(tx.as_deref_mut());

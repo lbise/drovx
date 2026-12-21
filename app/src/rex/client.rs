@@ -1218,7 +1218,7 @@ fn agent_pane(s: &State, p: &Placement, aw: f32, ah: f32, outlined: bool, agent:
         // Mount just this hook on resize. Rune reports on_layout a frame too
         // late to correct reflow, and remounting the chat would drop focus.
         .child(el().absolute(0., 0.).size(0., 0.)
-            .key(format!("restore:{}:{}:{}:{transcript:?}", w * aw, h * ah, scrolls.text_revision()))
+            .key(format!("restore:{}:{}:{:?}:{transcript:?}", w * aw, h * ah, scrolls.layout_revision()))
             .on_mount(move |_: &mut State, tx| scrolls.restore(tx)));
     if outlined {
         card = card.outline(1., -1., t.c("accent").alpha(0.7));

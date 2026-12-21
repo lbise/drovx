@@ -1329,7 +1329,11 @@ function stepBody(t, s, indent) {
   const parts = [];
   if (d.kind === "thinking") {
     // Thinking reads quieter than the answer.
-    parts.push(ui.message(d.text || "", { key: "text", size: kit.size.sm, color: "muted" }));
+    const streaming = s.state === "running";
+    parts.push(ui.message(d.text || "", {
+      key: streaming ? `thought:${t.row}:${s.id}` : "text",
+      answerRow: streaming ? t.row : null, size: kit.size.sm, color: "muted",
+    }));
   } else if (d.kind === "text") {
     parts.push(ui.markdown(d.text || "", { key: "text" }));
   } else {
@@ -1648,7 +1652,7 @@ function replyBox(st, t) {
     if (child) children.push(child);
     return !child;
   });
-  const trace = steps.length ? workTrace(t, steps) : null;
+  const trace = steps.length ? workTrace({ ...t, row }, steps) : null;
   // Until the first answer arrives, the work log is the old end of this reply.
   if (trace) sections.push(running && !parts.length ? ui.rememberScroll({ workRow: row }, [trace]) : trace);
   for (const a of t.asks || []) sections.push(askLine(a));
@@ -1901,6 +1905,7 @@ function composer(st) {
   // Plain Enter sends when it is the send key; else it breaks the line.
   const enterSends = K.send.keys.includes("enter");
   const resizable = !ask && !picker;
+  const question = ask ? `question:${ask.id}:${ask.questions[asking.at].id}` : null;
   const model = !ask && picker?.kind === "model" ? picker : null;
   const modelRegion = (child) => model ? ui.pickerRegion({}, [child]) : child;
   const popup = ask ? askCard(ask) : picker ? pickerView(st) : items.length > 0 && commandMenu(items);
@@ -1935,10 +1940,10 @@ function composer(st) {
         help: "Drag to resize · Click to fit the draft",
       }, [ui.box({ w: 36, h: 3, radius: 2, fill: "input" }, [])]),
       resizable && st.images.length > 0 && scrollCol({ key: "attachments", w: "full", px: 12, pb: 6, maxH: 192, scrollY: true }, [pictures(st.images, true)]),
-      modelRegion(ui.box({ key: "editor", w: "full", px: 12, pt: resizable ? 0 : 10, pb: 8, minH: kit.CONTROL, shrink: true, ...height }, [
+      modelRegion(ui.box({ key: question || "editor", w: "full", px: 12, pt: resizable ? 0 : 10, pb: 8, minH: kit.CONTROL, shrink: true, ...height }, [
         ui.input({
           key: `composer:${st.id}`,
-          temporary: !resizable,
+          temporary: !resizable, question,
           acceptImages: resizable && !browsing,
           onHeight: (e) => { viewportHeight = e.height; editorWidth = e.width; },
           value: ask ? asking.replies[asking.at].words : picker ? picker.filter : draft,
@@ -2007,7 +2012,7 @@ module.exports = {
       ticking = true;
       setTimeout(tick, 1000);
     }
-    const pane = ui.rememberScroll({ pane: true }, [
+    const pane = ui.rememberScroll({ pane: true, history: historyRevision, attachments: st.images[0]?.src }, [
       ui.col({ w: "full", h: "full", align: "center", fill: "canvas" }, [header(st), transcript(st), composer(st), viewing && childChat(st, st.children.get(viewing))]),
     ]);
     return picker?.kind === "model" && !st.ask ? ui.pickerRegion({ pane: true }, [pane]) : pane;

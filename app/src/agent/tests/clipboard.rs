@@ -456,6 +456,119 @@ fn a_growing_thinking_step_keeps_the_same_reading_offset() {
 }
 
 #[test]
+fn widening_a_growing_thinking_step_keeps_the_old_text_in_view() {
+    chat("working", |rt, _, conv| {
+        rt.set_viewport((480., 900.), 1.);
+        let send = |seq, update| {
+            conv.view.lock().unwrap().take(&action(seq, update, None), &conv.client_id);
+            conv.news.store(true, Ordering::SeqCst);
+        };
+        send(6, json!({"type":"chat/responsePart","turnId":"t1",
+            "part":{"kind":"reasoning","id":"thought","startedAt":"2026-12-10T10:00:00Z","content":"long wrapped text ".repeat(350)}}));
+        settle(rt);
+        rt.click("step:t1/thought");
+        settle(rt);
+        rt.wheel(300., 400., 360.);
+        settle(rt);
+        assert!(rt.find("pill").is_some());
+        rt.update(|s, _| s.rex.toggle_settings());
+        settle(rt);
+        rt.set_viewport((1300., 900.), 1.);
+        send(7, json!({"type":"chat/reasoning","turnId":"t1","partId":"thought","content":"\nmore".repeat(200)}));
+        settle(rt);
+        rt.update(|s, _| s.rex.close_settings());
+        settle(rt);
+        let text = rt.elements().into_iter().find(|e| e.text.as_deref().is_some_and(|s| s.ends_with("\nmore"))).unwrap();
+        let end = text.rect[1] + text.rect[3] - 200. * text.text_style.unwrap().line_height;
+        assert!(end > 600., "old end at {end}");
+    });
+}
+
+fn ask_editor(conv: &Conversation, words: &str) {
+    let request = json!({"type":"chat/inputRequested","request":{"id":"q","questions":[
+        {"kind":"text","id":"answer","title":"Continue?","message":"","defaultValue":words}]}});
+    conv.view.lock().unwrap().take(&action(6, request, None), &conv.client_id);
+    conv.news.store(true, Ordering::SeqCst);
+}
+
+fn editor_offset(rt: &Runtime<State>) -> f32 {
+    rt.presented("editor-viewport").unwrap().0[1] - rt.presented("composer:check").unwrap().0[1]
+}
+
+#[test]
+fn the_question_editor_has_its_own_scroll_position() {
+    chat("working", |rt, _, conv| {
+        ask_editor(conv, &"answer\n".repeat(50));
+        settle(rt);
+        let (x, y) = rt.find("editor-viewport").unwrap();
+        rt.wheel(x, y, -200.);
+        settle(rt);
+        let reading = editor_offset(rt);
+        assert!(reading > 0.);
+        rt.update(|s, _| s.rex.toggle_settings());
+        settle(rt);
+        rt.update(|s, _| s.rex.close_settings());
+        settle(rt);
+        assert_eq!(editor_offset(rt), reading);
+    });
+}
+
+#[test]
+fn picking_a_model_in_an_empty_chat_restores_the_first_draft() {
+    chat("done", |rt, _, conv| {
+        let empty = json!({"type":"drovx/conversationChanged","reason":"new"});
+        conv.view.lock().unwrap().take(&action(6, empty, None), &conv.client_id);
+        conv.news.store(true, Ordering::SeqCst);
+        settle(rt);
+        assert!(rt.find("empty").is_some());
+        rt.paste("draft\n".repeat(40));
+        settle(rt);
+        let (x, y) = rt.find("editor-viewport").unwrap();
+        rt.wheel(x, y, 160.);
+        settle(rt);
+        let reading = editor_offset(rt);
+        assert!(reading > 0.);
+        open_model_picker(rt);
+        rt.update(|s, _| s.rex.toggle_settings());
+        settle(rt);
+        rt.update(|s, _| s.rex.close_settings());
+        settle(rt);
+        rt.click("composer:check");
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        settle(rt);
+        assert_eq!(editor_offset(rt), reading);
+    });
+}
+
+#[test]
+fn a_question_hides_but_does_not_reset_the_draft_attachments() {
+    chat("working", |rt, _, conv| {
+        rt.set_viewport((650., 900.), 1.);
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(300, 300).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        for _ in 0..4 { conv.paste_image(png.get_ref()); }
+        settle(rt);
+        rt.click("picture");
+        settle(rt);
+        let (x, y) = rt.find("attachments").unwrap();
+        rt.wheel(x, y, -80.);
+        settle(rt);
+        let offset = |rt: &Runtime<State>| rt.elements().into_iter().find(|e| e.path.ends_with("/images")).unwrap().scrolled[1];
+        let reading = offset(rt);
+        assert!(reading > 0.);
+        rt.update(|s, _| s.rex.toggle_settings());
+        settle(rt);
+        ask_editor(conv, "");
+        rt.update(|s, _| s.rex.close_settings());
+        settle(rt);
+        assert!(rt.find("attachments").is_none());
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        settle(rt);
+        assert_eq!(offset(rt), reading);
+    });
+}
+
+#[test]
 fn a_question_and_a_picker_leave_the_draft_offset_alone() {
     chat("working", |rt, _, conv| {
         rt.paste("draft\n".repeat(40));
@@ -474,10 +587,7 @@ fn a_question_and_a_picker_leave_the_draft_offset_alone() {
         assert_eq!(offset(rt), reading);
         rt.update(|s, _| s.rex.toggle_settings());
         settle(rt);
-        let request = json!({"type":"chat/inputRequested","request":{"id":"q","questions":[
-            {"kind":"text","id":"answer","title":"Continue?","message":""}]}});
-        conv.view.lock().unwrap().take(&action(6, request, None), &conv.client_id);
-        conv.news.store(true, Ordering::SeqCst);
+        ask_editor(conv, "");
         rt.update(|s, _| s.rex.close_settings());
         settle(rt);
         assert_eq!(offset(rt), 0.);
