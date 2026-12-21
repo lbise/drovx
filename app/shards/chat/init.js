@@ -1329,10 +1329,9 @@ function stepBody(t, s, indent) {
   const parts = [];
   if (d.kind === "thinking") {
     // Thinking reads quieter than the answer.
-    const streaming = s.state === "running";
     parts.push(ui.message(d.text || "", {
-      key: streaming ? `thought:${t.row}:${s.id}` : "text",
-      answerRow: streaming ? t.row : null, size: kit.size.sm, color: "muted",
+      key: `thought:${t.row}:${s.id}`, answerRow: t.row, streaming: s.state === "running",
+      size: kit.size.sm, color: "muted",
     }));
   } else if (d.kind === "text") {
     parts.push(ui.markdown(d.text || "", { key: "text" }));
@@ -1905,7 +1904,7 @@ function composer(st) {
   // Plain Enter sends when it is the send key; else it breaks the line.
   const enterSends = K.send.keys.includes("enter");
   const resizable = !ask && !picker;
-  const question = ask ? `question:${ask.id}:${ask.questions[asking.at].id}` : null;
+  const temporary = ask ? `field:ask:${ask.id}:${ask.questions[asking.at].id}` : picker ? `field:picker:${picker.kind}` : null;
   const model = !ask && picker?.kind === "model" ? picker : null;
   const modelRegion = (child) => model ? ui.pickerRegion({}, [child]) : child;
   const popup = ask ? askCard(ask) : picker ? pickerView(st) : items.length > 0 && commandMenu(items);
@@ -1940,10 +1939,10 @@ function composer(st) {
         help: "Drag to resize · Click to fit the draft",
       }, [ui.box({ w: 36, h: 3, radius: 2, fill: "input" }, [])]),
       resizable && st.images.length > 0 && scrollCol({ key: "attachments", w: "full", px: 12, pb: 6, maxH: 192, scrollY: true }, [pictures(st.images, true)]),
-      modelRegion(ui.box({ key: question || "editor", w: "full", px: 12, pt: resizable ? 0 : 10, pb: 8, minH: kit.CONTROL, shrink: true, ...height }, [
+      modelRegion(ui.box({ key: temporary || "editor", w: "full", px: 12, pt: resizable ? 0 : 10, pb: 8, minH: kit.CONTROL, shrink: true, ...height }, [
         ui.input({
           key: `composer:${st.id}`,
-          temporary: !resizable, question,
+          temporary,
           acceptImages: resizable && !browsing,
           onHeight: (e) => { viewportHeight = e.height; editorWidth = e.width; },
           value: ask ? asking.replies[asking.at].words : picker ? picker.filter : draft,

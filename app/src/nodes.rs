@@ -74,7 +74,7 @@ struct ReadingPositions {
     open_tools: HashSet<String>,
     latest: Option<String>,
     held_draft: Option<String>,
-    question: Option<String>,
+    temporary_field: Option<String>,
     attachments: Option<String>,
 }
 
@@ -97,7 +97,7 @@ struct Page {
 
 impl Page {
     fn keep_while_fitting(&self) -> bool {
-        matches!(self.scope.as_str(), "editor-viewport" | "attachments") || self.scope.starts_with("tool:") || self.scope.starts_with("question:")
+        matches!(self.scope.as_str(), "editor-viewport" | "attachments") || self.scope.starts_with("tool:") || self.scope.starts_with("field:")
     }
 }
 
@@ -168,7 +168,7 @@ impl Scrolls {
             self.0.borrow_mut().open_tools.insert(scope.clone());
             scope
         } else if viewport.key_ref() == Some("editor-viewport") {
-            self.0.borrow().question.clone().unwrap_or_else(|| "editor-viewport".to_owned())
+            self.0.borrow().temporary_field.clone().unwrap_or_else(|| "editor-viewport".to_owned())
         } else {
             viewport.key_ref().unwrap_or_default().to_owned()
         };
@@ -176,7 +176,7 @@ impl Scrolls {
         let page = Rc::new(Page { text_revision: self.0.borrow().text_revision, scope, streaming, viewport: Live::new([0.; 4]), rows });
         let write = self.0.clone();
         let mut viewport = viewport;
-        if page.scope.starts_with("child-log:") || page.scope.starts_with("question:") || page.scope == "attachments" {
+        if page.scope.starts_with("child-log:") || page.scope.starts_with("field:") || page.scope == "attachments" {
             // Overlays and temporary fields can return without remounting the pane.
             let (saved, scope) = (self.clone(), page.scope.clone());
             viewport = viewport.on_mount(move |_: &mut State, tx| saved.restore_scope(Some(&scope), tx));
@@ -238,11 +238,11 @@ impl Scrolls {
         }
         let revision = saved.text_revision;
         let temporary = saved.held_draft.is_some();
-        let ReadingPositions { positions, question, .. } = &mut *saved;
+        let ReadingPositions { positions, temporary_field, .. } = &mut *saved;
         positions.retain(|path, (page, at)| {
             if scope.is_some_and(|s| page.scope != s)
                 || (temporary && matches!(page.scope.as_str(), "editor-viewport" | "attachments"))
-                || (page.scope.starts_with("question:") && Some(&page.scope) != question.as_ref())
+                || (page.scope.starts_with("field:") && Some(&page.scope) != temporary_field.as_ref())
             {
                 return true;
             }
@@ -406,14 +406,14 @@ pub fn input(size: f32, owner: String, chat: Option<String>, scrolls: Scrolls) -
     HostNode::new("input", move |a| {
         let key = a.string("key").filter(|k| !k.is_empty()).ok_or("ui.input needs a `key`, unique in the window")?.to_owned();
         let mut edit = EDITS.with(|m| m.borrow().get(&key).cloned()).unwrap_or_default();
-        let temporary = a.flag("temporary");
-        let question = a.string("question");
+        let field = a.string("temporary");
+        let temporary = field.is_some();
         if chat.is_some() {
             let mut saved = scrolls.0.borrow_mut();
-            if question.is_none() && saved.question.is_some() {
-                saved.positions.retain(|_, (p, _)| !p.scope.starts_with("question:"));
+            if !temporary && saved.temporary_field.is_some() {
+                saved.positions.retain(|_, (p, _)| !p.scope.starts_with("field:"));
             }
-            saved.question = question.map(str::to_owned);
+            saved.temporary_field = field.map(str::to_owned);
         }
         let held = if temporary {
             scrolls.0.borrow_mut().held_draft.get_or_insert_with(|| edit.text.clone());
@@ -534,7 +534,7 @@ pub fn input(size: f32, owner: String, chat: Option<String>, scrolls: Scrolls) -
             let viewport = rune::col().key("editor-viewport").w_full()
                 .scroll(rune::ScrollSpec { stick_bottom: false })
                 .child(field.grow(1.));
-            field = if temporary && question.is_none() { viewport } else { scrolls.watch(viewport, Vec::new(), false, None) };
+            field = scrolls.watch(viewport, Vec::new(), false, None);
         }
         if let Some(report) = a.press_later("onHeight") {
             field = field.on_layout_tx(move |s: &mut State, [_, _, w, h], tx| {
@@ -543,7 +543,7 @@ pub fn input(size: f32, owner: String, chat: Option<String>, scrolls: Scrolls) -
         }
         Ok(field)
     })
-    .props(|p| matches!(p, "key" | "value" | "placeholder" | "label" | "onChange" | "onSubmit" | "onHeight" | "acceptImages" | "temporary" | "question" | "keys" | "onKey" | "newlineOnEnter" | "disabled"))
+    .props(|p| matches!(p, "key" | "value" | "placeholder" | "label" | "onChange" | "onSubmit" | "onHeight" | "acceptImages" | "temporary" | "keys" | "onKey" | "newlineOnEnter" | "disabled"))
 }
 
 /// Decoded pictures, by their `src`, so a redraw does not decode them again.
@@ -659,9 +659,12 @@ pub fn message(default_size: f32, scrolls: Scrolls) -> HostNode {
                 let end = if source.as_bytes()[end - 1] == b'\n' { source.ceil_char_boundary(end + 1) } else { end };
                 message = message.text_highlight(rune::TextHighlight::new(0..end, rune::Color::WHITE.alpha(0.)).key(format!("end:{key}")));
             }
-            let rect = Live::new([0.; 4]);
-            saved.streaming = Some(StreamEnd { row: row.into(), key: key.into(), bytes: Some(source.len()), rect: rect.clone() });
-            message = message.key(key.to_owned()).drawn_rect_into(&rect);
+            message = message.key(key.to_owned());
+            if a.flag("streaming") {
+                let rect = Live::new([0.; 4]);
+                saved.streaming = Some(StreamEnd { row: row.into(), key: key.into(), bytes: Some(source.len()), rect: rect.clone() });
+                message = message.drawn_rect_into(&rect);
+            }
         }
         // Literal messages (including tool output) must not interpret Markdown or change copy ranges.
         for range in crate::links::plain_links(source) {
@@ -670,7 +673,7 @@ pub fn message(default_size: f32, scrolls: Scrolls) -> HostNode {
         }
         Ok(message.link_menu(false).on_link(crate::links::activate).on_link_hover(crate::links::hover))
     })
-    .props(|p| matches!(p, "key" | "size" | "mono" | "color" | "answerRow"))
+    .props(|p| matches!(p, "key" | "size" | "mono" | "color" | "answerRow" | "streaming"))
 }
 
 /// `ui.markdown`, at the text size (`size`), in the settings' fonts.

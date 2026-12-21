@@ -457,6 +457,15 @@ fn a_growing_thinking_step_keeps_the_same_reading_offset() {
 
 #[test]
 fn widening_a_growing_thinking_step_keeps_the_old_text_in_view() {
+    widen_thought(false);
+}
+
+#[test]
+fn widening_a_finished_thinking_step_keeps_the_old_text_in_view() {
+    widen_thought(true);
+}
+
+fn widen_thought(finished: bool) {
     chat("working", |rt, _, conv| {
         rt.set_viewport((480., 900.), 1.);
         let send = |seq, update| {
@@ -475,6 +484,9 @@ fn widening_a_growing_thinking_step_keeps_the_old_text_in_view() {
         settle(rt);
         rt.set_viewport((1300., 900.), 1.);
         send(7, json!({"type":"chat/reasoning","turnId":"t1","partId":"thought","content":"\nmore".repeat(200)}));
+        if finished {
+            send(8, json!({"type":"chat/reasoning","turnId":"t1","partId":"thought","content":"","duration":2000}));
+        }
         settle(rt);
         rt.update(|s, _| s.rex.close_settings());
         settle(rt);
@@ -510,6 +522,42 @@ fn the_question_editor_has_its_own_scroll_position() {
         rt.update(|s, _| s.rex.close_settings());
         settle(rt);
         assert_eq!(editor_offset(rt), reading);
+    });
+}
+
+#[test]
+fn compact_instructions_keep_their_position_only_while_open() {
+    chat("done", |rt, _, conv| {
+        let done = json!({"type":"chat/turnComplete","turnId":"t1","duration":5});
+        conv.view.lock().unwrap().take(&action(6, done, None), &conv.client_id);
+        conv.news.store(true, Ordering::SeqCst);
+        settle(rt);
+        let compact = |rt: &mut Runtime<State>| {
+            let mods = Mods { ctrl: true, shift: true, ..Default::default() };
+            rt.key_with(KeyEvent { key: Key::Command('m'), mods }, rune::PhysicalKeyCode::KeyM, Some('m'));
+            settle(rt);
+            rt.click("menu:compact");
+            settle(rt);
+            assert!(rt.find("picker-compact").is_some());
+        };
+        compact(rt);
+        rt.paste("instructions\n".repeat(50));
+        settle(rt);
+        let (x, y) = rt.find("editor-viewport").unwrap();
+        rt.wheel(x, y, 200.);
+        settle(rt);
+        let reading = editor_offset(rt);
+        assert!(reading > 0.);
+        rt.update(|s, _| s.rex.toggle_settings());
+        settle(rt);
+        rt.update(|s, _| s.rex.close_settings());
+        settle(rt);
+        assert_eq!(editor_offset(rt), reading);
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        settle(rt);
+        assert!(rt.find("picker-compact").is_none());
+        compact(rt);
+        assert_eq!(editor_offset(rt), 0.);
     });
 }
 
