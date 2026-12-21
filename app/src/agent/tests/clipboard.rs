@@ -455,9 +455,120 @@ fn a_growing_thinking_step_keeps_the_same_reading_offset() {
     });
 }
 
+fn append(conv: &Conversation, seq: u64, update: Value) {
+    conv.view.lock().unwrap().take(&action(seq, update, None), &conv.client_id);
+    conv.news.store(true, Ordering::SeqCst);
+}
+
+#[test]
+fn finishing_a_turn_keeps_the_explicitly_opened_preview() {
+    chat("working", |rt, _, conv| {
+        append(conv, 6, json!({"type":"chat/responsePart","turnId":"t1",
+            "part":{"kind":"reasoning","id":"thought","startedAt":"2026-12-10T10:00:00Z","content":"line\n".repeat(100)}}));
+        settle(rt);
+        rt.click("step:t1/thought");
+        settle(rt);
+        rt.wheel(400., 400., 360.);
+        settle(rt);
+        let y = |rt: &Runtime<State>| rt.presented("thought:r:check:t1:thought").unwrap().0[1];
+        let reading = y(rt);
+        rt.update(|s, _| s.rex.toggle_settings());
+        settle(rt);
+        append(conv, 7, json!({"type":"chat/reasoning","turnId":"t1","partId":"thought","content":"","duration":2000}));
+        append(conv, 8, json!({"type":"chat/responsePart","turnId":"t1","part":{"kind":"markdown","id":"answer","content":"more\n\n".repeat(100)}}));
+        append(conv, 9, json!({"type":"chat/turnComplete","turnId":"t1","duration":5}));
+        rt.update(|s, _| s.rex.close_settings());
+        settle(rt);
+        assert!((y(rt) - reading).abs() < 50., "thought at {}, was {reading}", y(rt));
+    });
+}
+
+#[test]
+fn a_wrapped_draft_keeps_its_relative_position_after_reflow() {
+    chat("working", |rt, _, _| {
+        rt.set_viewport((480., 900.), 1.);
+        settle(rt);
+        rt.paste("long wrapped text ".repeat(160));
+        settle(rt);
+        let (x, y) = rt.find("editor-viewport").unwrap();
+        rt.wheel(x, y, 300.);
+        settle(rt);
+        let reading = editor_offset(rt);
+        assert!(reading > 1000.);
+        for width in [1300., 480.] {
+            rt.update(|s, _| s.rex.toggle_settings());
+            settle(rt);
+            rt.set_viewport((width, 900.), 1.);
+            settle(rt);
+            rt.update(|s, _| s.rex.close_settings());
+            settle(rt);
+            assert!(editor_offset(rt) > 0.);
+        }
+        assert!((editor_offset(rt) - reading).abs() < 3., "{} vs {reading}", editor_offset(rt));
+    });
+}
+
+#[test]
+fn pending_messages_keep_their_position_while_the_queue_fits() {
+    chat("working", |rt, _, conv| {
+        rt.set_viewport((480., 900.), 1.);
+        append(conv, 6, pending_set("q1", "queued", &"wrapped words ".repeat(20)));
+        settle(rt);
+        let (x, y) = rt.find("pending:check").unwrap();
+        rt.wheel(x, y, -80.);
+        settle(rt);
+        let offset = |rt: &Runtime<State>| rt.presented("pending:check").unwrap().0[1] - rt.presented("q1").unwrap().0[1];
+        assert_eq!(offset(rt), 80.);
+        for (width, expected) in [(1300., 0.), (480., 80.)] {
+            rt.update(|s, _| s.rex.toggle_settings());
+            settle(rt);
+            rt.set_viewport((width, 900.), 1.);
+            settle(rt);
+            rt.update(|s, _| s.rex.close_settings());
+            settle(rt);
+            assert_eq!(offset(rt), expected, "width {width}");
+        }
+    });
+}
+
+#[test]
+fn removing_an_earlier_pending_message_keeps_the_visible_one() {
+    chat("working", |rt, _, conv| {
+        append(conv, 6, pending_set("q1", "queued", &"before\n".repeat(12)));
+        append(conv, 7, pending_set("q2", "queued", &"reading\n".repeat(40)));
+        settle(rt);
+        let y = |rt: &Runtime<State>| rt.presented("q2").unwrap().0[1] - rt.presented("composer:check").unwrap().0[1];
+        let (x, top) = rt.find("q1").unwrap();
+        let offset = rt.presented("q2").unwrap().0[1] - rt.presented("q1").unwrap().0[1];
+        rt.wheel(x, top - offset / 2. + 40., -offset - 60.);
+        settle(rt);
+        let reading = y(rt);
+        rt.update(|s, _| s.rex.toggle_settings());
+        settle(rt);
+        append(conv, 8, json!({"type":"chat/turnComplete","turnId":"t1","duration":5}));
+        let mut next = started("t2", "before");
+        next["queuedMessageId"] = json!("q1");
+        append(conv, 9, next);
+        rt.update(|s, _| s.rex.close_settings());
+        settle(rt);
+        assert!(rt.find("q1").is_none());
+        assert_eq!(y(rt), reading);
+    });
+}
+
 #[test]
 fn narrowing_a_finished_thought_reflows_its_old_lines() {
-    chat("working", |rt, _, conv| {
+    narrow_step(true);
+}
+
+#[test]
+fn narrowing_a_text_step_reflows_its_old_lines() {
+    narrow_step(false);
+}
+
+fn narrow_step(thought: bool) {
+    let wrapped = "long wrapped text ".repeat(350);
+    chat(if thought { "working" } else { &wrapped }, |rt, _, conv| {
         rt.set_viewport((1300., 900.), 1.);
         let mut seq = 5;
         let mut send = |update| {
@@ -465,12 +576,14 @@ fn narrowing_a_finished_thought_reflows_its_old_lines() {
             conv.view.lock().unwrap().take(&action(seq, update, None), &conv.client_id);
             conv.news.store(true, Ordering::SeqCst);
         };
-        send(json!({"type":"chat/responsePart","turnId":"t1",
-            "part":{"kind":"reasoning","id":"thought","startedAt":"2026-12-10T10:00:00Z","content":"long wrapped text ".repeat(350)}}));
-        send(json!({"type":"chat/reasoning","turnId":"t1","partId":"thought","content":"","duration":2000}));
+        if thought {
+            send(json!({"type":"chat/responsePart","turnId":"t1",
+                "part":{"kind":"reasoning","id":"thought","startedAt":"2026-12-10T10:00:00Z","content":wrapped}}));
+            send(json!({"type":"chat/reasoning","turnId":"t1","partId":"thought","content":"","duration":2000}));
+        }
         send(json!({"type":"chat/toolCallStart","turnId":"t1","toolCallId":"cmd","toolName":"bash","displayName":"bash"}));
         settle(rt);
-        rt.click("step:t1/thought");
+        rt.click(if thought { "step:t1/thought" } else { "step:t1/p" });
         settle(rt);
         rt.wheel(600., 400., 100.);
         settle(rt);
@@ -481,7 +594,9 @@ fn narrowing_a_finished_thought_reflows_its_old_lines() {
         rt.update(|s, _| s.rex.close_settings());
         settle(rt);
         let end = rt.presented("step:t1/cmd").unwrap().0[1];
-        assert!((400.0..1800.0).contains(&end), "next step at {end}");
+        // The last 100 points of wrapped Markdown grow by more than 10x.
+        let limit = if thought { 1800. } else { 2100. };
+        assert!((400.0..limit).contains(&end), "next step at {end}");
     });
 }
 
@@ -640,6 +755,15 @@ fn compact_instructions_keep_their_position_only_while_open() {
         assert!(rt.find("picker-compact").is_none());
         compact(rt);
         assert_eq!(editor_offset(rt), 0.);
+        rt.paste("second\n".repeat(50));
+        settle(rt);
+        rt.wheel(x, y, 200.);
+        settle(rt);
+        open_model_picker(rt);
+        compact(rt);
+        rt.paste("different\n".repeat(80));
+        settle(rt);
+        assert!(editor_offset(rt) > 1200., "old position: {}", editor_offset(rt));
     });
 }
 

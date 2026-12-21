@@ -1334,7 +1334,8 @@ function stepBody(t, s, indent) {
       size: kit.size.sm, color: "muted",
     }));
   } else if (d.kind === "text") {
-    parts.push(ui.markdown(d.text || "", { key: "text" }));
+    const key = `prose:${t.row}:${s.id}`;
+    parts.push(ui.markdown(d.text || "", { key, answerRow: t.row, partPath: key, step: true }));
   } else {
     // A command shows as its command line, an edit as its diff; other tools as their input.
     if (d.input && s.group !== "command" && !(s.group === "edit" && d.diff)) parts.push(kit.label("Input", { key: "input-label" }), codeBlock("input", d.input, null, `${k}:in`, "Copy the input"));
@@ -1378,7 +1379,11 @@ function step(t, s, first, last) {
   return ui.col({ key: s.id, w: "full", enter: "fade slide-up", exit: "fade" }, [
     ui.row({
       key: `step:${key}`, w: "full", minH: kit.CONTROL, pr: 6, gap: 8, align: "center", radius: 6, hover: "hover", cursor: "pointer",
-      help: open ? "Close the step" : "Open the step", onPress: () => { openSteps[key] = !open; },
+      help: open ? "Close the step" : "Open the step", onPress: () => {
+        openSteps[key] = !open;
+        // Keep an explicitly opened live preview as the finished rail's detail.
+        if (!openWork[t.id] || openWork[t.id].detail) openWork[t.id] = open ? null : { detail: s.id };
+      },
     }, [
       ui.col({ key: "node", w: 22, h: kit.CONTROL, align: "center" }, [
         ui.box({ key: "up", w: 1, grow: 1, fill: first ? null : "border" }, []),
@@ -1785,7 +1790,7 @@ function transcript(st) {
 // The messages sent while the agent works, until it takes them: steering first.
 function pendingList(st) {
   if (!st.pending || st.pending.length === 0) return null;
-  return scrollCol({ key: "pending", w: "full", gap: 4, maxH: 120, scrollY: true }, st.pending.map((p) => {
+  return scrollCol({ key: `pending:${st.id}`, w: "full", maxH: 120, scrollY: true }, st.pending.map((p) => {
     const steering = p.kind === "steering";
     return ui.row({ key: p.id, w: "full", gap: 8, align: "center", px: 10, py: 4, radius: 6, fill: "surface", enter: "fade" }, [
       kit.icon(steering ? "arrow-bend-down-right" : "clock", { size: kit.size.sm, color: "dim" }),
@@ -1793,7 +1798,7 @@ function pendingList(st) {
       p.images.length > 0 && kit.meta(`${p.images.length} image${p.images.length === 1 ? "" : "s"}`, { key: "images" }),
       kit.chip(steering ? "after this step" : "when done", steering ? "accent" : "neutral"),
     ]);
-  }));
+  }), { w: "full", gap: 4 });
 }
 
 // The picker over the composer: its rows (each with what it is, and the current one checked),
@@ -2020,7 +2025,7 @@ module.exports = {
     }
     const pane = ui.rememberScroll({
       pane: true, history: historyRevision, attachments: st.images[0]?.src,
-      picker: picker && `picker-${picker.kind}`, openSteps: expanded,
+      picker: picker?.kind, openSteps: expanded, pending: !!st.pending?.length,
       request: st.ask?.id, commands: items.length ? draft : null,
     }, [
       ui.col({ w: "full", h: "full", align: "center", fill: "canvas" }, [header(st), transcript(st), composer(st, items), viewing && childChat(st, st.children.get(viewing))]),

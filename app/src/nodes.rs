@@ -91,6 +91,7 @@ struct StreamEnd {
 
 struct Page {
     text_revision: u64,
+    editor: Option<String>,
     scope: String,
     streaming: Option<StreamEnd>,
     viewport: Live<[f32; 4]>,
@@ -154,7 +155,10 @@ impl Scrolls {
                     if let Some(tool) = p.scope.strip_prefix("tool:") {
                         return matches!(&steps, Some(Data::Map(open)) if open.get(step_id(tool)) == Some(&Data::Bool(true)));
                     }
-                    !p.scope.starts_with("picker-") || picker == Some(&p.scope)
+                    if let Some(kind) = p.scope.strip_prefix("picker-").or_else(|| p.scope.strip_prefix("field:picker:")) {
+                        return picker == Some(kind);
+                    }
+                    !p.scope.starts_with("pending:") || a.flag("pending")
                 });
                 return Ok(pane);
             }
@@ -182,11 +186,11 @@ impl Scrolls {
                     row.drawn_rect_into(&rect)
                 })));
             }
-            Ok(saved.watch(viewport, rows, a.flag("follow"), a.string("tool")))
-        }).props(|p| matches!(p, "follow" | "history" | "workRow" | "pane" | "tool" | "attachments" | "openSteps" | "picker" | "request" | "commands"))
+            Ok(saved.watch(viewport, rows, a.flag("follow"), a.string("tool"), None))
+        }).props(|p| matches!(p, "follow" | "history" | "workRow" | "pane" | "tool" | "attachments" | "openSteps" | "picker" | "request" | "commands" | "pending"))
     }
 
-    fn watch(&self, viewport: rune::El, rows: Vec<(String, Live<[f32; 4]>)>, follow: bool, tool: Option<&str>) -> rune::El {
+    fn watch(&self, viewport: rune::El, rows: Vec<(String, Live<[f32; 4]>)>, follow: bool, tool: Option<&str>, editor: Option<String>) -> rune::El {
         let scope = if let Some(id) = tool {
             format!("tool:{id}")
         } else if viewport.key_ref() == Some("editor-viewport") {
@@ -194,12 +198,12 @@ impl Scrolls {
         } else {
             viewport.key_ref().unwrap_or_default().to_owned()
         };
-        let streaming = if rows.is_empty() { None } else {
+        let streaming = if rows.is_empty() || !follow { None } else {
             let mut saved = self.0.borrow_mut();
             saved.thought = None;
             saved.streaming.take()
         };
-        let page = Rc::new(Page { text_revision: self.0.borrow().text_revision, scope, streaming, viewport: Live::new([0.; 4]), rows });
+        let page = Rc::new(Page { text_revision: self.0.borrow().text_revision, editor, scope, streaming, viewport: Live::new([0.; 4]), rows });
         let write = self.0.clone();
         let mut viewport = viewport;
         if page.scope.starts_with("child-log:") || (page.keep_while_fitting() && page.scope != "editor-viewport") {
@@ -292,6 +296,29 @@ impl Page {
     fn restore_anchor(self: Rc<Self>, path: String, at: rune::ScrollPos, revision: u64, saved: Scrolls, tx: &mut rune::Tx) {
         let remaining = at.max[1] - at.offset[1];
         let resized_text = revision != self.text_revision;
+        if let Some(editor) = &self.editor {
+            // The editor can still overflow after widening. Restore the same
+            // fraction of the wrapped text rather than clamping to the bottom.
+            let height = Live::new(0.);
+            let measured = height.clone();
+            tx.read_layout(editor.clone(), move |_: &mut State, rect, _| {
+                if let Some(rect) = rect { measured.set(rect[3]); }
+            });
+            // Rune layout selectors omit the anonymous segments of a bound path.
+            let viewport = path.split('/').filter(|s| !s.starts_with('#')).collect::<Vec<_>>().join("/");
+            tx.read_layout(viewport, move |_: &mut State, rect, tx| {
+                let Some([_, _, w, h]) = rect else {
+                    tx.scroll_to_instant(path, 0., at.offset[1]);
+                    return;
+                };
+                let range = height.get() - h;
+                let offset = if (resized_text || w != at.viewport[0]) && range > 0. {
+                    at.offset[1] * range / at.max[1]
+                } else { at.offset[1] };
+                tx.scroll_to_instant(path, 0., offset);
+            });
+            return;
+        }
         let top = self.viewport.get()[1];
         let Some((row, rect)) = self.rows.iter().find(|(_, rect)| {
             let [_, y, _, h] = rect.get();
@@ -343,7 +370,7 @@ impl Page {
                 let mut streaming = page.streaming.clone();
                 if let Some(s) = &mut streaming { s.rect = Live::new(s.rect.get()); }
                 let frozen = Page {
-                    scope: page.scope.clone(), text_revision: page.text_revision, streaming,
+                    scope: page.scope.clone(), text_revision: page.text_revision, editor: None, streaming,
                     viewport: Live::new(page.viewport.get()), rows: vec![(row_key, Live::new(anchor))],
                 };
                 tx.release_stick_bottom(page.scope.clone());
@@ -570,7 +597,7 @@ pub fn input(size: f32, owner: String, chat: Option<String>, scrolls: Scrolls) -
             let viewport = rune::col().key("editor-viewport").w_full()
                 .scroll(rune::ScrollSpec { stick_bottom: false })
                 .child(field.grow(1.));
-            field = scrolls.watch(viewport, Vec::new(), false, None);
+            field = scrolls.watch(viewport, Vec::new(), false, None, Some(key));
         }
         if let Some(report) = a.press_later("onHeight") {
             field = field.on_layout_tx(move |s: &mut State, [_, _, w, h], tx| {
@@ -761,9 +788,10 @@ pub fn markdown(size: f32, chat: bool, scrolls: Scrolls) -> HostNode {
                 }
                 mark = Some((0..end, rune_kit::Highlight::new().key(format!("end:{key}")).bg(rune::Color::WHITE.alpha(0.))));
             }
-            if a.flag("streaming") {
+            if a.flag("streaming") || a.flag("step") {
                 let rect = Live::new([0.; 4]);
-                saved.streaming = Some(StreamEnd { row: row.into(), key: key.into(), bytes: Some(bytes), rect: rect.clone() });
+                let end = StreamEnd { row: row.into(), key: key.into(), bytes: Some(bytes), rect: rect.clone() };
+                if a.flag("streaming") { saved.streaming = Some(end); } else { saved.thought = Some(end); }
                 drawn = Some(rect);
             }
         }
@@ -816,7 +844,7 @@ pub fn markdown(size: f32, chat: bool, scrolls: Scrolls) -> HostNode {
         if let Some(rect) = drawn { body = body.drawn_rect_into(&rect); }
         Ok(body)
     })
-    .props(|p| matches!(p, "source" | "streaming" | "answerRow" | "partPath" | "selectable" | "onCopyCode" | "copiedCode" | "key"))
+    .props(|p| matches!(p, "source" | "streaming" | "step" | "answerRow" | "partPath" | "selectable" | "onCopyCode" | "copiedCode" | "key"))
 }
 
 /// rune-kit's Markdown look in the theme's colours (by name) and the text size.
