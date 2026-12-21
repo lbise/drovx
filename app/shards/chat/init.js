@@ -1938,6 +1938,7 @@ function composer(st) {
       modelRegion(ui.box({ key: "editor", w: "full", px: 12, pt: resizable ? 0 : 10, pb: 8, minH: kit.CONTROL, shrink: true, ...height }, [
         ui.input({
           key: `composer:${st.id}`,
+          temporary: !resizable,
           acceptImages: resizable && !browsing,
           onHeight: (e) => { viewportHeight = e.height; editorWidth = e.width; },
           value: ask ? asking.replies[asking.at].words : picker ? picker.filter : draft,

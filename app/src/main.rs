@@ -671,7 +671,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             }
             Request::ScrollToBottom(key) => {
                 for agent in s.agents.values() {
-                    agent.shard.scrolls.forget(&key);
+                    agent.shard.scrolls.follow(&key);
                 }
                 tx.scroll_to_bottom_instant(key);
             }

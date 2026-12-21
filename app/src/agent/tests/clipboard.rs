@@ -406,6 +406,123 @@ fn many_models(conv: &Conversation) {
 }
 
 #[test]
+fn latest_survives_a_tab_switch_in_the_same_frame() {
+    chat(&"line\n\n".repeat(60), |rt, _, conv| {
+        rt.wheel(400., 400., 360.);
+        settle(rt);
+        assert!(rt.find("pill").is_some());
+        let mods = Mods { ctrl: true, ..Default::default() };
+        rt.key(KeyEvent { key: Key::End, mods });
+        rt.key_up(KeyEvent { key: Key::End, mods });
+        rt.key_with(KeyEvent { key: Key::Command(','), mods }, rune::PhysicalKeyCode::Comma, Some(','));
+        settle(rt);
+        assert!(rt.find("composer:check").is_none());
+        let delta = json!({"type":"chat/delta","turnId":"t1","partId":"p","content":"more\n\n".repeat(90)});
+        conv.view.lock().unwrap().take(&action(6, delta, None), &conv.client_id);
+        conv.news.store(true, Ordering::SeqCst);
+        settle(rt);
+        rt.update(|s, _| s.rex.close_settings());
+        settle(rt);
+        assert!(rt.find("pill").is_none());
+    });
+}
+
+#[test]
+fn a_growing_thinking_step_keeps_the_same_reading_offset() {
+    chat("working", |rt, _, conv| {
+        let send = |seq, update| {
+            conv.view.lock().unwrap().take(&action(seq, update, None), &conv.client_id);
+            conv.news.store(true, Ordering::SeqCst);
+        };
+        send(6, json!({"type":"chat/responsePart","turnId":"t1",
+            "part":{"kind":"reasoning","id":"thought","startedAt":"2026-12-10T10:00:00Z","content":"line\n".repeat(100)}}));
+        settle(rt);
+        rt.click("step:t1/thought");
+        settle(rt);
+        rt.wheel(400., 400., 360.);
+        settle(rt);
+        assert!(rt.find("pill").is_some());
+        let y = |rt: &Runtime<State>| rt.presented("r:check:t1").unwrap().0[1];
+        let reading = y(rt);
+        rt.update(|s, _| s.rex.toggle_settings());
+        settle(rt);
+        rt.set_viewport((680., 900.), 1.);
+        send(7, json!({"type":"chat/reasoning","turnId":"t1","partId":"thought","content":"more\n".repeat(150)}));
+        settle(rt);
+        rt.update(|s, _| s.rex.close_settings());
+        settle(rt);
+        assert_eq!(y(rt), reading);
+    });
+}
+
+#[test]
+fn a_question_and_a_picker_leave_the_draft_offset_alone() {
+    chat("working", |rt, _, conv| {
+        rt.paste("draft\n".repeat(40));
+        settle(rt);
+        let (x, y) = rt.find("editor-viewport").unwrap();
+        rt.wheel(x, y, 160.);
+        settle(rt);
+        let offset = |rt: &Runtime<State>| rt.presented("editor-viewport").unwrap().0[1] - rt.presented("composer:check").unwrap().0[1];
+        let reading = offset(rt);
+        assert!(reading > 0.);
+        open_model_picker(rt);
+        rt.paste("filter");
+        settle(rt);
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        settle(rt);
+        assert_eq!(offset(rt), reading);
+        rt.update(|s, _| s.rex.toggle_settings());
+        settle(rt);
+        let request = json!({"type":"chat/inputRequested","request":{"id":"q","questions":[
+            {"kind":"text","id":"answer","title":"Continue?","message":""}]}});
+        conv.view.lock().unwrap().take(&action(6, request, None), &conv.client_id);
+        conv.news.store(true, Ordering::SeqCst);
+        rt.update(|s, _| s.rex.close_settings());
+        settle(rt);
+        assert_eq!(offset(rt), 0.);
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        settle(rt);
+        assert_eq!(offset(rt), reading);
+    });
+}
+
+#[test]
+fn returning_from_the_parent_reopens_the_same_child_at_its_reading_position() {
+    chat("working", |rt, _, conv| {
+        let child = json!({"type":"drovx/subagent","task":{"id":"run","title":"Inspect","status":"running","model":"sample/fast"},
+            "append":[{"role":"assistant","text":"child line\n\n".repeat(80)}]});
+        conv.view.lock().unwrap().take(&action(6, child, None), &conv.client_id);
+        conv.news.store(true, Ordering::SeqCst);
+        settle(rt);
+        let open = |rt: &mut Runtime<State>| {
+            rt.key_with(KeyEvent { key: Key::Command('s'), mods: Mods { alt: true, ..Default::default() } },
+                rune::PhysicalKeyCode::KeyS, Some('s'));
+            settle(rt);
+            assert!(rt.find("back-parent").is_some());
+        };
+        open(rt);
+        let y = |rt: &Runtime<State>| rt.presented("r:check:child:run:0").unwrap().0[1];
+        let bottom = y(rt);
+        rt.wheel(400., 400., 360.);
+        settle(rt);
+        let reading = y(rt);
+        assert!(reading > bottom);
+        rt.click("back-parent");
+        settle(rt);
+        assert!(rt.find("back-parent").is_none());
+        rt.update(|s, _| s.rex.toggle_settings());
+        settle(rt);
+        rt.update(|s, _| s.rex.close_settings());
+        settle(rt);
+        rt.click("composer:check");
+        settle(rt);
+        open(rt);
+        assert!((y(rt) - reading).abs() < 0.5);
+    });
+}
+
+#[test]
 fn closing_a_tall_picker_does_not_resume_following() {
     chat(&"line\n\n".repeat(60), |rt, _, conv| {
         many_models(conv);

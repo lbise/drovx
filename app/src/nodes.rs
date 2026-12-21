@@ -72,6 +72,8 @@ struct ReadingPositions {
     streaming: Option<StreamEnd>,
     positions: HashMap<String, (Rc<Page>, rune::ScrollPos)>,
     open_tools: HashSet<String>,
+    latest: Option<String>,
+    held_draft: Option<String>,
 }
 
 #[derive(Clone)]
@@ -131,6 +133,7 @@ impl Scrolls {
             if saved.0.borrow().history != history {
                 let mut saved = saved.0.borrow_mut();
                 saved.history = history;
+                saved.latest = None;
                 saved.positions.clear();
             }
             let mut children = std::mem::take(&mut a.children).into_iter();
@@ -160,6 +163,11 @@ impl Scrolls {
         let page = Rc::new(Page { text_revision: self.text_revision(), scope, streaming, viewport: Live::new([0.; 4]), rows });
         let write = self.0.clone();
         let mut viewport = viewport;
+        if page.scope.starts_with("child-log:") {
+            // Returning from the parent remounts only this log, not the pane.
+            let (saved, scope) = (self.clone(), page.scope.clone());
+            viewport = viewport.on_mount(move |_: &mut State, tx| saved.restore_scope(Some(&scope), tx));
+        }
         if !page.rows.is_empty() {
             let (saved, scope) = (self.0.clone(), page.scope.clone());
             // Rune may pin again while settling a resize that made everything fit.
@@ -177,26 +185,50 @@ impl Scrolls {
                 bind.on_scroll_offset(move |at| {
                     let y = at.offset[1];
                     let remember = if follow { at.max[1] - y > 0.5 } else { y > 0. };
+                    let mut saved = write.borrow_mut();
+                    if saved.latest.as_ref() == Some(&page.scope) {
+                        if remember { return; }
+                        saved.latest = None;
+                    }
                     if remember {
-                        write.borrow_mut().positions.insert(key.clone(), (page.clone(), at));
+                        saved.positions.insert(key.clone(), (page.clone(), at));
                     } else if at.max[1] > 0. || (page.rows.is_empty() && !page.keep_while_fitting()) {
-                        write.borrow_mut().positions.remove(&key);
+                        saved.positions.remove(&key);
                     }
                 });
             })
     }
 
-    /// Latest and draft edits invalidate an offset even when everything fits.
-    pub fn forget(&self, key: &str) {
+    /// An outgoing frame can still report the old offset after Ctrl+End.
+    pub fn follow(&self, key: &str) {
+        if self.0.borrow().positions.values().any(|(page, _)| page.scope == key) {
+            self.forget(key);
+            self.0.borrow_mut().latest = Some(key.to_owned());
+        }
+    }
+
+    fn forget(&self, key: &str) {
         self.0.borrow_mut().positions.retain(|_, (page, _)| page.scope != key);
     }
 
     /// Restore when the pane returns or resizes. A picker closing and reopening inside
     /// a live pane is a new picker, with its selection back on the first row.
     pub fn restore(&self, tx: &mut rune::Tx) {
+        self.restore_scope(None, tx);
+    }
+
+    fn restore_scope(&self, scope: Option<&str>, tx: &mut rune::Tx) {
         tx.live_only();
-        let revision = self.text_revision();
-        self.0.borrow_mut().positions.retain(|path, (page, at)| {
+        let mut saved = self.0.borrow_mut();
+        if scope.is_none() && let Some(key) = &saved.latest {
+            tx.scroll_to_bottom_instant(key.clone());
+        }
+        let revision = saved.text_revision;
+        let temporary = saved.held_draft.is_some();
+        saved.positions.retain(|path, (page, at)| {
+            if scope.is_some_and(|s| page.scope != s) || (temporary && page.scope == "editor-viewport") {
+                return true;
+            }
             page.clone().restore_anchor(path.clone(), *at, revision, self.clone(), tx);
             page.keep_while_fitting()
         });
@@ -236,7 +268,7 @@ impl Page {
             let empty = s.bytes == Some(0);
             let part = measure(s.key.clone(), if empty { |r| r[1] } else { |r| r[1] + r[3] });
             let mark = measure(format!("end:{}", s.key), |r| r[1] + r[3]);
-            (part, mark, old_y + height - y - if empty { 0. } else { h })
+            (part, mark, old_y + height - y - if empty { 0. } else { h }, s.bytes.is_none())
         });
         let bottom = Live::new(0.);
         let edge = bottom.clone();
@@ -245,7 +277,13 @@ impl Page {
         let row_key = row.clone();
         let anchor = rect.get();
         tx.read_layout(format!("{}/rows", self.scope), move |_: &mut State, column, tx| {
-            let Some([_, y, _, h]) = column else { return };
+            let Some([_, y, _, h]) = column else {
+                // A parent can remount while a previously read child is hidden.
+                if page.scope.starts_with("child-log:") {
+                    saved.0.borrow_mut().positions.insert(path, (page, at));
+                }
+                return;
+            };
             if h <= view.get() {
                 // A temporary fit isn't a jump to Latest. Freeze the old geometry:
                 // the live rectangles are about to be overwritten by this frame.
@@ -268,11 +306,12 @@ impl Page {
                 let limit = bottom.get() - y - viewport.get();
                 // Measure only text that was already there. Neither more paragraphs
                 // nor a later turn growing should change the wrapping correction.
-                let through = end.map_or(h, |(part, mark, after)| {
+                let through = end.map_or(h, |(part, mark, after, log)| {
                     let edge = if mark.get() != 0. { mark.get() } else { part.get() };
                     // A later tool can move the old answer into the log. Keep
                     // the offset rather than scaling by the new answer's height.
-                    if edge == 0. { height } else { edge - y + after }
+                    // Work logs can also grow as an open thinking step streams.
+                    if edge == 0. || (log && edge - y + after > height) { height } else { edge - y + after }
                 });
                 let range = (old_range + through - height).min(limit);
                 // The glyph box can stop a few points short of its line box.
@@ -350,10 +389,17 @@ pub fn input(size: f32, owner: String, chat: Option<String>, scrolls: Scrolls) -
     HostNode::new("input", move |a| {
         let key = a.string("key").filter(|k| !k.is_empty()).ok_or("ui.input needs a `key`, unique in the window")?.to_owned();
         let mut edit = EDITS.with(|m| m.borrow().get(&key).cloned()).unwrap_or_default();
+        let temporary = a.flag("temporary");
+        let held = if temporary {
+            scrolls.0.borrow_mut().held_draft.get_or_insert_with(|| edit.text.clone());
+            None
+        } else {
+            scrolls.0.borrow_mut().held_draft.take()
+        };
         if let Some(value) = a.string("value")
             && edit.text != value
         {
-            scrolls.forget("editor-viewport");
+            if !temporary && held.as_deref() != Some(value) { scrolls.forget("editor-viewport"); }
             let mut fresh = TextEdit::new(value);
             fresh.focused = edit.focused;
             edit = fresh;
@@ -400,7 +446,7 @@ pub fn input(size: f32, owner: String, chat: Option<String>, scrolls: Scrolls) -
                 }
             })
             .on_input_change(move |s: &mut State, tx| {
-                draft.forget("editor-viewport");
+                if !temporary { draft.forget("editor-viewport"); }
                 mirror(s, &k3);
                 if let Some(p) = &change {
                     let value = s.inputs.get(&k3).map(|e| e.text.clone()).unwrap_or_default();
@@ -460,9 +506,10 @@ pub fn input(size: f32, owner: String, chat: Option<String>, scrolls: Scrolls) -
         }
         if chat.is_some() {
             // Measure the viewport for the resize grip, but let the input fill it or grow beyond it.
-            field = scrolls.watch(rune::col().key("editor-viewport").w_full()
+            let viewport = rune::col().key("editor-viewport").w_full()
                 .scroll(rune::ScrollSpec { stick_bottom: false })
-                .child(field.grow(1.)), Vec::new(), false, None);
+                .child(field.grow(1.));
+            field = if temporary { viewport } else { scrolls.watch(viewport, Vec::new(), false, None) };
         }
         if let Some(report) = a.press_later("onHeight") {
             field = field.on_layout_tx(move |s: &mut State, [_, _, w, h], tx| {
@@ -471,7 +518,7 @@ pub fn input(size: f32, owner: String, chat: Option<String>, scrolls: Scrolls) -
         }
         Ok(field)
     })
-    .props(|p| matches!(p, "key" | "value" | "placeholder" | "label" | "onChange" | "onSubmit" | "onHeight" | "acceptImages" | "keys" | "onKey" | "newlineOnEnter" | "disabled"))
+    .props(|p| matches!(p, "key" | "value" | "placeholder" | "label" | "onChange" | "onSubmit" | "onHeight" | "acceptImages" | "temporary" | "keys" | "onKey" | "newlineOnEnter" | "disabled"))
 }
 
 /// Decoded pictures, by their `src`, so a redraw does not decode them again.
