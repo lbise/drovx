@@ -689,13 +689,10 @@ impl Term {
         // Only copy mode queues SearchStep until Rex has scanned all scrollback.
         // Keep the same epoch across repeated steps so none cancel earlier ones.
         if self.copy_mode_active.is_none() {
-            let offscreen = results.selected.is_none();
             let (generation, epoch) = self.begin_copy_mode(cell);
-            // ToMatch replaces the worker's pending steps. Reveal the current
-            // hit before queuing any, not when the next partial frame arrives.
-            if offscreen {
-                self.send_copy_mode(generation, epoch, cell, CopyModeOp::ToMatch);
-            }
+            // Anchor even a visible hit before live output can push it away.
+            // Sending ToMatch later would replace the worker's pending steps.
+            self.send_copy_mode(generation, epoch, cell, CopyModeOp::ToMatch);
         }
         for _ in 0..steps.unsigned_abs() {
             self.send(Command::SearchStep(steps > 0));

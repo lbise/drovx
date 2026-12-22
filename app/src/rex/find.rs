@@ -391,7 +391,12 @@ mod tests {
     }
 
     #[test]
-    fn returning_to_an_offscreen_hit_does_not_replace_an_early_step() {
+    fn revealing_a_hit_does_not_replace_an_early_step() {
+        check_early_step(true);
+        check_early_step(false);
+    }
+
+    fn check_early_step(scroll_away: bool) {
         use rex_rune::terminal::copy_mode;
         let (mut term, recv) = pane();
         let cell = (10., 20.);
@@ -400,16 +405,19 @@ mod tests {
         }).unwrap();
         vt.vt_write(&b"log entry\r\n".repeat(20_000));
         vt.vt_write(b"alpha older\r\nalpha newest");
+        vt.vt_write(&b"\r\nlog".repeat(22));
         let mut search = Controller::default();
         search.set_needle(Some(&vt), "alpha".into()).unwrap();
         while search.results(&vt).unwrap().is_none_or(|r| r.total == 0) {
             assert!(search.update(&vt).unwrap());
         }
-        vt.scroll_viewport(ghostty_vt::terminal::ScrollViewport::Delta(-50));
+        if scroll_away {
+            vt.scroll_viewport(ghostty_vt::terminal::ScrollViewport::Delta(-50));
+        }
         let mut renderer = Renderer::new().unwrap();
         let mut frame = renderer.frame(&vt).unwrap();
         frame.search = search.results(&vt).unwrap();
-        assert!(frame.search.as_ref().unwrap().selected.is_none());
+        assert_eq!(frame.search.as_ref().unwrap().selected.is_none(), scroll_away);
         term.frame = Some(Arc::new(frame));
         term.search = Some(Find { edit: TextEdit::new("alpha"), ..Default::default() });
         term.step_find(true, cell);
@@ -427,6 +435,7 @@ mod tests {
             }
         }
         assert_eq!(pending, [true]);
+        if !scroll_away { vt.vt_write(b"\r\nlog\r\nlog"); }
         for _ in 0..65 { assert!(search.update(&vt).unwrap()); }
         copy.sync(&mut vt).unwrap();
         let mut frame = renderer.frame(&vt).unwrap();
