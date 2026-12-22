@@ -448,7 +448,11 @@ impl Term {
         }
         self.initial_size
             .observe(frame.as_ref().map(|frame| (frame.cols, frame.rows)));
+        let fresh = self.search.is_some() && frame.as_ref().is_some_and(|next| self.frame.as_ref().is_none_or(|old| !Arc::ptr_eq(old, next)));
         self.frame = frame;
+        if fresh {
+            self.search_frame();
+        }
     }
 
     pub fn cache_images(&mut self, cache: Option<&rune::ImageCache>) {
@@ -731,6 +735,15 @@ impl Term {
         (self.rect[2] / cell.0).floor().max(1.) as usize
     }
 
+    /// Another Rex client can own a wider terminal. Crop just enough to
+    /// reveal the selected match (its first piece if it wraps).
+    pub fn display_col(&self, cell: (f32, f32)) -> usize {
+        let Some(frame) = &self.frame else { return 0 };
+        let Some(found) = frame.search.as_ref().and_then(|r| r.selected) else { return 0 };
+        let end = if found.start.1 == found.end.1 { usize::from(found.end.0) + 1 } else { usize::from(frame.cols) };
+        end.saturating_sub(self.visible_cols(cell)).min(usize::from(found.start.0))
+    }
+
     pub fn display_row(&self, cell: (f32, f32)) -> usize {
         self.frame
             .as_ref()
@@ -776,7 +789,7 @@ impl Term {
     pub fn index(&self, x: f32, y: f32, cell: (f32, f32)) -> usize {
         let cols = self.frame.as_ref().map_or(1, |f| f.cols) as usize;
         let rows = self.frame.as_ref().map_or(1, |f| f.rows) as usize;
-        let col = (x / cell.0).max(0.) as usize;
+        let col = (x / cell.0).max(0.) as usize + self.display_col(cell);
         let row = ((y / cell.1).max(0.) as usize).min(self.visible_rows(cell).saturating_sub(1));
         (row + self.display_row(cell)).min(rows - 1) * cols + col.min(cols - 1)
     }
@@ -861,7 +874,7 @@ impl Term {
     pub fn cell_at(&self, x: f32, y: f32, cell: (f32, f32)) -> (u16, u16) {
         let cols = self.frame.as_ref().map_or(1, |f| f.cols).max(1);
         let rows = self.frame.as_ref().map_or(1, |f| f.rows).max(1);
-        let col = (x / cell.0).floor().max(0.) as usize;
+        let col = (x / cell.0).floor().max(0.) as usize + self.display_col(cell);
         let row = (y / cell.1).floor().max(0.) as usize + self.display_row(cell);
         (
             col.min(cols as usize - 1) as u16,
@@ -974,7 +987,7 @@ impl Term {
         // Ghostty uses an integer cell width to choose which half of the cell was
         // hit. Keep the pointer in that same coordinate system, including its
         // fractional progress across the cell.
-        let x = f64::from(x) * (f64::from(cell_width) / f64::from(cell.0));
+        let x = (f64::from(x) / f64::from(cell.0) + self.display_col(cell) as f64) * f64::from(cell_width);
         self.selection_revision = self.selection_revision.wrapping_add(1);
         self.copy_wanted = None;
         let input = Input {
@@ -2069,7 +2082,13 @@ pub fn grid(key: &str, term: &Term, m: &Metrics, look: GridLook, hovered: Option
             );
         }
     }
-    grid
+    let shift = term.display_col(m.cell) as f32 * cw;
+    if shift > 0. {
+        el().w_full().h_full().clip_rounded(0.)
+            .child(grid.absolute(-shift, 0.).w(term.rect[2] + shift))
+    } else {
+        grid
+    }
 }
 
 /// The cell `(col, pane_row)` inside the visible grid where the IME anchor and inline preedit

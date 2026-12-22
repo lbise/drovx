@@ -1630,16 +1630,21 @@ mod tests {
                 match command {
                     Command::Search(needle) => {
                         search.set_needle(Some(&vt), needle).unwrap();
-                        while search.update(&vt).unwrap() {}
                     }
                     Command::SearchStep(older) => search.step(&vt, older).unwrap(),
                     Command::Key(_) | Command::Paste(_) => panic!("input leaked to the shell"),
                     _ => {}
                 }
             }
+            // As in Rex, the worker ticks after draining the entire command batch.
+            while search.update(&vt).unwrap() {}
             let mut frame = Renderer::new().unwrap().frame(&vt).unwrap();
             frame.search = search.results(&vt).unwrap();
-            rt.update(move |s, _| s.rex.terms.get_mut("shell").unwrap().frame = Some(Arc::new(frame)));
+            rt.update(move |s, _| {
+                let term = s.rex.terms.get_mut("shell").unwrap();
+                term.connection.model.lock().unwrap().frame = Some(Arc::new(frame));
+                term.refresh();
+            });
             for _ in 0..8 { rt.frame(0.05); }
         };
         let press = |rt: &mut Runtime<State>, key, mods| { rt.key(KeyEvent { key, mods }); rt.frame(0.05); };
@@ -1735,6 +1740,21 @@ mod tests {
         press(&mut rt, Key::Backspace, Mods::default());
         work(&mut rt);
         fits(&rt);
+        // A wider terminal still shows the rightmost hit. Drawing, links,
+        // mouse reports and selection all use the same column origin.
+        rt.set_viewport((156., 240.), 1.);
+        work(&mut rt);
+        assert_eq!(count(&rt).as_deref(), Some("1 of 3"));
+        let term = &rt.state.rex.terms["shell"];
+        let cell = rt.state.rex.metrics.cell;
+        let offset = term.display_col(cell);
+        assert_eq!(offset + term.visible_cols(cell), 48);
+        let x = (43 - offset) as f32 * cell.0 + 1.;
+        let y = 8. * cell.1 + 1.;
+        assert_eq!(term.cell_at(x, y, cell), (43, 8));
+        assert_eq!(term.index(x, y, cell), 8 * 48 + 43);
+        let row = rt.presented("gshell/r8:All").unwrap().0;
+        assert!((row[0] + offset as f32 * cell.0 - grid[0]).abs() < 1.);
         // A whole paste and dismissal can arrive before Rune draws another frame.
         let esc = KeyEvent { key: Key::Escape, mods: Mods::default() };
         rt.key(paste);
@@ -1749,6 +1769,16 @@ mod tests {
         rt.click("close");
         work(&mut rt);
         assert!(rt.state.rex.terms["shell"].search.is_none());
+        leader(&mut rt, "/");
+        press(&mut rt, Key::Text("alph".into()), Mods::default());
+        work(&mut rt);
+        press(&mut rt, Key::Text("a".into()), Mods::default());
+        press(&mut rt, Key::Enter, Mods::default());
+        work(&mut rt);
+        work(&mut rt);
+        assert_eq!(count(&rt).as_deref(), Some("2 of 3"));
+        press(&mut rt, Key::Escape, Mods::default());
+        work(&mut rt);
         for paste in [
             KeyEvent { key: Key::Command('v'), mods: Mods { ctrl: true, ..Mods::default() } },
             KeyEvent { key: Key::Insert, mods: Mods { shift: true, ..Mods::default() } },

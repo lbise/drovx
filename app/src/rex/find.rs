@@ -20,6 +20,8 @@ pub struct Find {
     corner: Corner,
     pub edit: TextEdit,
     height: f32,
+    /// Steps taken before Rex publishes the first frame for a new query.
+    pending: Option<isize>,
     id: std::sync::Arc<()>,
 }
 
@@ -36,24 +38,50 @@ impl Find {
             {
                 find.edit.set_single_line(true);
                 find.edit.paste(content.text());
-                let needle = find.edit.text.clone();
-                term.send(Command::Search(needle));
+                term.search_changed();
             }
         });
     }
 }
 
 impl Term {
+    fn search_changed(&mut self) {
+        let Some(find) = &mut self.search else { return };
+        find.pending = Some(0);
+        let needle = find.edit.text.clone();
+        self.send(Command::Search(needle));
+    }
+
+    fn step(&mut self, older: bool) {
+        if let Some(steps) = self.search.as_mut().and_then(|f| f.pending.as_mut()) {
+            *steps += if older { 1 } else { -1 };
+        } else {
+            self.send(Command::SearchStep(older));
+        }
+    }
+
+    // Rex drains commands before running its search tick. A step in the same
+    // batch as Search would run before the first match exists.
+    pub(super) fn search_frame(&mut self) {
+        let Some(find) = &mut self.search else { return };
+        let Some(results) = self.frame.as_ref().and_then(|f| f.search.as_ref()) else { return };
+        if let Some(steps) = find.pending.take() && results.total > 0 {
+            for _ in 0..steps.unsigned_abs() % results.total {
+                self.send(Command::SearchStep(steps > 0));
+            }
+        }
+    }
+
     pub fn find(&mut self, action: Action, block: &str, tx: &mut Tx) {
         if action != Action::Find {
             match &self.search {
                 Some(find) if !find.edit.text.is_empty() => {
-                    self.send(Command::SearchStep(action == Action::FindNext));
+                    self.step(action == Action::FindNext);
                     return;
                 }
                 None if !self.last_search.is_empty() => {
                     self.search = Some(Find { edit: TextEdit::new(&self.last_search), ..Default::default() });
-                    self.send(Command::Search(self.last_search.clone()));
+                    self.search_changed();
                     return;
                 }
                 _ => {}
@@ -90,8 +118,8 @@ pub fn bar(s: &State, block: &str, term: &Term, find: &Find, pad: f32) -> El {
             s.rex.terms.get_mut(&input).and_then(|t| t.search.as_mut()).map(|f| &mut f.edit).unwrap_or(&mut s.rex.closed_search)
         })
         .on_input_change(move |s: &mut State, _| {
-            if let Some(t) = s.rex.terms.get_mut(&change) && let Some(find) = &t.search {
-                t.send(Command::Search(find.edit.text.clone()));
+            if let Some(t) = s.rex.terms.get_mut(&change) {
+                t.search_changed();
             }
         })
         .on_input_key(|s: &mut State, ev, tx| {
@@ -144,7 +172,7 @@ pub fn bar(s: &State, block: &str, term: &Term, find: &Find, pad: f32) -> El {
             .on_press_tx(move |s: &mut State, tx| {
                 if let Some(t) = s.rex.terms.get_mut(&block) {
                     if let Some(older) = step {
-                        t.send(Command::SearchStep(older));
+                        t.step(older);
                     } else {
                         t.close_find();
                         tx.blur();
@@ -191,12 +219,13 @@ fn position(term: &Term, width: f32, find: &Find, cell: (f32, f32)) -> (Corner, 
     };
     let Some(results) = term.frame.as_ref().and_then(|f| f.search.as_ref()) else { return at(find.corner) };
     let start = term.display_row(cell);
+    let offset = term.display_col(cell) as f32 * cell.0;
     for corner in [find.corner, TopRight, BottomRight, TopLeft, BottomLeft] {
         let (_, x, y) = at(corner);
         let first = (y / cell.1).floor() as usize;
         let end = ((y + height) / cell.1).ceil() as usize;
         let covers = (first..end).any(|row| results.on_row(start + row).iter().any(|&(a, b, selected)| {
-            selected && a as f32 * cell.0 < x + width && (b + 1) as f32 * cell.0 > x
+            selected && a as f32 * cell.0 < offset + x + width && (b + 1) as f32 * cell.0 > offset + x
         }));
         if !covers { return (corner, x, y); }
     }
