@@ -300,6 +300,58 @@ mod tests {
     }
 
     #[test]
+    fn a_replaced_hit_moves_the_find_cursor_without_advancing_again() {
+        use rex_rune::terminal::{CopyModeOp, copy_mode};
+        let (mut term, recv) = pane();
+        let mut vt = ghostty_vt::Terminal::new(ghostty_vt::TerminalOptions {
+            cols: 48, rows: 10, max_scrollback: 1 << 20,
+        }).unwrap();
+        vt.vt_write(b"alpha now");
+        let mut renderer = Renderer::new().unwrap();
+        let mut search = Controller::default();
+        let mut copy = copy_mode::Controller::default();
+        search.set_needle(Some(&vt), "alpha".into()).unwrap();
+        while search.update(&vt).unwrap() {}
+        term.search = Some(Find { edit: TextEdit::new("alpha"), ..Default::default() });
+        let mut frame = renderer.frame(&vt).unwrap();
+        frame.search = search.results(&vt).unwrap();
+        term.frame = Some(Arc::new(frame));
+        let cell = (10., 20.);
+        term.step_find(true, cell);
+        for cmd in recv.try_iter() {
+            let HostCommand::Terminal { command, .. } = cmd else { continue };
+            match command {
+                Command::CopyMode(input) => assert!(copy.apply(&mut vt, Some(&search), input).unwrap().accepted),
+                Command::SearchStep(dir) => {
+                    search.step(&vt, dir).unwrap();
+                    copy.move_to_match(&mut vt, &search).unwrap();
+                }
+                _ => unreachable!(),
+            }
+        }
+        vt.vt_write(b"\r\x1b[2Kdone\r\n");
+        vt.vt_write(&b"log line\r\n".repeat(40));
+        vt.vt_write(b"alpha later");
+        while search.update(&vt).unwrap() {}
+        copy.sync(&mut vt).unwrap();
+        let mut frame = renderer.frame(&vt).unwrap();
+        frame.search = search.results(&vt).unwrap();
+        frame.copy = copy.view(&vt).unwrap();
+        frame.selection_revision = term.selection_revision;
+        assert!(frame.search.as_ref().unwrap().selected.is_none());
+        term.connection.model.lock().unwrap().frame = Some(Arc::new(frame));
+        term.refresh(cell);
+        term.refresh(cell);
+        let HostCommand::Terminal { command: Command::CopyMode(input), .. } = recv.try_recv().unwrap() else { panic!() };
+        assert!(matches!(input.op, CopyModeOp::ToMatch));
+        assert!(recv.is_empty(), "do not follow a stale frame twice");
+        copy.apply(&mut vt, Some(&search), input).unwrap();
+        let results = search.results(&vt).unwrap().unwrap();
+        assert_eq!(results.index, Some(0));
+        assert!(results.selected.is_some());
+    }
+
+    #[test]
     fn early_navigation_uses_the_workers_pending_copy_search_even_during_output() {
         use rex_rune::terminal::copy_mode;
         let (mut term, recv) = pane();

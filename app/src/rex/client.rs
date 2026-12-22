@@ -1669,7 +1669,7 @@ mod tests {
         vt.vt_write(b"oldest: alpha\r\nolder:                 ALPHA\r\n1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8\r\n9\r\nnewest:                                    alpha\r\n$ ");
         let mut search = Controller::default();
         let mut copy = rex_rune::terminal::copy_mode::Controller::default();
-        let mut revision = 0;
+        let revision = std::cell::Cell::new(0);
         // Run the worker's search on the commands the real input handlers sent.
         let mut work = |rt: &mut Runtime<State>| {
             // Dispatch queued keys and the asynchronous clipboard result.
@@ -1681,9 +1681,9 @@ mod tests {
                     Command::Search(needle) => {
                         search.set_needle(Some(&vt), needle).unwrap();
                     }
-                    Command::Selection(input) => revision = input.revision,
+                    Command::Selection(input) => revision.set(input.revision),
                     Command::CopyMode(input) => {
-                        revision = input.revision;
+                        revision.set(input.revision);
                         assert!(copy.apply(&mut vt, Some(&search), input).unwrap().accepted);
                     }
                     Command::SearchStep(older) => {
@@ -1700,7 +1700,7 @@ mod tests {
             copy.sync(&mut vt).unwrap();
             let mut frame = Renderer::new().unwrap().frame(&vt).unwrap();
             frame.copy = copy.view(&vt).unwrap();
-            frame.selection_revision = revision;
+            frame.selection_revision = revision.get();
             frame.search = search.results(&vt).unwrap();
             rt.update(move |s, _| {
                 let term = s.rex.terms.get_mut("shell").unwrap();
@@ -1725,6 +1725,17 @@ mod tests {
         clip.set_text("alpha");
         let paste = KeyEvent { key: Key::Command('v'), mods: Mods { ctrl: true, shift: true, ..Mods::default() } };
         rt.key(paste.clone());
+        work(&mut rt);
+        assert_eq!(count(&rt).as_deref(), Some("1 of 3"));
+        // A replacement snapshot keeps the query but resets the worker's
+        // selection revision. Navigation must not require another edit.
+        revision.set(0);
+        rt.state.rex.terms["shell"].connection.model.lock().unwrap().restore_generation += 1;
+        work(&mut rt);
+        press(&mut rt, Key::Enter, Mods::default());
+        work(&mut rt);
+        assert_eq!(count(&rt).as_deref(), Some("2 of 3"));
+        rt.click("prev");
         work(&mut rt);
         assert_eq!(count(&rt).as_deref(), Some("1 of 3"));
         // Both right corners cover the newest match in a two-row split.

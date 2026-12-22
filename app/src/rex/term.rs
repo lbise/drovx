@@ -390,6 +390,9 @@ impl Term {
         }
         self.copy_ended_epoch = self.copy_ended_epoch.max(copy_ended_epoch);
         if generation != self.restore_generation {
+            // Rex keeps the query across a fresh snapshot, but starts the
+            // replacement terminal's selection revision at zero.
+            self.selection_revision = 0;
             self.selection = None;
             self.selection_anchor = None;
             self.selecting = false;
@@ -652,15 +655,21 @@ impl Term {
         let Some(frame) = &self.frame else { return };
         // A copy cursor pins the viewport. Keep following live output until
         // the first hit, including when a scan starts with a partial zero.
-        if frame.search.as_ref().is_none_or(|r| r.total == 0) {
-            if frame.copy.is_some_and(|view| self.copy_mode_is_active(view.epoch)) {
-                self.end_copy_mode();
+        let current = frame.selection_revision == self.selection_revision;
+        let cursor = frame.copy.filter(|v| Some(v.epoch) == self.copy_mode_active && current);
+        let Some(results) = frame.search.as_ref().filter(|r| r.total > 0) else {
+            if cursor.is_some() { self.end_copy_mode(); }
+            return;
+        };
+        if find.steps == 0 {
+            // Output can replace the selected hit in one frame. Follow the
+            // replacement without advancing the index or undoing a manual scroll.
+            if let Some(view) = cursor && results.index.is_some() && results.selected.is_none() {
+                self.send_copy_mode(self.restore_generation, view.epoch, cell, CopyModeOp::ToMatch);
             }
             return;
         }
-        if find.steps == 0 || (self.copy_mode_active.is_none() && frame.selection_revision != self.selection_revision) {
-            return;
-        }
+        if self.copy_mode_active.is_none() && !current { return; }
         let steps = std::mem::take(&mut find.steps);
         // Only copy mode queues SearchStep until Rex has scanned all scrollback.
         // Keep the same epoch across repeated steps so none cancel earlier ones.
