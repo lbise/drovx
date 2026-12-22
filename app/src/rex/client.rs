@@ -229,9 +229,6 @@ impl Client {
     fn attach(&mut self, endpoint: String) {
         let waker = self.waker.as_ref().unwrap();
         let host = HostConnection::spawn(endpoint, None, None, None, !self.background, self.theme.as_ref().map(TerminalTheme::args));
-        // Rex only stamps frames with their output position when sampling RTT.
-        // Find uses it to distinguish a long scrollback scan from live output.
-        host.model.lock().expect("host model").rtt.enable(true);
         let (wake, news, w) = (host.wake.clone(), self.news.clone(), waker.clone());
         std::thread::spawn(move || {
             while wake.recv().is_ok() {
@@ -271,14 +268,6 @@ impl Client {
         }
     }
 
-    fn poll_find(&mut self, tx: &mut Tx) {
-        if let Some(term) = self.model.focused().and_then(|b| self.terms.get_mut(b))
-            && let Some(due) = term.poll_find(tx.clock())
-        {
-            tx.wake_at(due);
-        }
-    }
-
     /// Takes the worker's news: the model, new and gone terminals, their frames. True when
     /// anything shown may have changed.
     pub fn poll(&mut self, tx: &mut Tx) -> bool {
@@ -306,7 +295,6 @@ impl Client {
                 }
             }
         }
-        self.poll_find(tx);
         if !self.news.swap(false, Ordering::SeqCst) {
             return changed;
         }
@@ -888,7 +876,7 @@ impl Client {
             A::Paste => tx.request_paste(),
             A::Find | A::FindNext | A::FindPrevious => {
                 if let Some(block) = self.find_target() && let Some(t) = self.terms.get_mut(&block) {
-                    t.find(action, &block, tx);
+                    t.find(action, &block, self.metrics.cell, tx);
                 }
             }
             A::PageUp | A::PageDown => {
@@ -1662,7 +1650,6 @@ mod tests {
         let size = (480., 240.);
         let spec = rune::AppSpec {
             on_key: Some(crate::on_key),
-            poll: Some(|s: &mut State, _, tx| { s.rex.poll_find(tx); false }),
             ..rune::AppSpec::new("Test", size, crate::init, |s, cx| panes(s, cx).on_paste(crate::on_paste))
         };
         let mut rt = rune::App::new(spec).on_key_capture(crate::on_key_capture).headless_runtime(size, rune::Env::new(true, 1.));
@@ -1681,6 +1668,7 @@ mod tests {
         let mut vt = ghostty_vt::Terminal::new(ghostty_vt::TerminalOptions { cols: 48, rows: 10, max_scrollback: 100 }).unwrap();
         vt.vt_write(b"oldest: alpha\r\nolder:                 ALPHA\r\n1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8\r\n9\r\nnewest:                                    alpha\r\n$ ");
         let mut search = Controller::default();
+        let mut copy = rex_rune::terminal::copy_mode::Controller::default();
         // Run the worker's search on the commands the real input handlers sent.
         let mut work = |rt: &mut Runtime<State>| {
             // Dispatch queued keys and the asynchronous clipboard result.
@@ -1692,14 +1680,21 @@ mod tests {
                     Command::Search(needle) => {
                         search.set_needle(Some(&vt), needle).unwrap();
                     }
-                    Command::SearchStep(older) => search.step(&vt, older).unwrap(),
+                    Command::CopyMode(input) => assert!(copy.apply(&mut vt, Some(&search), input).unwrap().accepted),
+                    Command::SearchStep(older) => {
+                        assert!(copy.is_active());
+                        while search.update(&vt).unwrap() {}
+                        search.step(&vt, older).unwrap();
+                        copy.move_to_match(&mut vt, &search).unwrap();
+                    }
                     Command::Key(_) | Command::Paste(_) => panic!("input leaked to the shell"),
                     _ => {}
                 }
             }
-            // As in Rex, the worker ticks after draining the entire command batch.
             while search.update(&vt).unwrap() {}
+            copy.sync(&mut vt).unwrap();
             let mut frame = Renderer::new().unwrap().frame(&vt).unwrap();
+            frame.copy = copy.view(&vt).unwrap();
             frame.search = search.results(&vt).unwrap();
             rt.update(move |s, _| {
                 let term = s.rex.terms.get_mut("shell").unwrap();
@@ -1756,6 +1751,13 @@ mod tests {
         press(&mut rt, Key::Enter, Mods { shift: true, ..Mods::default() });
         work(&mut rt);
         assert_eq!(count(&rt).as_deref(), Some("1 of 3"));
+        rt.set_viewport((656., 60.), 1.);
+        work(&mut rt);
+        let term = &rt.state.rex.terms["shell"];
+        let cell = rt.state.rex.metrics.cell;
+        assert!(term.display_row(cell) + term.visible_rows(cell) > 8);
+        rt.set_viewport(size, 1.);
+        work(&mut rt);
         rt.click("next");
         work(&mut rt);
         assert_eq!(count(&rt).as_deref(), Some("2 of 3"));

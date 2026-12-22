@@ -540,7 +540,10 @@ impl Term {
             | Command::Clear => true,
             _ => false,
         };
-        if is_pty_input && let Some(epoch) = self.copy_mode_active.take() {
+        // Editing or closing Find, scrolling, or starting a selection releases
+        // the worker's match cursor before it can pull the viewport back.
+        let leave_find = matches!(command, Command::Search(_) | Command::Scroll(_) | Command::Selection(_));
+        if (is_pty_input || leave_find) && let Some(epoch) = self.copy_mode_active.take() {
             self.selection_revision = self.selection_revision.wrapping_add(1);
             let _ = self
                 .connection
@@ -643,6 +646,15 @@ impl Term {
 
     pub fn copy_ended_epoch(&self) -> u64 {
         self.copy_ended_epoch
+    }
+
+    pub(super) fn step_find(&mut self, older: bool, cell: (f32, f32)) {
+        // Only copy mode queues SearchStep until Rex has scanned all scrollback.
+        // Keep the same epoch across repeated steps so none cancel earlier ones.
+        if self.copy_mode_active.is_none() {
+            self.begin_copy_mode(cell);
+        }
+        self.send(Command::SearchStep(older));
     }
 
     pub fn copy_mode_is_active(&self, epoch: u64) -> bool {
@@ -750,9 +762,16 @@ impl Term {
     }
 
     pub fn display_row(&self, cell: (f32, f32)) -> usize {
-        self.frame
-            .as_ref()
-            .map_or(0, |f| f.display_row_start(self.visible_rows(cell)))
+        let Some(frame) = &self.frame else { return 0 };
+        let visible = self.visible_rows(cell);
+        let start = frame.display_row_start(visible);
+        // The worker's copy crop uses the pane height at the first step.
+        // A split can shrink locally without resizing the shared terminal.
+        if frame.copy.is_some() && let Some(found) = frame.search.as_ref().and_then(|r| r.selected) {
+            let row = usize::from(found.start.1);
+            return start.clamp((row + 1).saturating_sub(visible), row);
+        }
+        start
     }
 
     pub fn hidden_rows(&self, cell: (f32, f32)) -> usize {
@@ -1826,7 +1845,7 @@ pub fn grid(key: &str, term: &Term, m: &Metrics, look: GridLook, hovered: Option
             .children(look.ime.map(|mode| ime_anchor(0., 0., mode)));
     };
     let visible = term.visible_rows(m.cell);
-    let start = frame.display_row_start(visible);
+    let start = term.display_row(m.cell);
     let colors = &look.colors;
     let body = colors.body(frame.bg, frame.bg_from_program);
     // The terminal owns the selection, so only its own rows are drawn. Guessing the range
@@ -1978,7 +1997,7 @@ pub fn grid(key: &str, term: &Term, m: &Metrics, look: GridLook, hovered: Option
         .size(cells.len() as f32 * cw, ch);
         grid = grid.child(layer);
     }
-    if let Some(view) = frame.copy {
+    if let Some(view) = frame.copy.filter(|_| term.search.is_none()) {
         let (x, y) = view.cursor;
         if let Some(cursor_look) = look.cursor
             && (y as usize) >= start
