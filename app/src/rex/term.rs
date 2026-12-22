@@ -76,6 +76,8 @@ pub struct Term {
     pub search: Option<TextEdit>,
     /// Find next/previous can reopen this terminal's last search.
     pub last_search: String,
+    /// Measured height, including wrapped controls in a narrow split.
+    pub find_height: f32,
     /// Monotonically increasing copy-mode epoch allocated on this pane.
     copy_epoch: u64,
     /// Active copy-mode epoch on this pane, if any (for defense-in-depth guards).
@@ -291,6 +293,7 @@ impl Term {
             pressed_link: None,
             search: None,
             last_search: String::new(),
+            find_height: 0.,
             copy_epoch: 0,
             copy_mode_active: None,
             copy_ended_epoch,

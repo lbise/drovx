@@ -4,8 +4,7 @@ use super::term::Term;
 use crate::{State, keymap};
 use keymap::Action;
 use rex_rune::connection::Command;
-use rune::{El, TextEdit, TextStyle, Tx};
-use rune_kit::{ControlSize, FindBar, Kit};
+use rune::{Cursor, El, Key, TextEdit, TextStyle, Tx, icon, row, text};
 
 impl Term {
     pub fn find(&mut self, action: Action, block: &str, tx: &mut Tx) {
@@ -40,79 +39,110 @@ impl Term {
 
 pub fn bar(s: &State, block: &str, term: &Term, edit: &TextEdit, pad: f32) -> El {
     let t = s.theme();
-    let mut kit = Kit::neutral(t.dark);
-    kit.elevation.floating.clear();
-    kit.c.surface_raised = t.c("popover");
-    kit.c.text_base = t.c("text");
-    kit.c.text_muted = t.c("muted");
-    kit.c.text_faint = t.c("muted");
-    kit.c.icon_muted = t.c("muted");
-    kit.c.border_focus = t.c("accent");
-    kit.c.danger.fg = t.c("danger");
-    kit.ty.ui_compact = TextStyle::new(s.settings.font_size, 400.);
-    kit.ty.small = TextStyle::new((s.settings.font_size * 0.8).round(), 500.);
-    // Next is older (up) in a terminal, unlike a document.
-    std::mem::swap(&mut kit.glyph.chevron_up, &mut kit.glyph.chevron_down);
-
     let width = term.rect[2].min(340.);
-    let results = term.frame.as_ref().and_then(|f| f.search.as_ref());
-    let (input, change, step, close) = (block.to_owned(), block.to_owned(), block.to_owned(), block.to_owned());
-    let mut bar = FindBar::new(edit)
-        .width(Some(width))
-        .control_size(ControlSize::Small)
-        .show_search_icon(width >= 260.)
-        .input_key(format!("find-input:{block}"))
-        .placeholder("Find in terminal")
-        .next_shortcut("enter")
-        .previous_shortcut("shift+enter")
-        .close_shortcut("escape")
+    let results = term.frame.as_ref().and_then(|f| f.search.as_ref()).filter(|_| !edit.text.is_empty());
+    let (input, change) = (block.to_owned(), block.to_owned());
+    let field = rune::text_input(edit, TextStyle::new(s.settings.font_size, 400.))
+        .key(format!("find-input:{block}")).label("Find in terminal").single_line()
+        .placeholder("Find in terminal", t.c("muted"))
+        .color(t.c("text")).caret(t.c("accent"), t.c("accent").alpha(0.32))
+        .w_full()
         .on_edit(move |s: &mut State| {
             // Rune writes focus back through the lens even after Escape or a pane removal.
             s.rex.terms.get_mut(&input).and_then(|t| t.search.as_mut()).unwrap_or(&mut s.rex.closed_search)
         })
-        .on_change(move |s: &mut State, _| {
+        .on_input_change(move |s: &mut State, _| {
             if let Some(t) = s.rex.terms.get_mut(&change) && let Some(edit) = &t.search {
                 t.send(Command::Search(edit.text.clone()));
             }
         })
-        .on_key(|s: &mut State, ev, tx| {
+        .on_input_key(|s: &mut State, ev, tx| {
             let input = keymap::Input { event: ev, code: tx.physical_key(), base: tx.key_base() };
             match s.keymap.action(&input) {
                 Some(a @ (Action::Find | Action::FindNext | Action::FindPrevious)) => s.rex.key(ev, Some(a), tx),
+                _ if ev.key == Key::Escape => s.rex.key(ev, None, tx),
+                _ if ev.key == Key::Enter => {
+                    let step = if ev.mods.shift { Action::FindPrevious } else { Action::FindNext };
+                    s.rex.key(ev, Some(step), tx)
+                }
                 _ => false,
             }
-        })
-        .on_step(move |s: &mut State, older, _| {
-            if let Some(t) = s.rex.terms.get_mut(&step) {
-                t.send(Command::SearchStep(older));
-            }
-        })
-        .on_close(move |s: &mut State, tx| {
-            if let Some(t) = s.rex.terms.get_mut(&close) {
-                t.close_find();
-            }
-            tx.blur();
         });
-    bar = match results {
-        Some(r) if !edit.text.is_empty() => bar.matches(r.index, r.total),
-        _ => bar.matches(None, 0).status_text(""),
+    let mut query = row().px(6.).items_center().gap(6.).min_h(26.);
+    if width >= 280. {
+        query = query.child(icon(crate::icons::get("magnifying-glass", "").unwrap(), 14.).color(t.c("muted")));
+    }
+    // Wrap the count and controls below the field rather than squeezing out the query.
+    let room = (width - 8.).max(0.);
+    query = query.child(field.shrink().min_w(0.)).min_w(room.min(110.)).w(0.).grow(1.);
+    let mut bar = row().role("search").label("Find in terminal")
+        .w(width).padding(4.).gap(4.).items_center().justify_center().flex_wrap().fill(t.c("popover"))
+        .child(query);
+    if let Some(r) = results {
+        let (label, color) = if r.total == 0 {
+            ("No matches".into(), t.c("danger"))
+        } else {
+            (format!("{} of {}", r.index.map_or(0, |i| i + 1), r.total), t.c("muted"))
+        };
+        bar = bar.child(text(label.clone()).key("status").role("status").label(label)
+            .font(TextStyle::new((s.settings.font_size * 0.8).round(), 500.).features("'tnum' 1"))
+            .max_w(room).wrap_anywhere().color(color));
+    }
+    let button = |key: &'static str, glyph, label: &'static str, shortcut: &str, step: Option<bool>| {
+        let block = block.to_owned();
+        let disabled = step.is_some() && results.is_none_or(|r| r.total == 0);
+        row().key(key).role("button").label(label).help(format!("{label} · {shortcut}"))
+            .size(24_f32.min(room / 3.), 24.).center().radius(4.)
+            .disabled(disabled).opacity(if disabled { 0.45 } else { 1. })
+            .cursor(Cursor::Pointer).hover(t.c("hover")).press(t.c("selected"))
+            .focusable(true).press_on_return().focus_ring(1., -1., t.c("accent"))
+            .preserve_focus_on_press(true)
+            .on_press_tx(move |s: &mut State, tx| {
+                if let Some(t) = s.rex.terms.get_mut(&block) {
+                    if let Some(older) = step {
+                        t.send(Command::SearchStep(older));
+                    } else {
+                        t.close_find();
+                        tx.blur();
+                    }
+                }
+            })
+            .child(icon(crate::icons::get(glyph, "").unwrap(), 14.).color(t.c("muted")))
     };
-
-    // Float over the grid without resizing the PTY. Move below if the current
-    // match (including a wrapped one) would be covered at the top right.
-    let cell = s.rex.metrics.cell;
-    let start = term.display_row(cell);
-    let height = 8. + (kit.ty.ui_compact.line_px() + 8.).max(24.);
-    let below = results.is_some_and(|r| {
-        (start..start + (height / cell.1).ceil() as usize).any(|y| {
-            r.on_row(y).iter().any(|&(_, last, selected)| selected && (last + 1) as f32 * cell.0 > term.rect[2] - width)
+    let bar = bar.child(row()
+        .child(button("next", "caret-up", "Find next", "Enter", Some(true)))
+        .child(button("prev", "caret-down", "Find previous", "Shift+Enter", Some(false)))
+        .child(button("close", "x", "Close search", "Esc", None)));
+    let layout = block.to_owned();
+    let (x, y) = position(term, width, s.rex.metrics.cell);
+    bar.key("terminal-find")
+        .absolute(pad + x, pad + y)
+        .on_layout(move |s: &mut State, rect| {
+            if let Some(t) = s.rex.terms.get_mut(&layout) {
+                t.find_height = rect[3];
+            }
         })
-    });
-    bar.build(&kit)
-        .key("terminal-find")
-        .pin(None, (!below).then_some(pad), Some(pad), below.then_some(pad))
+        .preserve_focus_on_press(true)
+        .on_press(|_: &mut State| {})
         .instant_changes()
         .clip_soft(6.)
         .radius(6.)
         .border(1., t.c(if edit.focused { "accent" } else { "border" }))
+}
+
+// Try each corner without moving or resizing the terminal, including for a wrapped match.
+fn position(term: &Term, width: f32, cell: (f32, f32)) -> (f32, f32) {
+    let right = term.rect[2] - width;
+    let bottom = (term.rect[3] - term.find_height).max(0.);
+    let Some(results) = term.frame.as_ref().and_then(|f| f.search.as_ref()) else { return (right, 0.) };
+    let start = term.display_row(cell);
+    for (x, y) in [(right, 0.), (right, bottom), (0., 0.), (0., bottom)] {
+        let first = (y / cell.1).floor() as usize;
+        let end = ((y + term.find_height) / cell.1).ceil() as usize;
+        let covers = (first..end).any(|row| results.on_row(start + row).iter().any(|&(a, b, selected)| {
+            selected && a as f32 * cell.0 < x + width && (b + 1) as f32 * cell.0 > x
+        }));
+        if !covers { return (x, y); }
+    }
+    (right, 0.)
 }

@@ -845,17 +845,19 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         window = window.child(rex::client::dialog(s, dialog));
     }
     links::window(window, s)
-        .on_paste(|s: &mut State, text: &str, _: &mut Tx| {
-            if s.rex.dialog.is_none() {
-                s.rex.paste(text);
-            }
-        })
+        .on_paste(on_paste)
         .on_window_focus(|s: &mut State, focused, _: &mut Tx| {
             if !focused && s.picker_dismissal.is_some() {
                 s.picker_released = true;
             }
             s.rex.window_focus(focused)
         })
+}
+
+fn on_paste(s: &mut State, text: &str, tx: &mut Tx) {
+    if s.rex.dialog.is_none() && !tx.focus_within("terminal-find") {
+        s.rex.paste(text);
+    }
 }
 
 /// Keys the window takes before anything that has focus (a text field, the chat's composer): a

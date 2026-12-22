@@ -866,6 +866,7 @@ impl Client {
                     tx.copy(text);
                 }
             }
+            A::Paste if tx.focus_within("terminal-find") && !tx.text_focused() => {}
             A::Paste => tx.request_paste(),
             A::Find | A::FindNext | A::FindPrevious => {
                 if let Some(block) = self.find_target() && let Some(t) = self.terms.get_mut(&block) {
@@ -1595,7 +1596,7 @@ mod tests {
         let size = (480., 240.);
         let spec = rune::AppSpec {
             on_key: Some(crate::on_key),
-            ..rune::AppSpec::new("Test", size, crate::init, panes)
+            ..rune::AppSpec::new("Test", size, crate::init, |s, cx| panes(s, cx).on_paste(crate::on_paste))
         };
         let mut rt = rune::App::new(spec).on_key_capture(crate::on_key_capture).headless_runtime(size, rune::Env::new(true, 1.));
         let (send, recv) = flume::unbounded();
@@ -1611,7 +1612,7 @@ mod tests {
             wake: flume::unbounded().1,
         }));
         let mut vt = ghostty_vt::Terminal::new(ghostty_vt::TerminalOptions { cols: 48, rows: 10, max_scrollback: 100 }).unwrap();
-        vt.vt_write(b"oldest: alpha\r\nolder:                 ALPHA\r\n1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8\r\n9\r\nnewest: alpha\r\n$ ");
+        vt.vt_write(b"oldest: alpha\r\nolder:                 ALPHA\r\n1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8\r\n9\r\nnewest:                                    alpha\r\n$ ");
         let mut search = Controller::default();
         // Run the worker's search on the commands the real input handlers sent.
         let mut work = |rt: &mut Runtime<State>| {
@@ -1646,6 +1647,27 @@ mod tests {
         press(&mut rt, Key::Text("alpha".into()), Mods::default());
         work(&mut rt);
         assert_eq!(count(&rt).as_deref(), Some("1 of 3"));
+        // Both right corners cover the newest match in a two-row split.
+        rt.set_viewport((656., 60.), 1.);
+        work(&mut rt);
+        assert_eq!(rt.presented("terminal-find").unwrap().0[0], grid[0]);
+        rt.set_viewport(size, 1.);
+        work(&mut rt);
+        let clip = rune::clipboard::memory();
+        rt.use_clipboard(&clip);
+        clip.set_text("not for the shell");
+        press(&mut rt, Key::Tab, Mods::default());
+        assert!(!rt.state.rex.terms["shell"].search.as_ref().unwrap().focused);
+        rt.update(|_, tx| assert!(tx.focus_within("terminal-find")));
+        press(&mut rt, Key::Command('v'), Mods { ctrl: true, shift: true, ..Mods::default() });
+        rt.paste("nor this");
+        work(&mut rt);
+        press(&mut rt, Key::Escape, Mods::default());
+        work(&mut rt);
+        assert!(rt.find("terminal-find").is_none());
+        leader(&mut rt, "g");
+        work(&mut rt);
+        leader(&mut rt, "/");
         press(&mut rt, Key::Enter, Mods::default());
         work(&mut rt);
         assert_eq!(count(&rt).as_deref(), Some("2 of 3"));
@@ -1667,10 +1689,25 @@ mod tests {
         press(&mut rt, Key::Command('g'), Mods { ctrl: true, ..Mods::default() });
         work(&mut rt);
         assert_eq!(count(&rt).as_deref(), Some("3 of 3"));
+        rt.set_viewport((156., 240.), 1.);
+        work(&mut rt);
+        let fits = |rt: &Runtime<State>| {
+            let [x, y, w, h] = rt.presented("terminal-find").unwrap().0;
+            for key in ["find-input:shell", "status", "prev", "next", "close"] {
+                let [left, top, width, height] = rt.presented(key).unwrap().0;
+                assert!(left >= x && left + width <= x + w && top >= y && top + height <= y + h, "{key}");
+                if key == "find-input:shell" { assert!(width >= 90.); }
+            }
+        };
+        fits(&rt);
+        rt.click("status");
+        work(&mut rt);
+        assert!(rt.state.rex.terms["shell"].search.as_ref().unwrap().focused);
         // The field does not handle Ctrl+D. The program must not get it either.
         press(&mut rt, Key::Command('d'), Mods { ctrl: true, ..Mods::default() });
         press(&mut rt, Key::Text("x".into()), Mods::default());
         work(&mut rt);
+        fits(&rt);
         assert_eq!(count(&rt).as_deref(), Some("No matches"));
         press(&mut rt, Key::Backspace, Mods::default());
         work(&mut rt);
