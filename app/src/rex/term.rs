@@ -74,8 +74,8 @@ pub struct Term {
     pub pressed_link: Option<Link>,
     /// The search field over the grid, while this terminal is being searched.
     pub search: Option<TextEdit>,
-    /// The last text searched here and the corner the find bar is in.
-    pub find: super::find::Memory,
+    /// Find next/previous can reopen this terminal's last search.
+    pub last_search: String,
     /// Monotonically increasing copy-mode epoch allocated on this pane.
     copy_epoch: u64,
     /// Active copy-mode epoch on this pane, if any (for defense-in-depth guards).
@@ -290,7 +290,7 @@ impl Term {
             hovered: false,
             pressed_link: None,
             search: None,
-            find: Default::default(),
+            last_search: String::new(),
             copy_epoch: 0,
             copy_mode_active: None,
             copy_ended_epoch,
