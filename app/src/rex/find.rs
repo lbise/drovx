@@ -20,9 +20,17 @@ pub struct Find {
     corner: Corner,
     pub edit: TextEdit,
     height: f32,
-    /// Steps taken before Rex publishes the first frame for a new query.
-    pending: Option<isize>,
+    scan: Option<Scan>,
     id: std::sync::Arc<()>,
+}
+
+// Rex exposes partial counts, not the worker's is_settled flag. Keep the
+// requested position relative to the newest hit while the same output is scanned.
+#[derive(Default)]
+struct Scan {
+    steps: isize,
+    total: usize,
+    output: Option<u64>,
 }
 
 impl Find {
@@ -47,28 +55,37 @@ impl Find {
 impl Term {
     fn search_changed(&mut self) {
         let Some(find) = &mut self.search else { return };
-        find.pending = Some(0);
+        find.scan = Some(Scan::default());
         let needle = find.edit.text.clone();
         self.send(Command::Search(needle));
     }
 
     fn step(&mut self, older: bool) {
-        if let Some(steps) = self.search.as_mut().and_then(|f| f.pending.as_mut()) {
-            *steps += if older { 1 } else { -1 };
-        } else {
-            self.send(Command::SearchStep(older));
+        if let Some(scan) = self.search.as_mut().and_then(|f| f.scan.as_mut()) {
+            scan.steps += if older { 1 } else { -1 };
+            if scan.total < 2 { return; }
         }
+        self.send(Command::SearchStep(older));
     }
 
-    // Rex drains commands before running its search tick. A step in the same
-    // batch as Search would run before the first match exists.
     pub(super) fn search_frame(&mut self) {
         let Some(find) = &mut self.search else { return };
-        let Some(results) = self.frame.as_ref().and_then(|f| f.search.as_ref()) else { return };
-        if let Some(steps) = find.pending.take() && results.total > 0 {
-            for _ in 0..steps.unsigned_abs() % results.total {
-                self.send(Command::SearchStep(steps > 0));
-            }
+        let Some(scan) = &mut find.scan else { return };
+        let Some(frame) = &self.frame else { return };
+        let Some(results) = &frame.search else { return };
+        // New output is not another batch of old matches. Let Rex follow it.
+        if *scan.output.get_or_insert(frame.output_position) != frame.output_position {
+            find.scan = None;
+            return;
+        }
+        if scan.total == results.total { return; }
+        scan.total = results.total;
+        if scan.total < 2 || scan.steps == 0 { return; }
+        let total = scan.total as isize;
+        let older = (scan.steps - results.index.unwrap_or(0) as isize).rem_euclid(total);
+        let newer = total - older;
+        for _ in 0..older.min(newer) {
+            self.send(Command::SearchStep(older <= newer));
         }
     }
 
@@ -217,7 +234,8 @@ fn position(term: &Term, width: f32, find: &Find, cell: (f32, f32)) -> (Corner, 
         TopLeft => (corner, 0., 0.),
         BottomLeft => (corner, 0., bottom),
     };
-    let Some(results) = term.frame.as_ref().and_then(|f| f.search.as_ref()) else { return at(find.corner) };
+    let Some(frame) = &term.frame else { return at(find.corner) };
+    let Some(results) = &frame.search else { return at(find.corner) };
     let start = term.display_row(cell);
     let offset = term.display_col(cell) as f32 * cell.0;
     for corner in [find.corner, TopRight, BottomRight, TopLeft, BottomLeft] {
@@ -225,9 +243,61 @@ fn position(term: &Term, width: f32, find: &Find, cell: (f32, f32)) -> (Corner, 
         let first = (y / cell.1).floor() as usize;
         let end = ((y + height) / cell.1).ceil() as usize;
         let covers = (first..end).any(|row| results.on_row(start + row).iter().any(|&(a, b, selected)| {
-            selected && a as f32 * cell.0 < offset + x + width && (b + 1) as f32 * cell.0 > offset + x
+            selected && a as f32 * cell.0 < offset + x + width
+                && Term::match_end(&frame.cells[start + row], b) as f32 * cell.0 > offset + x
         }));
         if !covers { return (corner, x, y); }
     }
     at(find.corner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rex_rune::connection::{Connection, HostCommand, TerminalSender};
+    use rex_rune::terminal::{Renderer, search::Controller};
+
+    #[test]
+    fn steps_survive_partial_counts_until_the_older_matches_arrive() {
+        let (send, recv) = flume::unbounded();
+        let mut term = Term::new(Connection {
+            model: Default::default(),
+            commands: TerminalSender::new(send, "session".into(), "shell".into()),
+            wake: flume::unbounded().1,
+        });
+        let mut vt = ghostty_vt::Terminal::new(ghostty_vt::TerminalOptions {
+            cols: 48, rows: 10, max_scrollback: 1 << 20,
+        }).unwrap();
+        vt.vt_write(b"alpha oldest\r\nalpha older\r\n");
+        vt.vt_write(&b"log line\r\n".repeat(1000));
+        vt.vt_write(b"alpha newest");
+        let mut renderer = Renderer::new().unwrap();
+        for older in [true, false] {
+            let mut search = Controller::default();
+            term.search = Some(Find { edit: TextEdit::new("alpha"), ..Default::default() });
+            term.search_changed();
+            term.step(older);
+            let mut counts = Vec::new();
+            for _ in 0..100 {
+                for cmd in recv.try_iter() {
+                    if let HostCommand::Terminal { command, .. } = cmd {
+                        match command {
+                            Command::Search(needle) => search.set_needle(Some(&vt), needle).unwrap(),
+                            Command::SearchStep(dir) => search.step(&vt, dir).unwrap(),
+                            _ => unreachable!(),
+                        }
+                    }
+                }
+                let pending = search.update(&vt).unwrap();
+                let mut frame = renderer.frame(&vt).unwrap();
+                frame.search = search.results(&vt).unwrap();
+                counts.push(frame.search.as_ref().unwrap().total);
+                term.connection.model.lock().unwrap().frame = Some(std::sync::Arc::new(frame));
+                term.refresh();
+                if !pending && recv.is_empty() { break; }
+            }
+            assert!(counts.contains(&1) && counts.last() == Some(&3), "{counts:?}");
+            assert_eq!(search.results(&vt).unwrap().unwrap().index, Some(if older { 1 } else { 2 }));
+        }
+    }
 }

@@ -735,12 +735,21 @@ impl Term {
         (self.rect[2] / cell.0).floor().max(1.) as usize
     }
 
+    /// Rex reports the leading cell of the last character, even for wide glyphs.
+    pub(super) fn match_end(cells: &[Cell], last: usize) -> usize {
+        last + 1 + usize::from(cells.get(last + 1).is_some_and(|c| c.spacer_tail))
+    }
+
     /// Another Rex client can own a wider terminal. Crop just enough to
     /// reveal the selected match (its first piece if it wraps).
     pub fn display_col(&self, cell: (f32, f32)) -> usize {
         let Some(frame) = &self.frame else { return 0 };
         let Some(found) = frame.search.as_ref().and_then(|r| r.selected) else { return 0 };
-        let end = if found.start.1 == found.end.1 { usize::from(found.end.0) + 1 } else { usize::from(frame.cols) };
+        let end = if found.start.1 == found.end.1 {
+            Self::match_end(&frame.cells[usize::from(found.end.1)], usize::from(found.end.0))
+        } else {
+            usize::from(frame.cols)
+        };
         end.saturating_sub(self.visible_cols(cell)).min(usize::from(found.start.0))
     }
 
@@ -802,7 +811,7 @@ impl Term {
     /// Unlike a selection, a captured release outside the grid must not hit an edge cell.
     pub fn link_at(&self, x: f32, y: f32, cell: (f32, f32)) -> Option<Link> {
         let frame = self.display_frame()?;
-        let width = self.rect[2].min(f32::from(frame.cols) * cell.0);
+        let width = self.rect[2].min((usize::from(frame.cols) - self.display_col(cell)) as f32 * cell.0);
         let height = self.rect[3].min(self.visible_rows(cell).min(frame.rows as usize) as f32 * cell.1);
         if !(0.0..width).contains(&x) || !(0.0..height).contains(&y) {
             return None;
@@ -1457,7 +1466,7 @@ fn row_pass(
         for &(a, b, selected) in marks.search {
             let mark = el()
                 .absolute(a as f32 * cw, 0.)
-                .size((b + 1 - a) as f32 * cw, ch)
+                .size((Term::match_end(cells, b) - a) as f32 * cw, ch)
                 .radius(SEARCH_RADIUS);
             let tone = rgb(colors.search_match);
             // An unselected match keeps the terminal's own text, so its tint stays light

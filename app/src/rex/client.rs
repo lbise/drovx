@@ -1543,6 +1543,33 @@ mod tests {
     }
 
     #[test]
+    fn a_cropped_search_keeps_wide_characters_and_excludes_blank_space_after_a_link() {
+        use rex_rune::terminal::{Renderer, search::Controller};
+        let mut vt = ghostty_vt::Terminal::new(ghostty_vt::TerminalOptions { cols: 48, rows: 3, ..Default::default() }).unwrap();
+        vt.vt_write(&[b' '; 42]);
+        vt.vt_write("界\r\n".as_bytes());
+        vt.vt_write(&[b' '; 43]);
+        vt.vt_write(b"\x1b]8;;https://example.org\x1b\\alpha\x1b]8;;\x1b\\");
+        let mut term = link_term(145., 60.);
+        let mut search = Controller::default();
+        let mut renderer = Renderer::new().unwrap();
+        let mut find = |needle: &str| {
+            search.set_needle(Some(&vt), needle.into()).unwrap();
+            while search.update(&vt).unwrap() {}
+            let mut frame = renderer.frame(&vt).unwrap();
+            frame.search = search.results(&vt).unwrap();
+            Arc::new(frame)
+        };
+        let cell = (10., 20.);
+        term.frame = Some(find("界"));
+        assert_eq!(term.display_col(cell), 30, "columns 42 and 43 must both be visible");
+        term.frame = Some(find("alpha"));
+        assert_eq!(term.display_col(cell), 34);
+        assert!(term.link_at(139., 25., cell).is_some());
+        assert!(term.link_at(142., 25., cell).is_none());
+    }
+
+    #[test]
     fn terminal_never_opens_the_visible_prefix_of_a_wrapped_host() {
         use ghostty_vt::terminal::ScrollViewport;
         let mut vt = ghostty_vt::Terminal::new(ghostty_vt::TerminalOptions { cols: 19, rows: 2, max_scrollback: 100 }).unwrap();
