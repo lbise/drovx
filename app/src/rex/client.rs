@@ -327,7 +327,7 @@ impl Client {
         self.claimed.retain(|block| model.terminals.contains_key(block));
         let cell = self.metrics.cell;
         for t in self.terms.values_mut() {
-            t.refresh();
+            t.refresh(cell);
             if let Some(text) = t.take_selected_text() && self.window_focused {
                 tx.copy(text);
             }
@@ -1669,6 +1669,7 @@ mod tests {
         vt.vt_write(b"oldest: alpha\r\nolder:                 ALPHA\r\n1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8\r\n9\r\nnewest:                                    alpha\r\n$ ");
         let mut search = Controller::default();
         let mut copy = rex_rune::terminal::copy_mode::Controller::default();
+        let mut revision = 0;
         // Run the worker's search on the commands the real input handlers sent.
         let mut work = |rt: &mut Runtime<State>| {
             // Dispatch queued keys and the asynchronous clipboard result.
@@ -1680,7 +1681,11 @@ mod tests {
                     Command::Search(needle) => {
                         search.set_needle(Some(&vt), needle).unwrap();
                     }
-                    Command::CopyMode(input) => assert!(copy.apply(&mut vt, Some(&search), input).unwrap().accepted),
+                    Command::Selection(input) => revision = input.revision,
+                    Command::CopyMode(input) => {
+                        revision = input.revision;
+                        assert!(copy.apply(&mut vt, Some(&search), input).unwrap().accepted);
+                    }
                     Command::SearchStep(older) => {
                         assert!(copy.is_active());
                         while search.update(&vt).unwrap() {}
@@ -1695,11 +1700,12 @@ mod tests {
             copy.sync(&mut vt).unwrap();
             let mut frame = Renderer::new().unwrap().frame(&vt).unwrap();
             frame.copy = copy.view(&vt).unwrap();
+            frame.selection_revision = revision;
             frame.search = search.results(&vt).unwrap();
             rt.update(move |s, _| {
                 let term = s.rex.terms.get_mut("shell").unwrap();
                 term.connection.model.lock().unwrap().frame = Some(Arc::new(frame));
-                term.refresh();
+                term.refresh(s.rex.metrics.cell);
             });
             for _ in 0..8 { rt.frame(0.05); }
         };
@@ -1857,6 +1863,29 @@ mod tests {
             press(&mut rt, Key::Escape, Mods::default());
             work(&mut rt);
         }
+        // Navigation cannot break a button gesture already sent to the PTY.
+        leader(&mut rt, "/");
+        press(&mut rt, Key::Text("alpha".into()), Mods::default());
+        work(&mut rt);
+        let term = rt.state.rex.terms.get_mut("shell").unwrap();
+        let mut model = term.connection.model.lock().unwrap();
+        model.connected = true;
+        model.control_connected = true;
+        drop(model);
+        Arc::make_mut(term.frame.as_mut().unwrap()).mouse_tracking = true;
+        let (x, y) = (grid[0] + 15., grid[1] + 100.);
+        rt.pointer_down(x, y);
+        rt.frame(0.05);
+        leader(&mut rt, "g");
+        rt.pointer_up(x, y);
+        rt.frame(0.05);
+        let events = recv.try_iter().filter_map(|cmd| match cmd {
+            HostCommand::Terminal { command: Command::Mouse(payload), .. } => Some(payload["action"].as_str()?.to_owned()),
+            HostCommand::Terminal { command: Command::SearchStep(_), .. } => Some("step".to_owned()),
+            _ => None,
+        }).collect::<Vec<_>>();
+        assert_eq!(events, ["press", "step", "release"]);
+        press(&mut rt, Key::Escape, Mods::default());
         press(&mut rt, Key::Text("q".into()), Mods::default());
         assert!(recv.try_iter().any(|cmd| matches!(cmd, HostCommand::Terminal { command: Command::Key(_), .. })));
     }
