@@ -25,7 +25,7 @@ use rex_client::{
     terminal_theme::{TerminalTheme, is_light},
 };
 use rune::{
-    El, LineCap, Mods, Path, Shape, Span, TextEdit, TextStyle, canvas, el, memo, rich, text,
+    El, LineCap, Mods, Path, Shape, Span, TextStyle, canvas, el, memo, rich, text,
 };
 use serde_json::json;
 use std::{
@@ -73,11 +73,9 @@ pub struct Term {
     /// The link a Ctrl+press went down on; releasing over the same link opens it.
     pub pressed_link: Option<Link>,
     /// The search field over the grid, while this terminal is being searched.
-    pub search: Option<TextEdit>,
+    pub search: Option<super::find::Find>,
     /// Find next/previous can reopen this terminal's last search.
     pub last_search: String,
-    /// Measured height, including wrapped controls in a narrow split.
-    pub find_height: f32,
     /// Monotonically increasing copy-mode epoch allocated on this pane.
     copy_epoch: u64,
     /// Active copy-mode epoch on this pane, if any (for defense-in-depth guards).
@@ -293,7 +291,6 @@ impl Term {
             pressed_link: None,
             search: None,
             last_search: String::new(),
-            find_height: 0.,
             copy_epoch: 0,
             copy_mode_active: None,
             copy_ended_epoch,

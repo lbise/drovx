@@ -866,7 +866,13 @@ impl Client {
                     tx.copy(text);
                 }
             }
-            A::Paste if tx.focus_within("terminal-find") && !tx.text_focused() => {}
+            A::Paste if tx.focus_within("terminal-find") => {
+                if tx.text_focused() && let Some(block) = self.focused()
+                    && let Some(find) = self.terms.get(&block).and_then(|t| t.search.as_ref())
+                {
+                    find.paste(block, tx);
+                }
+            }
             A::Paste => tx.request_paste(),
             A::Find | A::FindNext | A::FindPrevious => {
                 if let Some(block) = self.find_target() && let Some(t) = self.terms.get_mut(&block) {
@@ -1326,8 +1332,8 @@ fn pane(s: &State, p: &Placement, aw: f32, ah: f32, outlined: bool) -> El {
     if let Some(notice) = &term.notice {
         card = card.child(el().pin(None, None, Some(PAD), Some(PAD)).px(8.).py(4.).radius(4.).fill(t.c("warning-bg")).child(text(notice.clone()).font(small(s)).color(t.c("warning"))));
     }
-    if let Some(edit) = &term.search {
-        card = card.child(super::find::bar(s, &block, term, edit, PAD));
+    if let Some(find) = &term.search {
+        card = card.child(super::find::bar(s, &block, term, find, PAD));
     }
     card
 }
@@ -1616,6 +1622,9 @@ mod tests {
         let mut search = Controller::default();
         // Run the worker's search on the commands the real input handlers sent.
         let mut work = |rt: &mut Runtime<State>| {
+            // Dispatch queued keys and the asynchronous clipboard result.
+            rt.frame(0.05);
+            rt.frame(0.05);
             for cmd in recv.try_iter() {
                 let HostCommand::Terminal { command, .. } = cmd else { continue };
                 match command {
@@ -1643,8 +1652,12 @@ mod tests {
         let grid = rt.state.rex.terms["shell"].rect;
         leader(&mut rt, "/");
         work(&mut rt);
-        assert!(rt.state.rex.terms["shell"].search.as_ref().unwrap().focused);
-        press(&mut rt, Key::Text("alpha".into()), Mods::default());
+        assert!(rt.state.rex.terms["shell"].search.as_ref().unwrap().edit.focused);
+        let clip = rune::clipboard::memory();
+        rt.use_clipboard(&clip);
+        clip.set_text("alpha");
+        let paste = KeyEvent { key: Key::Command('v'), mods: Mods { ctrl: true, shift: true, ..Mods::default() } };
+        rt.key(paste.clone());
         work(&mut rt);
         assert_eq!(count(&rt).as_deref(), Some("1 of 3"));
         // Both right corners cover the newest match in a two-row split.
@@ -1653,11 +1666,9 @@ mod tests {
         assert_eq!(rt.presented("terminal-find").unwrap().0[0], grid[0]);
         rt.set_viewport(size, 1.);
         work(&mut rt);
-        let clip = rune::clipboard::memory();
-        rt.use_clipboard(&clip);
         clip.set_text("not for the shell");
         press(&mut rt, Key::Tab, Mods::default());
-        assert!(!rt.state.rex.terms["shell"].search.as_ref().unwrap().focused);
+        assert!(!rt.state.rex.terms["shell"].search.as_ref().unwrap().edit.focused);
         rt.update(|_, tx| assert!(tx.focus_within("terminal-find")));
         press(&mut rt, Key::Command('v'), Mods { ctrl: true, shift: true, ..Mods::default() });
         rt.paste("nor this");
@@ -1693,6 +1704,7 @@ mod tests {
         work(&mut rt);
         let fits = |rt: &Runtime<State>| {
             let [x, y, w, h] = rt.presented("terminal-find").unwrap().0;
+            assert!(x >= 0. && x + w <= rt.viewport.0 && y >= 0. && y + h <= rt.viewport.1);
             for key in ["find-input:shell", "status", "prev", "next", "close"] {
                 let [left, top, width, height] = rt.presented(key).unwrap().0;
                 assert!(left >= x && left + width <= x + w && top >= y && top + height <= y + h, "{key}");
@@ -1702,16 +1714,24 @@ mod tests {
         fits(&rt);
         rt.click("status");
         work(&mut rt);
-        assert!(rt.state.rex.terms["shell"].search.as_ref().unwrap().focused);
+        assert!(rt.state.rex.terms["shell"].search.as_ref().unwrap().edit.focused);
         // The field does not handle Ctrl+D. The program must not get it either.
         press(&mut rt, Key::Command('d'), Mods { ctrl: true, ..Mods::default() });
         press(&mut rt, Key::Text("x".into()), Mods::default());
         work(&mut rt);
         fits(&rt);
         assert_eq!(count(&rt).as_deref(), Some("No matches"));
+        rt.set_viewport((156., 60.), 1.);
+        work(&mut rt);
+        fits(&rt);
         press(&mut rt, Key::Backspace, Mods::default());
         work(&mut rt);
-        press(&mut rt, Key::Escape, Mods::default());
+        fits(&rt);
+        // A whole paste and dismissal can arrive before Rune draws another frame.
+        let esc = KeyEvent { key: Key::Escape, mods: Mods::default() };
+        rt.key(paste);
+        rt.key(esc.clone());
+        rt.key_up(esc);
         work(&mut rt);
         assert!(rt.find("terminal-find").is_none());
         assert!(rt.state.rex.terms["shell"].frame.as_ref().unwrap().search.is_none());
