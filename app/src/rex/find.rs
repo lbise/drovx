@@ -6,8 +6,18 @@ use keymap::Action;
 use rex_rune::connection::Command;
 use rune::{Cursor, El, Key, TextEdit, TextStyle, Tx, icon, row, text};
 
+#[derive(Clone, Copy, Default)]
+enum Corner {
+    #[default]
+    TopRight,
+    BottomRight,
+    TopLeft,
+    BottomLeft,
+}
+
 #[derive(Default)]
 pub struct Find {
+    corner: Corner,
     pub edit: TextEdit,
     height: f32,
     id: std::sync::Arc<()>,
@@ -88,6 +98,7 @@ pub fn bar(s: &State, block: &str, term: &Term, find: &Find, pad: f32) -> El {
             let input = keymap::Input { event: ev, code: tx.physical_key(), base: tx.key_base() };
             match s.keymap.action(&input) {
                 Some(a @ (Action::Find | Action::FindNext | Action::FindPrevious)) => s.rex.key(ev, Some(a), tx),
+                _ if ev.edit_command() == Some('v') => s.rex.key(ev, Some(Action::Paste), tx),
                 _ if ev.key == Key::Escape => s.rex.key(ev, None, tx),
                 _ if ev.key == Key::Enter => {
                     let step = if ev.mods.shift { Action::FindPrevious } else { Action::FindNext };
@@ -147,7 +158,7 @@ pub fn bar(s: &State, block: &str, term: &Term, find: &Find, pad: f32) -> El {
         .child(button("prev", "caret-down", "Find previous", "Shift+Enter", Some(false)))
         .child(button("close", "x", "Close search", "Esc", None)));
     let layout = block.to_owned();
-    let (x, y) = position(term, width, find.height, s.rex.metrics.cell);
+    let (corner, x, y) = position(term, width, find, s.rex.metrics.cell);
     let max_height = term.rect[3] + 2. * pad;
     bar.key("terminal-find")
         .absolute(pad + x, (pad + y).min((max_height - find.height).max(0.)))
@@ -155,6 +166,7 @@ pub fn bar(s: &State, block: &str, term: &Term, find: &Find, pad: f32) -> El {
         .on_layout(move |s: &mut State, rect| {
             if let Some(f) = s.rex.terms.get_mut(&layout).and_then(|t| t.search.as_mut()) {
                 f.height = rect[3];
+                f.corner = corner;
             }
         })
         .preserve_focus_on_press(true)
@@ -165,19 +177,28 @@ pub fn bar(s: &State, block: &str, term: &Term, find: &Find, pad: f32) -> El {
         .border(1., t.c(if edit.focused { "accent" } else { "border" }))
 }
 
-// Try each corner without moving or resizing the terminal, including for a wrapped match.
-fn position(term: &Term, width: f32, height: f32, cell: (f32, f32)) -> (f32, f32) {
+// Leave the buttons under the pointer unless this corner covers the selected match.
+fn position(term: &Term, width: f32, find: &Find, cell: (f32, f32)) -> (Corner, f32, f32) {
+    use Corner::*;
+    let height = find.height;
     let right = term.rect[2] - width;
     let bottom = (term.rect[3] - height).max(0.);
-    let Some(results) = term.frame.as_ref().and_then(|f| f.search.as_ref()) else { return (right, 0.) };
+    let at = |corner| match corner {
+        TopRight => (corner, right, 0.),
+        BottomRight => (corner, right, bottom),
+        TopLeft => (corner, 0., 0.),
+        BottomLeft => (corner, 0., bottom),
+    };
+    let Some(results) = term.frame.as_ref().and_then(|f| f.search.as_ref()) else { return at(find.corner) };
     let start = term.display_row(cell);
-    for (x, y) in [(right, 0.), (right, bottom), (0., 0.), (0., bottom)] {
+    for corner in [find.corner, TopRight, BottomRight, TopLeft, BottomLeft] {
+        let (_, x, y) = at(corner);
         let first = (y / cell.1).floor() as usize;
         let end = ((y + height) / cell.1).ceil() as usize;
         let covers = (first..end).any(|row| results.on_row(start + row).iter().any(|&(a, b, selected)| {
             selected && a as f32 * cell.0 < x + width && (b + 1) as f32 * cell.0 > x
         }));
-        if !covers { return (x, y); }
+        if !covers { return (corner, x, y); }
     }
-    (right, 0.)
+    at(find.corner)
 }

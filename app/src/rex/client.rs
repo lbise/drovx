@@ -1693,6 +1693,14 @@ mod tests {
         rt.click("next");
         work(&mut rt);
         assert_eq!(count(&rt).as_deref(), Some("2 of 3"));
+        let next = rt.find("next").unwrap();
+        rt.click("next");
+        work(&mut rt);
+        assert_eq!(count(&rt).as_deref(), Some("3 of 3"));
+        assert_eq!(rt.find("next"), Some(next), "the bottom corner is still clear");
+        rt.click("prev");
+        work(&mut rt);
+        assert_eq!(count(&rt).as_deref(), Some("2 of 3"));
         rt.click("prev");
         work(&mut rt);
         assert_eq!(count(&rt).as_deref(), Some("1 of 3"));
@@ -1741,6 +1749,21 @@ mod tests {
         rt.click("close");
         work(&mut rt);
         assert!(rt.state.rex.terms["shell"].search.is_none());
+        for paste in [
+            KeyEvent { key: Key::Command('v'), mods: Mods { ctrl: true, ..Mods::default() } },
+            KeyEvent { key: Key::Insert, mods: Mods { shift: true, ..Mods::default() } },
+        ] {
+            leader(&mut rt, "/");
+            rt.key(paste);
+            rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+            rt.key(KeyEvent { key: Key::Command(' '), mods: Mods { ctrl: true, ..Mods::default() } });
+            rt.key(KeyEvent { key: Key::Text("/".into()), mods: Mods::default() });
+            rt.key(KeyEvent { key: Key::Text("new".into()), mods: Mods::default() });
+            work(&mut rt);
+            assert_eq!(rt.state.rex.terms["shell"].search.as_ref().unwrap().edit.text, "new");
+            press(&mut rt, Key::Escape, Mods::default());
+            work(&mut rt);
+        }
         press(&mut rt, Key::Text("q".into()), Mods::default());
         assert!(recv.try_iter().any(|cmd| matches!(cmd, HostCommand::Terminal { command: Command::Key(_), .. })));
     }
