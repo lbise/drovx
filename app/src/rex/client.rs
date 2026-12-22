@@ -1277,6 +1277,20 @@ fn agent_pane(s: &State, p: &Placement, aw: f32, ah: f32, outlined: bool, agent:
     card
 }
 
+fn cursor_look(term: &Term, focused: bool) -> CursorLook {
+    // A filled cursor would paint over a one-cell match, even after the
+    // keyboard returns to the program with the bar still open.
+    let over_match = term.frame.as_ref().is_some_and(|frame| {
+        let (Some((x, y)), Some(results)) = (frame.cursor, &frame.search) else { return false };
+        results.on_row(y as usize).iter().any(|&(a, b, _)| (a..=b).contains(&(x as usize)))
+    });
+    if !focused || term.search.as_ref().is_some_and(|f| f.edit.focused) || over_match {
+        CursorLook::Hollow
+    } else {
+        CursorLook::Block
+    }
+}
+
 fn pane(s: &State, p: &Placement, aw: f32, ah: f32, outlined: bool) -> El {
     let t = s.theme();
     let c = &s.rex;
@@ -1286,7 +1300,7 @@ fn pane(s: &State, p: &Placement, aw: f32, ah: f32, outlined: bool) -> El {
         return card.child(empty(s, "Opening…", ""));
     };
     let focused = c.focused().as_deref() == Some(p.block.as_str());
-    let look = GridLook { cursor: Some(if focused { CursorLook::Block } else { CursorLook::Hollow }), cursor_force: None, ime: None, colors: c.colors };
+    let look = GridLook { cursor: Some(cursor_look(term, focused)), cursor_force: None, ime: None, colors: c.colors };
     let block = p.block.clone();
     let (b1, b2, b3) = (block.clone(), block.clone(), block.clone());
     let hover_block = block.clone();
@@ -1562,6 +1576,7 @@ mod tests {
         vt.vt_write("界\r\n".as_bytes());
         vt.vt_write(&[b' '; 43]);
         vt.vt_write(b"\x1b]8;;https://example.org\x1b\\alpha\x1b]8;;\x1b\\");
+        vt.vt_write(b"\r\nX\r");
         let mut term = link_term(145., 60.);
         let mut search = Controller::default();
         let mut renderer = Renderer::new().unwrap();
@@ -1579,6 +1594,12 @@ mod tests {
         assert_eq!(term.display_col(cell), 34);
         assert!(term.link_at(139., 25., cell).is_some());
         assert!(term.link_at(142., 25., cell).is_none());
+        assert!(cursor_look(&term, true) == CursorLook::Block);
+        term.frame = Some(find("x"));
+        assert_eq!(term.frame.as_ref().unwrap().cursor, Some((0, 2)));
+        assert!(cursor_look(&term, true) == CursorLook::Hollow);
+        term.search.get_or_insert_default().edit.focused = true;
+        assert!(cursor_look(&term, true) == CursorLook::Hollow);
     }
 
     #[test]

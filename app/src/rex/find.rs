@@ -32,7 +32,8 @@ struct Scan {
     seen: Weak<Frame>,
     steps: isize,
     due: Option<f64>,
-    first: Option<(u64, f64)>,
+    last_output: Option<u64>,
+    streaming_since: f64,
 }
 
 impl Find {
@@ -82,9 +83,11 @@ impl Term {
             scan.seen = Arc::downgrade(&frame);
             // shortcut: until Rex exposes scan completion, wait three quiet 16 ms
             // ticks. Only cap the wait for live output, which may never go quiet.
-            let (output, started) = *scan.first.get_or_insert((frame.output_position, now));
-            let quiet = now + 0.048;
-            scan.due = Some(if output == frame.output_position { quiet } else { quiet.min(started + 0.25) });
+            let last = scan.last_output.replace(frame.output_position);
+            if last.is_none_or(|previous| previous == frame.output_position) {
+                scan.streaming_since = now;
+            }
+            scan.due = Some(if now - scan.streaming_since >= 0.25 { now } else { now + 0.048 });
         }
         let due = scan.due?;
         if now < due { return Some(due); }
@@ -317,7 +320,7 @@ mod tests {
     fn steps_survive_partial_counts_until_the_older_matches_arrive() {
         let (mut term, recv) = pane();
         let mut vt = ghostty_vt::Terminal::new(ghostty_vt::TerminalOptions {
-            cols: 48, rows: 10, max_scrollback: 16 << 20,
+            cols: 120, rows: 24, max_scrollback: 32 << 20,
         }).unwrap();
         vt.vt_write(b"alpha oldest\r\nalpha older\r\n");
         vt.vt_write(&b"error: failed to open file: No such file\r\n".repeat(5000));
@@ -352,8 +355,11 @@ mod tests {
                         }
                     }
                 }
+                // One log line during a long scan is not a continuous stream.
+                if tick == 4 { vt.vt_write(b"\r\nlog"); }
                 let pending = search.update(&vt).unwrap();
                 let mut frame = renderer.frame(&vt).unwrap();
+                frame.output_position = if tick >= 4 { 5 } else { 0 };
                 frame.search = search.results(&vt).unwrap();
                 counts.push(frame.search.as_ref().unwrap().total);
                 term.connection.model.lock().unwrap().frame = Some(Arc::new(frame));
