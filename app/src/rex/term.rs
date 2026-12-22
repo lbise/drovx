@@ -452,6 +452,7 @@ impl Term {
         self.initial_size
             .observe(frame.as_ref().map(|frame| (frame.cols, frame.rows)));
         self.frame = frame;
+        self.clear_for_find();
         self.flush_find(cell);
     }
 
@@ -643,6 +644,20 @@ impl Term {
         self.copy_ended_epoch
     }
 
+    // The clear also stamps the first frame that can contain this query.
+    // Unlike Search, Rex drops selection events until it has a terminal.
+    pub(super) fn clear_for_find(&mut self) {
+        let Some(find) = self.search.as_mut().filter(|f| f.clear_pending) else { return };
+        {
+            let model = self.connection.model.lock().unwrap();
+            if !model.connected || model.restore_generation != self.restore_generation { return; }
+        }
+        find.clear_pending = false;
+        // This belongs to the query, not a pointer action cancelling its steps.
+        let input = self.selection_all_input(false);
+        self.forward(Command::Selection(input));
+    }
+
     pub(super) fn step_find(&mut self, older: bool, cell: (f32, f32)) {
         if let Some(find) = &mut self.search {
             find.steps += if older { 1 } else { -1 };
@@ -651,7 +666,7 @@ impl Term {
     }
 
     fn flush_find(&mut self, cell: (f32, f32)) {
-        let Some(find) = &mut self.search else { return };
+        let Some(find) = self.search.as_mut().filter(|f| !f.clear_pending) else { return };
         let Some(frame) = &self.frame else { return };
         // A copy cursor pins the viewport. Keep following live output until
         // the first hit, including when a scan starts with a partial zero.
@@ -674,7 +689,13 @@ impl Term {
         // Only copy mode queues SearchStep until Rex has scanned all scrollback.
         // Keep the same epoch across repeated steps so none cancel earlier ones.
         if self.copy_mode_active.is_none() {
-            self.begin_copy_mode(cell);
+            let offscreen = results.selected.is_none();
+            let (generation, epoch) = self.begin_copy_mode(cell);
+            // ToMatch replaces the worker's pending steps. Reveal the current
+            // hit before queuing any, not when the next partial frame arrives.
+            if offscreen {
+                self.send_copy_mode(generation, epoch, cell, CopyModeOp::ToMatch);
+            }
         }
         for _ in 0..steps.unsigned_abs() {
             self.send(Command::SearchStep(steps > 0));
@@ -1095,10 +1116,11 @@ impl Term {
     /// the selection on its terminal, so the marked rows and the text to copy arrive with
     /// its next frame; until then nothing is selected.
     pub fn select_all(&mut self) {
-        self.set_selection_all(true);
+        let input = self.selection_all_input(true);
+        self.send(Command::Selection(input));
     }
 
-    pub(super) fn set_selection_all(&mut self, all: bool) {
+    fn selection_all_input(&mut self, all: bool) -> rex_client::terminal::selection::Input {
         use rex_client::terminal::selection::{Geometry, Input, Phase};
         self.selection = None;
         self.selection_anchor = None;
@@ -1120,7 +1142,7 @@ impl Term {
         };
         // Kept so that the next click, or anything else that clears, reaches the worker.
         self.last_selection_input = all.then_some(input);
-        self.send(Command::Selection(input));
+        input
     }
 
     /// Whether `copy_text` has text to give, without building it.

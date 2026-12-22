@@ -22,6 +22,7 @@ pub struct Find {
     pub edit: TextEdit,
     height: f32,
     pub(super) steps: isize,
+    pub(super) clear_pending: bool,
     id: Arc<()>,
 }
 
@@ -46,14 +47,11 @@ impl Find {
 
 impl Term {
     fn search_changed(&mut self) {
-        let Some(find) = &self.search else { return };
+        let Some(find) = &mut self.search else { return };
         let needle = find.edit.text.clone();
-        let searching = !needle.is_empty();
-        if self.try_send(Command::Search(needle)) && searching {
-            // Clear any covering selection. Its revision also identifies the
-            // first frame that can contain results for this query.
-            self.set_selection_all(false);
-        }
+        find.clear_pending = !needle.is_empty();
+        self.send(Command::Search(needle));
+        self.clear_for_find();
     }
 
     pub fn find(&mut self, action: Action, block: &str, cell: (f32, f32), tx: &mut Tx) {
@@ -231,7 +229,48 @@ mod tests {
             commands: TerminalSender::new(send, "session".into(), "shell".into()),
             wake: flume::unbounded().1,
         });
+        term.connection.model.lock().unwrap().connected = true;
         (term, recv)
+    }
+
+    #[test]
+    fn typing_during_restore_waits_for_the_new_terminal_before_clearing() {
+        let (mut term, recv) = pane();
+        let cell = (10., 20.);
+        {
+            let mut model = term.connection.model.lock().unwrap();
+            model.connected = false;
+            model.restore_generation += 1;
+        }
+        term.refresh(cell);
+        term.search = Some(Find { edit: TextEdit::new("alpha"), ..Default::default() });
+        term.search_changed();
+        term.step_find(true, cell);
+        let HostCommand::Terminal { command: Command::Search(needle), .. } = recv.try_recv().unwrap() else { panic!() };
+        assert!(recv.is_empty(), "Rex would discard a clear sent before the snapshot");
+
+        let mut vt = ghostty_vt::Terminal::new(ghostty_vt::TerminalOptions::default()).unwrap();
+        vt.vt_write(b"alpha alpha");
+        let mut search = Controller::default();
+        search.set_needle(Some(&vt), needle).unwrap();
+        while search.update(&vt).unwrap() {}
+        let mut frame = Renderer::new().unwrap().frame(&vt).unwrap();
+        frame.search = search.results(&vt).unwrap();
+        {
+            let mut model = term.connection.model.lock().unwrap();
+            model.connected = true;
+            model.frame = Some(Arc::new(frame));
+        }
+        term.refresh(cell);
+        let HostCommand::Terminal { command: Command::Selection(clear), .. } = recv.try_recv().unwrap() else { panic!() };
+        assert_eq!(clear.generation, term.restore_generation());
+        assert!(recv.is_empty());
+        {
+            let mut model = term.connection.model.lock().unwrap();
+            Arc::make_mut(model.frame.as_mut().unwrap()).selection_revision = clear.revision;
+        }
+        term.refresh(cell);
+        assert!(recv.try_iter().any(|cmd| matches!(cmd, HostCommand::Terminal { command: Command::SearchStep(true), .. })));
     }
 
     #[test]
@@ -349,6 +388,57 @@ mod tests {
         let results = search.results(&vt).unwrap().unwrap();
         assert_eq!(results.index, Some(0));
         assert!(results.selected.is_some());
+    }
+
+    #[test]
+    fn returning_to_an_offscreen_hit_does_not_replace_an_early_step() {
+        use rex_rune::terminal::copy_mode;
+        let (mut term, recv) = pane();
+        let cell = (10., 20.);
+        let mut vt = ghostty_vt::Terminal::new(ghostty_vt::TerminalOptions {
+            cols: 120, rows: 24, max_scrollback: 64 << 20,
+        }).unwrap();
+        vt.vt_write(&b"log entry\r\n".repeat(20_000));
+        vt.vt_write(b"alpha older\r\nalpha newest");
+        let mut search = Controller::default();
+        search.set_needle(Some(&vt), "alpha".into()).unwrap();
+        while search.results(&vt).unwrap().is_none_or(|r| r.total == 0) {
+            assert!(search.update(&vt).unwrap());
+        }
+        vt.scroll_viewport(ghostty_vt::terminal::ScrollViewport::Delta(-50));
+        let mut renderer = Renderer::new().unwrap();
+        let mut frame = renderer.frame(&vt).unwrap();
+        frame.search = search.results(&vt).unwrap();
+        assert!(frame.search.as_ref().unwrap().selected.is_none());
+        term.frame = Some(Arc::new(frame));
+        term.search = Some(Find { edit: TextEdit::new("alpha"), ..Default::default() });
+        term.step_find(true, cell);
+        let mut copy = copy_mode::Controller::default();
+        let mut pending = Vec::new();
+        for cmd in recv.try_iter() {
+            let HostCommand::Terminal { command, .. } = cmd else { continue };
+            match command {
+                Command::CopyMode(input) => {
+                    assert!(copy.apply(&mut vt, Some(&search), input).unwrap().accepted);
+                    pending.clear(); // As in Rex: ToMatch replaces any pending steps.
+                }
+                Command::SearchStep(dir) => pending.push(dir),
+                _ => unreachable!(),
+            }
+        }
+        assert_eq!(pending, [true]);
+        for _ in 0..65 { assert!(search.update(&vt).unwrap()); }
+        copy.sync(&mut vt).unwrap();
+        let mut frame = renderer.frame(&vt).unwrap();
+        frame.search = search.results(&vt).unwrap();
+        frame.copy = copy.view(&vt).unwrap();
+        frame.selection_revision = term.selection_revision;
+        term.connection.model.lock().unwrap().frame = Some(Arc::new(frame));
+        term.refresh(cell);
+        assert!(recv.is_empty(), "ToMatch now would discard the queued step");
+        while search.update(&vt).unwrap() {}
+        search.step(&vt, pending[0]).unwrap();
+        assert_eq!(search.results(&vt).unwrap().unwrap().index, Some(1));
     }
 
     #[test]

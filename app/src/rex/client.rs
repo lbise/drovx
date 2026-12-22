@@ -1665,6 +1665,7 @@ mod tests {
             commands: TerminalSender::new(send, "session".into(), "shell".into()),
             wake: flume::unbounded().1,
         }));
+        c.terms["shell"].connection.model.lock().unwrap().connected = true;
         let mut vt = ghostty_vt::Terminal::new(ghostty_vt::TerminalOptions { cols: 48, rows: 10, max_scrollback: 100 }).unwrap();
         vt.vt_write(b"oldest: alpha\r\nolder:                 ALPHA\r\n1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8\r\n9\r\nnewest:                                    alpha\r\n$ ");
         let mut search = Controller::default();
