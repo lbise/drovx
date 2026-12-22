@@ -448,11 +448,7 @@ impl Term {
         }
         self.initial_size
             .observe(frame.as_ref().map(|frame| (frame.cols, frame.rows)));
-        let fresh = self.search.is_some() && frame.as_ref().is_some_and(|next| self.frame.as_ref().is_none_or(|old| !Arc::ptr_eq(old, next)));
         self.frame = frame;
-        if fresh {
-            self.search_frame();
-        }
     }
 
     pub fn cache_images(&mut self, cache: Option<&rune::ImageCache>) {

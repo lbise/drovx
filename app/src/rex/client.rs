@@ -229,6 +229,9 @@ impl Client {
     fn attach(&mut self, endpoint: String) {
         let waker = self.waker.as_ref().unwrap();
         let host = HostConnection::spawn(endpoint, None, None, None, !self.background, self.theme.as_ref().map(TerminalTheme::args));
+        // Rex only stamps frames with their output position when sampling RTT.
+        // Find uses it to distinguish a long scrollback scan from live output.
+        host.model.lock().expect("host model").rtt.enable(true);
         let (wake, news, w) = (host.wake.clone(), self.news.clone(), waker.clone());
         std::thread::spawn(move || {
             while wake.recv().is_ok() {
@@ -268,6 +271,14 @@ impl Client {
         }
     }
 
+    fn poll_find(&mut self, tx: &mut Tx) {
+        if let Some(term) = self.model.focused().and_then(|b| self.terms.get_mut(b))
+            && let Some(due) = term.poll_find(tx.clock())
+        {
+            tx.wake_at(due);
+        }
+    }
+
     /// Takes the worker's news: the model, new and gone terminals, their frames. True when
     /// anything shown may have changed.
     pub fn poll(&mut self, tx: &mut Tx) -> bool {
@@ -295,6 +306,7 @@ impl Client {
                 }
             }
         }
+        self.poll_find(tx);
         if !self.news.swap(false, Ordering::SeqCst) {
             return changed;
         }
@@ -1629,6 +1641,7 @@ mod tests {
         let size = (480., 240.);
         let spec = rune::AppSpec {
             on_key: Some(crate::on_key),
+            poll: Some(|s: &mut State, _, tx| { s.rex.poll_find(tx); false }),
             ..rune::AppSpec::new("Test", size, crate::init, |s, cx| panes(s, cx).on_paste(crate::on_paste))
         };
         let mut rt = rune::App::new(spec).on_key_capture(crate::on_key_capture).headless_runtime(size, rune::Env::new(true, 1.));

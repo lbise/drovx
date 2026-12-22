@@ -3,7 +3,8 @@
 use super::term::Term;
 use crate::{State, keymap};
 use keymap::Action;
-use rex_rune::connection::Command;
+use rex_rune::{connection::Command, terminal::Frame};
+use std::sync::{Arc, Weak};
 use rune::{Cursor, El, Key, TextEdit, TextStyle, Tx, icon, row, text};
 
 #[derive(Clone, Copy, Default)]
@@ -21,16 +22,17 @@ pub struct Find {
     pub edit: TextEdit,
     height: f32,
     scan: Option<Scan>,
-    id: std::sync::Arc<()>,
+    id: Arc<()>,
 }
 
-// Rex exposes partial counts, not the worker's is_settled flag. Keep the
-// requested position relative to the newest hit while the same output is scanned.
+// Rex drains commands before its search tick. Hold early steps until the
+// worker has published results, never replaying them as new log lines arrive.
 #[derive(Default)]
 struct Scan {
+    seen: Weak<Frame>,
     steps: isize,
-    total: usize,
-    output: Option<u64>,
+    due: Option<f64>,
+    first: Option<(u64, f64)>,
 }
 
 impl Find {
@@ -42,7 +44,7 @@ impl Find {
             if !content.text().is_empty() && s.rex.focused().as_ref() == Some(&block)
                 && let Some(term) = s.rex.terms.get_mut(&block)
                 && let Some(find) = &mut term.search
-                && find.edit.focused && std::sync::Arc::ptr_eq(&id, &find.id)
+                && find.edit.focused && Arc::ptr_eq(&id, &find.id)
             {
                 find.edit.set_single_line(true);
                 find.edit.paste(content.text());
@@ -55,38 +57,43 @@ impl Find {
 impl Term {
     fn search_changed(&mut self) {
         let Some(find) = &mut self.search else { return };
-        find.scan = Some(Scan::default());
         let needle = find.edit.text.clone();
-        self.send(Command::Search(needle));
+        let seen = self.connection.model.lock().unwrap().frame.as_ref().map(Arc::downgrade).unwrap_or_default();
+        find.scan = (!needle.is_empty()).then_some(Scan { seen, ..Default::default() });
+        if !self.try_send(Command::Search(needle)) {
+            self.search.as_mut().unwrap().scan = None;
+        }
     }
 
     fn step(&mut self, older: bool) {
         if let Some(scan) = self.search.as_mut().and_then(|f| f.scan.as_mut()) {
             scan.steps += if older { 1 } else { -1 };
-            if scan.total < 2 { return; }
+        } else {
+            self.send(Command::SearchStep(older));
         }
-        self.send(Command::SearchStep(older));
     }
 
-    pub(super) fn search_frame(&mut self) {
-        let Some(find) = &mut self.search else { return };
-        let Some(scan) = &mut find.scan else { return };
-        let Some(frame) = &self.frame else { return };
-        let Some(results) = &frame.search else { return };
-        // New output is not another batch of old matches. Let Rex follow it.
-        if *scan.output.get_or_insert(frame.output_position) != frame.output_position {
-            find.scan = None;
-            return;
+    pub(super) fn poll_find(&mut self, now: f64) -> Option<f64> {
+        let find = self.search.as_mut()?;
+        let scan = find.scan.as_mut()?;
+        // Read the published frame, not the possibly stale one the UI last drew.
+        let frame = self.connection.model.lock().unwrap().frame.clone()?;
+        if frame.search.is_some() && !scan.seen.ptr_eq(&Arc::downgrade(&frame)) {
+            scan.seen = Arc::downgrade(&frame);
+            // shortcut: until Rex exposes scan completion, wait three quiet 16 ms
+            // ticks. Only cap the wait for live output, which may never go quiet.
+            let (output, started) = *scan.first.get_or_insert((frame.output_position, now));
+            let quiet = now + 0.048;
+            scan.due = Some(if output == frame.output_position { quiet } else { quiet.min(started + 0.25) });
         }
-        if scan.total == results.total { return; }
-        scan.total = results.total;
-        if scan.total < 2 || scan.steps == 0 { return; }
-        let total = scan.total as isize;
-        let older = (scan.steps - results.index.unwrap_or(0) as isize).rem_euclid(total);
-        let newer = total - older;
-        for _ in 0..older.min(newer) {
-            self.send(Command::SearchStep(older <= newer));
+        let due = scan.due?;
+        if now < due { return Some(due); }
+        let steps = scan.steps;
+        find.scan = None;
+        for _ in 0..steps.unsigned_abs() {
+            self.send(Command::SearchStep(steps > 0));
         }
+        None
     }
 
     pub fn find(&mut self, action: Action, block: &str, tx: &mut Tx) {
@@ -257,33 +264,90 @@ mod tests {
     use rex_rune::connection::{Connection, HostCommand, TerminalSender};
     use rex_rune::terminal::{Renderer, search::Controller};
 
-    #[test]
-    fn steps_survive_partial_counts_until_the_older_matches_arrive() {
+    fn pane() -> (Term, flume::Receiver<HostCommand>) {
         let (send, recv) = flume::unbounded();
-        let mut term = Term::new(Connection {
+        let term = Term::new(Connection {
             model: Default::default(),
             commands: TerminalSender::new(send, "session".into(), "shell".into()),
             wake: flume::unbounded().1,
         });
+        (term, recv)
+    }
+
+    #[test]
+    fn a_step_still_reveals_a_single_match_after_scrolling_away() {
+        use ghostty_vt::terminal::ScrollViewport;
+        let (mut term, recv) = pane();
         let mut vt = ghostty_vt::Terminal::new(ghostty_vt::TerminalOptions {
             cols: 48, rows: 10, max_scrollback: 1 << 20,
         }).unwrap();
+        vt.vt_write(b"alpha\r\n");
+        vt.vt_write(&b"log line\r\n".repeat(50));
+        let mut search = Controller::default();
+        search.set_needle(Some(&vt), "alpha".into()).unwrap();
+        while search.update(&vt).unwrap() {}
+        let mut frame = Renderer::new().unwrap().frame(&vt).unwrap();
+        frame.search = search.results(&vt).unwrap();
+        term.search = Some(Find { scan: Some(Scan::default()), ..Default::default() });
+        term.connection.model.lock().unwrap().frame = Some(Arc::new(frame));
+        term.poll_find(0.);
+        term.poll_find(0.05);
+        vt.scroll_viewport(ScrollViewport::Bottom);
+        assert!(search.results(&vt).unwrap().unwrap().selected.is_none());
+        term.step(true);
+        let HostCommand::Terminal { command: Command::SearchStep(older), .. } = recv.try_recv().unwrap() else { panic!() };
+        search.step(&vt, older).unwrap();
+        assert!(search.results(&vt).unwrap().unwrap().selected.is_some());
+
+        // With new output on every tick, navigation still runs once.
+        term.search = Some(Find { scan: Some(Scan::default()), ..Default::default() });
+        term.step(true);
+        let mut renderer = Renderer::new().unwrap();
+        for tick in 0..24 {
+            let mut frame = renderer.frame(&vt).unwrap();
+            frame.search = search.results(&vt).unwrap();
+            frame.output_position = tick;
+            term.connection.model.lock().unwrap().frame = Some(Arc::new(frame));
+            term.poll_find(tick as f64 * 0.016);
+        }
+        assert_eq!(recv.len(), 1);
+    }
+
+    #[test]
+    fn steps_survive_partial_counts_until_the_older_matches_arrive() {
+        let (mut term, recv) = pane();
+        let mut vt = ghostty_vt::Terminal::new(ghostty_vt::TerminalOptions {
+            cols: 48, rows: 10, max_scrollback: 16 << 20,
+        }).unwrap();
         vt.vt_write(b"alpha oldest\r\nalpha older\r\n");
-        vt.vt_write(&b"log line\r\n".repeat(1000));
+        vt.vt_write(&b"error: failed to open file: No such file\r\n".repeat(5000));
         vt.vt_write(b"alpha newest");
         let mut renderer = Renderer::new().unwrap();
-        for older in [true, false] {
+        for (query, older) in [("alpha", true), ("alpha", false), ("e", false)] {
+            // A frame from the previous query was published but not yet read by the UI.
             let mut search = Controller::default();
-            term.search = Some(Find { edit: TextEdit::new("alpha"), ..Default::default() });
+            search.set_needle(Some(&vt), "alph".into()).unwrap();
+            while search.update(&vt).unwrap() {}
+            let mut frame = renderer.frame(&vt).unwrap();
+            frame.search = search.results(&vt).unwrap();
+            term.connection.model.lock().unwrap().frame = Some(Arc::new(frame));
+            term.search = Some(Find { edit: TextEdit::new(query), ..Default::default() });
             term.search_changed();
             term.step(older);
+            term.refresh();
+            assert!(term.poll_find(0.).is_none());
+            assert_eq!(recv.len(), 1, "the old frame cannot release a step");
             let mut counts = Vec::new();
-            for _ in 0..100 {
+            let mut sent = 0;
+            for tick in 0..100 {
                 for cmd in recv.try_iter() {
                     if let HostCommand::Terminal { command, .. } = cmd {
                         match command {
                             Command::Search(needle) => search.set_needle(Some(&vt), needle).unwrap(),
-                            Command::SearchStep(dir) => search.step(&vt, dir).unwrap(),
+                            Command::SearchStep(dir) => {
+                                sent += 1;
+                                search.step(&vt, dir).unwrap();
+                            }
                             _ => unreachable!(),
                         }
                     }
@@ -292,12 +356,36 @@ mod tests {
                 let mut frame = renderer.frame(&vt).unwrap();
                 frame.search = search.results(&vt).unwrap();
                 counts.push(frame.search.as_ref().unwrap().total);
-                term.connection.model.lock().unwrap().frame = Some(std::sync::Arc::new(frame));
-                term.refresh();
-                if !pending && recv.is_empty() { break; }
+                term.connection.model.lock().unwrap().frame = Some(Arc::new(frame));
+                let now = f64::from(tick) * 0.016;
+                term.poll_find(now);
+                if pending {
+                    assert!(recv.is_empty(), "a partial count must not release the step");
+                } else {
+                    term.poll_find(now + 0.05);
+                    if recv.is_empty() { break; }
+                }
             }
-            assert!(counts.contains(&1) && counts.last() == Some(&3), "{counts:?}");
-            assert_eq!(search.results(&vt).unwrap().unwrap().index, Some(if older { 1 } else { 2 }));
+            assert_eq!(sent, 1, "one key must send just one worker command");
+            let results = search.results(&vt).unwrap().unwrap();
+            if query == "alpha" {
+                assert!(counts.contains(&1) && results.total == 3, "{counts:?}");
+            } else {
+                assert!(results.total > 1000);
+            }
+            assert_eq!(results.index, Some(if older { 1 } else { results.total - 1 }));
+            if query == "e" {
+                vt.vt_write(b"\r\nextra line");
+                while search.update(&vt).unwrap() {}
+                let mut frame = renderer.frame(&vt).unwrap();
+                frame.search = search.results(&vt).unwrap();
+                let updated = frame.search.as_ref().unwrap();
+                assert!(updated.total > results.total);
+                assert_eq!(updated.index, Some(updated.total - 1));
+                term.connection.model.lock().unwrap().frame = Some(Arc::new(frame));
+                term.poll_find(2.);
+                assert!(recv.is_empty(), "new output must not move the selection again");
+            }
         }
     }
 }
