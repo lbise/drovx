@@ -11,11 +11,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use rex_rune::connection::{Command, DEFAULT_TAB_LABEL, HostCommand, HostConnection, HostModel, HumanClose};
-use rex_rune::layout::{self, Divider, Placement};
-use rex_rune::settings::typography::Typography;
-use rex_rune::terminal::selection::Phase as SelectionPhase;
-use rex_rune::terminal_theme::TerminalTheme;
+use rex_client::connection::{Command, DEFAULT_TAB_LABEL, HostCommand, HostConnection, HostModel, HumanClose};
+use rex_client::layout::{self, Divider, Placement};
+use rex_client::settings::typography::Typography;
+use rex_client::terminal::selection::Phase as SelectionPhase;
+use rex_client::terminal_theme::TerminalTheme;
 use rune::{Cursor, Cx, El, KeyEvent, Mods, Phase, PointerButton, TextEdit, TextStyle, Tx, Waker, col, el, row, text};
 use serde_json::{Value, json};
 
@@ -213,7 +213,7 @@ impl Client {
         // Start the remote worker only once SSH has bound its socket. Otherwise the first
         // thing every host shows is ENOENT, and Rex backs off before it can connect.
         if self.remote.is_none() {
-            self.attach(rex_rune::transport::local_endpoint());
+            self.attach(rex_client::transport::local_endpoint());
         }
     }
 
@@ -1448,7 +1448,7 @@ mod tests {
     }
 
     fn link_term(width: f32, height: f32) -> Term {
-        use rex_rune::connection::{Connection, TerminalSender};
+        use rex_client::connection::{Connection, TerminalSender};
         let mut term = Term::new(Connection {
             model: Default::default(),
             commands: TerminalSender::new(flume::unbounded().0, "session".into(), "test".into()),
@@ -1463,7 +1463,7 @@ mod tests {
         use ghostty_vt::terminal::ScrollViewport;
         let mut vt = ghostty_vt::Terminal::new(ghostty_vt::TerminalOptions { cols: 19, rows: 2, max_scrollback: 100 }).unwrap();
         vt.vt_write(b"above\r\nhttps://example.com.au/path");
-        let mut renderer = rex_rune::terminal::Renderer::new().unwrap();
+        let mut renderer = rex_client::terminal::Renderer::new().unwrap();
         let mut term = link_term(190., 40.);
         vt.scroll_viewport(ScrollViewport::Top);
         term.frame = Some(Arc::new(renderer.frame(&vt).unwrap()));
@@ -1479,7 +1479,7 @@ mod tests {
         for cols in [21, 22] {
             let mut vt = ghostty_vt::Terminal::new(ghostty_vt::TerminalOptions { cols, rows: 2, ..Default::default() }).unwrap();
             vt.vt_write("https://example.com.中国/path".as_bytes());
-            term.frame = Some(Arc::new(rex_rune::terminal::Renderer::new().unwrap().frame(&vt).unwrap()));
+            term.frame = Some(Arc::new(rex_client::terminal::Renderer::new().unwrap().frame(&vt).unwrap()));
             for (x, y) in [(5., 5.), (5., 25.), (15., 25.)] {
                 assert_eq!(term.link_at(x, y, (10., 20.)).unwrap().uri, "https://example.com.xn--fiqs8s/path");
             }
@@ -1495,7 +1495,7 @@ mod tests {
             https://a.example,file:///tmp/report\r\n\
             ASPNETCORE_URLS=https://localhost:5001;http://localhost:5000");
         let mut term = link_term(600., 100.);
-        term.frame = Some(Arc::new(rex_rune::terminal::Renderer::new().unwrap().frame(&vt).unwrap()));
+        term.frame = Some(Arc::new(rex_client::terminal::Renderer::new().unwrap().frame(&vt).unwrap()));
         let hit = |col: u16, row: u16| term.link_at(f32::from(col) * 10., f32::from(row) * 20., (10., 20.)).map(|l| l.uri);
         assert_eq!(hit(17, 0).as_deref(), Some("https://one.example/"));
         assert_eq!(hit(35, 0), None);
@@ -1511,7 +1511,7 @@ mod tests {
 
     #[test]
     fn ctrl_click_in_a_terminal_preempts_mouse_tracking() {
-        use rex_rune::connection::{Connection, Model, TerminalSender};
+        use rex_client::connection::{Connection, Model, TerminalSender};
         if !crate::shard_tabs::isolated() { return; }
         let mut vt = ghostty_vt::Terminal::new(ghostty_vt::TerminalOptions { cols: 24, rows: 16, ..Default::default() }).unwrap();
         vt.vt_write(b"see https://example.org/long-path\r\n\
@@ -1520,7 +1520,7 @@ mod tests {
             /tmp/https://site.test\r\nview-source:https://x.io\r\n\
             data:text/plain,https://data.example\r\nmagnet:?xs=https://other.example\r\n\x1b[?1000h\x1b[?1006h");
         vt.vt_write("║https://x.io║\r\n'https://a.io'\r\nhttps://b.io/O'Reilly".as_bytes());
-        let frame = rex_rune::terminal::Renderer::new().unwrap().frame(&vt).unwrap();
+        let frame = rex_client::terminal::Renderer::new().unwrap().frame(&vt).unwrap();
         let (send, recv) = flume::unbounded();
         let term = Term::new(Connection {
             model: Arc::new(std::sync::Mutex::new(Model {
@@ -1625,7 +1625,7 @@ mod tests {
     #[test]
     #[ignore = "needs a test REX_SERVER and isolated DROVX_HOME"]
     fn terminal_drag_copies() {
-        assert!(rex_rune::platform::local::env_endpoint().is_some() && crate::drovx_home().is_some());
+        assert!(rex_client::platform::local::env_endpoint().is_some() && crate::drovx_home().is_some());
         let size = (900., 420.);
         let spec = rune::AppSpec {
             setup: Some(|s: &mut State, wake| s.rex.connect(wake)),

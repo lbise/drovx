@@ -1,0 +1,42 @@
+[package]
+name = "rex-client"
+# rex-rune's version at the copied revision, not drovx's: the library sends it to the Rex
+# server as its client version (`transport.rs`) and compares it in `update`. See UPSTREAM.md.
+version = "0.16.5"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+publish = false
+description = "Rex client library copied from rex-rune 59d37c3 without its UI (see UPSTREAM.md)"
+
+# rex-rune's non-UI dependencies at 59d37c3. Its `rexrs` and `ghostty-vt` sources are
+# patched in the workspace root, to the same rex-rune revision.
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+flate2 = "1"
+flume = "0.11"
+tar = "0.4"
+tempfile = "3"
+futures-util = { version = "0.3", features = ["sink"] }
+ghostty-vt = { version = "=0.8.0", features = ["png"] }
+gethostname = "1"
+icu_properties = "2"
+log = "0.4"
+rexrs = { git = "https://github.com/a10y/rexrs", rev = "780be3f9f0455c758273e57199af30bdaa145cf1", default-features = false, features = ["tokio"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+# TCP keepalive and user timeout, so a silently dropped connection fails and reconnects.
+socket2 = { version = "0.6", features = ["all"] }
+tokio = { version = "1", features = ["rt", "net", "time", "macros", "sync", "fs", "io-util", "process"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
+libc = "0.2"
+ring = "0.17"
+sha2 = "0.10"
+ureq = { version = "3.5.0", default-features = false, features = ["rustls"] }
+url = "2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }

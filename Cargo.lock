@@ -1072,7 +1072,7 @@ dependencies = [
  "ghostty-vt",
  "image",
  "jiff",
- "rex-rune",
+ "rex-client",
  "rune",
  "rune-kit",
  "rune-psychoscript",
@@ -3662,9 +3662,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "rex-rune"
+name = "rex-client"
 version = "0.16.5"
-source = "git+https://github.com/shuv1337/rex-rune.git?rev=59d37c34ede864c5adce9afb396779a99c30e5fa#59d37c34ede864c5adce9afb396779a99c30e5fa"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3688,7 +3687,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-tungstenite",
- "unicode-segmentation",
  "ureq",
  "url",
 ]
@@ -4003,7 +4001,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "flume",
- "rex-rune",
+ "rex-client",
  "rune",
  "rune-kit",
  "rune-psychoscript",

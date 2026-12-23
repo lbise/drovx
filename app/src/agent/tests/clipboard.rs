@@ -254,7 +254,7 @@ fn browser_start_failure_is_visible() {
 
 #[test]
 fn ordinary_link_click_focuses_the_chat_pane() {
-    use rex_rune::connection::{Connection, HostCommand, TerminalSender};
+    use rex_client::connection::{Connection, HostCommand, TerminalSender};
     exchange("http://user.example", "[docs](https://docs.example)", |rt, _, _| {
         let (send, recv) = flume::unbounded();
         let term = crate::rex::term::Term::new(Connection {

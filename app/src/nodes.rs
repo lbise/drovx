@@ -30,7 +30,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use rex_rune::keymap::Chord;
+use rex_client::keymap::Chord;
 use rune::{TextEdit, TextStyle};
 use rune_kit::{Kit, MarkdownStyle};
 use rune_psychoscript::{Data, HostNode};
