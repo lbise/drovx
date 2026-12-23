@@ -176,7 +176,7 @@ impl Client {
     }
 
     fn pick_shard(&mut self, name: &str) {
-        self.dialog = None;
+        self.set_dialog(None);
         let l = &mut self.local;
         let Some(sh) = l.installed.iter().find(|sh| sh.name == name) else { return };
         if l.layout.placements[name] == Place::Sidebar {
@@ -249,7 +249,7 @@ pub(super) fn picker(s: &State, pins: bool) -> El {
         list = list.child(text("No shards installed").font(body(s, 400.)).color(t.c("muted")).padding(10.));
     }
     let dialog = col().key("shard-picker").role("dialog").label(title)
-        .modal(true, |s: &mut State| s.rex.dialog = None)
+        .modal(true, |s: &mut State| s.rex.set_dialog(None))
         .w_full().max_w(400.).max_h(420.).shrink().min_h(0.).padding(8.).gap(6.)
         .radius(6.).fill(t.c("card")).border(1., t.c("border"))
         .child(row().w_full().px(10.).py(6.).items_center()

@@ -461,7 +461,9 @@ pub struct HostModel {
     pub clipboard: Option<clipboard::ClipboardCopy>,
     /// Window, host and shard focus can change while the worker awaits a copy.
     pub clipboard_focused: bool,
-    pub clipboard_epoch: u64,
+    /// Only accept events received after the last focus transition on this connection.
+    pub clipboard_after: u64,
+    pub received_event: Arc<AtomicU64>,
     /// Bumped whenever `activity` is dropped wholesale (on reconnect), so the UI starts its
     /// before-and-after comparison over instead of reading the gap as programs finishing.
     pub activity_epoch: u64,
@@ -2296,14 +2298,14 @@ async fn handle_event(
                     event.session_id.as_deref(),
                     event.payload["block_id"].as_str(),
                 ) {
-                    let epoch = {
+                    let accepts = {
                         let m = shared.model.lock().expect("host model");
-                        clipboard::accepts(&m, session, block).then_some(m.clipboard_epoch)
+                        event.seq > m.clipboard_after && clipboard::accepts(&m, session, block)
                     };
-                    if let Some(epoch) = epoch {
+                    if accepts {
                         match clipboard::read(control, session, &event.payload).await {
                             Ok(copy) => shared.update(|m| {
-                                if m.clipboard_epoch == epoch
+                                if event.seq > m.clipboard_after
                                     && clipboard::accepts(m, &copy.session, &copy.block)
                                 {
                                     m.clipboard = Some(copy);
@@ -2493,10 +2495,13 @@ async fn run_host(
                 max_api_revision,
             )
             .await?;
+            let received_event = control.transport().received_event.clone();
             let identity = control.welcome().client.as_ref().context("Rex client identity")?;
             token = Some(identity.reconnect_token.clone());
             let wanted = preferred.clone().or_else(|| shared.model.lock().expect("host model").selected.clone());
             shared.update(|m| {
+                m.received_event = received_event;
+                m.clipboard_after = 0;
                 m.connection_epoch += 1;
                 m.themes_unsupported = false;
                 m.performs.clear();

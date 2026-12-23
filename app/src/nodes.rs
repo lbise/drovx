@@ -164,10 +164,11 @@ pub fn input(size: f32, owner: String, chat: Option<String>) -> HostNode {
                 let k = key.clone();
                 move |s: &mut State, focused, _| {
                     if focused {
-                        s.input_focus = Some(k.clone());
-                    } else if s.input_focus.as_deref() == Some(k.as_str()) {
-                        s.input_focus = None;
+                        s.rex.input_focus = Some(k.clone());
+                    } else if s.rex.input_focus.as_deref() == Some(k.as_str()) {
+                        s.rex.input_focus = None;
                     }
+                    s.rex.invalidate();
                     redraw(s, &k)
                 }
             })

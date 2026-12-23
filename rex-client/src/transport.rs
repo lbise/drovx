@@ -3,7 +3,14 @@ use futures_util::{SinkExt, StreamExt};
 use rexrs::AsyncRexClient;
 use serde::Deserialize;
 use serde_json::value::RawValue;
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     sync::oneshot,
@@ -112,6 +119,8 @@ async fn open_socket(
 
 pub struct Transport {
     pub socket: Socket,
+    /// The SDK can buffer events while awaiting a response, before next_event sees them.
+    pub(crate) received_event: Arc<AtomicU64>,
     /// Requests sent past the client, whose responses go to their receiver instead.
     detached: HashMap<String, oneshot::Sender<String>>,
     next_detached: u64,
@@ -152,6 +161,8 @@ struct ControlFrame {
     #[serde(rename = "type")]
     kind: String,
     id: Option<String>,
+    #[serde(default)]
+    seq: u64,
 }
 
 #[derive(Deserialize)]
@@ -207,7 +218,13 @@ impl rexrs::AsyncTransport for Transport {
         loop {
             match self.socket.next().await {
                 Some(Ok(Message::Text(text))) => {
-                    if let Ok(frame) = serde_json::from_str::<ControlFrame>(&text)
+                    let frame = serde_json::from_str::<ControlFrame>(&text);
+                    if let Ok(frame) = &frame
+                        && frame.kind == "event"
+                    {
+                        self.received_event.store(frame.seq, Ordering::Release);
+                    }
+                    if let Ok(frame) = frame
                         && frame.kind == "response"
                         && let Some(id) =
                             frame.id.as_deref().filter(|id| id.starts_with("detached:"))
@@ -320,6 +337,7 @@ async fn connect(
         std::time::Duration::from_secs(8),
         builder.connect_with(Transport {
             socket,
+            received_event: Arc::default(),
             detached: HashMap::new(),
             next_detached: 0,
             max_message_bytes: 0,
