@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use rex_client::connection::{Command, DEFAULT_TAB_LABEL, HostCommand, HostConnection, HostModel, HumanClose};
+use rex_client::connection::{Command, DEFAULT_TAB_LABEL, HostCommand, HostConnection, HostModel, HumanClose, clipboard};
 use rex_client::layout::{self, Divider, Placement};
 use rex_client::settings::typography::Typography;
 use rex_client::terminal::selection::Phase as SelectionPhase;
@@ -202,6 +202,7 @@ impl Client {
         std::mem::swap(&mut self.window_focused, &mut next.window_focused);
         self.send(HostCommand::Visibility(false));
         next.send(HostCommand::Visibility(true));
+        self.invalidate();
         next.invalidate();
         std::mem::replace(self, next)
     }
@@ -228,6 +229,7 @@ impl Client {
             }
         });
         self.host = Some(host);
+        self.invalidate();
     }
 
     /// Follows the text size, the code font and the theme: the grid's cell, the colours drawn
@@ -288,7 +290,15 @@ impl Client {
             return changed;
         }
         let Some(host) = &self.host else { return true };
-        let Ok(model) = host.model.lock().map(|m| m.clone()) else { return false };
+        // Drain even when hidden, and never clone clipboard contents into the UI snapshot.
+        let Ok((copy, model)) = host.model.lock().map(|mut m| (m.clipboard.take(), m.clone())) else { return false };
+        if let Some(copy) = copy
+            && self.clipboard_focused()
+            && clipboard::accepts(&model, &copy.session, &copy.block)
+            && crate::agent::get(&self.agent_id(&copy.block)).is_none()
+        {
+            tx.copy(copy.text);
+        }
         for (block, connection) in &model.terminals {
             let fresh = self.terms.get(block).is_none_or(|t| !Arc::ptr_eq(&t.connection.model, &connection.model));
             if fresh {
@@ -342,8 +352,15 @@ impl Client {
         }
     }
 
+    fn clipboard_focused(&self) -> bool {
+        self.window_focused && !self.background && !self.local_active()
+    }
+
     // Local changes also affect the tab snapshot and which agent statuses count as seen.
     pub fn invalidate(&self) {
+        if let Some(host) = &self.host && let Ok(mut model) = host.model.lock() {
+            model.set_clipboard_focus(self.clipboard_focused());
+        }
         self.news.store(true, Ordering::SeqCst);
         if let Some(w) = &self.waker {
             w();
@@ -1619,6 +1636,76 @@ mod tests {
         assert!(rt.state.rex.terms["test"].selection.is_some());
         assert!(mouse().is_empty());
         assert_eq!(rt.state.links.opened.len(), 3);
+    }
+
+    #[test]
+    fn terminal_clipboard_is_delivered_once_only_while_focused() {
+        use rex_client::connection::clipboard::ClipboardCopy;
+        let size = (320., 240.);
+        let spec = rune::AppSpec::new("Test", size, Client::new, |_, _| el());
+        let mut rt = rune::App::new(spec).headless_runtime(size, rune::Env::new(true, 1.));
+        let clip = rune::clipboard::memory();
+        rt.use_clipboard(&clip);
+        let mut model = HostModel {
+            connected: true, visible: true, selected: Some("session".into()), ..Default::default()
+        };
+        model.views.insert("session".into(), serde_json::from_value(json!({
+            "revision": 1, "windows": [{"window_id": "one", "focused_block_id": "shell",
+                "layers": [{"kind": "tiled", "blocks": [{"block_id": "shell"}]}]}]
+        })).unwrap());
+        let shared = Arc::new(std::sync::Mutex::new(model));
+        rt.state.host = Some(HostConnection {
+            model: shared.clone(), commands: flume::unbounded().0, wake: flume::unbounded().1,
+        });
+        rt.state.window_focus(true);
+        let queue = |session: &str, block: &str| {
+            shared.lock().unwrap().clipboard = Some(ClipboardCopy {
+                session: session.into(), block: block.into(), text: "drovx-test".into(),
+            });
+        };
+        let poll = |rt: &mut rune::Runtime<Client>, expected: &str| {
+            rt.update(|c, tx| {
+                c.news.store(true, Ordering::SeqCst);
+                assert!(c.poll(tx));
+            });
+            assert_eq!(clip.text().as_ref().map(|s| s.as_str()), Some(expected));
+            assert!(shared.lock().unwrap().clipboard.is_none() && rt.state.model.clipboard.is_none());
+        };
+
+        queue("session", "shell");
+        poll(&mut rt, "drovx-test");
+        clip.set_text("newer");
+        poll(&mut rt, "newer");
+        for (session, block) in [("other", "shell"), ("session", "other")] {
+            queue(session, block);
+            poll(&mut rt, "newer");
+        }
+        shared.lock().unwrap().visible = false;
+        queue("session", "shell");
+        poll(&mut rt, "newer");
+        shared.lock().unwrap().visible = true;
+        shared.lock().unwrap().views.get_mut("session").unwrap().windows[0].zoomed_block_id = Some("other".into());
+        queue("session", "shell");
+        poll(&mut rt, "newer");
+        shared.lock().unwrap().views.get_mut("session").unwrap().windows[0].zoomed_block_id = None;
+        rt.state.background = true;
+        queue("session", "shell");
+        poll(&mut rt, "newer");
+        rt.state.background = false;
+        rt.state.window_focus(false);
+        queue("session", "shell");
+        poll(&mut rt, "newer");
+        rt.state.window_focus(true);
+        poll(&mut rt, "newer");
+        rt.state.toggle_settings();
+        queue("session", "shell");
+        poll(&mut rt, "newer");
+        // A shard can uncover the terminal before the next poll.
+        queue("session", "shell");
+        rt.state.close_settings();
+        poll(&mut rt, "newer");
+        queue("session", "shell");
+        poll(&mut rt, "drovx-test");
     }
 
     // Point REX_SERVER at a private Rex with one terminal displaying "hello world" on row 1.
