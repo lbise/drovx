@@ -22,6 +22,7 @@ On failure, diagnose without installing anything:
 
 - For Rust, inspect `rustup toolchain list` and the installed components. If a suitable toolchain exists, suggest `export RUSTUP_TOOLCHAIN=<installed-version>` in the environment that launches the agents. Otherwise suggest installing a supported toolchain with Clippy.
 - For Zig (ADR 0003), check `command -v zig` and `ls -l "$HOME"/.local/share/zig/*/zig`. Verify a discovered binary with its absolute path and `version`. If compatible, give an exact `export PATH="<its-directory>:$PATH"` rather than recommending a reinstall. If none is found, report where you looked.
+- For `desktop-file-install` (rex-client's installer tests), check `command -v desktop-file-install desktop-file-validate`. If they're missing, suggest installing `desktop-file-utils` (`sudo apt install desktop-file-utils` or `sudo pacman -S desktop-file-utils`).
 - Ask the operator to rerun the script, restart agents with the corrected environment and retry `/skill:plan-batch`. An export in a child shell won't update a running agent.
 
 After the baseline passes, check extra build targets only for selected work. For a musl build, check `rustup target list --installed` for `x86_64-unknown-linux-musl`; if absent, recommend `rustup target add x86_64-unknown-linux-musl` for the active toolchain before dispatch. Desktop, GPU and WSLg measurements can be separate verification steps.
