@@ -1354,12 +1354,16 @@ async fn clipboard_read_cannot_outlive_focus() {
     let view = serde_json::from_value(json!({"revision":1, "windows":[{
         "window_id":"one", "focused_block_id":"shell",
         "layers":[{"kind":"tiled","blocks":[{"block_id":"shell"}]}]
+    },{
+        "window_id":"two", "focused_block_id":"other",
+        "layers":[{"kind":"tiled","blocks":[{"block_id":"other"}]}]
     }]}))
     .unwrap();
     let shared = Shared {
         wake: title_wake::HostWake::new(flume::unbounded().0),
         model: Arc::new(Mutex::new(HostModel {
             selected: Some(SESSION.into()),
+            sessions: boot().attach_all.sessions,
             views: HashMap::from([(SESSION.into(), view)]),
             visible: true,
             connected: true,
@@ -1370,11 +1374,11 @@ async fn clipboard_read_cannot_outlive_focus() {
     let received = control.transport().received_event.clone();
     shared.model.lock().unwrap().received_event = received.clone();
     shared.model.lock().unwrap().set_clipboard_focus(true);
-    let copy = |seq, payload: Value| {
+    let copy = |seq, block: &str, payload: Value| {
         json!({"type":"event","seq":seq,"payload":{"type":"session_event","payload":{
             "session_id":SESSION,"event":{"type":"block_event","payload":{
                 "creator_name":activity::TERMINAL,"name":"clipboard_written",
-                "block_id":"shell","payload":payload}}}}})
+                "block_id":block,"payload":payload}}}}})
     };
     macro_rules! dispatch {
         () => {
@@ -1393,12 +1397,12 @@ async fn clipboard_read_cannot_outlive_focus() {
             .unwrap()
         };
     }
-    send(&mut ws, copy(1, json!({"id":42,"bytes":4}))).await;
+    send(&mut ws, copy(1, "shell", json!({"id":42,"bytes":4}))).await;
     tokio::join!(async { dispatch!() }, async {
         let request = next(&mut ws).await;
         shared.model.lock().unwrap().set_clipboard_focus(false);
         // rexrs buffers B while waiting for A's response.
-        send(&mut ws, copy(2, json!({"text":"hidden"}))).await;
+        send(&mut ws, copy(2, "shell", json!({"text":"hidden"}))).await;
         tokio::time::timeout(Duration::from_secs(2), async {
             while received.load(Ordering::Acquire) < 2 {
                 tokio::task::yield_now().await;
@@ -1421,10 +1425,34 @@ async fn clipboard_read_cannot_outlive_focus() {
         let model = shared.model.lock().unwrap();
         assert!(model.notice.is_none() && model.clipboard.is_none());
     }
-    send(&mut ws, copy(3, json!({"text":"fresh"}))).await;
+    send(&mut ws, copy(3, "shell", json!({"text":"fresh"}))).await;
+    dispatch!();
+    {
+        let mut model = shared.model.lock().unwrap();
+        assert_eq!(model.clipboard.take().unwrap().text, "fresh");
+    }
+
+    // A hidden tab writes before the worker finishes navigating to it.
+    let (result, ()) = tokio::join!(
+        request(
+            &mut control,
+            "session.focus_window",
+            json!({"session_id": SESSION, "window_id":"two"})
+        ),
+        async {
+            let focus = next(&mut ws).await;
+            send(&mut ws, copy(4, "other", json!({"text":"hidden"}))).await;
+            reply(&mut ws, &focus, 4, json!({})).await;
+        }
+    );
+    result.unwrap();
+    shared.update(|m| assert!(m.choose_tab(SESSION, "two")));
+    dispatch!();
+    assert!(shared.model.lock().unwrap().clipboard.is_none());
+    send(&mut ws, copy(5, "other", json!({"text":"visible"}))).await;
     dispatch!();
     let model = shared.model.lock().unwrap();
-    assert_eq!(model.clipboard.as_ref().unwrap().text, "fresh");
+    assert_eq!(model.clipboard.as_ref().unwrap().text, "visible");
 }
 
 #[test]

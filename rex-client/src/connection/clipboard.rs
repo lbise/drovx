@@ -24,35 +24,57 @@ pub fn is_copy(payload: &Value) -> bool {
 }
 
 impl HostModel {
-    /// Invalidate queued and in-flight copies even if focus returns before the next poll.
     pub fn set_clipboard_focus(&mut self, focused: bool) {
         if self.clipboard_focused != focused {
             self.clipboard_focused = focused;
+            self.settle_clipboard();
+        }
+    }
+
+    /// The UI and worker can each change which terminal may write, even between polls.
+    pub(super) fn settle_clipboard(&mut self) {
+        let current = self.clipboard_target();
+        let previous = self
+            .last_clipboard_target
+            .as_ref()
+            .map(|(s, w, b)| (s.as_str(), w.as_str(), b.as_str()));
+        if current != previous {
+            self.last_clipboard_target =
+                current.map(|(s, w, b)| (s.to_owned(), w.to_owned(), b.to_owned()));
             self.clipboard_after = self
                 .received_event
                 .load(std::sync::atomic::Ordering::Acquire);
             self.clipboard = None;
         }
     }
+
+    fn clipboard_target(&self) -> Option<(&str, &str, &str)> {
+        if !self.clipboard_focused || !self.connected || !self.visible {
+            return None;
+        }
+        let session = self.selected.as_deref()?;
+        let window = self.window()?;
+        let block = window.focused_block_id.as_deref()?;
+        let visible = window.layers.iter().any(|layer| {
+            layer
+                .blocks
+                .iter()
+                .any(|b| b.block_id.as_deref() == Some(block))
+                && crate::layout::block_visible(window, layer, block)
+        });
+        visible.then_some((
+            session,
+            window.window_id.as_deref().unwrap_or_default(),
+            block,
+        ))
+    }
 }
 
-/// Only the terminal the user is interacting with may change the clipboard. The UI
-/// checks window focus again when it consumes the result, after any asynchronous read.
+/// Recheck current focus at dispatch, after asynchronous reads and at delivery.
 pub fn accepts(model: &HostModel, session: &str, block: &str) -> bool {
-    model.clipboard_focused
-        && model.connected
-        && model.visible
-        && model.selected.as_deref() == Some(session)
-        && model.focused() == Some(block)
-        && model.window().is_some_and(|window| {
-            window.layers.iter().any(|layer| {
-                layer
-                    .blocks
-                    .iter()
-                    .any(|b| b.block_id.as_deref() == Some(block))
-                    && crate::layout::block_visible(window, layer, block)
-            })
-        })
+    model
+        .clipboard_target()
+        .is_some_and(|(s, _, b)| s == session && b == block)
 }
 
 pub async fn read(control: &mut Client, session: &str, payload: &Value) -> Result<ClipboardCopy> {
