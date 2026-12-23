@@ -11,8 +11,8 @@ anyhow = "1"
 base64 = "0.22"
 flume = "0.11"
 serde_json = "1"
-# The protocol, connection and terminal library only: no rex-rune UI.
-rex-rune = { git = "https://github.com/shuv1337/rex-rune.git", rev = "59d37c34ede864c5adce9afb396779a99c30e5fa", default-features = false }
+# The protocol, connection and terminal library (rex-rune's, copied without its UI).
+rex-client = { path = "../../rex-client" }
 rune.workspace = true
 rune-kit.workspace = true
 rune-psychoscript = { workspace = true, features = ["serde"] }

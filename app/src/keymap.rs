@@ -5,7 +5,7 @@
 //! "keys": { "leader": "ctrl+b", "pane.split_right": "leader+%", "tab.next": ["leader+n", "ctrl+tab"], "pane.zoom": null }
 //! ```
 //!
-//! A chord is spelled as Rex spells it (`rex_rune::keymap::Chord`: `ctrl+shift+t`, `alt+[KeyT]`);
+//! A chord is spelled as Rex spells it (`rex_client::keymap::Chord`: `ctrl+shift+t`, `alt+[KeyT]`);
 //! a list gives an action several keys, `null` or `[]` takes its keys away, and an action left out
 //! keeps its defaults.
 //!
@@ -27,7 +27,7 @@
 
 use std::sync::Mutex;
 
-use rex_rune::keymap::{Chord, Key as ChordKey, Modifiers};
+use rex_client::keymap::{Chord, Key as ChordKey, Modifiers};
 use rune::{Key, KeyEvent, PhysicalKeyCode as Code};
 use serde_json::{Value, json};
 

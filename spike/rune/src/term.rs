@@ -4,8 +4,8 @@
 
 use std::sync::Arc;
 
-use rex_rune::connection::{Command, Connection, HostConnection};
-use rex_rune::terminal::{Cell, Frame};
+use rex_client::connection::{Command, Connection, HostConnection};
+use rex_client::terminal::{Cell, Frame};
 use rune::{Color, El, KeyEvent, TextStyle, Waker, el, text};
 
 use crate::keys;

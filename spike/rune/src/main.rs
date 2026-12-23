@@ -38,7 +38,7 @@ fn init() -> State {
     if let Err(e) = sidebar.watch(&dir) {
         eprintln!("not watching {dir}: {e}");
     }
-    let endpoint = env("REX_SERVER").unwrap_or_else(rex_rune::transport::local_endpoint);
+    let endpoint = env("REX_SERVER").unwrap_or_else(rex_client::transport::local_endpoint);
     let term = term::Pane::connect(endpoint, env("DROVX_SESSION"), env("DROVX_BLOCK"));
     State { kit: Kit::neutral(true), sidebar, told_pi: String::new(), term, chat: None, waker: None }
 }

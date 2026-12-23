@@ -19,4 +19,6 @@ check rustc '1.99+' '^rustc 1\.(99|[1-9][0-9]{2,})\.' --version
 check cargo '1.99+' '^cargo 1\.(99|[1-9][0-9]{2,})\.' --version
 check cargo 'Clippy' '^clippy ' clippy --version
 check zig '0.17.x' '^0\.17\.' version
+# rex-client's installer tests (rex-client/UPSTREAM.md).
+check desktop-file-install 'desktop-file-utils' '^desktop-file-install ' --version
 exit "$status"

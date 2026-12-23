@@ -1,5 +1,5 @@
 [workspace]
-members = ["app", "agent-host", "spike/rune"]
+members = ["app", "agent-host", "rex-client", "spike/rune"]
 resolver = "3"
 
 # drovx's version, shared by the app and the agent host; `scripts/release.sh` bumps it.
@@ -13,6 +13,14 @@ rune = { git = "https://github.com/anomalyco/rune.git", rev = "80b1b01f040d9eecf
 rune-kit = { git = "https://github.com/anomalyco/rune.git", rev = "80b1b01f040d9eecff14b1ac6c0bc0853de57bd5", features = ["markdown", "mermaid"] }
 rune-psychoscript = { git = "https://github.com/anomalyco/rune.git", rev = "80b1b01f040d9eecff14b1ac6c0bc0853de57bd5", features = ["watch"] }
 
+# rex-rune's patched sources, pinned to the revision `rex-client/` was copied from
+# (rex-client/UPSTREAM.md). rexrs: Rex's protocol client with its revision-21 generated types
+# and API negotiation range. ghostty-vt: Ghostty's VT library with a safe render wrapper.
+# fontique: keeps installed font families through fontconfig substitution on Linux.
+# To update: choose a rex-rune revision, read its vendor/rexrs/REX-RUNE.md,
+# vendor/fontique/REX-RUNE.md and vendor/ghostty-vt changes, and replace the revision in all
+# three patches together. Then run the workspace tests and Clippy. A rexrs change can change what
+# drovx and the agent host say to the Rex server, so smoke-test against the installed build too.
 [patch."https://github.com/a10y/rexrs"]
 rexrs = { git = "https://github.com/shuv1337/rex-rune.git", rev = "59d37c34ede864c5adce9afb396779a99c30e5fa" }
 
@@ -27,7 +35,7 @@ accesskit_windows = { git = "https://github.com/anomalyco/rune.git", rev = "80b1
 accesskit_macos = { git = "https://github.com/anomalyco/rune.git", rev = "80b1b01f040d9eecff14b1ac6c0bc0853de57bd5" }
 accesskit_atspi_common = { git = "https://github.com/anomalyco/rune.git", rev = "80b1b01f040d9eecff14b1ac6c0bc0853de57bd5" }
 accesskit_unix = { git = "https://github.com/anomalyco/rune.git", rev = "80b1b01f040d9eecff14b1ac6c0bc0853de57bd5" }
-# Rex's terminal library and its Linux fontconfig fix (keep installed families visible).
+# Rex's terminal library and its Linux fontconfig fix (see the rexrs patch above).
 ghostty-vt = { git = "https://github.com/shuv1337/rex-rune.git", rev = "59d37c34ede864c5adce9afb396779a99c30e5fa" }
 fontique = { git = "https://github.com/shuv1337/rex-rune.git", rev = "59d37c34ede864c5adce9afb396779a99c30e5fa" }
 

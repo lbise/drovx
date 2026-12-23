@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use rex_rune::connection::activity::ProgramState;
+use rex_client::connection::activity::ProgramState;
 
 /// An agent's status, in urgency order: a tab or workspace shows its most urgent one.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]

@@ -10,7 +10,7 @@ use super::{
     },
 };
 use ghostty_vt::style::Underline;
-use rex_rune::{
+use rex_client::{
     connection::{Command, Connection},
     links::Link,
     settings::{
@@ -54,7 +54,7 @@ pub struct Term {
     selection_unit: SelectionUnit,
     pub selecting: bool,
     pub(super) selection_revision: u64,
-    last_selection_input: Option<rex_rune::terminal::selection::Input>,
+    last_selection_input: Option<rex_client::terminal::selection::Input>,
     copy_wanted: Option<u64>,
     cursor_style: CursorShape,
     /// Local middle click origin; movement cancels primary paste.
@@ -341,7 +341,7 @@ impl Term {
         Instant::now()
     }
 
-    fn measured_latency(&self, model: &rex_rune::connection::Model) -> Option<u32> {
+    fn measured_latency(&self, model: &rex_client::connection::Model) -> Option<u32> {
         #[cfg(test)]
         if let Some(ms) = self.echo_test_latency {
             return Some(ms.min(5000));
@@ -962,12 +962,12 @@ impl Term {
 
     pub fn selection_event(
         &mut self,
-        phase: rex_rune::terminal::selection::Phase,
+        phase: rex_client::terminal::selection::Phase,
         x: f32,
         y: f32,
         cell: (f32, f32),
     ) {
-        use rex_rune::terminal::selection::{Geometry, Input, Phase};
+        use rex_client::terminal::selection::{Geometry, Input, Phase};
         let index = self.index(x, y, cell);
         let cols = usize::from(self.frame.as_ref().map_or(1, |f| f.cols));
         let cell_width = cell.0.ceil().max(1.) as u32;
@@ -1003,7 +1003,7 @@ impl Term {
         {
             self.selection_revision = self.selection_revision.wrapping_add(1);
             input.revision = self.selection_revision;
-            input.phase = rex_rune::terminal::selection::Phase::Up;
+            input.phase = rex_client::terminal::selection::Phase::Up;
             self.send(Command::Selection(input));
         }
         self.selecting = false;
@@ -1017,7 +1017,7 @@ impl Term {
         if let Some(mut input) = self.last_selection_input.take() {
             self.selection_revision = self.selection_revision.wrapping_add(1);
             input.revision = self.selection_revision;
-            input.phase = rex_rune::terminal::selection::Phase::Clear;
+            input.phase = rex_client::terminal::selection::Phase::Clear;
             self.send(Command::Selection(input));
         }
     }
@@ -1026,7 +1026,7 @@ impl Term {
     /// the selection on its terminal, so the marked rows and the text to copy arrive with
     /// its next frame; until then nothing is selected.
     pub fn select_all(&mut self) {
-        use rex_rune::terminal::selection::{Geometry, Input, Phase};
+        use rex_client::terminal::selection::{Geometry, Input, Phase};
         self.selection = None;
         self.selection_anchor = None;
         self.selecting = false;

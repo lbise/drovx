@@ -8,7 +8,7 @@ pub fn rgb(value: u32) -> Color {
 }
 
 pub fn mix(a: u32, b: u32, t: f32) -> u32 {
-    rex_rune::color::over(a, b, t)
+    rex_client::color::over(a, b, t)
 }
 
 /// The chrome colours the terminal area draws with (`0xrrggbb`).
