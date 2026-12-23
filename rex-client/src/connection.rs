@@ -4416,8 +4416,10 @@ async fn run_data(
                             let slot = ack_slot.get_or_insert_with(|| shared.model.lock().expect("terminal model").input_acks.slot());
                             output_ack = slot.load(Ordering::Acquire);
                         }
-                        if let Err(error) = stream.feed(&bytes) { welcome = None; return Err(error); }
-                        search.output_changed();
+                        match stream.feed(&bytes) {
+                            Ok(resized) => search.output_changed(resized),
+                            Err(error) => { welcome = None; return Err(error); }
+                        }
                         dirty = true;
                     }
                     command = commands.recv_async() => match command {

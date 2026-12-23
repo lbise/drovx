@@ -131,7 +131,9 @@ impl TerminalStream {
         self.held_since = None;
         Ok(false)
     }
-    pub fn feed(&mut self, bytes: &[u8]) -> Result<()> {
+
+    /// Returns whether the grid changed size, even if a later record changed it back.
+    pub fn feed(&mut self, bytes: &[u8]) -> Result<bool> {
         if !self.graphics_ready {
             graphics::install_decoder()?;
             self.graphics_ready = true;
@@ -140,7 +142,7 @@ impl TerminalStream {
         let tail;
         let bytes = if self.terminal.is_none() {
             let Some((mut terminal, rest)) = self.snapshot.push(bytes)? else {
-                return Ok(());
+                return Ok(false);
             };
             graphics::configure(&mut terminal)?;
             // A restored terminal has the server's default cursor, a block.
@@ -155,6 +157,7 @@ impl TerminalStream {
             bytes
         };
         let terminal = self.terminal.as_mut().expect("snapshot installed terminal");
+        let mut resized = false;
         for part in self.parser.feed(bytes)? {
             match part {
                 Part::Output(bytes) => terminal.vt_write(&bytes),
@@ -170,6 +173,7 @@ impl TerminalStream {
                             .filter(|v| (1..=65535).contains(v))
                             .ok_or_else(|| anyhow::anyhow!("invalid resize rows"))?
                             as u16;
+                        resized |= (cols, rows) != (terminal.cols()?, terminal.rows()?);
                         terminal.resize(
                             cols,
                             rows,
@@ -201,7 +205,7 @@ impl TerminalStream {
                 },
             }
         }
-        Ok(())
+        Ok(resized)
     }
     pub fn text(&self) -> Result<String> {
         let terminal = self

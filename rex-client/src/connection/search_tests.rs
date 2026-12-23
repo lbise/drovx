@@ -270,26 +270,32 @@ async fn resize_requires_a_new_first_scan_before_stepping() {
         "log\r\n".repeat(1_000),
         "log\r\n".repeat(19_000)
     );
-    with_pane(120, 24, &text, async |pane, mut ws| {
-        pane.search(1, "hit");
-        // Expedite the first scan without changing the final selection.
-        pane.send(DataCommand::SearchStep(true));
-        pane.send(DataCommand::SearchStep(false));
-        selected(&*pane.results(1, true).await, 0, 2, "hit newest");
-        ws.send(Message::Binary(
-            b"\x1b_rex1;1;{\"type\":\"resize\",\"cols\":100,\"rows\":20}\x1b\\"
-                .to_vec()
-                .into(),
-        ))
-        .await
-        .unwrap();
-        let partial = pane.results(1, false).await;
-        assert_eq!(partial.cols, 100);
-        assert!(partial.search.as_ref().unwrap().total < 2);
-        pane.send(DataCommand::SearchStep(true));
-        selected(&*pane.results(1, true).await, 1, 2, "hit older");
-    })
-    .await;
+    let resize = |cols, rows| {
+        format!("\x1b_rex1;1;{{\"type\":\"resize\",\"cols\":{cols},\"rows\":{rows}}}\x1b\\")
+    };
+    for (batch, cols) in [
+        (resize(100, 20), 100),
+        (resize(119, 24) + &resize(120, 24), 120),
+    ] {
+        with_pane(120, 24, &text, async |pane, mut ws| {
+            pane.search(1, "hit");
+            // Expedite the first scan without changing the final selection.
+            pane.send(DataCommand::SearchStep(true));
+            pane.send(DataCommand::SearchStep(false));
+            let before = pane.results(1, true).await;
+            selected(&before, 0, 2, "hit newest");
+            ws.send(Message::Binary(batch.into_bytes().into()))
+                .await
+                .unwrap();
+            let partial = pane.frame(|f| !std::ptr::eq(f, &*before)).await;
+            assert_eq!(partial.cols, cols);
+            assert!(!partial.search.as_ref().unwrap().complete);
+            assert!(partial.search.as_ref().unwrap().total < 2);
+            pane.send(DataCommand::SearchStep(true));
+            selected(&*pane.results(1, true).await, 1, 2, "hit older");
+        })
+        .await;
+    }
 }
 
 #[tokio::test]

@@ -106,7 +106,6 @@ pub struct Controller {
     search: Option<Search>,
     // Live output can make the count partial again, but must not block navigation.
     ready: bool,
-    size: (u16, u16),
     active_order: Option<Vec<usize>>,
     index: Option<usize>,
     pending_steps: Vec<bool>,
@@ -153,8 +152,14 @@ impl Controller {
         }
     }
 
-    pub(crate) fn output_changed(&mut self) {
+    pub(crate) fn output_changed(&mut self, resized: bool) {
         self.active_order = None;
+        // Reflow invalidates history even if another resize undoes the size change.
+        if resized {
+            self.search = None;
+            self.index = None;
+            self.ready = false;
+        }
     }
 
     pub fn update(&mut self, terminal: &Terminal) -> Result<Update> {
@@ -163,13 +168,6 @@ impl Controller {
                 pending: false,
                 navigated: false,
             });
-        }
-        // Reflow discards Ghostty's history scan, unlike ordinary appended output.
-        let size = (terminal.cols()?, terminal.rows()?);
-        if size != self.size {
-            self.size = size;
-            self.ready = false;
-            self.active_order = None;
         }
         let search = match &mut self.search {
             Some(search) => search,
@@ -231,10 +229,7 @@ impl Controller {
 
     /// The search no longer applies to the terminal it ran on: a fresh snapshot replaced it.
     pub fn forget_terminal(&mut self) {
-        self.search = None;
-        self.active_order = None;
-        self.index = None;
-        self.ready = false;
+        self.output_changed(true);
         self.jump_to_match = false;
     }
 
