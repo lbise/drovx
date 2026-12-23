@@ -459,6 +459,9 @@ pub struct HostModel {
     pub bells: Vec<(String, String)>,
     /// Latest terminal-initiated copy, consumed once by the foreground UI.
     pub clipboard: Option<clipboard::ClipboardCopy>,
+    /// Window, host and shard focus can change while the worker awaits a copy.
+    pub clipboard_focused: bool,
+    pub clipboard_epoch: u64,
     /// Bumped whenever `activity` is dropped wholesale (on reconnect), so the UI starts its
     /// before-and-after comparison over instead of reading the gap as programs finishing.
     pub activity_epoch: u64,
@@ -1179,6 +1182,13 @@ impl Shared {
             change(&mut model);
             // Every change goes through here, so no path can leave a tab unsettled.
             model.settle_tabs();
+            if model
+                .clipboard
+                .as_ref()
+                .is_some_and(|copy| !clipboard::accepts(&model, &copy.session, &copy.block))
+            {
+                model.clipboard = None;
+            }
         }
         self.wake.notify();
     }
@@ -2286,15 +2296,16 @@ async fn handle_event(
                     event.session_id.as_deref(),
                     event.payload["block_id"].as_str(),
                 ) {
-                    let accepts = clipboard::accepts(
-                        &shared.model.lock().expect("host model"),
-                        session,
-                        block,
-                    );
-                    if accepts {
+                    let epoch = {
+                        let m = shared.model.lock().expect("host model");
+                        clipboard::accepts(&m, session, block).then_some(m.clipboard_epoch)
+                    };
+                    if let Some(epoch) = epoch {
                         match clipboard::read(control, session, &event.payload).await {
                             Ok(copy) => shared.update(|m| {
-                                if clipboard::accepts(m, &copy.session, &copy.block) {
+                                if m.clipboard_epoch == epoch
+                                    && clipboard::accepts(m, &copy.session, &copy.block)
+                                {
                                     m.clipboard = Some(copy);
                                 }
                             }),

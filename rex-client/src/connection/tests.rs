@@ -1342,6 +1342,74 @@ async fn refreshing_sessions_reads_the_list_and_selected_layout_then_sweeps_new_
     server.await.unwrap();
 }
 
+#[tokio::test]
+async fn clipboard_read_cannot_outlive_focus() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (client, mut ws) = tokio::join!(transport::control(&endpoint, None), async {
+        let mut ws = accept(&listener, "rex.control.v1").await;
+        welcome(&mut ws, 11).await;
+        ws
+    });
+    let view = serde_json::from_value(json!({"revision":1, "windows":[{
+        "window_id":"one", "focused_block_id":"shell",
+        "layers":[{"kind":"tiled","blocks":[{"block_id":"shell"}]}]
+    }]}))
+    .unwrap();
+    let shared = Shared {
+        wake: title_wake::HostWake::new(flume::unbounded().0),
+        model: Arc::new(Mutex::new(HostModel {
+            selected: Some(SESSION.into()),
+            views: HashMap::from([(SESSION.into(), view)]),
+            visible: true,
+            connected: true,
+            ..Default::default()
+        })),
+    };
+    shared.model.lock().unwrap().set_clipboard_focus(true);
+    let event = rexrs::Event {
+        seq: 1,
+        name: "block_event".into(),
+        session_id: Some(SESSION.into()),
+        payload: json!({"creator_name":activity::TERMINAL,"name":"clipboard_written",
+            "block_id":"shell","payload":{"id":42,"bytes":4}}),
+    };
+    let (result, ()) = tokio::join!(
+        async {
+            handle_event(
+                event,
+                &mut client.unwrap(),
+                &shared,
+                &mut HashMap::new(),
+                &mut ControlState::default(),
+                &mut Default::default(),
+                None,
+                &mut Default::default(),
+                &mut Default::default(),
+            )
+            .await
+        },
+        async {
+            let request = next(&mut ws).await;
+            {
+                let mut m = shared.model.lock().unwrap();
+                m.set_clipboard_focus(false);
+                m.set_clipboard_focus(true);
+            }
+            reply(
+                &mut ws,
+                &request,
+                2,
+                json!({"id":42,"data":"copy","total":4,"eof":true}),
+            )
+            .await;
+        }
+    );
+    result.unwrap();
+    let model = shared.model.lock().unwrap();
+    assert!(model.notice.is_none() && model.clipboard.is_none());
+}
+
 #[test]
 fn clipboard_events_are_not_replaced_by_a_view_snapshot() {
     let state = ControlState {

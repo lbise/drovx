@@ -23,10 +23,34 @@ pub fn is_copy(payload: &Value) -> bool {
         )
 }
 
+impl HostModel {
+    /// Invalidate queued and in-flight copies even if focus returns before the next poll.
+    pub fn set_clipboard_focus(&mut self, focused: bool) {
+        if self.clipboard_focused != focused {
+            self.clipboard_focused = focused;
+            self.clipboard_epoch += 1;
+            self.clipboard = None;
+        }
+    }
+}
+
 /// Only the terminal the user is interacting with may change the clipboard. The UI
 /// checks window focus again when it consumes the result, after any asynchronous read.
 pub fn accepts(model: &HostModel, session: &str, block: &str) -> bool {
-    model.visible && model.selected.as_deref() == Some(session) && model.focused() == Some(block)
+    model.clipboard_focused
+        && model.connected
+        && model.visible
+        && model.selected.as_deref() == Some(session)
+        && model.focused() == Some(block)
+        && model.window().is_some_and(|window| {
+            window.layers.iter().any(|layer| {
+                layer
+                    .blocks
+                    .iter()
+                    .any(|b| b.block_id.as_deref() == Some(block))
+                    && crate::layout::block_visible(window, layer, block)
+            })
+        })
 }
 
 pub async fn read(control: &mut Client, session: &str, payload: &Value) -> Result<ClipboardCopy> {

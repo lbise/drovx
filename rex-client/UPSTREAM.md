@@ -18,6 +18,7 @@ Not copied: `build.rs` (only the probes read its variables), `vendor/`, examples
 
 - `tests/*.rs`: `rex_rune::` became `rex_client::`.
 - `src/connection.rs`: `Options` sets `name = "rex-rune"`, since clap's default is the package name. `--version` stays `rex-rune X.Y.Z`.
+- `src/connection.rs`, `src/connection/clipboard.rs`, `src/connection/tests.rs`: invalidate queued and in-flight clipboard writes when the terminal loses focus or is hidden.
 - `src/connection/download_tests.rs`: the request's argument keys are compared sorted. In this workspace, PsychoScript turns on serde_json's `preserve_order`, so keys keep their insertion order. Object order doesn't matter to the server, and the app already ran with that feature before the copy.
 
 Log targets now start with `rex_client::` instead of `rex_rune::`.
