@@ -26,7 +26,7 @@ The installer tests need `desktop-file-install` and `desktop-file-validate`: `de
 
 ## Porting an upstream fix
 
-1. In a rex-rune checkout, look at what changed from the recorded revision: `git diff 59d37c34ede864c5adce9afb396779a99c30e5fa <new> -- src tests ':!src/app' ':!src/main.rs' ':!src/bin'`. Also check `Cargo.toml` for dependency changes.
+1. In a rex-rune checkout, look at what changed from the recorded revision: `git diff 59d37c34ede864c5adce9afb396779a99c30e5fa <new> -- src tests packaging/keys/release.pub packaging/keys/release-backup.pub resources/dev.shuv.rex-rune.desktop resources/icons scripts/install-desktop.sh ':!src/app' ':!src/main.rs' ':!src/bin' ':!tests/private' ':!resources/icons/README.md'`. That covers every path copied here. Also check `Cargo.toml` for dependency changes.
 2. Apply the parts drovx wants here (`git apply --directory=rex-client`, or by hand), keeping the changes listed above. Rename `rex_rune::` to `rex_client::` in any new integration tests.
 3. If you take a whole upstream revision, update the revision and version above, `version` in `Cargo.toml`, and the root `Cargo.toml` patches together. After a partial port, list the commits you ported here.
 4. Run `cargo test --workspace --locked` and `cargo clippy --workspace --all-targets --locked -- -D warnings`.

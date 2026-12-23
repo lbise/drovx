@@ -46,5 +46,10 @@ debug = 1
 debug = false
 opt-level = 2
 
+# "*" skips workspace members. rex-client was a git dependency until #68: keep it built like one.
+[profile.dev.package.rex-client]
+debug = false
+opt-level = 2
+
 [profile.release]
 lto = "thin"

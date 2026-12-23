@@ -12,10 +12,10 @@ serde = { version = "1", features = ["derive"] }
 tempfile = "3"
 url = "2"
 ureq = { version = "3.5", default-features = false, features = ["rustls"] }
-# Its terminal state (patched to rex-rune's copy in the workspace).
-ghostty-vt = { version = "=0.8.0", features = ["png"] }
 # Rex's protocol, connection and terminal library, copied from rex-rune without its UI.
 rex-client = { path = "../rex-client" }
+# Its terminal state (patched to rex-rune's copy in the workspace).
+ghostty-vt = { version = "=0.8.0", features = ["png"] }
 rune.workspace = true
 
 # Markdown (code, diff fences, Mermaid, tables) for `ui.markdown`.
