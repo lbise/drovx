@@ -15,9 +15,29 @@ pub struct Match {
     pub end: (u16, u16),
 }
 
+/// The caller assigns a fresh id for every search, even when returning to an earlier needle.
+#[derive(Clone, Debug, Default)]
+pub struct Query {
+    pub id: u64,
+    pub needle: String,
+}
+
+impl Query {
+    pub fn new(id: u64, needle: impl Into<String>) -> Self {
+        Self {
+            id,
+            needle: needle.into(),
+        }
+    }
+}
+
 /// What a frame shows of a search.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Results {
+    /// The id supplied with the search command, retained across snapshot restores.
+    pub query_id: u64,
+    /// Whether the count is complete for this frame, rather than a partial count.
+    pub complete: bool,
     /// Matches on screen.
     pub matches: Vec<Match>,
     /// The selected match, when it is on screen.
@@ -34,8 +54,9 @@ impl Results {
         selected: Option<Match>,
         index: Option<usize>,
         total: usize,
-        cols: usize,
-        rows: usize,
+        (cols, rows): (usize, usize),
+        query_id: u64,
+        complete: bool,
     ) -> Self {
         let mut by_row = vec![Vec::new(); rows];
         for found in &matches {
@@ -65,6 +86,8 @@ impl Results {
             selected,
             index,
             total,
+            query_id,
+            complete,
             rows: by_row,
         }
     }
@@ -79,81 +102,122 @@ impl Results {
 /// was typed for, so a pane that reconnects to a fresh snapshot is searched again.
 #[derive(Default)]
 pub struct Controller {
-    needle: String,
+    query: Query,
     search: Option<Search>,
-    settled: bool,
+    // Live output can make the count partial again, but must not block navigation.
+    ready: bool,
+    index: Option<usize>,
+    pending_steps: Vec<bool>,
+    jump_to_match: bool,
+}
+
+pub struct Update {
+    pub pending: bool,
+    pub navigated: bool,
 }
 
 impl Controller {
-    /// Whether a non-empty search needle is currently configured.
-    pub fn has_needle(&self) -> bool {
-        !self.needle.is_empty()
-    }
-
-    /// Whether the current needle has completed its scan against the current terminal.
-    pub fn is_settled(&self) -> bool {
-        self.settled || self.needle.is_empty()
-    }
-
-    /// Searches for `needle` (empty stops searching) in `terminal`, or in the terminal a
-    /// snapshot brings later.
-    pub fn set_needle(&mut self, terminal: Option<&Terminal>, needle: String) -> Result<()> {
-        self.needle = needle;
-        self.settled = self.needle.is_empty();
+    /// Search this terminal or the one a snapshot brings later. Empty stops searching.
+    pub fn set_query(&mut self, terminal: Option<&Terminal>, query: Query) -> Result<()> {
+        self.cancel_navigation();
+        self.query = query;
+        self.index = None;
+        self.ready = false;
         match (terminal, &mut self.search) {
-            (Some(terminal), Some(search)) if !self.needle.is_empty() => {
-                search.set_needle(terminal, Some(&self.needle))?;
+            (Some(terminal), Some(search)) if !self.query.needle.is_empty() => {
+                search.set_needle(terminal, Some(&self.query.needle))?;
             }
             _ => self.search = None,
         }
         Ok(())
     }
 
-    /// Selects the next older match (`older`) or the next newer one, wrapping around.
-    pub fn step(&mut self, terminal: &Terminal, older: bool) -> Result<()> {
-        if let Some(search) = &mut self.search {
-            if older {
-                search.select_next(terminal)?;
-            } else {
-                search.select_prev(terminal)?;
-            }
-        }
-        Ok(())
+    pub(crate) fn cancel_navigation(&mut self) {
+        self.pending_steps.clear();
+        self.jump_to_match = false;
     }
 
-    /// Makes one bounded unit of progress, feeding terminal changes when needed. Returns whether
-    /// more work remains, so the data worker schedules another tick without blocking I/O.
-    pub fn update(&mut self, terminal: &Terminal) -> Result<bool> {
-        if self.needle.is_empty() {
-            return Ok(false);
+    /// A subsequent copy motion cancels the deferred cursor jump, not Find steps.
+    pub(crate) fn defer_copy_jump(&mut self, to_match: bool) {
+        self.jump_to_match = to_match && !self.ready && !self.query.needle.is_empty();
+    }
+
+    /// Apply steps on the next render so output cannot scroll a new selection away
+    /// between the command and its first frame. Never save Enter on a completed miss.
+    pub fn step(&mut self, older: bool) {
+        if !self.query.needle.is_empty() && (!self.ready || self.index.is_some()) {
+            self.pending_steps.push(older);
+        }
+    }
+
+    pub fn update(&mut self, terminal: &Terminal) -> Result<Update> {
+        if self.query.needle.is_empty() {
+            return Ok(Update {
+                pending: false,
+                navigated: false,
+            });
         }
         let search = match &mut self.search {
             Some(search) => search,
             None => {
                 let mut search = Search::new(terminal)?;
-                search.set_needle(terminal, Some(&self.needle))?;
+                search.set_needle(terminal, Some(&self.query.needle))?;
                 self.search.insert(search)
             }
         };
-        let status = match search.status()? {
-            Status::Running => search.tick()?,
-            Status::FeedRequired | Status::Complete => {
-                search.feed(terminal)?;
-                search.status()?
+
+        // Keep the larger scan budget for pending navigation, in either copy mode.
+        let navigating = self.jump_to_match || !self.pending_steps.is_empty();
+        let budget = if navigating && !self.ready { 64 } else { 1 };
+        // Ticks only read Ghostty's copy. Reconcile new output before using its hits.
+        search.feed(terminal)?;
+        for _ in 0..budget {
+            match search.status()? {
+                Status::Running => {
+                    search.tick()?;
+                }
+                Status::FeedRequired => search.feed(terminal)?,
+                Status::Complete => break,
             }
-        };
-        if search.selected_index()?.is_none() && search.total_matches()? > 0 {
-            search.select_next(terminal)?;
         }
-        let pending = status != Status::Complete;
-        self.settled = !pending;
-        Ok(pending)
+        self.ready |= search.status()? == Status::Complete;
+
+        let total = search.total_matches()?;
+        let navigated = self.ready && navigating && total > 0;
+        self.index = None;
+        if total > 0 {
+            let order = screen_order(terminal, search, total)?;
+            let initial = search.selected_index()?.is_none();
+            if initial {
+                select(terminal, search, &order, true)?;
+            }
+            if self.ready {
+                for older in self.pending_steps.drain(..) {
+                    select(terminal, search, &order, older)?;
+                }
+            }
+            if initial || navigated {
+                // The viewport may have changed since the last feed.
+                search.feed(terminal)?;
+            }
+            self.index = search.selected_index()?.map(|raw| rank(&order, raw));
+        }
+        if self.ready {
+            self.jump_to_match = false;
+            self.pending_steps.clear();
+        }
+        Ok(Update {
+            pending: search.status()? != Status::Complete,
+            navigated,
+        })
     }
 
     /// The search no longer applies to the terminal it ran on: a fresh snapshot replaced it.
     pub fn forget_terminal(&mut self) {
         self.search = None;
-        self.settled = self.needle.is_empty();
+        self.index = None;
+        self.ready = false;
+        self.jump_to_match = false;
     }
 
     /// The selected match's starting cell in full-screen (scrollback + active) coordinates,
@@ -183,12 +247,64 @@ impl Controller {
         Ok(Some(Results::new(
             matches,
             selected,
-            search.selected_index()?,
+            self.index,
             search.total_matches()?,
-            usize::from(terminal.cols()?),
-            usize::from(terminal.rows()?),
+            (usize::from(terminal.cols()?), usize::from(terminal.rows()?)),
+            self.query.id,
+            search.status()? == Status::Complete,
         )))
     }
+}
+
+// Ghostty can enumerate active pages of a restored terminal in reverse page order.
+// Bound this correction: never materialize an entire scrollback of matches per frame.
+fn screen_order(terminal: &Terminal, search: &Search, total: usize) -> Result<Vec<usize>> {
+    if !(2..=64).contains(&total) {
+        return Ok(Vec::new());
+    }
+    let mut hits = Vec::with_capacity(total);
+    for (i, hit) in search.matches(terminal)?.into_iter().enumerate() {
+        let Some(p) = terminal.point_from_grid_ref(&hit.start(), PointSpace::Screen)? else {
+            return Ok(Vec::new());
+        };
+        hits.push(((p.y, p.x), i));
+    }
+    if hits.is_sorted_by_key(|&(pos, _)| std::cmp::Reverse(pos)) {
+        return Ok(Vec::new());
+    }
+    hits.sort_unstable_by_key(|&(pos, _)| std::cmp::Reverse(pos));
+    Ok(hits.into_iter().map(|(_, i)| i).collect())
+}
+
+fn rank(order: &[usize], raw: usize) -> usize {
+    order.iter().position(|&i| i == raw).unwrap_or(raw)
+}
+
+/// Ghostty scrolls when it selects, even on wraparound to a single hit.
+fn select(terminal: &Terminal, search: &mut Search, order: &[usize], older: bool) -> Result<()> {
+    // For out-of-order pages, walk Ghostty's relative API to the adjacent screen hit.
+    let len = order.len();
+    let target = if order.is_empty() {
+        None
+    } else {
+        let index = match search.selected_index()? {
+            None => 0,
+            Some(raw) if older => (rank(order, raw) + 1) % len,
+            Some(raw) => (rank(order, raw) + len - 1) % len,
+        };
+        Some(order[index])
+    };
+    for _ in 0..len.max(1) {
+        if older {
+            search.select_next(terminal)?;
+        } else {
+            search.select_prev(terminal)?;
+        }
+        if target.is_none() || search.selected_index()? == target {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// A match's cells on screen, cut to the viewport; none when it is off screen.
@@ -219,7 +335,7 @@ mod tests {
 
     fn finish(search: &mut Controller, terminal: &Terminal) {
         for _ in 0..10_000 {
-            if !search.update(terminal).unwrap() {
+            if !search.update(terminal).unwrap().pending {
                 return;
             }
         }
@@ -237,7 +353,9 @@ mod tests {
         terminal.vt_write(b"needle one\r\nother\r\nneedle two\r\nlast");
         let mut search = Controller::default();
         assert_eq!(search.results(&terminal).unwrap(), None);
-        search.set_needle(Some(&terminal), "needle".into()).unwrap();
+        search
+            .set_query(Some(&terminal), Query::new(1, "needle"))
+            .unwrap();
         finish(&mut search, &terminal);
         let results = search.results(&terminal).unwrap().unwrap();
         assert_eq!(results.total, 2);
@@ -250,12 +368,14 @@ mod tests {
         assert_eq!(results.on_row(1), [(0, 5, true)]);
 
         // The older match is in scrollback: selecting it scrolls it into view.
-        search.step(&terminal, true).unwrap();
+        search.step(true);
+        finish(&mut search, &terminal);
         let results = search.results(&terminal).unwrap().unwrap();
         assert_eq!(results.index, Some(1));
         let selected = results.selected.expect("scrolled into view");
         assert_eq!((selected.start.0, selected.end.0), (0, 5));
-        search.step(&terminal, false).unwrap();
+        search.step(false);
+        finish(&mut search, &terminal);
         assert_eq!(search.results(&terminal).unwrap().unwrap().index, Some(0));
 
         // New output is searched too.
@@ -263,7 +383,7 @@ mod tests {
         finish(&mut search, &terminal);
         assert_eq!(search.results(&terminal).unwrap().unwrap().total, 3);
 
-        search.set_needle(Some(&terminal), String::new()).unwrap();
+        search.set_query(Some(&terminal), Query::default()).unwrap();
         assert_eq!(search.results(&terminal).unwrap(), None);
     }
 
@@ -276,7 +396,7 @@ mod tests {
         };
         let mut search = Controller::default();
         let first = Terminal::new(options).unwrap();
-        search.set_needle(None, "abc".into()).unwrap();
+        search.set_query(None, Query::new(1, "abc")).unwrap();
         assert_eq!(search.results(&first).unwrap(), None, "no terminal yet");
         finish(&mut search, &first);
         assert_eq!(search.results(&first).unwrap().unwrap().total, 0);
@@ -309,9 +429,12 @@ mod tests {
         }
         terminal.vt_write(b"needle bottom\r\n");
         let mut search = Controller::default();
-        search.set_needle(Some(&terminal), "needle".into()).unwrap();
+        search
+            .set_query(Some(&terminal), Query::new(1, "needle"))
+            .unwrap();
         finish(&mut search, &terminal);
-        search.step(&terminal, true).unwrap();
+        search.step(true);
+        finish(&mut search, &terminal);
         let results = search.results(&terminal).unwrap().unwrap();
         assert_eq!(results.total, 2);
         let older = Match {
@@ -326,12 +449,7 @@ mod tests {
         );
     }
 
-    /// Ghostty's search picks an older match first, and then walks toward newer ones, once a
-    /// terminal restored from a snapshot has been resized. Every match is still reached. Its
-    /// internals decide this (`terminal/search/screen.zig`), and a pane this client owns meets
-    /// it whenever it resizes after attaching, so it wants an upstream fix.
     #[test]
-    #[ignore = "Ghostty's search order on a restored, resized terminal; see the comment"]
     fn a_restored_and_resized_terminal_selects_the_newest_match_first() {
         let mut restored = Terminal::new(ghostty_vt::TerminalOptions {
             cols: 80,
@@ -353,7 +471,9 @@ mod tests {
         let terminal = stream.terminal.as_ref().unwrap();
         let mut search = Controller::default();
         for needle in ["n", "ne", "nee", "need", "needl", "needle"] {
-            search.set_needle(Some(terminal), needle.into()).unwrap();
+            search
+                .set_query(Some(terminal), Query::new(1, needle))
+                .unwrap();
             search.update(terminal).unwrap();
         }
         finish(&mut search, terminal);

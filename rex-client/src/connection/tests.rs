@@ -33,6 +33,8 @@ mod ports_tests;
 mod program_resume_tests;
 #[path = "prompt_wire_tests.rs"]
 mod prompt_wire_tests;
+#[path = "search_tests.rs"]
+mod search_tests;
 #[path = "server_controls_tests.rs"]
 mod server_controls_tests;
 #[path = "server_info_tests.rs"]
@@ -2326,11 +2328,11 @@ async fn searching_needs_no_server_while_the_host_reconnects() {
     // A refused TCP connection takes longer on Windows. Observe the retry state rather
     // than assuming the first connection attempt has finished after 200 ms.
     until(&host, |m| m.status.starts_with("Disconnected")).await;
-    send(Command::Search("needle".into()));
+    send(Command::Search(search::Query::new(1, "needle")));
     send(Command::SearchStep(true));
     send(Command::PromptStep(true));
     send(Command::PromptStep(false));
-    send(Command::Search(String::new()));
+    send(Command::Search(search::Query::default()));
     // A reply to the next command proves the preceding searches were consumed.
     let (reply, ticket) = tokio::sync::oneshot::channel();
     host.commands
@@ -2375,7 +2377,7 @@ async fn a_worker_gets_its_search_whatever_the_control_connection_is_doing() {
     assert!(forward_search(
         &workers,
         "b",
-        &Command::Search("needle".into())
+        &Command::Search(search::Query::new(42, "needle"))
     ));
     assert!(forward_search(&workers, "b", &Command::SearchStep(false)));
     assert!(forward_search(&workers, "b", &Command::PromptStep(true)));
@@ -2387,7 +2389,7 @@ async fn a_worker_gets_its_search_whatever_the_control_connection_is_doing() {
     assert!(!forward_search(&workers, "b", &Command::Reconnect));
     assert!(matches!(
         received.try_recv(),
-        Ok(DataCommand::Search(needle)) if needle == "needle"
+        Ok(DataCommand::Search(query)) if query.id == 42 && query.needle == "needle"
     ));
     assert!(matches!(
         received.try_recv(),
@@ -3039,7 +3041,7 @@ async fn copy_mode_search_to_match_and_steps_settle_when_queued_without_pre_tick
             // Case 1: Queue DataCommand::Search + CopyModeOp::ToMatch in the same burst
             // with zero pre-tick (mirrors `/` + fast typing + Enter within 16ms).
             cmd_tx
-                .send(DataCommand::Search("needle-03".into()))
+                .send(DataCommand::Search(search::Query::new(1, "needle-03")))
                 .unwrap();
             cmd_tx
                 .send(DataCommand::CopyMode(CopyModeInput {
@@ -3072,7 +3074,9 @@ async fn copy_mode_search_to_match_and_steps_settle_when_queued_without_pre_tick
 
             // Case 2: Queue DataCommand::Search + ToMatch + SearchStep(true) in one burst
             // (mirrors `2n` re-opening `find.last` without an open find bar).
-            cmd_tx.send(DataCommand::Search("needle".into())).unwrap();
+            cmd_tx
+                .send(DataCommand::Search(search::Query::new(2, "needle")))
+                .unwrap();
             cmd_tx
                 .send(DataCommand::CopyMode(CopyModeInput {
                     generation,
@@ -3106,7 +3110,7 @@ async fn copy_mode_search_to_match_and_steps_settle_when_queued_without_pre_tick
 
             // Case 3: A manual motion queued before the search settles cancels the pending jump.
             cmd_tx
-                .send(DataCommand::Search("needle-03".into()))
+                .send(DataCommand::Search(search::Query::new(3, "needle-03")))
                 .unwrap();
             cmd_tx
                 .send(DataCommand::CopyMode(CopyModeInput {
@@ -3239,7 +3243,9 @@ async fn search_step_with_copy_mode_off_is_never_dropped_while_unsettled() {
             let generation = model.lock().unwrap().restore_generation;
 
             // (a) Copy mode OFF: establish an active search (`total == 3`, `index == Some(0)`).
-            cmd_tx.send(DataCommand::Search("needle".into())).unwrap();
+            cmd_tx
+                .send(DataCommand::Search(search::Query::new(4, "needle")))
+                .unwrap();
             wait_for(&model, &wake_rx, |m| {
                 m.frame.as_ref().is_some_and(|f| {
                     f.search
@@ -3249,11 +3255,13 @@ async fn search_step_with_copy_mode_off_is_never_dropped_while_unsettled() {
             })
             .await;
 
-            // Re-send `Search("needle")` (which marks `settled = false` while keeping the active
+            // Re-send `Search("needle")` (which marks `ready = false` while keeping the active
             // `Search` instance) followed immediately by `SearchStep(true)` in the same burst,
             // plus streaming terminal output, with copy mode OFF. The step must NOT be dropped.
             push_tx.send(b"\r\nextra output".to_vec()).unwrap();
-            cmd_tx.send(DataCommand::Search("needle".into())).unwrap();
+            cmd_tx
+                .send(DataCommand::Search(search::Query::new(5, "needle")))
+                .unwrap();
             cmd_tx.send(DataCommand::SearchStep(true)).unwrap();
             wait_for(&model, &wake_rx, |m| {
                 m.frame.as_ref().is_some_and(|f| {
@@ -3276,8 +3284,12 @@ async fn search_step_with_copy_mode_off_is_never_dropped_while_unsettled() {
                     op: CopyModeOp::Begin,
                 }))
                 .unwrap();
-            cmd_tx.send(DataCommand::Search(String::new())).unwrap();
-            cmd_tx.send(DataCommand::Search("needle".into())).unwrap();
+            cmd_tx
+                .send(DataCommand::Search(search::Query::new(6, String::new())))
+                .unwrap();
+            cmd_tx
+                .send(DataCommand::Search(search::Query::new(7, "needle")))
+                .unwrap();
             cmd_tx
                 .send(DataCommand::CopyMode(CopyModeInput {
                     generation,

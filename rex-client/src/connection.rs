@@ -1,6 +1,6 @@
 //! One control connection per host; stable, independently streamed terminals by block ID.
 use crate::{
-    terminal::{Frame, Renderer, TerminalStream},
+    terminal::{Frame, Renderer, TerminalStream, search},
     transport::{self, Client},
     wire,
 };
@@ -187,7 +187,7 @@ pub enum Command {
     Resize(u16, u16, u16, u16),
     Scroll(isize),
     /// Search the terminal's screen and scrollback for this text; empty stops searching.
-    Search(String),
+    Search(search::Query),
     /// Select the next older search match (`true`) or the next newer one.
     SearchStep(bool),
     /// Move this client viewport to the previous (true) or next OSC 133 prompt.
@@ -1254,7 +1254,7 @@ enum DataCommand {
     CopyMode(crate::terminal::copy_mode::CopyModeInput),
     Visible(bool),
     Scroll(isize),
-    Search(String),
+    Search(search::Query),
     SearchStep(bool),
     PromptStep(bool),
     Bottom,
@@ -3434,7 +3434,7 @@ fn reject_navigation(shared: &Shared, id: u64) {
 /// False for any other command.
 fn forward_search(workers: &HashMap<String, PaneWorker>, block: &str, command: &Command) -> bool {
     let command = match command {
-        Command::Search(needle) => DataCommand::Search(needle.clone()),
+        Command::Search(query) => DataCommand::Search(query.clone()),
         Command::SearchStep(older) => DataCommand::SearchStep(*older),
         Command::PromptStep(older) => DataCommand::PromptStep(*older),
         Command::CursorStyle(shape) => DataCommand::CursorStyle(*shape),
@@ -4153,8 +4153,8 @@ async fn handle_command(
                     let _ = worker.commands.send(DataCommand::Scroll(delta));
                     return Ok(CommandEffect::None);
                 }
-                Command::Search(needle) => {
-                    let _ = worker.commands.send(DataCommand::Search(needle));
+                Command::Search(query) => {
+                    let _ = worker.commands.send(DataCommand::Search(query));
                     return Ok(CommandEffect::None);
                 }
                 Command::SearchStep(older) => {
@@ -4401,7 +4401,6 @@ async fn run_data(
             let mut socket = socket.context("data socket")?;
             let stream = stream.as_mut().context("terminal stream")?;
             let selection = selection.as_mut().context("selection controller")?;
-            let mut pending_copy_search: Option<PendingCopySearch> = None;
             let mut ack_slot: Option<Arc<AtomicU64>> = None;
             let mut output_ack = 0;
             let mut dirty = true;
@@ -4448,28 +4447,21 @@ async fn run_data(
                                     if let Some(yank) = outcome.yank {
                                         pending_yank = Some(yank);
                                     }
-                                    if is_to_match && search.has_needle() && !search.is_settled() {
-                                        pending_copy_search = Some(PendingCopySearch {
-                                            epoch: input.epoch,
-                                            steps: Vec::new(),
-                                        });
-                                    } else {
-                                        pending_copy_search = None;
-                                    }
+                                    search.defer_copy_jump(is_to_match);
                                     dirty = true;
                                 }
                                 Ok(_) => {}
                                 Err(error) => {
-                                    pending_copy_search = None;
                                     fail_copy_mode(&mut copy_mode, &shared, error);
                                     dirty = true;
                                 }
                             }
                         },
                         Ok(DataCommand::Visible(value)) => { if value && !visible { dirty = true; } else if !value && let Some(terminal) = &stream.terminal { selection.stop(terminal)?; } visible = value; }
-                        Ok(DataCommand::Scroll(delta)) => if let Some(terminal) = &mut stream.terminal {
+                        Ok(DataCommand::Scroll(delta)) => {
+                            search.cancel_navigation();
+                            let Some(terminal) = &mut stream.terminal else { continue; };
                             prompt_anchor = false;
-                            pending_copy_search = None;
                             let before = terminal.scrollbar()?.offset as usize;
                             terminal.scroll_viewport(ghostty_vt::terminal::ScrollViewport::Delta(delta));
                             selection.after_scroll(terminal)?;
@@ -4479,8 +4471,9 @@ async fn run_data(
                             dirty = true;
                         },
                         Ok(DataCommand::CursorStyle(shape)) => { cursor_style = shape; stream.set_cursor_style(shape)?; dirty = true; },
-                        Ok(DataCommand::PromptStep(older)) => if let Some(terminal) = &mut stream.terminal {
-                            pending_copy_search = None;
+                        Ok(DataCommand::PromptStep(older)) => {
+                            search.cancel_navigation();
+                            let Some(terminal) = &mut stream.terminal else { continue; };
                             let before = terminal.scrollbar()?.offset;
                             terminal.scroll_viewport(ghostty_vt::terminal::ScrollViewport::DeltaPrompt(if older { -1 } else { 1 }));
                             if terminal.scrollbar()?.offset != before {
@@ -4492,9 +4485,10 @@ async fn run_data(
                             }
                             dirty = true;
                         },
-                        Ok(DataCommand::Bottom) => if let Some(terminal) = &mut stream.terminal {
+                        Ok(DataCommand::Bottom) => {
+                            search.cancel_navigation();
+                            let Some(terminal) = &mut stream.terminal else { continue; };
                             prompt_anchor = false;
-                            pending_copy_search = None;
                             terminal.scroll_viewport(ghostty_vt::terminal::ScrollViewport::Bottom);
                             if let Err(error) = copy_mode.after_scroll_bottom(terminal) {
                                 fail_copy_mode(&mut copy_mode, &shared, error);
@@ -4502,42 +4496,17 @@ async fn run_data(
                             dirty = true;
                         },
                         // A search that fails is dropped with a notice; the terminal's stream is not its to end.
-                        Ok(DataCommand::Search(needle)) => {
+                        Ok(DataCommand::Search(query)) => {
                             prompt_anchor = false;
-                            pending_copy_search = None;
-                            if let Err(error) = search.set_needle(stream.terminal.as_ref(), needle) {
+                            if let Err(error) = search.set_query(stream.terminal.as_ref(), query) {
                                 search = Default::default();
                                 shared.update(|m| m.notice = Some(format!("Search failed: {error:#}")));
                             }
                             dirty = true;
                         }
-                        // Ghostty scrolls the selected match into view.
-                        Ok(DataCommand::SearchStep(older)) => if let Some(terminal) = &mut stream.terminal {
+                        Ok(DataCommand::SearchStep(older)) => {
                             prompt_anchor = false;
-                            if search.has_needle()
-                                && !search.is_settled()
-                                && let Some(epoch) = copy_mode.active_epoch()
-                            {
-                                pending_copy_search
-                                    .get_or_insert(PendingCopySearch {
-                                        epoch,
-                                        steps: Vec::new(),
-                                    })
-                                    .steps
-                                    .push(older);
-                            } else {
-                                if let Err(error) = search.step(terminal, older) {
-                                    search = Default::default();
-                                    pending_copy_search = None;
-                                    shared.update(|m| m.notice = Some(format!("Search failed: {error:#}")));
-                                }
-                                selection.after_scroll(terminal)?;
-                                if copy_mode.is_active()
-                                    && let Err(error) = copy_mode.move_to_match(terminal, &search)
-                                {
-                                    fail_copy_mode(&mut copy_mode, &shared, error);
-                                }
-                            }
+                            search.step(older);
                             dirty = true;
                         },
                         Ok(DataCommand::Reconnect) => { shared.status("Reconnecting terminal…", false); return Ok(false); }
@@ -4548,54 +4517,22 @@ async fn run_data(
                         if stream.render_held(Instant::now())? { continue; }
                         if let Some(terminal) = &mut stream.terminal {
                             selection.tick(terminal)?;
-                            let mut search_pending = match search.update(terminal) {
-                                Ok(pending) => pending,
+                            let search_pending = match search.update(terminal) {
+                                Ok(update) => {
+                                    if update.navigated {
+                                        selection.after_scroll(terminal)?;
+                                        if let Err(error) = copy_mode.move_to_match(terminal, &search) {
+                                            fail_copy_mode(&mut copy_mode, &shared, error);
+                                        }
+                                    }
+                                    update.pending
+                                }
                                 Err(error) => {
                                     search = Default::default();
-                                    pending_copy_search = None;
                                     shared.update(|m| m.notice = Some(format!("Search failed: {error:#}")));
                                     false
                                 }
                             };
-                            if search_pending && pending_copy_search.is_some() {
-                                for _ in 0..64 {
-                                    match search.update(terminal) {
-                                        Ok(false) => {
-                                            search_pending = false;
-                                            break;
-                                        }
-                                        Ok(true) => {}
-                                        Err(error) => {
-                                            search = Default::default();
-                                            pending_copy_search = None;
-                                            shared.update(|m| m.notice = Some(format!("Search failed: {error:#}")));
-                                            search_pending = false;
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-                            if !search_pending
-                                && let Some(pending) = pending_copy_search.take()
-                                && copy_mode.active_epoch() == Some(pending.epoch)
-                                && search.has_needle()
-                            {
-                                let mut failed = false;
-                                for older in pending.steps {
-                                    if let Err(error) = search.step(terminal, older) {
-                                        search = Default::default();
-                                        shared.update(|m| m.notice = Some(format!("Search failed: {error:#}")));
-                                        failed = true;
-                                        break;
-                                    }
-                                }
-                                if !failed {
-                                    selection.after_scroll(terminal)?;
-                                    if let Err(error) = copy_mode.move_to_match(terminal, &search) {
-                                        fail_copy_mode(&mut copy_mode, &shared, error);
-                                    }
-                                }
-                            }
                             if let Err(error) = copy_mode.sync(terminal) {
                                 fail_copy_mode(&mut copy_mode, &shared, error);
                             }
@@ -4656,12 +4593,6 @@ async fn run_data(
             }
         }
     }
-}
-
-/// Queued copy-mode jump/steps waiting for an in-flight search scan to settle.
-struct PendingCopySearch {
-    epoch: u64,
-    steps: Vec<bool>,
 }
 
 async fn open_data(

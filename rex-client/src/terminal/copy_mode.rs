@@ -1719,7 +1719,7 @@ mod tests {
 
     fn finish_search(search: &mut search::Controller, term: &Terminal) {
         for _ in 0..10_000 {
-            if !search.update(term).unwrap() {
+            if !search.update(term).unwrap().pending {
                 return;
             }
         }
@@ -3070,7 +3070,9 @@ mod tests {
         term.vt_write(b"last target here");
 
         let mut search = search::Controller::default();
-        search.set_needle(Some(&term), "target".into()).unwrap();
+        search
+            .set_query(Some(&term), search::Query::new(1, "target"))
+            .unwrap();
         finish_search(&mut search, &term);
 
         let mut ctrl = Controller::default();
@@ -3093,7 +3095,8 @@ mod tests {
             cmd(1, 3, None, CopyModeOp::Select(CopyUnit::Char)),
         )
         .unwrap();
-        search.step(&term, true).unwrap();
+        search.step(true);
+        finish_search(&mut search, &term);
         ctrl.move_to_match(&mut term, &search).unwrap();
         // "first target here" -> 't' is at col 6 on row 0.
         assert_eq!(cursor_screen(&ctrl), (6, 0));

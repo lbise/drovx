@@ -243,7 +243,7 @@ async fn run() -> Result<()> {
         for (command, anchored) in [
             (Command::Scroll(-1), false),
             (Command::PromptStep(true), true),
-            (Command::Search(String::new()), false),
+            (Command::Search(Default::default()), false),
             (Command::PromptStep(true), true),
             (Command::SearchStep(true), false),
             (Command::PromptStep(true), true),
