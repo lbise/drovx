@@ -264,6 +264,65 @@ async fn pending_step_survives_failed_resume_and_fresh_snapshot() {
 }
 
 #[tokio::test]
+async fn resize_requires_a_new_first_scan_before_stepping() {
+    let text = format!(
+        "hit older\r\n{}hit newest\r\n{}",
+        "log\r\n".repeat(1_000),
+        "log\r\n".repeat(19_000)
+    );
+    with_pane(120, 24, &text, async |pane, mut ws| {
+        pane.search(1, "hit");
+        // Expedite the first scan without changing the final selection.
+        pane.send(DataCommand::SearchStep(true));
+        pane.send(DataCommand::SearchStep(false));
+        selected(&*pane.results(1, true).await, 0, 2, "hit newest");
+        ws.send(Message::Binary(
+            b"\x1b_rex1;1;{\"type\":\"resize\",\"cols\":100,\"rows\":20}\x1b\\"
+                .to_vec()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        let partial = pane.results(1, false).await;
+        assert_eq!(partial.cols, 100);
+        assert!(partial.search.as_ref().unwrap().total < 2);
+        pane.send(DataCommand::SearchStep(true));
+        selected(&*pane.results(1, true).await, 1, 2, "hit older");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn new_output_across_restored_pages_keeps_newest_first_order() {
+    with_pane(120, 40, "waiting", async |pane, mut ws| {
+        pane.search(1, "error");
+        pane.results(1, true).await;
+        let lines: String = (1..=64).map(|n| format!("\r\nerror {n}")).collect();
+        ws.send(Message::Binary(lines.into_bytes().into()))
+            .await
+            .unwrap();
+        let frame = pane.frame(|f| f.search.as_ref().unwrap().total == 64).await;
+        selected(&frame, 0, 64, "error 64");
+        ws.send(Message::Binary(b"\r\nerror 65".to_vec().into()))
+            .await
+            .unwrap();
+        let frame = pane.frame(|f| f.search.as_ref().unwrap().total == 65).await;
+        selected(&frame, 1, 65, "error 64");
+
+        pane.search(2, "");
+        pane.search(3, "error");
+        pane.send(DataCommand::SearchStep(true));
+        selected(&*pane.results(3, true).await, 1, 65, "error 64");
+        pane.send(DataCommand::SearchStep(false));
+        let frame = pane
+            .frame(|f| f.search.as_ref().unwrap().index == Some(0))
+            .await;
+        selected(&frame, 0, 65, "error 65");
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn viewport_commands_cancel_queued_steps() {
     with_pane(48, 10, "one\r\ntwo\r\nthree", async |pane, _ws| {
         for (id, command) in [

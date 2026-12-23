@@ -4417,6 +4417,7 @@ async fn run_data(
                             output_ack = slot.load(Ordering::Acquire);
                         }
                         if let Err(error) = stream.feed(&bytes) { welcome = None; return Err(error); }
+                        search.output_changed();
                         dirty = true;
                     }
                     command = commands.recv_async() => match command {
