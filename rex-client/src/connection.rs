@@ -461,6 +461,8 @@ pub struct HostModel {
     pub clipboard: Option<clipboard::ClipboardCopy>,
     /// Window, host and shard focus can change while the worker awaits a copy.
     pub clipboard_focused: bool,
+    /// Session, tab and pane at the last focus change.
+    pub last_clipboard_target: Option<(String, String, String)>,
     /// Only accept events received after the last focus transition on this connection.
     pub clipboard_after: u64,
     pub received_event: Arc<AtomicU64>,
@@ -1184,13 +1186,7 @@ impl Shared {
             change(&mut model);
             // Every change goes through here, so no path can leave a tab unsettled.
             model.settle_tabs();
-            if model
-                .clipboard
-                .as_ref()
-                .is_some_and(|copy| !clipboard::accepts(&model, &copy.session, &copy.block))
-            {
-                model.clipboard = None;
-            }
+            model.settle_clipboard();
         }
         self.wake.notify();
     }
