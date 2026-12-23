@@ -106,6 +106,8 @@ pub struct Controller {
     search: Option<Search>,
     // Live output can make the count partial again, but must not block navigation.
     ready: bool,
+    size: (u16, u16),
+    active_order: Option<Vec<usize>>,
     index: Option<usize>,
     pending_steps: Vec<bool>,
     jump_to_match: bool,
@@ -121,6 +123,7 @@ impl Controller {
     pub fn set_query(&mut self, terminal: Option<&Terminal>, query: Query) -> Result<()> {
         self.cancel_navigation();
         self.query = query;
+        self.active_order = None;
         self.index = None;
         self.ready = false;
         match (terminal, &mut self.search) {
@@ -150,12 +153,23 @@ impl Controller {
         }
     }
 
+    pub(crate) fn output_changed(&mut self) {
+        self.active_order = None;
+    }
+
     pub fn update(&mut self, terminal: &Terminal) -> Result<Update> {
         if self.query.needle.is_empty() {
             return Ok(Update {
                 pending: false,
                 navigated: false,
             });
+        }
+        // Reflow discards Ghostty's history scan, unlike ordinary appended output.
+        let size = (terminal.cols()?, terminal.rows()?);
+        if size != self.size {
+            self.size = size;
+            self.ready = false;
+            self.active_order = None;
         }
         let search = match &mut self.search {
             Some(search) => search,
@@ -186,21 +200,24 @@ impl Controller {
         let navigated = self.ready && navigating && total > 0;
         self.index = None;
         if total > 0 {
-            let order = screen_order(terminal, search, total)?;
+            if self.active_order.is_none() {
+                self.active_order = Some(active_order(terminal, &self.query.needle)?);
+            }
+            let order = self.active_order.as_deref().unwrap_or_default();
             let initial = search.selected_index()?.is_none();
             if initial {
-                select(terminal, search, &order, true)?;
+                select(terminal, search, order, true)?;
             }
             if self.ready {
                 for older in self.pending_steps.drain(..) {
-                    select(terminal, search, &order, older)?;
+                    select(terminal, search, order, older)?;
                 }
             }
             if initial || navigated {
                 // The viewport may have changed since the last feed.
                 search.feed(terminal)?;
             }
-            self.index = search.selected_index()?.map(|raw| rank(&order, raw));
+            self.index = search.selected_index()?.map(|raw| rank(order, raw));
         }
         if self.ready {
             self.jump_to_match = false;
@@ -215,6 +232,7 @@ impl Controller {
     /// The search no longer applies to the terminal it ran on: a fresh snapshot replaced it.
     pub fn forget_terminal(&mut self) {
         self.search = None;
+        self.active_order = None;
         self.index = None;
         self.ready = false;
         self.jump_to_match = false;
@@ -257,22 +275,22 @@ impl Controller {
 }
 
 // Ghostty can enumerate active pages of a restored terminal in reverse page order.
-// Bound this correction: never materialize an entire scrollback of matches per frame.
-fn screen_order(terminal: &Terminal, search: &Search, total: usize) -> Result<Vec<usize>> {
-    if !(2..=64).contains(&total) {
+// The first feed, before any ticks, contains just those pages. History follows
+// that prefix in newest-first order, so never enumerate or sort scrollback.
+fn active_order(terminal: &Terminal, needle: &str) -> Result<Vec<usize>> {
+    let mut active = Search::new(terminal)?;
+    active.set_needle(terminal, Some(needle))?;
+    active.feed(terminal)?;
+    let mut hits = Vec::new();
+    for (i, hit) in active.matches(terminal)?.into_iter().enumerate() {
+        let point = terminal.point_from_grid_ref(&hit.start(), PointSpace::Active)?;
+        hits.push((std::cmp::Reverse(point.map(|p| (p.y, p.x))), i));
+    }
+    if hits.is_sorted_by_key(|&(pos, _)| pos) {
         return Ok(Vec::new());
     }
-    let mut hits = Vec::with_capacity(total);
-    for (i, hit) in search.matches(terminal)?.into_iter().enumerate() {
-        let Some(p) = terminal.point_from_grid_ref(&hit.start(), PointSpace::Screen)? else {
-            return Ok(Vec::new());
-        };
-        hits.push(((p.y, p.x), i));
-    }
-    if hits.is_sorted_by_key(|&(pos, _)| std::cmp::Reverse(pos)) {
-        return Ok(Vec::new());
-    }
-    hits.sort_unstable_by_key(|&(pos, _)| std::cmp::Reverse(pos));
+    // Keep the order within the part of the oldest active page above the screen.
+    hits.sort_by_key(|&(pos, _)| pos);
     Ok(hits.into_iter().map(|(_, i)| i).collect())
 }
 
@@ -282,26 +300,25 @@ fn rank(order: &[usize], raw: usize) -> usize {
 
 /// Ghostty scrolls when it selects, even on wraparound to a single hit.
 fn select(terminal: &Terminal, search: &mut Search, order: &[usize], older: bool) -> Result<()> {
-    // For out-of-order pages, walk Ghostty's relative API to the adjacent screen hit.
-    let len = order.len();
-    let target = if order.is_empty() {
-        None
-    } else {
-        let index = match search.selected_index()? {
-            None => 0,
-            Some(raw) if older => (rank(order, raw) + 1) % len,
-            Some(raw) => (rank(order, raw) + len - 1) % len,
-        };
-        Some(order[index])
+    let total = search.total_matches()?;
+    let current = search.selected_index()?;
+    let index = match current {
+        None => 0,
+        Some(raw) if older => (rank(order, raw) + 1) % total,
+        Some(raw) => (rank(order, raw) + total - 1) % total,
     };
-    for _ in 0..len.max(1) {
-        if older {
+    let target = order.get(index).copied().unwrap_or(index);
+    // Ghostty exposes only relative movement. Take the shorter path so a
+    // reversed page boundary never sends us around the entire scrollback.
+    let next = current.map_or(target + 1, |i| (target + total - i) % total);
+    let prev = current.map_or(total - target, |i| (i + total - target) % total);
+    if next <= prev {
+        for _ in 0..next.max(1) {
             search.select_next(terminal)?;
-        } else {
-            search.select_prev(terminal)?;
         }
-        if target.is_none() || search.selected_index()? == target {
-            break;
+    } else {
+        for _ in 0..prev {
+            search.select_prev(terminal)?;
         }
     }
     Ok(())
