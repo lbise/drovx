@@ -76,8 +76,6 @@ pub struct State {
     pub agents: BTreeMap<String, AgentPane>,
     /// When the dead sockets of gone panes were last removed (`agent::sweep`).
     pub agents_swept: std::time::Instant,
-    /// The text field (`ui.input`) that has the keyboard focus, if one has.
-    pub input_focus: Option<String>,
     /// An outside press whose chat is waiting for a click or cancellation (nodes.rs).
     picker_dismissal: Option<rune_psychoscript::Press>,
     picker_released: bool,
@@ -373,7 +371,6 @@ fn init() -> State {
         inputs: Default::default(),
         agents: BTreeMap::new(),
         agents_swept: std::time::Instant::now(),
-        input_focus: None,
         picker_dismissal: None,
         picker_released: false,
         links: Default::default(),
@@ -818,7 +815,7 @@ fn sync_agents(s: &mut State, tx: &mut Tx) -> bool {
     } else {
         s.rex.focused().map(|b| s.rex.agent_id(&b)).filter(|b| s.agents.contains_key(b))
     };
-    if let Some(block) = chat && s.input_focus.is_none() && s.rex.dialog.is_none() && tx.text_selection().is_none() {
+    if let Some(block) = chat && s.rex.input_focus.is_none() && s.rex.dialog.is_none() && tx.text_selection().is_none() {
         tx.focus_when_shown(agent::composer_key(&block), false);
     }
     changed

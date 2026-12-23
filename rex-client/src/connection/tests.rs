@@ -1366,19 +1366,21 @@ async fn clipboard_read_cannot_outlive_focus() {
             ..Default::default()
         })),
     };
+    let mut control = client.unwrap();
+    let received = control.transport().received_event.clone();
+    shared.model.lock().unwrap().received_event = received.clone();
     shared.model.lock().unwrap().set_clipboard_focus(true);
-    let event = rexrs::Event {
-        seq: 1,
-        name: "block_event".into(),
-        session_id: Some(SESSION.into()),
-        payload: json!({"creator_name":activity::TERMINAL,"name":"clipboard_written",
-            "block_id":"shell","payload":{"id":42,"bytes":4}}),
+    let copy = |seq, payload: Value| {
+        json!({"type":"event","seq":seq,"payload":{"type":"session_event","payload":{
+            "session_id":SESSION,"event":{"type":"block_event","payload":{
+                "creator_name":activity::TERMINAL,"name":"clipboard_written",
+                "block_id":"shell","payload":payload}}}}})
     };
-    let (result, ()) = tokio::join!(
-        async {
+    macro_rules! dispatch {
+        () => {
             handle_event(
-                event,
-                &mut client.unwrap(),
+                control.next_event().await.unwrap(),
+                &mut control,
                 &shared,
                 &mut HashMap::new(),
                 &mut ControlState::default(),
@@ -1388,26 +1390,41 @@ async fn clipboard_read_cannot_outlive_focus() {
                 &mut Default::default(),
             )
             .await
-        },
-        async {
-            let request = next(&mut ws).await;
-            {
-                let mut m = shared.model.lock().unwrap();
-                m.set_clipboard_focus(false);
-                m.set_clipboard_focus(true);
+            .unwrap()
+        };
+    }
+    send(&mut ws, copy(1, json!({"id":42,"bytes":4}))).await;
+    tokio::join!(async { dispatch!() }, async {
+        let request = next(&mut ws).await;
+        shared.model.lock().unwrap().set_clipboard_focus(false);
+        // rexrs buffers B while waiting for A's response.
+        send(&mut ws, copy(2, json!({"text":"hidden"}))).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while received.load(Ordering::Acquire) < 2 {
+                tokio::task::yield_now().await;
             }
-            reply(
-                &mut ws,
-                &request,
-                2,
-                json!({"id":42,"data":"copy","total":4,"eof":true}),
-            )
-            .await;
-        }
-    );
-    result.unwrap();
+        })
+        .await
+        .unwrap();
+        shared.model.lock().unwrap().set_clipboard_focus(true);
+        reply(
+            &mut ws,
+            &request,
+            2,
+            json!({"id":42,"data":"copy","total":4,"eof":true}),
+        )
+        .await;
+    });
+    assert!(shared.model.lock().unwrap().clipboard.is_none());
+    dispatch!();
+    {
+        let model = shared.model.lock().unwrap();
+        assert!(model.notice.is_none() && model.clipboard.is_none());
+    }
+    send(&mut ws, copy(3, json!({"text":"fresh"}))).await;
+    dispatch!();
     let model = shared.model.lock().unwrap();
-    assert!(model.notice.is_none() && model.clipboard.is_none());
+    assert_eq!(model.clipboard.as_ref().unwrap().text, "fresh");
 }
 
 #[test]

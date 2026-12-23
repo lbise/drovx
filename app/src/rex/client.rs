@@ -123,6 +123,8 @@ pub struct Client {
     local: LocalTabs,
     /// The window has the system's focus: the tab on screen is seen (Done reads Idle).
     window_focused: bool,
+    /// The shard text field that has keyboard focus, if any.
+    pub input_focus: Option<String>,
     /// Each tab's agent status, by tab, as of the last poll.
     statuses: std::collections::HashMap<String, Status>,
     seen: Seen,
@@ -173,6 +175,7 @@ impl Client {
             navigation: 0,
             local: LocalTabs::default(),
             window_focused: false,
+            input_focus: None,
             statuses: Default::default(),
             seen: Seen::default(),
             activity_epoch: 0,
@@ -200,6 +203,7 @@ impl Client {
         next.area = self.area;
         std::mem::swap(&mut self.local, &mut next.local);
         std::mem::swap(&mut self.window_focused, &mut next.window_focused);
+        std::mem::swap(&mut self.input_focus, &mut next.input_focus);
         self.send(HostCommand::Visibility(false));
         next.send(HostCommand::Visibility(true));
         self.invalidate();
@@ -334,7 +338,7 @@ impl Client {
         if let Some(Dialog::Rename { session, epoch }) = &self.dialog
             && (!model.connected || *epoch != model.connection_epoch || !model.sessions.iter().any(|w| w.session_id == *session))
         {
-            self.dialog = None;
+            self.set_dialog(None);
         }
         self.model = model;
         if !self.background {
@@ -353,7 +357,7 @@ impl Client {
     }
 
     fn clipboard_focused(&self) -> bool {
-        self.window_focused && !self.background && !self.local_active()
+        self.window_focused && !self.background && !self.local_active() && self.dialog.is_none() && self.input_focus.is_none()
     }
 
     // Local changes also affect the tab snapshot and which agent statuses count as seen.
@@ -643,6 +647,11 @@ impl Client {
         self.show_tab(ids[next].clone());
     }
 
+    fn set_dialog(&mut self, dialog: Option<Dialog>) {
+        self.dialog = dialog;
+        self.invalidate();
+    }
+
     /// Closes the pane of `block` (the focused one when `None`), after asking when the settings
     /// say so: its program ends.
     pub fn close_pane(&mut self, block: Option<String>) {
@@ -652,7 +661,7 @@ impl Client {
         let (Some(session), Some(block)) = (self.model.selected.clone(), block.or_else(|| self.focused())) else { return };
         let command = close(HumanClose::Pane, json!({"session_id": session, "block_id": block}));
         if self.confirm_close {
-            self.dialog = Some(Dialog::Close { question: "Close this pane?".into(), consequence: "The program in this pane will stop.", command, epoch: None });
+            self.set_dialog(Some(Dialog::Close { question: "Close this pane?".into(), consequence: "The program in this pane will stop.", command, epoch: None }));
         } else {
             self.send(command);
         }
@@ -666,7 +675,7 @@ impl Client {
         let Some(session) = self.model.selected.clone() else { return };
         let command = close(HumanClose::Tab, json!({"session_id": session, "window_id": window}));
         if self.confirm_close {
-            self.dialog = Some(Dialog::Close { question: "Close this tab?".into(), consequence: "All programs in this tab will stop.", command, epoch: None });
+            self.set_dialog(Some(Dialog::Close { question: "Close this tab?".into(), consequence: "All programs in this tab will stop.", command, epoch: None }));
         } else {
             self.send(command);
         }
@@ -680,7 +689,7 @@ impl Client {
         self.name_edit = TextEdit::new(&w.label);
         self.name_edit.anchor = 0;
         self.name_edit.focused = true;
-        self.dialog = Some(Dialog::Rename { session, epoch: self.model.connection_epoch });
+        self.set_dialog(Some(Dialog::Rename { session, epoch: self.model.connection_epoch }));
     }
 
     fn accept_dialog(&mut self) {
@@ -691,7 +700,7 @@ impl Client {
 
     fn take_dialog_command(&mut self) -> Option<HostCommand> {
         let dialog = self.dialog.take()?;
-        match dialog {
+        let command = match dialog {
             Dialog::Shards { .. } => None,
             Dialog::Close { command, epoch, .. } => epoch.is_none_or(|e| e == self.model.connection_epoch).then_some(command),
             Dialog::Rename { ref session, .. } => {
@@ -701,17 +710,19 @@ impl Client {
                 };
                 Some(HostCommand::Request { method: "session.set_label".into(), payload: json!({"session_id": session, "label": label}) })
             }
-        }
+        };
+        self.invalidate();
+        command
     }
 
     pub fn ask_close_workspace(&mut self, session: String) {
         let label = self.model.sessions.iter().find(|s| s.session_id == session).map(|s| s.label.clone()).unwrap_or_default();
-        self.dialog = Some(Dialog::Close {
+        self.set_dialog(Some(Dialog::Close {
             question: if label.is_empty() { "Close this workspace?".into() } else { format!("Close workspace “{label}”?") },
             consequence: "All programs in every tab of this workspace will stop.",
             command: close(HumanClose::Session, json!({"session_id": session})),
             epoch: Some(self.model.connection_epoch),
-        });
+        }));
     }
 
     /// This server's sidebar group, with the most urgent agent status of each workspace.
@@ -997,14 +1008,14 @@ pub fn dialog(s: &State, dialog: &Dialog) -> El {
         .key(key)
         .role(role)
         .label(title.to_owned())
-        .modal(false, |s: &mut State| s.rex.dialog = None)
+        .modal(false, |s: &mut State| s.rex.set_dialog(None))
         .w_full().max_w(400.).padding(20.).gap(8.)
         .radius(6.).fill(t.c("card")).border(1., t.c("border"))
         .child(text(title.to_owned()).font(body(s, 600.)).color(t.c("text")).w_full().wrap_anywhere().max_lines(3))
         .child(content)
         .child(
             row().w_full().justify_end().gap(8.).mt(12.)
-                .child(button("Cancel", "Esc", "text", "muted").fill(t.c("surface")).hover(t.c("hover")).on_press(|s: &mut State| s.rex.dialog = None))
+                .child(button("Cancel", "Esc", "text", "muted").fill(t.c("surface")).hover(t.c("hover")).on_press(|s: &mut State| s.rex.set_dialog(None)))
                 .child(accept.on_press(|s: &mut State| s.rex.accept_dialog())),
         );
     el().pin(Some(0.), Some(0.), Some(0.), Some(0.)).padding(16.).center()
@@ -1647,7 +1658,9 @@ mod tests {
         let clip = rune::clipboard::memory();
         rt.use_clipboard(&clip);
         let mut model = HostModel {
-            connected: true, visible: true, selected: Some("session".into()), ..Default::default()
+            connected: true, visible: true, selected: Some("session".into()),
+            sessions: serde_json::from_value(json!([{"session_id": "session", "label": "Workspace"}])).unwrap(),
+            ..Default::default()
         };
         model.views.insert("session".into(), serde_json::from_value(json!({
             "revision": 1, "windows": [{"window_id": "one", "focused_block_id": "shell",
@@ -1703,6 +1716,17 @@ mod tests {
         // A shard can uncover the terminal before the next poll.
         queue("session", "shell");
         rt.state.close_settings();
+        poll(&mut rt, "newer");
+        rt.state.ask_rename_workspace("session".into());
+        assert!(rt.state.dialog.is_some());
+        queue("session", "shell");
+        poll(&mut rt, "newer");
+        queue("session", "shell");
+        rt.state.accept_dialog();
+        poll(&mut rt, "newer");
+        queue("session", "shell");
+        rt.state.ask_rename_workspace("session".into());
+        rt.state.set_dialog(None);
         poll(&mut rt, "newer");
         queue("session", "shell");
         poll(&mut rt, "drovx-test");

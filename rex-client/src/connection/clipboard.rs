@@ -28,7 +28,9 @@ impl HostModel {
     pub fn set_clipboard_focus(&mut self, focused: bool) {
         if self.clipboard_focused != focused {
             self.clipboard_focused = focused;
-            self.clipboard_epoch += 1;
+            self.clipboard_after = self
+                .received_event
+                .load(std::sync::atomic::Ordering::Acquire);
             self.clipboard = None;
         }
     }
