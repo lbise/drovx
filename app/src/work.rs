@@ -164,8 +164,9 @@ fn path_of(input: &Value) -> Option<&str> {
 /// `detail` (a read's lines, the folder searched), `added` and `removed` (an edit's lines),
 /// `exitCode` and `durationMs`.
 fn facts(t: &Tool, cwd: Option<&str>) -> Value {
-    let input = input_json(t).unwrap_or(Value::Null);
     let k = kind(t.name);
+    // Other tools have no target to extract; ask_user can repeat megabytes of image data here.
+    let input = if k == Kind::Other { Value::Null } else { input_json(t).unwrap_or(Value::Null) };
     let (target, detail) = match k {
         Kind::Read => {
             let lines = match (input["offset"].as_i64(), input["limit"].as_i64()) {
@@ -208,6 +209,8 @@ fn step(p: &ResponsePart, last_running: bool, cwd: Option<&str>) -> Option<Value
             let t = tool(&tc.tool_call)?;
             let label = t.message.map(text_of).filter(|m| !m.is_empty()).unwrap_or(t.name);
             let mut s = json!({ "id": t.id, "kind": "tool", "tool": t.name, "group": kind_name(kind(t.name)), "label": label, "state": t.state });
+            // A live tail with no text shouldn't pull the full tool input into JS.
+            s["hasOutput"] = t.content.is_some_and(|c| c.iter().any(|x| matches!(x, ToolResultContent::Text(_)))).into();
             if let (Some(s), Value::Object(f)) = (s.as_object_mut(), facts(&t, cwd)) {
                 s.extend(f);
             }

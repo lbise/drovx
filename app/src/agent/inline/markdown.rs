@@ -13,7 +13,16 @@ pub(super) fn prepare(text: &str, mut register: impl FnMut(&str) -> String) -> S
     // Only complete the parser's input. A span consuming our suffix is an
     // interrupted destination; never read its prefix or print its payload.
     let tail = text.rsplit_once("](").map_or("", |(_, s)| s.trim_start());
-    let suffix = if tail.starts_with('<') && !tail.contains('>') { ">)" } else if !tail.contains(')') { ")" } else { "" };
+    let title = tail.split_once(char::is_whitespace).map_or("", |(_, s)| s.trim());
+    let unfinished = |open: char, close: char| title.strip_prefix(open).is_some_and(|rest| {
+        rest.strip_suffix(close).is_none_or(|before| before.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1)
+    });
+    // A space keeps a trailing backslash from escaping the synthetic delimiter.
+    let suffix = if tail.starts_with('<') && !tail.contains('>') { ">)" }
+        else if unfinished('"', '"') { " \")" }
+        else if unfinished('\'', '\'') { " ')" }
+        else if unfinished('(', ')') { " ))" }
+        else { ")" };
     let source = format!("{text}{suffix}");
     let mut edits: Vec<Edit> = Vec::new();
     let mut wrapper = 0;
@@ -102,6 +111,22 @@ mod tests {
             let shown = prepare(&text, |src| { paths.push(src.to_owned()); format!("id{}", paths.len()) });
             assert_eq!(paths, ["data:image/png;base64,AAAA", ""]);
             assert_eq!(shown, "![one](id1) `![literal](file)`\n\n![two](id2)");
+        }
+    }
+
+    #[test]
+    fn stopping_anywhere_in_a_title_never_exposes_the_image_data() {
+        let url = "data:image/png;base64,AAAA";
+        for (src, title) in [(url.to_owned(), r#""one ) \"two\"""#), (format!("<{url}>"), "'pic'"), (url.to_owned(), "(pic)")] {
+            let text = format!("![chart]({src} {title})");
+            for n in "![chart](".len()..text.len() {
+                let shown = prepare(&text[..n], |s| {
+                    assert_eq!(s, "");
+                    "fallback".into()
+                });
+                assert_eq!(shown, "![chart](fallback)", "{}", &text[..n]);
+            }
+            assert_eq!(prepare(&text, |s| { assert_eq!(s, url); "loaded".into() }), "![chart](loaded)");
         }
     }
 

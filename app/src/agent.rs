@@ -331,6 +331,8 @@ impl View {
             }
             self.incompatible = None;
             self.images.supported = r["_meta"]["drovx/images"] == true;
+            // A replay keeps the transcript, including fallbacks cached while offline.
+            self.inline.reset();
             self.inline.supported = r["_meta"]["drovx/readImage"] == true;
         }
         if let Some(run) = r["_meta"]["drovx/instance"].as_str() {
@@ -1402,6 +1404,8 @@ mod tests {
         assert_eq!(labels, ["Look at a.c first.", "read a.c", "read a.c from line 3", "edit a.c +1 −1", "Now the tests.", "bash make test → exit 2", "bash make test V=1"]);
         let states: Vec<&str> = w["steps"].as_array().unwrap().iter().map(|s| s["state"].as_str().unwrap()).collect();
         assert_eq!(states, ["done", "done", "done", "done", "done", "failed", "running"]);
+        assert_eq!(w["steps"][5]["hasOutput"], true);
+        assert_eq!(w["steps"][6]["hasOutput"], false, "no need to fetch the tool's input for an empty live tail");
         assert_eq!(d["turns"][0]["parts"].as_array().unwrap().len(), 0, "text before a step is a step, not the answer");
     }
 
@@ -1574,10 +1578,14 @@ mod tests {
             stream
         };
         let old = show("old", uri.as_str());
-        take(json!({"result":{"_meta":{"drovx/instance":"a","drovx/readImage":true}}}));
+        take(json!({"result":{"type":"replay","actions":[],"_meta":{"drovx/instance":"a","drovx/readImage":true}}}));
         for bad in ["https://example.org/p.png", "//example.org/p.png", "file://another/p.png", "data:image/svg+xml;base64,AAAA"] {
             show(bad, bad);
         }
+        let restored = show("old", uri.as_str());
+        assert_ne!(restored, old, "an offline fallback must not survive replay");
+        writeln!(reply(path), "{}", json!({"id":1, "result":remote})).unwrap();
+        wait("restored preview", || chat.preview(&restored).is_some());
         let stale = show("1", uri.as_str());
         let mut late = reply(path);
         take(action(6, json!({"type":"drovx/conversationChanged"}), None));

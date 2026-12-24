@@ -1356,6 +1356,7 @@ function stepBody(t, s, indent) {
 
 // The running step's last lines: a command's output, the thinking as it comes.
 function liveTail(t, s, indent) {
+  if (s.kind === "tool" && !s.hasOutput) return null;
   const d = chat.step(t.id, s.id);
   const text = d && (d.kind === "thinking" ? d.text : d.output);
   if (!text || !text.trim()) return null;
