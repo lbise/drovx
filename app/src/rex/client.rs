@@ -94,6 +94,7 @@ enum Launch {
 
 pub struct Client {
     pub remote: Option<crate::ssh::Tunnel>,
+    x11: Option<HashMap<String, String>>,
     background: bool,
     pending: Option<(String, Option<String>, Launch)>,
     notice: String,
@@ -154,6 +155,7 @@ impl Client {
     pub fn new() -> Client {
         Client {
             remote: None,
+            x11: None,
             background: false,
             pending: None,
             notice: String::new(),
@@ -271,7 +273,8 @@ impl Client {
         while let Some(update) = self.remote.as_ref().and_then(|r| r.updates.try_recv().ok()) {
             changed = true;
             match update {
-                crate::ssh::Update::Status(status) => {
+                crate::ssh::Update::Status(status, x11) => {
+                    self.x11 = x11;
                     let remote = self.remote.as_mut().unwrap();
                     remote.status = status;
                     if remote.status.is_empty() && self.host.is_none() {
@@ -494,7 +497,11 @@ impl Client {
 
     /// A new terminal's layout: the server's default shell, in drovx's theme.
     fn new_terminal(&self) -> Value {
-        layout::shell_layout(None, self.theme.as_ref().map(TerminalTheme::args).as_ref())
+        let mut layout = layout::shell_layout(None, self.theme.as_ref().map(TerminalTheme::args).as_ref());
+        if let Some(env) = &self.x11 {
+            layout["block"]["options"]["env"] = json!(env);
+        }
+        layout
     }
 
     /// A request that makes a terminal, started in the focused pane's folder when there is one.
@@ -510,7 +517,7 @@ impl Client {
 
     pub fn new_workspace(&mut self) {
         self.show_rex();
-        self.send(HostCommand::CreateSession { label: None, shell: None });
+        self.send(HostCommand::CreateSession { label: None, shell: None, env: self.x11.clone() });
     }
 
     pub fn show(&mut self, session: String, window: Option<String>) {
@@ -1407,6 +1414,19 @@ fn divider(s: &State, d: &Divider, aw: f32, ah: f32) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn x11_is_scoped_to_the_client_and_preserved_by_agent_layouts() {
+        let mut remote = Client::new();
+        let local = Client::new();
+        remote.x11 = Some(HashMap::from([("DISPLAY".into(), "localhost:11.0".into())]));
+        let agent = remote.agent_layout(vec!["/bin/host".into()], Some("/work"));
+        assert_eq!(agent["block"]["options"]["env"], json!({"DISPLAY":"localhost:11.0"}));
+        assert_eq!(remote.new_terminal()["block"]["options"]["env"], agent["block"]["options"]["env"]);
+        assert!(local.new_terminal()["block"]["options"].get("env").is_none());
+        remote.x11 = None;
+        assert!(remote.agent_layout(vec!["host".into()], None)["block"]["options"].get("env").is_none());
+    }
 
     #[test]
     fn new_agent_commands_follow_the_saved_pin() {

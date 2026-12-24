@@ -858,10 +858,11 @@ pub enum HostCommand {
         session: String,
     },
     /// A new session: the server picks a unique label when `label` is none; `shell` starts
-    /// its first terminal.
+    /// its first terminal with the given environment overrides.
     CreateSession {
         label: Option<String>,
         shell: Option<String>,
+        env: Option<HashMap<String, String>>,
     },
     Request {
         method: String,
@@ -3947,11 +3948,14 @@ async fn handle_command(
             let selected = shared.model.lock().expect("host model").selected.clone();
             after_request(control, shared, workers, state, sweep, selected.as_deref()).await?;
         }
-        HostCommand::CreateSession { label, shell } => {
-            let layout = crate::layout::shell_layout(
+        HostCommand::CreateSession { label, shell, env } => {
+            let mut layout = crate::layout::shell_layout(
                 shell.as_deref(),
                 new_block_theme(shared, theme.as_ref()),
             );
+            if let Some(env) = env {
+                layout["block"]["options"]["env"] = json!(env);
+            }
             let mut payload =
                 json!({"initial_windows":[{"window_label":DEFAULT_TAB_LABEL,"layout":layout}]});
             if let Some(label) = label.filter(|l| !l.trim().is_empty()) {

@@ -2070,6 +2070,7 @@ async fn themes_go_only_to_blocks_this_client_may_theme_once_each() {
             .send(HostCommand::CreateSession {
                 label: None,
                 shell: None,
+                env: Some(HashMap::from([("DISPLAY".into(), "localhost:10.0".into())])),
             })
             .unwrap();
         server.themes_until("session.create").await.1
@@ -2077,6 +2078,10 @@ async fn themes_go_only_to_blocks_this_client_may_theme_once_each() {
     assert_eq!(
         created["initial_windows"][0]["layout"]["block"]["options"]["theme"], second_json,
         "new blocks start with the declared theme"
+    );
+    assert_eq!(
+        created["initial_windows"][0]["layout"]["block"]["options"]["env"],
+        json!({"DISPLAY":"localhost:10.0"})
     );
 
     let empty = json!({});
@@ -2133,6 +2138,7 @@ async fn follow_server_declares_nothing_and_resets_what_it_declared() {
         .send(HostCommand::CreateSession {
             label: None,
             shell: None,
+            env: None,
         })
         .unwrap();
     let created = server.themes_until("session.create").await.1;
@@ -2297,6 +2303,7 @@ async fn a_server_without_set_theme_is_told_once_and_never_again() {
         .send(HostCommand::CreateSession {
             label: None,
             shell: None,
+            env: None,
         })
         .unwrap();
     let created = server.themes_until("session.create").await.1;
