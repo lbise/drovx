@@ -61,9 +61,13 @@ def main(owner):
     print("\ndrovx-x11?", flush=True)
     if not select.select([0], [], [], 5)[0] or os.read(0, 1) != b"+":
         return
-    # Even X11UseLocalhost=no listens locally. Don't resolve the hostname
-    # and risk sending authorization off the remote machine.
-    target = ("localhost", 6000 + int(match[2]))
+    # Send no X11 data. Keep the probe open until this master confirms its
+    # origin, then pin the exact address, not a new localhost lookup.
+    with socket.create_connection(("localhost", 6000 + int(match[2])), timeout=2) as probe:
+        target = probe.getpeername()[:2]
+        print(*probe.getsockname()[:2], flush=True)
+        if not select.select([0], [], [], 5)[0] or os.read(0, 1) != b"+":
+            return
     number = str(1000000000 + int(owner) % 1000000000)
     alias = "unix:" + number
     directory = "/tmp/drovx-x11-" + owner
