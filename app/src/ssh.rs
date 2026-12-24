@@ -184,7 +184,12 @@ fn x11_env(stream: &UnixStream, master: &mut Child, log: &Path) -> Option<HashMa
     }
     // DISPLAY may already name somebody else's login when sshd refuses X11.
     // Only the local OpenSSH client can confirm this master's request succeeded.
-    let accepted = std::fs::read_to_string(log).ok()?.lines().any(|line| {
+    // Keep the cursor at the end of the pre-probe log. A login hook might
+    // already have opened an X11 channel with the same source port.
+    let mut log = std::fs::File::open(log).ok()?;
+    let mut prior = String::new();
+    log.read_to_string(&mut prior).ok()?;
+    let accepted = prior.lines().any(|line| {
         line.starts_with("debug2: clientloop.c:client_status_confirm():")
             && line.contains(&format!("(pid={}): X11 forwarding request accepted on channel ", master.id()))
     });
@@ -198,9 +203,12 @@ fn x11_env(stream: &UnixStream, master: &mut Child, log: &Path) -> Option<HashMa
     let origin = lines.next()?.ok()?;
     let request = format!("(pid={pid}): client_request_x11: request from {origin}");
     let deadline = Instant::now() + Duration::from_secs(2);
-    while !std::fs::read_to_string(log).ok()?.lines().any(|line| {
-        line.starts_with("debug1: clientloop.c:client_request_x11():") && line.ends_with(&request)
-    }) {
+    let mut fresh = String::new();
+    loop {
+        log.read_to_string(&mut fresh).ok()?;
+        if fresh.lines().any(|line| {
+            line.starts_with("debug1: clientloop.c:client_request_x11():") && line.ends_with(&request)
+        }) { break }
         if Instant::now() >= deadline { return None }
         std::thread::sleep(Duration::from_millis(25));
     }
@@ -225,7 +233,7 @@ fn x11_follows_the_live_master_only_on_opted_in_hosts() {
 
         let mut original = None;
         let mut occupied = Vec::new();
-        for target in ["on", "off", "refused", "desktop", "stale", "other", "missing", "relative", "stalled", "lost", "on"] {
+        for target in ["on", "off", "refused", "desktop", "stale", "other", "missing", "relative", "stalled", "old", "lost", "on"] {
             let host = Host { target: target.into(), port: String::new(), socket: "/rex".into(), startup: false };
             // Keep the old port occupied. A stale route won't reach this listener.
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -328,10 +336,14 @@ fn x11_follows_the_live_master_only_on_opted_in_hosts() {
                 esac
                 echo "debug2: clientloop.c:client_status_confirm():839 (pid=$$): X11 forwarding request accepted on channel 0" >&2
                 case " $* " in
-                    *" -- lost "*)
-                        echo "debug1: clientloop.c:client_request_x11():1 (pid=$$): client_request_x11: request from 127.0.0.1 12345" >&2
-                        printf "\ndrovx-x11?\n127.0.0.1 12345\ndrovx-x11\nunix:1234567890.0\n/tmp/drovx-x11-test/auth\n"
-                        dd bs=1 count=3 >/dev/null 2>&1
+                    *" -- old "*|*" -- lost "*)
+                        channel="debug1: clientloop.c:client_request_x11():1 (pid=$$): client_request_x11: request from 127.0.0.1 12345"
+                        case " $* " in *" -- old "*) echo "$channel" >&2;; esac
+                        printf "\ndrovx-x11?\n"
+                        dd bs=1 count=1 >/dev/null 2>&1
+                        case " $* " in *" -- lost "*) echo "$channel" >&2;; esac
+                        printf "127.0.0.1 12345\ndrovx-x11\nunix:1234567890.0\n/tmp/drovx-x11-test/auth\n"
+                        dd bs=1 count=2 >/dev/null 2>&1
                         printf '!'
                         exec cat >/dev/null;;
                     *" -- desktop "*) export DISPLAY=:0;;
