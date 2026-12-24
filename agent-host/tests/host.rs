@@ -566,6 +566,24 @@ fn a_prompt_streams_the_answer_in_deltas_and_ends_the_turn() {
 }
 
 #[test]
+fn inline_images_come_from_the_agents_directory_or_an_absolute_path() {
+    let h = host(json!({}), None, &[]);
+    let mut c = Client::connect(&h.socket, "reader");
+    c.open();
+    assert_eq!(c.init["_meta"]["drovx/readImage"], true);
+    let png = include_bytes!("../../rex-client/resources/icons/32x32/apps/dev.shuv.rex-rune.png");
+    let path = h.dir.join("outside.png");
+    std::fs::write(&path, png).unwrap();
+    for file in [path.to_str().unwrap(), "outside.png"] {
+        assert_eq!(c.request("drovx/readImage", json!({ "path": file })), BASE64.encode(png));
+    }
+    std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(5 * 1024 * 1024 + 1).unwrap();
+    for file in ["outside.png", "script.json", "missing", ".", "/dev/zero"] {
+        assert!(c.request("drovx/readImage", json!({ "path": file })).is_null());
+    }
+}
+
+#[test]
 fn images_reach_pi_and_the_transcript_on_both_normal_and_queued_turns() {
     let h = host(json!({ "reply": ["one", "two"], "delay": 0.15 }), None, &[]);
     let mut c = Client::connect(&h.socket, "pictures");

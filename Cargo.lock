@@ -1091,6 +1091,7 @@ dependencies = [
  "ahp-types",
  "base64 0.22.1",
  "jiff",
+ "libc",
  "serde_json",
  "sha2",
 ]

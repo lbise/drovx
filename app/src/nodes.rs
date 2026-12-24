@@ -359,14 +359,20 @@ pub fn message(default_size: f32) -> HostNode {
 }
 
 /// `ui.markdown`, at the text size (`size`), in the settings' fonts.
-pub fn markdown(size: f32, chat: bool) -> HostNode {
+pub fn markdown(size: f32, pane: Option<String>) -> HostNode {
+    let chat = pane.is_some();
     HostNode::new("markdown", move |a| {
-        let source = a.content().map(str::to_owned).or_else(|| a.string("source").map(str::to_owned)).unwrap_or_default();
+        let conversation = pane.as_deref().filter(|_| a.flag("agentImages")).and_then(crate::agent::get);
+        let source = a.string("agentSource").and_then(|id| conversation.as_ref()?.markdown(id))
+            .or_else(|| a.content().or_else(|| a.string("source")).map(str::to_owned)).unwrap_or_default();
         // drovx's mode, not the system's (`a.dark()`): the theme's canvas is dark or light.
         let dark = a.palette("canvas").map_or(a.dark(), |c| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b < 0.2);
         let mut style = style(dark, size, &|name| a.palette(name));
         let selectable = !matches!(a.data("selectable"), Some(Data::Bool(false)));
         // Chat has a separate Markdown button. A drag must not expand to whole source blocks.
+        // Rune closes a streaming link for display. Don't open a partial filename.
+        let unfinished = a.flag("streaming").then(|| source.rsplit_once("](")).flatten()
+            .filter(|(_, tail)| !tail.contains(')')).map(|(_, tail)| tail.trim_start().trim_start_matches('<').to_owned());
         let mut md = rune_kit::Markdown::new(source).wrap_anywhere(true).streaming(a.flag("streaming"))
             .selectable(selectable).copy_source(!chat);
         if chat {
@@ -378,6 +384,31 @@ pub fn markdown(size: f32, chat: bool) -> HostNode {
                 (!code.contains(char::is_whitespace) && crate::links::web_url(code)).then(|| code.to_owned())
             }).link_targets(crate::links::web_url).link_menu(false)
                 .on_link_tx(crate::links::activate).on_link_hover(crate::links::hover);
+        }
+        if let Some(conversation) = conversation {
+            // Rune's missing-image modes hide empty alt text. A ready marker lets the
+            // frame draw a readable fallback in its place, without changing the source.
+            thread_local! {
+                static MISSING: rune::Image = rune::ImageCache::new(std::sync::Arc::new(|| {})).rgba(1, 1, [0u8; 4]);
+            }
+            let muted = a.palette("muted").unwrap_or(rune::Color::WHITE);
+            style = style.image_margin(8., 8.);
+            if !selectable {
+                style = style.text(muted).body_font(TextStyle::new(size - 2., 400.)).paragraph_margin(4., 4.);
+            }
+            md = md.images(move |src| {
+                if unfinished.as_deref().is_some_and(|s| s.starts_with(src)) {
+                    return None;
+                }
+                conversation.inline_image(src).or_else(|| Some(MISSING.with(Clone::clone)))
+            }).missing_image(rune_kit::MissingImage::AltText).image_frame(move |picture, frame| {
+                if MISSING.with(|m| m.id() == frame.image.id()) {
+                    let label = if frame.alt.is_empty() { "Image unavailable".to_owned() } else { format!("Image unavailable: {}", frame.alt) };
+                    return rune::text(label).font(TextStyle::new(size, 400.)).color(muted).w_full().wrap_anywhere();
+                }
+                let [w, h] = frame.image.size().unwrap();
+                picture.aspect_ratio(w as f32 / h as f32).cursor(rune::Cursor::Default)
+            });
         }
         if let Some(copy) = a.press_later("onCopyCode") {
             let color = |name| a.palette(name).unwrap_or(rune::Color::WHITE);
@@ -411,7 +442,7 @@ pub fn markdown(size: f32, chat: bool) -> HostNode {
         // As for ui.message, refocusing the composer between down and drag loses the anchor.
         Ok(md.render(&style).w_full().preserve_focus_on_press(chat && selectable))
     })
-    .props(|p| matches!(p, "source" | "streaming" | "selectable" | "onCopyCode" | "copiedCode" | "key"))
+    .props(|p| matches!(p, "source" | "streaming" | "agentImages" | "agentSource" | "selectable" | "onCopyCode" | "copiedCode" | "key"))
 }
 
 /// rune-kit's Markdown look in the theme's colours (by name) and the text size.
