@@ -1,6 +1,7 @@
 """Run inside the SSH master login, never on the desktop. Linux abstract sockets
 disappear with their owner. The explicit unix: transport forbids TCP fallback.
 """
+from contextlib import ExitStack
 import os
 import re
 import select
@@ -58,13 +59,28 @@ def main(owner):
     with open(f"/proc/{os.getppid()}/environ", "rb") as environ:
         if b"DISPLAY=" + os.fsencode(display) not in environ.read().split(b"\0"):
             return
-    print("\ndrovx-x11?", flush=True)
-    if not select.select([0], [], [], 5)[0] or os.read(0, 1) != b"+":
-        return
-    # Send no X11 data. Keep the probe open until this master confirms its
-    # origin, then pin the exact address, not a new localhost lookup.
-    with socket.create_connection(("localhost", 6000 + int(match[2])), timeout=2) as probe:
-        target = probe.getpeername()[:2]
+    # Reserve exclusive loopback source ports before the master marks the
+    # start of the probe. An unrelated connection can't reuse either origin.
+    with ExitStack() as stack:
+        probes = []
+        for family, host in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
+            try:
+                probe = stack.enter_context(socket.socket(family))
+                probe.bind((host, 0))
+                probes.append((probe, host))
+            except OSError:
+                continue
+        print("\ndrovx-x11?", flush=True)
+        if not select.select([0], [], [], 5)[0] or os.read(0, 1) != b"+":
+            return
+        # Send no X11 data. Pin the exact address confirmed by this master.
+        for probe, host in probes:
+            target = (host, 6000 + int(match[2]))
+            probe.settimeout(2)
+            if probe.connect_ex(target) == 0:
+                break
+        else:
+            return
         print(*probe.getsockname()[:2], flush=True)
         if not select.select([0], [], [], 5)[0] or os.read(0, 1) != b"+":
             return
