@@ -2,7 +2,8 @@
 use crate::install::{self, Machine};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader, Read};
+use std::hash::{BuildHasher, RandomState};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::os::unix::fs::PermissionsExt;
@@ -158,14 +159,18 @@ pub fn with_machine<T>(host: &Host, run: impl FnOnce(&dyn Machine) -> Result<T, 
     run(&remote)
 }
 
-// Only the master owns a live X11 listener. Report its environment before waiting for
-// EOF; never ask xauth for a cookie. A missing report must not hold up the Rex tunnel.
-const REPORT_X11: &str = r#"exec sh -c '
-    auth=${XAUTHORITY:-$HOME/.Xauthority}
-    case "$auth" in /*) ;; *) auth=$PWD/$auth;; esac
-    printf "\ndrovx-x11\n%s\n%s\n" "$DISPLAY" "$auth"
-    read line
-'"#;
+// Stable across retries and explicit detach/reattach, but not across drovx
+// processes, aliases or changes to the configured port or Rex socket.
+fn x11_command(host: &Host) -> String {
+    static INSTANCE: std::sync::LazyLock<RandomState> = std::sync::LazyLock::new(RandomState::new);
+    let owner = INSTANCE.hash_one((&host.target, &host.port, &host.socket));
+    let script = quote(include_str!("x11.py"));
+    // Missing Python, no forward or a busy endpoint: keep the ordinary tunnel.
+    format!(r#"python3 -I -c {script} {owner} 2>/dev/null || exec sh -c '
+        printf "\ndrovx-x11\n\n\n"
+        exec cat >/dev/null
+    '"#)
+}
 
 fn x11_env(stream: UnixStream) -> Option<HashMap<String, String>> {
     stream.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
@@ -173,12 +178,8 @@ fn x11_env(stream: UnixStream) -> Option<HashMap<String, String>> {
     while lines.next()?.ok()? != "drovx-x11" {}
     let display = lines.next()?.ok()?;
     let authority = lines.next()?.ok()?;
-    // sshd allocates a TCP display (localhost or the server hostname), not a
-    // local desktop like :0 that a profile might supply after a refused forward.
-    let (host, address) = display.rsplit_once(':')?;
-    let (number, screen) = address.split_once('.')?;
-    if host.is_empty() || host == "unix" || host.contains('/') || host.chars().any(char::is_control)
-        || number.parse::<u16>().is_err() || screen.parse::<u16>().is_err() || !authority.starts_with('/') {
+    let (number, screen) = display.strip_prefix("unix:")?.split_once('.')?;
+    if number.parse::<u32>().is_err() || screen.parse::<u16>().is_err() || !authority.starts_with("/tmp/drovx-x11-") {
         return None;
     }
     Some(HashMap::from([("DISPLAY".into(), display), ("XAUTHORITY".into(), authority)]))
@@ -189,27 +190,64 @@ fn x11_env(stream: UnixStream) -> Option<HashMap<String, String>> {
 fn x11_follows_the_live_master_only_on_opted_in_hosts() {
     if let Some(dir) = std::env::var_os("DROVX_TEST_X11") {
         let remote = Remote(Path::new(&dir));
-        for (target, display) in [
-            ("on", Some("localhost:10.0")), ("off", None), ("refused", None),
-            ("desktop", None), ("relative", Some("buildbox:10.0")), ("stalled", None),
-            ("again", Some("localhost:11.0")),
-        ] {
+        use std::net::TcpListener;
+        use std::os::linux::net::SocketAddrExt;
+
+        let mut original = None;
+        let mut occupied = Vec::new();
+        for target in ["on", "off", "refused", "desktop", "stale", "missing", "relative", "stalled", "on"] {
             let host = Host { target: target.into(), port: String::new(), socket: "/rex".into(), startup: false };
-            let (tx, rx) = mpsc::channel();
-            // Disconnected request channel ends the session just after it reports ready.
+            // Keep the old port occupied. A stale route won't reach this listener.
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            std::fs::write(remote.0.join("display"), format!("localhost:{}.0", port - 6000)).unwrap();
             let (_, requests) = mpsc::channel();
-            remote.session(&host, &requests, &mut HashSet::new(), &|u| tx.send(u).unwrap()).unwrap();
-            let Update::Status(status, env) = rx.try_recv().unwrap() else { panic!("missing status") };
-            assert!(status.is_empty());
-            let authority = if target == "relative" { "/tmp/auth file" } else { "/remote/auth file" };
-            assert_eq!(env, display.map(|d| HashMap::from([
-                ("DISPLAY".into(), d.into()), ("XAUTHORITY".into(), authority.into())
-            ])), "{target}");
+            let (tx, rx) = mpsc::channel();
+            remote.session(&host, &requests, &mut HashSet::new(), &|update| {
+                let Update::Status(status, vars) = update else { panic!("missing status") };
+                assert!(status.is_empty());
+                assert_eq!(vars.is_some(), matches!(target, "on" | "relative"), "{target}");
+                if let Some(vars) = &vars {
+                    let number = vars["DISPLAY"].strip_prefix("unix:").unwrap().strip_suffix(".0").unwrap();
+                    let addr = std::os::unix::net::SocketAddr::from_abstract_name(format!("/tmp/.X11-unix/X{number}")).unwrap();
+                    let mut client = UnixStream::connect_addr(&addr).unwrap();
+                    client.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                    let server = listener.try_clone().unwrap();
+                    std::thread::spawn(move || {
+                        let (mut stream, _) = server.accept().unwrap();
+                        stream.write_all(b"ok").unwrap();
+                    });
+                    let mut buf = [0; 2];
+                    client.read_exact(&mut buf).unwrap();
+                    assert_eq!(&buf, b"ok");
+                }
+                tx.send(vars).unwrap();
+            }).unwrap();
+            if let Some(vars) = rx.try_recv().unwrap() {
+                let path = Path::new(&vars["XAUTHORITY"]);
+                for _ in 0..100 {
+                    if !path.exists() { break }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert!(!path.exists());
+                if target == "on" {
+                    assert_eq!(original.get_or_insert(vars.clone()), &vars);
+                    occupied.push(listener);
+                } else {
+                    assert_ne!(original.as_ref().unwrap()["DISPLAY"], vars["DISPLAY"]);
+                }
+            }
         }
         return;
     }
 
     let dir = socket_dir().unwrap();
+    install::tests::write_program(&dir.path().join("xauth"), r#"#!/bin/sh
+        case "$1" in
+            list) test "$XAUTHORITY" != /missing || exit 1
+                  echo "fake MIT-MAGIC-COOKIE-1 00000000000000000000000000000000";;
+            -f) cat > "$2";;
+        esac"#);
     install::tests::write_program(&dir.path().join("ssh"), r#"#!/bin/sh
         for command do :; done
         case "$1" in
@@ -220,13 +258,13 @@ fn x11_follows_the_live_master_only_on_opted_in_hosts() {
             esac;;
             -T)
                 : > "$4"
-                export XAUTHORITY="/remote/auth file"
+                export XAUTHORITY="/remote/auth file" DISPLAY="$(cat "$DROVX_TEST_X11/display")"
                 case " $* " in
                     *" -- refused "*) unset DISPLAY;;
                     *" -- desktop "*) export DISPLAY=:0;;
-                    *" -- relative "*) cd /tmp; export DISPLAY=buildbox:10.0 XAUTHORITY="auth file";;
-                    *" -- again "*) export DISPLAY=localhost:11.0;;
-                    *) export DISPLAY=localhost:10.0;;
+                    *" -- stale "*) unset DISPLAY; command="export DISPLAY=localhost:10.0; $command";;
+                    *" -- missing "*) export XAUTHORITY=/missing;;
+                    *" -- relative "*) cd /tmp; export XAUTHORITY="auth file";;
                 esac
                 echo "login banner"
                 exec sh -c "$command";;
@@ -301,11 +339,14 @@ fn skills_on_a_remote_machine() {
     assert!(!dir.path().join(".agents").exists());
 }
 
+fn quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
 impl Machine for Remote<'_> {
     fn sh(&self, script: &str, args: &[&str], input: Option<&[u8]>) -> Result<String, String> {
         // ssh joins arguments into a single shell command. Quote every word, including
         // absolute paths returned by the other machine.
-        let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
         let mut command = format!("sh -c {} sh", quote(script));
         for arg in args {
             command.push(' ');
@@ -351,9 +392,10 @@ impl Remote<'_> {
         }
         cmd.args(["--", &host.target]);
         // A remote profile can set DISPLAY even on an alias without forwarding.
+        let command = x11_command(host);
         let report = report.filter(|_| {
             // Match exec can block even in config-only mode. Bound the whole process group.
-            Command::new("timeout").args(["-k", "1", "3", "ssh", "-G"]).args(cmd.get_args()).arg(REPORT_X11)
+            Command::new("timeout").args(["-k", "1", "3", "ssh", "-G"]).args(cmd.get_args()).arg(&command)
                 .stderr(Stdio::null()).output()
                 .is_ok_and(|out| out.status.success() && out.stdout.split(|b| *b == b'\n').any(|line| line == b"forwardx11 yes"))
         });
@@ -361,7 +403,7 @@ impl Remote<'_> {
         let log = self.0.join("ssh.log");
         let err = std::fs::File::create(&log).map_err(|e| e.to_string())?;
         let mut master = Master(
-            cmd.arg(if report.is_some() { REPORT_X11 } else { "exec sh -c 'read line'" })
+            cmd.arg(if report.is_some() { &command } else { "exec sh -c 'read line'" })
                 .stdin(Stdio::piped())
                 .stdout(report.map_or_else(Stdio::null, |s| Stdio::from(OwnedFd::from(s))))
                 .stderr(err)
@@ -385,6 +427,19 @@ impl Remote<'_> {
         let (reader, writer) = std::env::var_os("DISPLAY").filter(|v| !v.is_empty())
             .and_then(|_| UnixStream::pair().ok()).unzip();
         let mut master = self.master(host, writer)?;
+        let x11 = reader.and_then(x11_env);
+        let _heartbeat = x11.as_ref().map(|_| {
+            // Don't depend on the SSH worker finishing a host install. Dropping
+            // the sender on detach also closes stdin if ssh hasn't exited yet.
+            let (guard, stop) = mpsc::channel::<()>();
+            let mut input = master.0.stdin.take().unwrap();
+            std::thread::spawn(move || {
+                while input.write_all(b".").is_ok() {
+                    if stop.recv_timeout(Duration::from_secs(2)) != Err(RecvTimeoutError::Timeout) { break }
+                }
+            });
+            guard
+        });
         let rex = if host.socket.is_empty() {
             let info = self.sh(r#"PATH="$PATH:$HOME/.local/bin" rex whoami --json"#, &[], None)?;
             let json: serde_json::Value = serde_json::from_str(&info).map_err(|e| format!("rex whoami: {e}"))?;
@@ -396,7 +451,6 @@ impl Remote<'_> {
         if !socket_path(&base) {
             return Err("Invalid remote agent directory.".into());
         }
-        let x11 = reader.and_then(x11_env);
         self.forward("rex", &rex, true)?;
         send(Update::Status(String::new(), x11));
         let mut forwarded = HashSet::new();

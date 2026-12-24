@@ -48,7 +48,13 @@ ssh -S none leo-srv 'echo "$DISPLAY"; xdpyinfo >/dev/null && echo OK'
 
 The last check opens a fresh connection without forcing forwarding. Expect a remote display such as `localhost:10.0` and `OK`. If it fails, check that drovx has a local `DISPLAY`, both machines have `xauth` and `xdpyinfo`, and the server permits `X11Forwarding yes`. drovx uses GNU `timeout` (coreutils) to limit the local `ssh -G` check to three seconds. A custom remote `~/.ssh/rc` is responsible for installing the cookie via `xauth` from the data sshd supplies on stdin (see **SSHRC** in `man sshd`). Don't print or copy cookies.
 
-Connect to the same alias in drovx. In a **new** workspace, tab, split or agent, run `xdpyinfo` and open a remote image with an X11 viewer, e.g. `feh photo.png`. Look for the image on the local desktop. Native Wayland windows aren't forwarded. If untrusted forwarding times out, reconnect. After reconnecting, open a new pane: existing processes retain their old display. No Rex restart or manual export is needed.
+Connect to the same alias in drovx. In a **new** workspace, tab, split or agent, run `xdpyinfo` and open a remote image with an X11 viewer, e.g. `feh photo.png`. Look for the image on the local desktop. Native Wayland windows aren't forwarded.
+
+After a drop or **Disconnect**, reconnect in the same running drovx instance. Launch the viewer again in the original pane. Existing windows can close, but you don't need to export anything, replace the shell or restart Rex. Reconnect this way if untrusted forwarding times out, too.
+
+- The remote machine needs Linux, Python 3, access to the login shell's initial environment under `/proc`, and X11 clients that support Linux abstract Unix sockets. Rex and the SSH login must share the user, network namespace and `/tmp`. The login runs a relay for the life of the connection. A large `unix:` display number is normal: it never follows a reused SSH display. Only a private authority **path** goes into the pane; the temporary authorization stays on the server.
+- The display belongs to the drovx instance, alias, port and Rex socket that created the pane. A second client cannot take it over. If forwarding is refused, the endpoint is busy or ownership is unclear, ordinary terminal and agent work continues without forwarding. Wait ten seconds for a lost connection's relay to expire, check the plain SSH login and reconnect from the original instance.
+- A pane started before this support, without forwarding, or from an instance that has since quit cannot acquire a new display automatically. Use a new pane for graphical work. Don't reuse an old `localhost:` display by hand: it may now belong to another login.
 
 ## Server recovery
 
