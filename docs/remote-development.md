@@ -36,6 +36,20 @@ The preview has separate settings, drafts and a local agent-host installation un
 3. Run `ssh leo-srv` once, verifying the server's host key. Check `ssh -o BatchMode=yes leo-srv hostname` works without a prompt. In **Settings → Hosts**, edit the LAN entry to `leo-srv` rather than connecting twice. Leave port and Rex socket blank and enable **Connect on startup**. Send or save any drafts before changing aliases; their keys include the host name. For a different alias, set `DROVX_DEV_HOST` to match.
 4. Try from a phone hotspot with home Wi-Fi off. On the phone itself, Tailscale plus an SSH client gives you `rex ls` and `rex block ls -s drovx` on the server. Hosted agent panes show status, not interactive chat, over a terminal.
 
+## Show remote X11 windows locally
+
+For a host you trust, use an SSH alias with `ForwardX11 yes` in its own `Host` section. drovx follows OpenSSH's policy, including trust and timeout, without a separate setting. Check the alias from the desktop that launches drovx:
+
+```sh
+xdpyinfo >/dev/null                         # local X server or XWayland
+ssh -G leo-srv | grep '^forwardx11'
+ssh -S none leo-srv 'echo "$DISPLAY"; xdpyinfo >/dev/null && echo OK'
+```
+
+The last check opens a fresh connection without forcing forwarding. Expect a remote display such as `localhost:10.0` and `OK`. If it fails, check that drovx has a local `DISPLAY`, both machines have `xauth` and `xdpyinfo`, and the server permits `X11Forwarding yes`. A custom remote `~/.ssh/rc` is responsible for installing the cookie via `xauth` from the data sshd supplies on stdin (see **SSHRC** in `man sshd`). Don't print or copy cookies.
+
+Connect to the same alias in drovx. In a **new** workspace, tab, split or agent, run `xdpyinfo` and open a remote image with an X11 viewer, e.g. `feh photo.png`. Look for the image on the local desktop. Native Wayland windows aren't forwarded. If untrusted forwarding times out, reconnect. After reconnecting, open a new pane: existing processes retain their old display. No Rex restart or manual export is needed.
+
 ## Server recovery
 
 Rex keeps work running through client disconnects. A reboot is different: it stops running processes. To recover **saved conversations** after a restart, use a Rex version with `resume_rules` in `rex config check --json` (tested with 1.0.2-preview.1). On Ubuntu with the Superlogical preview repository configured, first check `apt-cache policy rex` for the correct package. Schedule `sudo apt install --only-upgrade rex` when no important jobs are running; upgrading can interrupt sessions.

@@ -1,7 +1,10 @@
 //! Saved OpenSSH destinations. Authentication, keys and jump hosts belong in ~/.ssh/config.
 use crate::install::{self, Machine};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader, Read};
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -72,7 +75,7 @@ enum Request {
 }
 
 pub enum Update {
-    Status(String),
+    Status(String, Option<HashMap<String, String>>),
     Installed(Result<String, String>),
 }
 
@@ -93,7 +96,7 @@ impl Tunnel {
             loop {
                 match remote.session(&config, &rx, &mut agents, &send) {
                     Ok(()) => break,
-                    Err(e) => send(Update::Status(format!("{e} Retrying…"))),
+                    Err(e) => send(Update::Status(format!("{e} Retrying…"), None)),
                 }
                 loop {
                     match rx.recv_timeout(Duration::from_secs(3)) {
@@ -151,8 +154,70 @@ fn socket_dir() -> Result<tempfile::TempDir, String> {
 pub fn with_machine<T>(host: &Host, run: impl FnOnce(&dyn Machine) -> Result<T, String>) -> Result<T, String> {
     let tmp = socket_dir()?;
     let remote = Remote(tmp.path());
-    let _master = remote.master(host)?;
+    let _master = remote.master(host, None)?;
     run(&remote)
+}
+
+// Only the master owns a live X11 listener. Report its environment before waiting for
+// EOF; never ask xauth for a cookie. A missing report must not hold up the Rex tunnel.
+const REPORT_X11: &str = r#"exec sh -c 'printf "\ndrovx-x11\n%s\n%s\n" "$DISPLAY" "${XAUTHORITY:-$HOME/.Xauthority}"; read line'"#;
+
+fn x11_env(stream: UnixStream) -> Option<HashMap<String, String>> {
+    stream.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
+    let mut lines = BufReader::new(stream.take(8192)).lines();
+    while lines.next()?.ok()? != "drovx-x11" {}
+    let display = lines.next()?.ok()?;
+    let authority = lines.next()?.ok()?;
+    if display.is_empty() || display.chars().any(char::is_control) || !authority.starts_with('/') {
+        return None;
+    }
+    Some(HashMap::from([("DISPLAY".into(), display), ("XAUTHORITY".into(), authority)]))
+}
+
+#[cfg(test)]
+#[test]
+fn x11_follows_the_live_master_only_on_opted_in_hosts() {
+    if let Some(dir) = std::env::var_os("DROVX_TEST_X11") {
+        let remote = Remote(Path::new(&dir));
+        for (target, display) in [("on", Some("localhost:10.0")), ("off", None), ("refused", None), ("again", Some("localhost:11.0"))] {
+            let host = Host { target: target.into(), port: String::new(), socket: "/rex".into(), startup: false };
+            let (tx, rx) = mpsc::channel();
+            // Disconnected request channel ends the session just after it reports ready.
+            let (_, requests) = mpsc::channel();
+            remote.session(&host, &requests, &mut HashSet::new(), &|u| tx.send(u).unwrap()).unwrap();
+            let Update::Status(status, env) = rx.try_recv().unwrap() else { panic!("missing status") };
+            assert!(status.is_empty());
+            assert_eq!(env, display.map(|d| HashMap::from([
+                ("DISPLAY".into(), d.into()), ("XAUTHORITY".into(), "/remote/auth file".into())
+            ])), "{target}");
+        }
+        return;
+    }
+
+    let dir = socket_dir().unwrap();
+    install::tests::write_program(&dir.path().join("ssh"), r#"#!/bin/sh
+        for command do :; done
+        case "$1" in
+            -G) case " $* " in *" -- off "*) echo 'forwardx11 no';; *) echo 'forwardx11 yes';; esac;;
+            -T)
+                : > "$4"
+                case " $* " in
+                    *" -- refused "*) unset DISPLAY;;
+                    *" -- again "*) export DISPLAY=localhost:11.0;;
+                    *) export DISPLAY=localhost:10.0;;
+                esac
+                echo "login banner"
+                XAUTHORITY="/remote/auth file" exec sh -c "$command";;
+            *) case " $* " in *" -O forward "*) exit 0;; *) printf /remote/agents;; esac;;
+        esac"#);
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", std::thread::current().name().unwrap()])
+        .env_clear()
+        .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+        .env("DROVX_TEST_X11", dir.path())
+        .env("DISPLAY", ":0")
+        .status().unwrap();
+    assert!(status.success());
 }
 
 struct Master(Child);
@@ -246,7 +311,7 @@ impl Remote<'_> {
         Ok(())
     }
 
-    fn master(&self, host: &Host) -> Result<Master, String> {
+    fn master(&self, host: &Host, report: Option<UnixStream>) -> Result<Master, String> {
         let control = self.0.join("control");
         let _ = std::fs::remove_file(&control);
         let mut cmd = Command::new("ssh");
@@ -262,13 +327,19 @@ impl Remote<'_> {
         if !host.port.is_empty() {
             cmd.args(["-p", &host.port]);
         }
+        cmd.args(["--", &host.target]);
+        // A remote profile can set DISPLAY even on an alias without forwarding.
+        let report = report.filter(|_| {
+            Command::new("ssh").arg("-G").args(cmd.get_args()).arg(REPORT_X11).output()
+                .is_ok_and(|out| out.status.success() && out.stdout.split(|b| *b == b'\n').any(|line| line == b"forwardx11 yes"))
+        });
         // EOF when drovx exits also ends the master, even on a process::exit.
         let log = self.0.join("ssh.log");
         let err = std::fs::File::create(&log).map_err(|e| e.to_string())?;
         let mut master = Master(
-            cmd.args(["--", &host.target, "exec sh -c 'read line'"])
+            cmd.arg(if report.is_some() { REPORT_X11 } else { "exec sh -c 'read line'" })
                 .stdin(Stdio::piped())
-                .stdout(Stdio::null())
+                .stdout(report.map_or_else(Stdio::null, |s| Stdio::from(OwnedFd::from(s))))
                 .stderr(err)
                 .spawn()
                 .map_err(|e| format!("Cannot run ssh: {e}"))?,
@@ -287,7 +358,9 @@ impl Remote<'_> {
     }
 
     fn session(&self, host: &Host, rx: &Receiver<Request>, agents: &mut HashSet<String>, send: &impl Fn(Update)) -> Result<(), String> {
-        let mut master = self.master(host)?;
+        let (reader, writer) = std::env::var_os("DISPLAY").filter(|v| !v.is_empty())
+            .and_then(|_| UnixStream::pair().ok()).unzip();
+        let mut master = self.master(host, writer)?;
         let rex = if host.socket.is_empty() {
             let info = self.sh(r#"PATH="$PATH:$HOME/.local/bin" rex whoami --json"#, &[], None)?;
             let json: serde_json::Value = serde_json::from_str(&info).map_err(|e| format!("rex whoami: {e}"))?;
@@ -299,8 +372,9 @@ impl Remote<'_> {
         if !socket_path(&base) {
             return Err("Invalid remote agent directory.".into());
         }
+        let x11 = reader.and_then(x11_env);
         self.forward("rex", &rex, true)?;
-        send(Update::Status(String::new()));
+        send(Update::Status(String::new(), x11));
         let mut forwarded = HashSet::new();
         loop {
             if forwarded != *agents {
