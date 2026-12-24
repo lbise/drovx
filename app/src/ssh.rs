@@ -172,10 +172,25 @@ fn x11_command(host: &Host) -> String {
     '"#)
 }
 
-fn x11_env(stream: UnixStream) -> Option<HashMap<String, String>> {
+fn x11_env(stream: &UnixStream, master: &mut Child, log: &Path) -> Option<HashMap<String, String>> {
     stream.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
     let mut lines = BufReader::new(stream.take(8192)).lines();
-    while lines.next()?.ok()? != "drovx-x11" {}
+    loop {
+        match lines.next()?.ok()?.as_str() {
+            "drovx-x11?" => break,
+            "drovx-x11" => return None,
+            _ => {}
+        }
+    }
+    // DISPLAY may already name somebody else's login when sshd refuses X11.
+    // Only the local OpenSSH client can confirm this master's request succeeded.
+    let accepted = std::fs::read_to_string(log).ok()?.lines().any(|line| {
+        line.starts_with("debug2: clientloop.c:client_status_confirm():")
+            && line.contains(&format!("(pid={}): X11 forwarding request accepted on channel ", master.id()))
+    });
+    if !accepted { return None }
+    master.stdin.as_mut()?.write_all(b"+").ok()?;
+    if lines.next()?.ok()? != "drovx-x11" { return None }
     let display = lines.next()?.ok()?;
     let authority = lines.next()?.ok()?;
     let (number, screen) = display.strip_prefix("unix:")?.split_once('.')?;
@@ -195,18 +210,27 @@ fn x11_follows_the_live_master_only_on_opted_in_hosts() {
 
         let mut original = None;
         let mut occupied = Vec::new();
-        for target in ["on", "off", "refused", "desktop", "stale", "missing", "relative", "stalled", "on"] {
+        for target in ["on", "off", "refused", "desktop", "stale", "missing", "relative", "stalled", "lost", "on"] {
             let host = Host { target: target.into(), port: String::new(), socket: "/rex".into(), startup: false };
             // Keep the old port occupied. A stale route won't reach this listener.
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let port = listener.local_addr().unwrap().port();
             std::fs::write(remote.0.join("display"), format!("localhost:{}.0", port - 6000)).unwrap();
-            let (_, requests) = mpsc::channel();
+            let (keep, requests) = mpsc::channel();
+            if target == "lost" {
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_secs(5));
+                    drop(keep);
+                });
+            } else {
+                drop(keep);
+            }
             let (tx, rx) = mpsc::channel();
-            remote.session(&host, &requests, &mut HashSet::new(), &|update| {
+            let result = remote.session(&host, &requests, &mut HashSet::new(), &|update| {
                 let Update::Status(status, vars) = update else { panic!("missing status") };
                 assert!(status.is_empty());
-                assert_eq!(vars.is_some(), matches!(target, "on" | "relative"), "{target}");
+                assert_eq!(vars.is_some(), matches!(target, "on" | "relative" | "lost"), "{target}");
+                if target == "lost" { return }
                 if let Some(vars) = &vars {
                     let number = vars["DISPLAY"].strip_prefix("unix:").unwrap().strip_suffix(".0").unwrap();
                     let addr = std::os::unix::net::SocketAddr::from_abstract_name(format!("/tmp/.X11-unix/X{number}")).unwrap();
@@ -222,7 +246,12 @@ fn x11_follows_the_live_master_only_on_opted_in_hosts() {
                     assert_eq!(&buf, b"ok");
                 }
                 tx.send(vars).unwrap();
-            }).unwrap();
+            });
+            if target == "lost" {
+                assert!(result.is_err(), "a dead relay must end the session even if ssh is still alive");
+                continue;
+            }
+            result.unwrap();
             if let Some(vars) = rx.try_recv().unwrap() {
                 let path = Path::new(&vars["XAUTHORITY"]);
                 for _ in 0..100 {
@@ -231,6 +260,13 @@ fn x11_follows_the_live_master_only_on_opted_in_hosts() {
                 }
                 assert!(!path.exists());
                 if target == "on" {
+                    if original.is_none() {
+                        // Simulate SIGKILL leaving a stale private authority.
+                        let dir = path.parent().unwrap();
+                        std::fs::create_dir_all(dir).unwrap();
+                        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+                        std::fs::write(path, "stale").unwrap();
+                    }
                     assert_eq!(original.get_or_insert(vars.clone()), &vars);
                     occupied.push(listener);
                 } else {
@@ -243,10 +279,11 @@ fn x11_follows_the_live_master_only_on_opted_in_hosts() {
 
     let dir = socket_dir().unwrap();
     install::tests::write_program(&dir.path().join("xauth"), r#"#!/bin/sh
-        case "$1" in
+        test "$1" = -i || exit 1
+        case "$2" in
             list) test "$XAUTHORITY" != /missing || exit 1
                   echo "fake MIT-MAGIC-COOKIE-1 00000000000000000000000000000000";;
-            -f) cat > "$2";;
+            -f) cat > "$3";;
         esac"#);
     install::tests::write_program(&dir.path().join("ssh"), r#"#!/bin/sh
         for command do :; done
@@ -260,7 +297,15 @@ fn x11_follows_the_live_master_only_on_opted_in_hosts() {
                 : > "$4"
                 export XAUTHORITY="/remote/auth file" DISPLAY="$(cat "$DROVX_TEST_X11/display")"
                 case " $* " in
-                    *" -- refused "*) unset DISPLAY;;
+                    *" -- refused "*) exec sh -c "$command";;
+                esac
+                echo "debug2: clientloop.c:client_status_confirm():839 (pid=$$): X11 forwarding request accepted on channel 0" >&2
+                case " $* " in
+                    *" -- lost "*)
+                        printf "\ndrovx-x11?\ndrovx-x11\nunix:1234567890.0\n/tmp/drovx-x11-test/auth\n"
+                        dd bs=1 count=2 >/dev/null 2>&1
+                        printf '!'
+                        exec cat >/dev/null;;
                     *" -- desktop "*) export DISPLAY=:0;;
                     *" -- stale "*) unset DISPLAY; command="export DISPLAY=localhost:10.0; $command";;
                     *" -- missing "*) export XAUTHORITY=/missing;;
@@ -390,15 +435,20 @@ impl Remote<'_> {
         if !host.port.is_empty() {
             cmd.args(["-p", &host.port]);
         }
-        cmd.args(["--", &host.target]);
         // A remote profile can set DISPLAY even on an alias without forwarding.
+        const CONFIRM: &str = "-oLogVerbose=clientloop.c:client_status_confirm():*";
         let command = x11_command(host);
         let report = report.filter(|_| {
             // Match exec can block even in config-only mode. Bound the whole process group.
-            Command::new("timeout").args(["-k", "1", "3", "ssh", "-G"]).args(cmd.get_args()).arg(&command)
+            Command::new("timeout").args(["-k", "1", "3", "ssh", "-G", CONFIRM]).args(cmd.get_args()).args(["--", &host.target, &command])
                 .stderr(Stdio::null()).output()
                 .is_ok_and(|out| out.status.success() && out.stdout.split(|b| *b == b'\n').any(|line| line == b"forwardx11 yes"))
         });
+        if report.is_some() {
+            // Request only the confirmation, not an SSH debug log or environment.
+            cmd.arg(CONFIRM);
+        }
+        cmd.args(["--", &host.target]);
         // EOF when drovx exits also ends the master, even on a process::exit.
         let log = self.0.join("ssh.log");
         let err = std::fs::File::create(&log).map_err(|e| e.to_string())?;
@@ -427,18 +477,21 @@ impl Remote<'_> {
         let (reader, writer) = std::env::var_os("DISPLAY").filter(|v| !v.is_empty())
             .and_then(|_| UnixStream::pair().ok()).unzip();
         let mut master = self.master(host, writer)?;
-        let x11 = reader.and_then(x11_env);
-        let _heartbeat = x11.as_ref().map(|_| {
+        let x11 = reader.as_ref().and_then(|s| x11_env(s, &mut master.0, &self.0.join("ssh.log")));
+        let heartbeat = reader.filter(|_| x11.is_some()).map(|mut stream| {
             // Don't depend on the SSH worker finishing a host install. Dropping
             // the sender on detach also closes stdin if ssh hasn't exited yet.
             let (guard, stop) = mpsc::channel::<()>();
             let mut input = master.0.stdin.take().unwrap();
-            std::thread::spawn(move || {
-                while input.write_all(b".").is_ok() {
+            let task = std::thread::spawn(move || {
+                // Active mux forwards can outlive the master login's command.
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                let mut reply = [0];
+                while input.write_all(b".").is_ok() && stream.read_exact(&mut reply).is_ok() && reply == *b"." {
                     if stop.recv_timeout(Duration::from_secs(2)) != Err(RecvTimeoutError::Timeout) { break }
                 }
             });
-            guard
+            (guard, task)
         });
         let rex = if host.socket.is_empty() {
             let info = self.sh(r#"PATH="$PATH:$HOME/.local/bin" rex whoami --json"#, &[], None)?;
@@ -455,6 +508,9 @@ impl Remote<'_> {
         send(Update::Status(String::new(), x11));
         let mut forwarded = HashSet::new();
         loop {
+            if heartbeat.as_ref().is_some_and(|(_, task)| task.is_finished()) {
+                return Err("SSH display relay disconnected.".into());
+            }
             if forwarded != *agents {
                 for block in forwarded.symmetric_difference(agents) {
                     let id = block.trim_start_matches("block:");
