@@ -20,6 +20,8 @@ rune.workspace = true
 
 # Markdown (code, diff fences, Mermaid, tables) for `ui.markdown`.
 rune-kit.workspace = true
+# Same Markdown parser as Rune, for locating image spans before projection.
+pulldown-cmark = { version = "0.13", default-features = false }
 # AHP, the agent host's protocol: wire types and the reducers both sides share (pinned with the host).
 ahp = "=1.1.0"
 ahp-types = "=1.1.0"

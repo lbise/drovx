@@ -413,6 +413,17 @@ fn an_image_split_across_deltas_renders_and_copies_the_original_markdown() {
 }
 
 #[test]
+fn copy_a_reply_larger_than_one_js_string() {
+    let picture = format!("![screenshot](data:image/png;base64,{})", "A".repeat(4_200_000));
+    let source = [picture.as_str(); 4].join("\n\n");
+    chat(&source, |rt, clip, _| {
+        rt.click("copy:a:t1");
+        settle(rt);
+        assert!(clip.text().is_some_and(|s| s.as_str() == source));
+    });
+}
+
+#[test]
 fn copy_each_block_as_the_answer_streams() {
     let first = "    const café = 1;\n\n\tconsole.log('雪');";
     let source = format!("A `word`.\n\n```js\n{first}\n```\n\nThen:\n\n```\nafter-");

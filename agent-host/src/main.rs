@@ -186,7 +186,6 @@ fn main() {
 
 /// One client connection: JSON-RPC requests and notifications in, results and actions out.
 fn serve(shared: Shared, stream: UnixStream, cwd: PathBuf) {
-    let mut images = None;
     let Ok(mut writer) = stream.try_clone() else { return };
     let (tx, rx) = channel::<String>();
     std::thread::spawn(move || {
@@ -208,16 +207,17 @@ fn serve(shared: Shared, stream: UnixStream, cwd: PathBuf) {
             continue;
         };
         let (id, method, params) = (msg.get("id").cloned(), msg["method"].as_str().unwrap_or(""), &msg["params"]);
-        if method == "drovx/readImage" && client.is_some() {
+        // Bulk replies use their own short-lived connections. Even a stalled
+        // SSH reader cannot hold up the action stream. Pin to the run which
+        // advertised the capability, not a new host at the same socket.
+        if method == "drovx/readImage" && client.is_none() {
+            let current = params["instance"] == shared.lock().unwrap().hub.instance;
+            let data = params["path"].as_str().filter(|p| current && p.len() <= 4096)
+                .and_then(|p| read_image(&cwd.join(p)));
             if let Some(id) = id {
-                let jobs = images.get_or_insert_with(|| image_reader(tx.clone()));
-                let queued = params["path"].as_str().filter(|p| p.len() <= 4096)
-                    .is_some_and(|p| jobs.try_send((id.clone(), cwd.join(p))).is_ok());
-                if !queued {
-                    let _ = tx.send(result(&id, Value::Null));
-                }
+                let _ = tx.send(result(&id, data.map(Value::String).unwrap_or(Value::Null)));
             }
-            continue;
+            return;
         }
         // The reply is queued under the lock, so it reaches the client before any action
         // published after the snapshot it carries.
@@ -237,25 +237,14 @@ fn serve(shared: Shared, stream: UnixStream, cwd: PathBuf) {
     }
 }
 
-/// A slow file must not hold the hub lock or delay prompts on this connection.
-fn image_reader(tx: std::sync::mpsc::Sender<String>) -> std::sync::mpsc::SyncSender<(Value, PathBuf)> {
-    let (jobs, rx) = std::sync::mpsc::sync_channel::<(Value, PathBuf)>(4);
-    std::thread::spawn(move || {
-        for (id, path) in rx {
-            let data = read_image(&path).map(Value::String).unwrap_or(Value::Null);
-            if tx.send(result(&id, data)).is_err() {
-                break;
-            }
-        }
-    });
-    jobs
-}
-
 fn read_image(path: &Path) -> Option<String> {
     use base64::Engine;
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
     const MAX: u64 = 5 * 1024 * 1024;
+    if !path.is_file() {
+        return None;
+    }
     // Even a FIFO swapped in before open must not strand the reader.
     let file = std::fs::File::options().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY).open(path).ok()?;
     let meta = file.metadata().ok()?;

@@ -256,8 +256,8 @@ fn command_typed(text: &str) -> bool {
 }
 
 /// A turn's questions (its input requests) as the chat reads them (`ask.rs`).
-fn asks(parts: &[ResponsePart]) -> Vec<Value> {
-    parts.iter().filter_map(|p| if let ResponsePart::InputRequest(r) = p { Some(crate::ask::describe(r)) } else { None }).collect()
+fn asks(parts: &[ResponsePart], inline: &mut inline::Inline) -> Vec<Value> {
+    parts.iter().filter_map(|p| if let ResponsePart::InputRequest(r) = p { Some(inline.ask(r)) } else { None }).collect()
 }
 
 /// What a message from the host asks of the client next.
@@ -283,9 +283,6 @@ impl View {
             if let Ok(env) = serde_json::from_value::<ActionEnvelope>(msg["params"].clone()) {
                 self.apply(&env, me);
             }
-            return Next::Nothing;
-        }
-        if self.inline.reply(msg) {
             return Next::Nothing;
         }
         if self.listing.take_if(|id| msg["id"].as_u64() == Some(*id)).is_some() {
@@ -462,7 +459,7 @@ impl View {
 
     /// The chat as the shard reads it (`@drovx/chat`'s `state()`): each turn's message, its work
     /// (steps and work line, `work.rs`) and its answer.
-    pub fn describe(&self, id: &str) -> Value {
+    pub fn describe(&mut self, id: &str) -> Value {
         let ms = |at: Option<&str>| at.and_then(|a| a.parse::<jiff::Timestamp>().ok()).map(|t| t.as_millisecond());
         let mut turns: Vec<Value> = Vec::new();
         let mut working = false;
@@ -485,20 +482,20 @@ impl View {
             for t in &chat.turns {
                 let state = serde_json::to_value(t.state).unwrap_or(Value::Null);
                 let at = ms(t.started_at.as_deref());
-                let (work, parts) = crate::work::turn(&t.response_parts, false, t.duration, at, cwd);
+                let (work, parts) = crate::work::turn(&t.response_parts, false, t.duration, at, cwd, |part, text| self.inline.answer(&t.id, part, text));
                 let notice = notification(&t.message);
-                turns.push(json!({ "id": t.id, "user": notice.is_none().then_some(&t.message.text), "notification": notice, "images": self.images.refs(&t.id, t.message.attachments.as_deref().unwrap_or_default()), "at": at, "duration": t.duration, "work": work, "parts": parts, "state": state, "asks": asks(&t.response_parts), "usage": self.usage(t.usage.as_ref()) }));
+                turns.push(json!({ "id": t.id, "user": notice.is_none().then_some(&t.message.text), "notification": notice, "images": self.images.refs(&t.id, t.message.attachments.as_deref().unwrap_or_default()), "at": at, "duration": t.duration, "work": work, "parts": parts, "state": state, "asks": asks(&t.response_parts, &mut self.inline), "usage": self.usage(t.usage.as_ref()) }));
             }
             if let Some(t) = &chat.active_turn {
                 working = true;
                 let at = ms(Some(&t.started_at));
-                let (work, parts) = crate::work::turn(&t.response_parts, true, None, at, cwd);
+                let (work, parts) = crate::work::turn(&t.response_parts, true, None, at, cwd, |part, text| self.inline.answer(&t.id, part, text));
                 // The question open now is the card over the composer, not part of the turn yet.
-                let past: Vec<Value> = asks(&t.response_parts).into_iter().filter(|a| a["state"] != "open").collect();
+                let past: Vec<Value> = asks(&t.response_parts, &mut self.inline).into_iter().filter(|a| a["state"] != "open").collect();
                 let notice = notification(&t.message);
                 turns.push(json!({ "id": t.id, "user": notice.is_none().then_some(&t.message.text), "notification": notice, "images": self.images.refs(&t.id, t.message.attachments.as_deref().unwrap_or_default()), "at": at, "work": work, "parts": parts, "state": "running", "asks": past, "usage": self.usage(t.usage.as_ref()) }));
                 ask = t.response_parts.iter().find_map(|p| match p {
-                    ResponsePart::InputRequest(r) if r.response.is_none() && self.answered.as_deref() != Some(r.request.id.as_str()) => Some(crate::ask::describe(r)),
+                    ResponsePart::InputRequest(r) if r.response.is_none() && self.answered.as_deref() != Some(r.request.id.as_str()) => Some(self.inline.ask(r)),
                     _ => None,
                 }).unwrap_or(Value::Null);
             }
@@ -635,6 +632,7 @@ pub struct Conversation {
     pub view: Mutex<View>,
     /// Lines to the host, while connected; `None` for a recording (sends are logged instead).
     out: Mutex<Option<Sender<String>>>,
+    socket: Option<PathBuf>,
     recorded: bool,
     client_seq: AtomicI64,
     /// Numbers the client's requests after `initialize` and `subscribe` (1 and 2).
@@ -695,6 +693,7 @@ impl Conversation {
             client_id: if recorded { format!("drovx-recording-{id}") } else { format!("drovx-{}-{}", std::process::id(), id.trim_start_matches("block:")) },
             view: Mutex::new(View { status: "Connecting to the agent host…".into(), draft: std::fs::read_to_string(draft_path(id)).unwrap_or_default(), ..View::default() }),
             out: Mutex::new(None),
+            socket: None,
             recorded,
             client_seq: AtomicI64::new(0),
             requests: AtomicI64::new(100),
@@ -741,7 +740,7 @@ impl Conversation {
     /// Connects to the agent host at `socket` and keeps connected until [`Conversation::close`];
     /// `wake` tells the UI thread of news.
     pub fn connect(id: &str, socket: PathBuf, wake: impl Fn() + Send + 'static) -> Arc<Conversation> {
-        let conv = Arc::new(Conversation::new(id, false));
+        let conv = Arc::new(Conversation { socket: Some(socket.clone()), ..Conversation::new(id, false) });
         CONVERSATIONS.lock().unwrap().insert(id.to_owned(), conv.clone());
         let c = conv.clone();
         std::thread::spawn(move || c.run(&socket, &wake));
@@ -789,15 +788,26 @@ impl Conversation {
     /// (`install.rs`), why the host could not be installed, and the offer to set up the agent
     /// skills (`skills.rs`).
     pub fn describe(&self) -> Value {
-        let mut v = self.view.lock().unwrap();
-        let mut d = v.describe(&self.id);
-        v.inline.project(&mut d);
-        drop(v);
+        let mut d = self.view.lock().unwrap().describe(&self.id);
         if !self.recorded && !self.id.starts_with("ssh:") {
             let offer = crate::install::current_offer().map(|o| json!({ "line": o.line, "file": o.file }));
             d["setup"] = json!({ "trust": offer, "problem": crate::install::problem(), "skills": crate::skills::current_offer() });
         }
         d
+    }
+
+    pub fn answer_markdown(&self, turn: &str, history: &str) -> Option<String> {
+        let v = self.view.lock().unwrap();
+        if history != v.images.history.to_string() {
+            return None;
+        }
+        let chat = v.chat.as_ref()?;
+        let parts = chat.active_turn.as_ref().filter(|t| t.id == turn).map(|t| &t.response_parts)
+            .or_else(|| chat.turns.iter().find(|t| t.id == turn).map(|t| &t.response_parts))?;
+        Some(crate::work::answer(parts).iter().filter_map(|p| match p {
+            ResponsePart::Markdown(m) => Some(m.content.as_str()),
+            _ => None,
+        }).collect::<Vec<_>>().join("\n\n"))
     }
 
     /// The conversation's title (empty until it has one): the top bar shows it on hover.
@@ -1382,7 +1392,7 @@ mod tests {
 
     #[test]
     fn the_work_line_counts_the_steps_by_kind_and_names_the_one_running() {
-        let v = working();
+        let mut v = working();
         let d = v.describe("x");
         let w = &d["turns"][0]["work"];
         assert_eq!(w["summary"], "Read 1 file, edited 1 file, ran 2 commands", "a file read twice counts once");
@@ -1465,7 +1475,7 @@ mod tests {
             v.take(&action(4, json!({ "type": "drovx/agent", "state": state, "message": "why" }), None), "me");
             assert_eq!(v.describe("x")["startAgain"], true, "{state}");
         }
-        let v = View { ended: true, ..View::default() };
+        let mut v = View { ended: true, ..View::default() };
         assert_eq!(v.describe("x")["startAgain"], true, "the host is gone");
     }
 
@@ -1535,47 +1545,61 @@ mod tests {
     #[test]
     fn inline_files_only_come_from_the_current_agent_even_if_the_desktop_has_them() {
         use base64::Engine;
-        let chat = Arc::new(Conversation::new("ssh:test:pane", false));
-        let (tx, rx) = channel();
-        *chat.out.lock().unwrap() = Some(tx);
         let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("host.sock");
+        let requests = fake_host(&socket);
+        let chat = Arc::new(Conversation { socket: Some(socket), ..Conversation::new("ssh:test:pane", false) });
         let file = dir.path().join("same name.png");
-        let path = file.to_str().unwrap();
-        let uri = url::Url::from_file_path(&file).unwrap();
         let mut desktop = std::io::Cursor::new(Vec::new());
         image::RgbaImage::new(12, 9).write_to(&mut desktop, image::ImageFormat::Png).unwrap();
-        std::fs::write(&file, desktop.into_inner()).unwrap();
-        let remote = base64::engine::general_purpose::STANDARD.encode(include_bytes!("../../rex-client/resources/icons/32x32/apps/dev.shuv.rex-rune.png"));
+        std::fs::write(&file, desktop.get_ref()).unwrap();
+        let path = file.to_str().unwrap();
+        let uri = url::Url::from_file_path(&file).unwrap();
+        let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let remote = encode(include_bytes!("../../rex-client/resources/icons/32x32/apps/dev.shuv.rex-rune.png"));
         let take = |msg: Value| { chat.view.lock().unwrap().take(&msg, "me"); };
         take(snapshot());
-        assert!(chat.inline_image(path).is_none(), "old host");
-        assert!(rx.try_recv().is_err());
-        take(json!({"result":{"_meta":{"drovx/instance":"a","drovx/readImage":true}}}));
-        for bad in ["https://example.org/p.png", "//example.org/p.png", "file://another/p.png", "data:image/svg+xml;base64,AAAA"] {
-            assert!(chat.inline_image(bad).is_none());
-        }
-        assert!(rx.try_recv().is_err());
-        let request = |src: &str, file: &str| {
-            assert!(chat.inline_image(src).is_none());
-            let msg: Value = serde_json::from_str(&rx.recv_timeout(Duration::from_secs(1)).unwrap()).unwrap();
+        let show = |turn: &str, src: &str| {
+            let text = format!("![chart]({src})");
+            let md = chat.view.lock().unwrap().inline.answer(turn, "part", &text);
+            let id = md.strip_prefix("![chart](").unwrap().strip_suffix(')').unwrap();
+            chat.load_preview(id);
+            id.to_owned()
+        };
+        let reply = |file: &str| {
+            let (msg, stream) = requests.recv_timeout(Duration::from_secs(2)).unwrap();
             assert_eq!(msg["method"], "drovx/readImage");
             assert_eq!(msg["params"]["path"], file);
-            msg["id"].clone()
+            assert_eq!(msg["params"]["instance"], "a");
+            stream
         };
-        let stale = request(path, path);
+        let old = show("old", uri.as_str());
+        take(json!({"result":{"_meta":{"drovx/instance":"a","drovx/readImage":true}}}));
+        for bad in ["https://example.org/p.png", "//example.org/p.png", "file://another/p.png", "data:image/svg+xml;base64,AAAA"] {
+            show(bad, bad);
+        }
+        let stale = show("1", uri.as_str());
+        let mut late = reply(path);
         take(action(6, json!({"type":"drovx/conversationChanged"}), None));
-        let current = request(path, path);
-        take(json!({"id": stale, "result": remote}));
-        take(json!({"id": current, "result": null}));
-        let good = request(uri.as_str(), path);
-        take(json!({"id": good, "result": remote}));
-        wait("remote image", || chat.inline_image(uri.as_str()).is_some());
-        assert_eq!(chat.inline_image(uri.as_str()).unwrap().size(), Some([32, 32]));
-        assert!(chat.inline_image(path).is_none(), "neither the old reply nor the desktop image");
-        let relative = request("plots/x.png", "plots/x.png");
-        take(json!({"id": relative, "error":{"message":"not available"}}));
-        assert!(chat.inline_image("plots/x.png").is_none());
-        assert!(rx.try_recv().is_err(), "no retries on redraw");
+        let current = show("1", uri.as_str());
+        writeln!(late, "{}", json!({"id":1, "result":remote})).unwrap();
+        writeln!(reply(path), "{}", json!({"id":1, "result":null})).unwrap();
+        let good = show("2", uri.as_str());
+        writeln!(reply(path), "{}", json!({"id":1, "result":remote})).unwrap();
+        wait("remote preview", || chat.preview(&good).is_some());
+        assert_eq!(chat.preview(&good).unwrap().size(), Some([32, 32]));
+        let changed = show("3", uri.as_str());
+        writeln!(reply(path), "{}", json!({"id":1,"result":encode(desktop.get_ref())})).unwrap();
+        wait("overwritten file", || chat.preview(&changed).is_some());
+        assert_eq!(chat.preview(&changed).unwrap().size(), Some([12, 9]));
+        for id in [old, stale, current] {
+            assert!(chat.preview(&id).is_none(), "neither the old reply nor the desktop image");
+        }
+        assert_eq!(show("3", uri.as_str()), changed);
+        let lost = show("4", "plots/x.png");
+        reply("plots/x.png").shutdown(std::net::Shutdown::Both).unwrap();
+        assert!(chat.preview(&lost).is_none());
+        assert!(requests.try_recv().is_err(), "no retries on redraw");
     }
 
     #[test]
