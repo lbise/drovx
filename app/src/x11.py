@@ -1,0 +1,99 @@
+"""Run inside the SSH master login, never on the desktop. Linux abstract sockets
+disappear with their owner. The explicit unix: transport forbids TCP fallback.
+"""
+import os
+import re
+import select
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+
+def relay(client, target):
+    with client:
+        try:
+            with socket.create_connection(target, timeout=5) as upstream:
+                upstream.settimeout(None)
+                while True:
+                    for src in select.select([client, upstream], [], [])[0]:
+                        data = src.recv(65536)
+                        if not data:
+                            return
+                        (upstream if src is client else client).sendall(data)
+        except OSError:
+            pass  # A viewer or the SSH connection went away.
+
+
+def serve(listener, target):
+    # EOF on disconnect. Expire even if the network vanished without a FIN.
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        ready = select.select([0, listener], [], [], max(0, deadline - time.monotonic()))[0]
+        if 0 in ready:
+            if not os.read(0, 4096):
+                return
+            deadline = time.monotonic() + 10
+        if listener in ready:
+            client, _ = listener.accept()
+            _, uid, _ = struct.unpack("iII", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+            if uid != os.getuid():
+                client.close()
+                continue
+            threading.Thread(target=relay, args=(client, target), daemon=True).start()
+
+
+def main(owner):
+    display = os.environ.get("DISPLAY", "")
+    match = re.fullmatch(r"([^/:\s]+):([0-9]+)\.([0-9]+)", display)
+    if not match or match[1] not in ("localhost", socket.gethostname()):
+        return
+    # Compare with the login shell's initial environment. A profile might
+    # restore a different session's localhost display after a refused forward.
+    with open(f"/proc/{os.getppid()}/environ", "rb") as environ:
+        if b"DISPLAY=" + os.fsencode(display) not in environ.read().split(b"\0"):
+            return
+    # Even X11UseLocalhost=no listens locally. Don't resolve the hostname
+    # and risk sending authorization off the remote machine.
+    target = ("localhost", 6000 + int(match[2]))
+    number = str(1000000000 + int(owner) % 1000000000)
+    alias = "unix:" + number
+    directory = "/tmp/drovx-x11-" + owner
+    auth = directory + "/auth"
+
+    # Allow the previous master to finish detaching. Never replace another listener.
+    with socket.socket(socket.AF_UNIX) as listener:
+        for attempt in range(11):
+            try:
+                listener.bind("\0/tmp/.X11-unix/X" + number)
+                break
+            except OSError:
+                if attempt == 10:
+                    raise
+                time.sleep(0.1)
+        os.mkdir(directory, 0o700)
+        try:
+            # Snapshot this login's SSH cookie once. Only xauth and this process
+            # see it; never pass it as an argument, in a layout, or over stdout.
+            record = subprocess.check_output(["xauth", "list", display], timeout=2).split()
+            if len(record) != 3 or record[1] != b"MIT-MAGIC-COOKIE-1" or not re.fullmatch(b"[0-9a-fA-F]{32}", record[2]):
+                return
+            subprocess.run(["xauth", "-f", auth], input=b"add " + alias.encode() + b" " + b" ".join(record[1:]) + b"\n",
+                           stdout=subprocess.DEVNULL, check=True, timeout=2)
+            listener.listen()
+            print("\ndrovx-x11", alias + "." + match[3], auth, sep="\n", flush=True)
+            # If drovx timed out waiting for the report, disable only X11.
+            if not select.select([0], [], [], 5)[0]:
+                return
+            serve(listener, target)
+            sys.exit(0)
+        finally:
+            if os.path.exists(auth):
+                os.unlink(auth)
+            os.rmdir(directory)
+
+
+main(sys.argv[1])
+sys.exit(1)
