@@ -189,7 +189,22 @@ fn x11_env(stream: &UnixStream, master: &mut Child, log: &Path) -> Option<HashMa
             && line.contains(&format!("(pid={}): X11 forwarding request accepted on channel ", master.id()))
     });
     if !accepted { return None }
-    master.stdin.as_mut()?.write_all(b"+").ok()?;
+    let pid = master.id();
+    let input = master.stdin.as_mut()?;
+    input.write_all(b"+").ok()?;
+    // Acceptance alone doesn't identify the port. A login wrapper can restore
+    // another login's DISPLAY before starting the shell. Match the empty probe
+    // to the X11 channel opened by this master before authorizing the relay.
+    let origin = lines.next()?.ok()?;
+    let request = format!("(pid={pid}): client_request_x11: request from {origin}");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !std::fs::read_to_string(log).ok()?.lines().any(|line| {
+        line.starts_with("debug1: clientloop.c:client_request_x11():") && line.ends_with(&request)
+    }) {
+        if Instant::now() >= deadline { return None }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    input.write_all(b"+").ok()?;
     if lines.next()?.ok()? != "drovx-x11" { return None }
     let display = lines.next()?.ok()?;
     let authority = lines.next()?.ok()?;
@@ -210,12 +225,24 @@ fn x11_follows_the_live_master_only_on_opted_in_hosts() {
 
         let mut original = None;
         let mut occupied = Vec::new();
-        for target in ["on", "off", "refused", "desktop", "stale", "missing", "relative", "stalled", "lost", "on"] {
+        for target in ["on", "off", "refused", "desktop", "stale", "other", "missing", "relative", "stalled", "lost", "on"] {
             let host = Host { target: target.into(), port: String::new(), socket: "/rex".into(), startup: false };
             // Keep the old port occupied. A stale route won't reach this listener.
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let port = listener.local_addr().unwrap().port();
             std::fs::write(remote.0.join("display"), format!("localhost:{}.0", port - 6000)).unwrap();
+            // Only this master's own listener produces a matching X11 channel
+            // report. "other" has a valid DISPLAY and cookie before shell startup.
+            if matches!(target, "on" | "relative" | "missing") {
+                let server = listener.try_clone().unwrap();
+                let dir = remote.0.to_owned();
+                std::thread::spawn(move || {
+                    let (_probe, peer) = server.accept().unwrap();
+                    let pid = std::fs::read_to_string(dir.join("control")).unwrap();
+                    let mut log = std::fs::OpenOptions::new().append(true).open(dir.join("ssh.log")).unwrap();
+                    writeln!(log, "debug1: clientloop.c:client_request_x11():1 (pid={pid}): client_request_x11: request from {} {}", peer.ip(), peer.port()).unwrap();
+                });
+            }
             let (keep, requests) = mpsc::channel();
             if target == "lost" {
                 std::thread::spawn(move || {
@@ -294,7 +321,7 @@ fn x11_follows_the_live_master_only_on_opted_in_hosts() {
                 *) echo 'forwardx11 yes';;
             esac;;
             -T)
-                : > "$4"
+                printf %s "$$" > "$4"
                 export XAUTHORITY="/remote/auth file" DISPLAY="$(cat "$DROVX_TEST_X11/display")"
                 case " $* " in
                     *" -- refused "*) exec sh -c "$command";;
@@ -302,8 +329,9 @@ fn x11_follows_the_live_master_only_on_opted_in_hosts() {
                 echo "debug2: clientloop.c:client_status_confirm():839 (pid=$$): X11 forwarding request accepted on channel 0" >&2
                 case " $* " in
                     *" -- lost "*)
-                        printf "\ndrovx-x11?\ndrovx-x11\nunix:1234567890.0\n/tmp/drovx-x11-test/auth\n"
-                        dd bs=1 count=2 >/dev/null 2>&1
+                        echo "debug1: clientloop.c:client_request_x11():1 (pid=$$): client_request_x11: request from 127.0.0.1 12345" >&2
+                        printf "\ndrovx-x11?\n127.0.0.1 12345\ndrovx-x11\nunix:1234567890.0\n/tmp/drovx-x11-test/auth\n"
+                        dd bs=1 count=3 >/dev/null 2>&1
                         printf '!'
                         exec cat >/dev/null;;
                     *" -- desktop "*) export DISPLAY=:0;;
@@ -436,7 +464,7 @@ impl Remote<'_> {
             cmd.args(["-p", &host.port]);
         }
         // A remote profile can set DISPLAY even on an alias without forwarding.
-        const CONFIRM: &str = "-oLogVerbose=clientloop.c:client_status_confirm():*";
+        const CONFIRM: &str = "-oLogVerbose=clientloop.c:client_status_confirm():*,clientloop.c:client_request_x11():*";
         let command = x11_command(host);
         let report = report.filter(|_| {
             // Match exec can block even in config-only mode. Bound the whole process group.
@@ -445,7 +473,7 @@ impl Remote<'_> {
                 .is_ok_and(|out| out.status.success() && out.stdout.split(|b| *b == b'\n').any(|line| line == b"forwardx11 yes"))
         });
         if report.is_some() {
-            // Request only the confirmation, not an SSH debug log or environment.
+            // Request only confirmations and X11 channel origins, not the environment.
             cmd.arg(CONFIRM);
         }
         cmd.args(["--", &host.target]);
