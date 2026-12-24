@@ -46,7 +46,7 @@ ssh -G leo-srv | grep '^forwardx11'
 ssh -S none leo-srv 'echo "$DISPLAY"; xdpyinfo >/dev/null && echo OK'
 ```
 
-The last check opens a fresh connection without forcing forwarding. Expect a remote display such as `localhost:10.0` and `OK`. If it fails, check that drovx has a local `DISPLAY`, both machines have `xauth` and `xdpyinfo`, and the server permits `X11Forwarding yes`. A custom remote `~/.ssh/rc` is responsible for installing the cookie via `xauth` from the data sshd supplies on stdin (see **SSHRC** in `man sshd`). Don't print or copy cookies.
+The last check opens a fresh connection without forcing forwarding. Expect a remote display such as `localhost:10.0` and `OK`. If it fails, check that drovx has a local `DISPLAY`, both machines have `xauth` and `xdpyinfo`, and the server permits `X11Forwarding yes`. drovx uses GNU `timeout` (coreutils) to limit the local `ssh -G` check to three seconds. A custom remote `~/.ssh/rc` is responsible for installing the cookie via `xauth` from the data sshd supplies on stdin (see **SSHRC** in `man sshd`). Don't print or copy cookies.
 
 Connect to the same alias in drovx. In a **new** workspace, tab, split or agent, run `xdpyinfo` and open a remote image with an X11 viewer, e.g. `feh photo.png`. Look for the image on the local desktop. Native Wayland windows aren't forwarded. If untrusted forwarding times out, reconnect. After reconnecting, open a new pane: existing processes retain their old display. No Rex restart or manual export is needed.
 
