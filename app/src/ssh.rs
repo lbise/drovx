@@ -160,7 +160,12 @@ pub fn with_machine<T>(host: &Host, run: impl FnOnce(&dyn Machine) -> Result<T, 
 
 // Only the master owns a live X11 listener. Report its environment before waiting for
 // EOF; never ask xauth for a cookie. A missing report must not hold up the Rex tunnel.
-const REPORT_X11: &str = r#"exec sh -c 'printf "\ndrovx-x11\n%s\n%s\n" "$DISPLAY" "${XAUTHORITY:-$HOME/.Xauthority}"; read line'"#;
+const REPORT_X11: &str = r#"exec sh -c '
+    auth=${XAUTHORITY:-$HOME/.Xauthority}
+    case "$auth" in /*) ;; *) auth=$PWD/$auth;; esac
+    printf "\ndrovx-x11\n%s\n%s\n" "$DISPLAY" "$auth"
+    read line
+'"#;
 
 fn x11_env(stream: UnixStream) -> Option<HashMap<String, String>> {
     stream.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
@@ -168,7 +173,12 @@ fn x11_env(stream: UnixStream) -> Option<HashMap<String, String>> {
     while lines.next()?.ok()? != "drovx-x11" {}
     let display = lines.next()?.ok()?;
     let authority = lines.next()?.ok()?;
-    if display.is_empty() || display.chars().any(char::is_control) || !authority.starts_with('/') {
+    // sshd allocates a TCP display (localhost or the server hostname), not a
+    // local desktop like :0 that a profile might supply after a refused forward.
+    let (host, address) = display.rsplit_once(':')?;
+    let (number, screen) = address.split_once('.')?;
+    if host.is_empty() || host == "unix" || host.contains('/') || host.chars().any(char::is_control)
+        || number.parse::<u16>().is_err() || screen.parse::<u16>().is_err() || !authority.starts_with('/') {
         return None;
     }
     Some(HashMap::from([("DISPLAY".into(), display), ("XAUTHORITY".into(), authority)]))
@@ -179,7 +189,11 @@ fn x11_env(stream: UnixStream) -> Option<HashMap<String, String>> {
 fn x11_follows_the_live_master_only_on_opted_in_hosts() {
     if let Some(dir) = std::env::var_os("DROVX_TEST_X11") {
         let remote = Remote(Path::new(&dir));
-        for (target, display) in [("on", Some("localhost:10.0")), ("off", None), ("refused", None), ("again", Some("localhost:11.0"))] {
+        for (target, display) in [
+            ("on", Some("localhost:10.0")), ("off", None), ("refused", None),
+            ("desktop", None), ("relative", Some("buildbox:10.0")), ("stalled", None),
+            ("again", Some("localhost:11.0")),
+        ] {
             let host = Host { target: target.into(), port: String::new(), socket: "/rex".into(), startup: false };
             let (tx, rx) = mpsc::channel();
             // Disconnected request channel ends the session just after it reports ready.
@@ -187,8 +201,9 @@ fn x11_follows_the_live_master_only_on_opted_in_hosts() {
             remote.session(&host, &requests, &mut HashSet::new(), &|u| tx.send(u).unwrap()).unwrap();
             let Update::Status(status, env) = rx.try_recv().unwrap() else { panic!("missing status") };
             assert!(status.is_empty());
+            let authority = if target == "relative" { "/tmp/auth file" } else { "/remote/auth file" };
             assert_eq!(env, display.map(|d| HashMap::from([
-                ("DISPLAY".into(), d.into()), ("XAUTHORITY".into(), "/remote/auth file".into())
+                ("DISPLAY".into(), d.into()), ("XAUTHORITY".into(), authority.into())
             ])), "{target}");
         }
         return;
@@ -198,16 +213,23 @@ fn x11_follows_the_live_master_only_on_opted_in_hosts() {
     install::tests::write_program(&dir.path().join("ssh"), r#"#!/bin/sh
         for command do :; done
         case "$1" in
-            -G) case " $* " in *" -- off "*) echo 'forwardx11 no';; *) echo 'forwardx11 yes';; esac;;
+            -G) case " $* " in
+                *" -- off "*) echo 'forwardx11 no';;
+                *" -- stalled "*) sleep 5; echo 'forwardx11 yes';;
+                *) echo 'forwardx11 yes';;
+            esac;;
             -T)
                 : > "$4"
+                export XAUTHORITY="/remote/auth file"
                 case " $* " in
                     *" -- refused "*) unset DISPLAY;;
+                    *" -- desktop "*) export DISPLAY=:0;;
+                    *" -- relative "*) cd /tmp; export DISPLAY=buildbox:10.0 XAUTHORITY="auth file";;
                     *" -- again "*) export DISPLAY=localhost:11.0;;
                     *) export DISPLAY=localhost:10.0;;
                 esac
                 echo "login banner"
-                XAUTHORITY="/remote/auth file" exec sh -c "$command";;
+                exec sh -c "$command";;
             *) case " $* " in *" -O forward "*) exit 0;; *) printf /remote/agents;; esac;;
         esac"#);
     let status = Command::new(std::env::current_exe().unwrap())
@@ -330,7 +352,9 @@ impl Remote<'_> {
         cmd.args(["--", &host.target]);
         // A remote profile can set DISPLAY even on an alias without forwarding.
         let report = report.filter(|_| {
-            Command::new("ssh").arg("-G").args(cmd.get_args()).arg(REPORT_X11).output()
+            // Match exec can block even in config-only mode. Bound the whole process group.
+            Command::new("timeout").args(["-k", "1", "3", "ssh", "-G"]).args(cmd.get_args()).arg(REPORT_X11)
+                .stderr(Stdio::null()).output()
                 .is_ok_and(|out| out.status.success() && out.stdout.split(|b| *b == b'\n').any(|line| line == b"forwardx11 yes"))
         });
         // EOF when drovx exits also ends the master, even on a process::exit.
