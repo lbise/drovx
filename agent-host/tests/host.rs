@@ -572,15 +572,25 @@ fn inline_images_come_from_the_agents_directory_or_an_absolute_path() {
     c.open();
     assert_eq!(c.init["_meta"]["drovx/readImage"], true);
     let png = include_bytes!("../../rex-client/resources/icons/32x32/apps/dev.shuv.rex-rune.png");
+    let read = |file: &str| {
+        Client::connect(&h.socket, "preview").request("drovx/readImage", json!({ "path": file, "instance": c.instance }))
+    };
     let path = h.dir.join("outside.png");
     std::fs::write(&path, png).unwrap();
     for file in [path.to_str().unwrap(), "outside.png"] {
-        assert_eq!(c.request("drovx/readImage", json!({ "path": file })), BASE64.encode(png));
+        assert_eq!(read(file), BASE64.encode(png));
     }
     std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(5 * 1024 * 1024 + 1).unwrap();
     for file in ["outside.png", "script.json", "missing", ".", "/dev/zero"] {
-        assert!(c.request("drovx/readImage", json!({ "path": file })).is_null());
+        assert!(read(file).is_null());
     }
+    let mut slow = Client::connect(&h.socket, "slow");
+    std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(5 * 1024 * 1024).unwrap();
+    slow.send(json!({"jsonrpc":"2.0","id":1,"method":"drovx/readImage","params":{"path":path,"instance":c.instance}}));
+    // Leave the bulk reply unread: the subscribed connection must stay responsive.
+    assert_eq!(c.request("ping", json!({})), json!({}));
+    let mut stale = Client::connect(&h.socket, "old");
+    assert!(stale.request("drovx/readImage", json!({"path":path,"instance":"previous"})).is_null());
 }
 
 #[test]

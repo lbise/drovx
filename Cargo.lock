@@ -1072,6 +1072,7 @@ dependencies = [
  "ghostty-vt",
  "image",
  "jiff",
+ "pulldown-cmark",
  "rex-client",
  "rune",
  "rune-kit",

@@ -459,6 +459,16 @@ fn json_of(d: &Data) -> serde_json::Value {
 /// - `keys()` → `{ send, followUp, stop, recall, model, cycleModel, thinking, conversations, subagents }`, each `{ keys: [chord], label: "Alt+Enter" | null }`:
 ///   the composer's keys as the keymap has them (`chat.*` in `settings.json`'s `keys`)
 fn install_chat(host: &mut Host<'_>, id: &str) -> JsResult<()> {
+    let pane = id.to_owned();
+    let copy_answer = host.async_function("copyAnswer", move |ctx, args, done| {
+        let turn = args.first().and_then(|v| ctx.as_str(*v)).unwrap_or_default();
+        let history = args.get(1).and_then(|v| ctx.as_str(*v)).unwrap_or_default();
+        match crate::agent::get(&pane).and_then(|c| c.answer_markdown(&turn, &history)) {
+            Some(text) => crate::request(crate::Request::Copy(text, done)),
+            None => done.reject("The reply changed"),
+        }
+        Ok(())
+    })?;
     let ctx = host.ctx();
     let (a, b, c, d) = (id.to_owned(), id.to_owned(), id.to_owned(), id.to_owned());
     let (e, f, g, h) = (id.to_owned(), id.to_owned(), id.to_owned(), id.to_owned());
@@ -634,15 +644,9 @@ fn install_chat(host: &mut Host<'_>, id: &str) -> JsResult<()> {
         let r = crate::agent::get(&reuse).ok_or_else(|| missing(&reuse)).and_then(|c| c.reuse_images(&turn));
         answer(ctx, r)
     });
-    let pane = id.to_owned();
-    let markdown = ctx.new_local_fn("markdown", move |ctx, args| {
-        let key = ctx.as_str(args.get(0)).unwrap_or_default();
-        let source = crate::agent::get(&pane).and_then(|c| c.markdown(&key)).ok_or_else(|| ctx.error("The reply changed"))?;
-        Ok(ctx.new_str(&source))
-    });
     let module = ctx.new_object(30);
     for (name, f) in [
-        ("subagent", subagent), ("markdown", markdown),
+        ("subagent", subagent), ("copyAnswer", copy_answer),
         ("startAgain", start_again), ("trustRule", trust_rule), ("skillsSetup", skills_setup),
         ("pickImages", pick_images), ("removeImage", remove_image), ("copyImage", copy_image), ("reuseImages", reuse_images),
         ("state", state), ("step", step), ("send", send), ("cancel", cancel),

@@ -363,16 +363,12 @@ pub fn markdown(size: f32, pane: Option<String>) -> HostNode {
     let chat = pane.is_some();
     HostNode::new("markdown", move |a| {
         let conversation = pane.as_deref().filter(|_| a.flag("agentImages")).and_then(crate::agent::get);
-        let source = a.string("agentSource").and_then(|id| conversation.as_ref()?.markdown(id))
-            .or_else(|| a.content().or_else(|| a.string("source")).map(str::to_owned)).unwrap_or_default();
+        let source = a.content().or_else(|| a.string("source")).map(str::to_owned).unwrap_or_default();
         // drovx's mode, not the system's (`a.dark()`): the theme's canvas is dark or light.
         let dark = a.palette("canvas").map_or(a.dark(), |c| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b < 0.2);
         let mut style = style(dark, size, &|name| a.palette(name));
         let selectable = !matches!(a.data("selectable"), Some(Data::Bool(false)));
         // Chat has a separate Markdown button. A drag must not expand to whole source blocks.
-        // Rune closes a streaming link for display. Don't open a partial filename.
-        let unfinished = a.flag("streaming").then(|| source.rsplit_once("](")).flatten()
-            .filter(|(_, tail)| !tail.contains(')')).map(|(_, tail)| tail.trim_start().trim_start_matches('<').to_owned());
         let mut md = rune_kit::Markdown::new(source).wrap_anywhere(true).streaming(a.flag("streaming"))
             .selectable(selectable).copy_source(!chat);
         if chat {
@@ -396,15 +392,16 @@ pub fn markdown(size: f32, pane: Option<String>) -> HostNode {
             if !selectable {
                 style = style.text(muted).body_font(TextStyle::new(size - 2., 400.)).paragraph_margin(4., 4.);
             }
-            md = md.images(move |src| {
-                if unfinished.as_deref().is_some_and(|s| s.starts_with(src)) {
-                    return None;
-                }
-                conversation.inline_image(src).or_else(|| Some(MISSING.with(Clone::clone)))
-            }).missing_image(rune_kit::MissingImage::AltText).image_frame(move |picture, frame| {
+            let cache = conversation.clone();
+            md = md.images(move |id| {
+                cache.preview(id).or_else(|| Some(MISSING.with(Clone::clone)))
+            }).image_frame(move |picture, frame| {
                 if MISSING.with(|m| m.id() == frame.image.id()) {
                     let label = if frame.alt.is_empty() { "Image unavailable".to_owned() } else { format!("Image unavailable: {}", frame.alt) };
-                    return rune::text(label).font(TextStyle::new(size, 400.)).color(muted).w_full().wrap_anywhere();
+                    let chat = conversation.clone();
+                    let id = frame.src.to_owned();
+                    return rune::el().w_full().child(rune::text(label).key(id.clone()).font(TextStyle::new(size, 400.)).color(muted).w_full().wrap_anywhere()
+                        .on_visible_any(move |visible, _| { if visible { chat.load_preview(&id); } }));
                 }
                 let [w, h] = frame.image.size().unwrap();
                 picture.aspect_ratio(w as f32 / h as f32).cursor(rune::Cursor::Default)
@@ -442,7 +439,7 @@ pub fn markdown(size: f32, pane: Option<String>) -> HostNode {
         // As for ui.message, refocusing the composer between down and drag loses the anchor.
         Ok(md.render(&style).w_full().preserve_focus_on_press(chat && selectable))
     })
-    .props(|p| matches!(p, "source" | "streaming" | "agentImages" | "agentSource" | "selectable" | "onCopyCode" | "copiedCode" | "key"))
+    .props(|p| matches!(p, "source" | "streaming" | "agentImages" | "selectable" | "onCopyCode" | "copiedCode" | "key"))
 }
 
 /// rune-kit's Markdown look in the theme's colours (by name) and the text size.

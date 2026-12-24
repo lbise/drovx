@@ -136,6 +136,10 @@ fn split(parts: &[ResponsePart]) -> usize {
     parts.iter().rposition(|p| matches!(p, ResponsePart::Reasoning(_) | ResponsePart::ToolCall(_))).map_or(0, |i| i + 1)
 }
 
+pub fn answer(parts: &[ResponsePart]) -> &[ResponsePart] {
+    &parts[split(parts)..]
+}
+
 /// The input as JSON, when it is inline.
 fn input_json(t: &Tool) -> Option<Value> {
     match t.input {
@@ -312,12 +316,13 @@ fn files(steps: &[Value]) -> Vec<Value> {
 /// A turn as the chat reads it: its steps and work line (`null` without steps), and its answer.
 /// `running`: the agent is still working on it; `duration` and `started_at` (ms since the epoch)
 /// time the work line; `cwd`, the agent's folder, shortens the paths of the files it worked on.
-pub fn turn(parts: &[ResponsePart], running: bool, duration: Option<i64>, started_at: Option<i64>, cwd: Option<&str>) -> (Value, Vec<Value>) {
-    let n = split(parts);
-    let answer: Vec<Value> = parts[n..]
+pub fn turn(parts: &[ResponsePart], running: bool, duration: Option<i64>, started_at: Option<i64>, cwd: Option<&str>, mut markdown: impl FnMut(&str, &str) -> String) -> (Value, Vec<Value>) {
+    let reply = answer(parts);
+    let n = parts.len() - reply.len();
+    let answer: Vec<Value> = reply
         .iter()
         .filter_map(|p| match p {
-            ResponsePart::Markdown(m) => Some(json!({ "kind": "markdown", "id": m.id, "text": m.content })),
+            ResponsePart::Markdown(m) => Some(json!({ "kind": "markdown", "id": m.id, "text": markdown(&m.id, &m.content) })),
             ResponsePart::Error(e) => Some(json!({ "kind": "error", "text": e.error.message })),
             _ => None,
         })
