@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif"];
-const MAX_BYTES: usize = 5 * 1024 * 1024;
+pub(super) const MAX_BYTES: usize = 5 * 1024 * 1024;
 const MAX_IMAGES: usize = 4;
 
 // Turn IDs can repeat on resume, and draft positions can be reused after a removal.

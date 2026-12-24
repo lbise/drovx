@@ -211,6 +211,11 @@ function askPlaceholder(ask) {
   return q.freeform ? `Pick ${keys} or type a reply` : `Pick ${keys} to answer`;
 }
 
+// Embedded images can be larger than the JS heap. Rust keeps that Markdown intact.
+function agentMarkdown(text, props) {
+  return ui.markdown(text.source ? "" : text, { ...props, agentImages: true, agentSource: text.source });
+}
+
 // One option: its number (in the question the keys go to) or a check, its label, whether the
 // agent recommends it, and what it means.
 function askOption(ask, q, i, o, j, active) {
@@ -228,7 +233,9 @@ function askOption(ask, q, i, o, j, active) {
         ui.text(o.label, { size: kit.size.sm, color: "text", wrap: true, shrink: true, minW: 0 }),
         o.recommended && kit.chip("Recommended", "accent", { key: "recommended" }),
       ]),
-      o.description ? ui.text(o.description, { key: "description", size: kit.size.xs, color: "muted", w: "full", wrap: true }) : null,
+      o.description && (o.description.source || o.description.includes("!["))
+        ? agentMarkdown(o.description, { key: "description", selectable: false })
+        : o.description ? ui.text(o.description, { key: "description", size: kit.size.xs, color: "muted", w: "full", wrap: true }) : null,
     ]),
   ]);
 }
@@ -244,7 +251,7 @@ function askQuestion(ask, q, i) {
       ui.text(q.title, { size: kit.size.md, weight: "semibold", color: "text", grow: 1, minW: 0, wrap: true, selectable: true }),
       q.kind === "multi" && kit.meta("Pick any", { key: "multi", color: "muted" }),
     ]),
-    q.message ? ui.markdown(q.message, { key: "context" }) : null,
+    q.message ? agentMarkdown(q.message, { key: "context" }) : null,
     ...q.options.map((o, j) => askOption(ask, q, i, o, j, active)),
     !active && words ? kit.meta(`Your words: ${words}`, { key: "words", color: "muted", truncate: true }) : null,
   ]);
@@ -853,7 +860,7 @@ async function copy(key, text) {
   const attempt = ++copyAttempt;
   copied = copyError = null;
   try {
-    if (!await app.copy(text) || attempt !== copyAttempt) return;
+    if (!await app.copy(typeof text === "function" ? text() : text) || attempt !== copyAttempt) return;
     copied = key;
   } catch (e) {
     if (attempt !== copyAttempt) return;
@@ -873,7 +880,7 @@ function copyButton(key, help, text) {
   const done = copied === key;
   return ui.box({
     key: `copy:${key}`, w: kit.size.md + 10, h: kit.size.md + 10, center: true, radius: 4, hover: "raised", press: "selected", cursor: "pointer",
-    help: done ? "Copied" : help, onPress: () => copy(key, typeof text === "function" ? text() : text),
+    help: done ? "Copied" : help, onPress: () => copy(key, text),
   }, [kit.icon(done ? "check" : "copy", { key: done ? "done" : "copy", size: kit.size.sm, color: done ? "accent" : "muted", weight: done ? "bold" : "regular" })]);
 }
 
@@ -1581,7 +1588,7 @@ function answerParts(t) {
       return ui.box({ key: `e${i}`, w: "full", fill: "danger-bg", radius: 6, px: 12, py: 8 }, [errorMessage(`${t.id}:${i}`, p.text)]);
     }
     const prefix = `block:${t.id}:${p.id}:`;
-    return ui.markdown(p.text, {
+    return agentMarkdown(p.text, {
       key: p.id, streaming: running && i === t.parts.length - 1,
       onCopyCode: (e) => copy(prefix + e.block, e.text),
       copiedCode: copied?.startsWith(prefix) ? copied.slice(prefix.length) : null,
@@ -1590,7 +1597,10 @@ function answerParts(t) {
 }
 
 // The answer as Markdown, for its copy button.
-const answerText = (t) => t.parts.filter((p) => p.kind !== "error").map((p) => p.text).join("\n\n");
+function answerText(t) {
+  const parts = t.parts.filter((p) => p.kind !== "error" && p.text);
+  return parts.length > 0 && (() => parts.map((p) => p.text.source ? chat.markdown(p.text.source) : p.text).join("\n\n"));
+}
 
 // Use only the turn's recorded identity for history. Changing the composer must not relabel old replies.
 function replyStrip(st, t, o) {

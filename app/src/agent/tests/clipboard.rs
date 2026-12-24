@@ -384,6 +384,35 @@ fn settle(rt: &mut Runtime<State>) {
 }
 
 #[test]
+fn an_image_split_across_deltas_renders_and_copies_the_original_markdown() {
+    use base64::Engine;
+    let png = include_bytes!("../../../../rex-client/resources/icons/32x32/apps/dev.shuv.rex-rune.png");
+    let data = base64::engine::general_purpose::STANDARD.encode(png);
+    let start = format!("Before ![sample](data:image/png;base64,{}", &data[..100]);
+    let end = format!("{}) After\n\n`![literal](photo.png)`\n\n![](https://example.org/p.png) ![bad](data:image/png;base64,bad)", &data[100..]);
+    chat(&start, |rt, clip, conv| {
+        assert!(!rt.elements().iter().any(|e| e.text.as_deref().is_some_and(|s| s.contains("base64"))));
+        for (seq, update) in [
+            (6, json!({ "type": "chat/delta", "turnId": "t1", "partId": "p", "content": end })),
+            (7, json!({ "type": "chat/turnComplete", "turnId": "t1", "duration": 5 })),
+        ] {
+            conv.view.lock().unwrap().take(&action(seq, update, None), &conv.client_id);
+            conv.news.store(true, Ordering::SeqCst);
+            wait("inline preview", || {
+                settle(rt);
+                rt.elements().iter().any(|e| e.label.as_deref() == Some("sample") && e.rect[2..] == [32., 32.])
+            });
+            for expected in ["![literal](photo.png)", "Image unavailable", "Image unavailable: bad"] {
+                assert!(rt.elements().iter().any(|e| e.text.as_deref().is_some_and(|t| t.contains(expected))), "{expected}");
+            }
+            rt.click("copy:a:t1");
+            settle(rt);
+            assert_eq!(clip.text().unwrap().as_str(), format!("{start}{end}"));
+        }
+    });
+}
+
+#[test]
 fn copy_each_block_as_the_answer_streams() {
     let first = "    const café = 1;\n\n\tconsole.log('雪');";
     let source = format!("A `word`.\n\n```js\n{first}\n```\n\nThen:\n\n```\nafter-");

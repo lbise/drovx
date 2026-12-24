@@ -47,7 +47,6 @@ fn check_in(dir: &Path, recording: &Path, extra: &[&str]) -> (i32, String, Strin
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     assert!(png.is_file(), "no PNG: {stdout}{}", String::from_utf8_lossy(&out.stderr));
     let tree = std::fs::read_to_string(&tree).unwrap_or_default();
-    let _ = std::fs::remove_file(&png);
     (out.status.code().unwrap_or(-1), stdout, tree)
 }
 
@@ -1414,6 +1413,54 @@ fn asked(name: &str, extra: &[Value]) -> PathBuf {
 /// A host's line asking `request` in turn 3.
 fn ask_line(seq: u64, request: Value) -> Value {
     json!({ "jsonrpc": "2.0", "method": "action", "params": { "channel": "ahp-chat:/x", "serverSeq": seq, "action": { "type": "chat/inputRequested", "request": request } } })
+}
+
+#[test]
+fn markdown_images_render_in_order_in_replies_context_and_options() {
+    use base64::Engine;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("images.jsonl");
+    let picture = |colour, w| {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(w, 16, image::Rgba(colour)).write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes.into_inner()))
+    };
+    let red = picture([255, 0, 0, 255], 32);
+    let blue = picture([0, 0, 255, 255], 48);
+    let mut rows: Vec<Value> = std::fs::read_to_string(fixture("ask.jsonl")).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let reply = rows.iter_mut().find(|r| r["params"]["action"]["partId"] == "t2-m2-0").unwrap();
+    reply["params"]["action"]["content"] = format!("Before ![reply]({red}) After").into();
+    let question = &mut rows.last_mut().unwrap()["params"]["action"]["request"]["questions"][0];
+    question["message"] = format!("Context ![example]({blue})").into();
+    question["options"][0]["description"] = format!("A ![first]({red})").into();
+    question["options"][1]["description"] = format!("B ![second]({blue})").into();
+    std::fs::write(&path, rows.iter().map(Value::to_string).collect::<Vec<_>>().join("\n")).unwrap();
+    let (code, stdout, tree) = check_in(dir.path(), &path, &["--size", "340x1500", "--wait", "0.6"]);
+    assert_eq!(code, 0, "{stdout}");
+    assert!(!tree.contains("base64"));
+    let tree: Value = serde_json::from_str(&tree).unwrap();
+    let pixels = image::open(dir.path().join("chat.png")).unwrap().to_rgb8();
+    let mut top = 0.;
+    for (label, width) in [("reply", 32.), ("example", 48.), ("first", 32.), ("second", 48.)] {
+        let pic = tree["elements"].as_array().unwrap().iter().find(|e| e["role"] == "image" && e["label"] == label).unwrap_or_else(|| panic!("missing {label}"));
+        let rect = &pic["rect"];
+        assert_eq!((rect[2].as_f64(), rect[3].as_f64()), (Some(width), Some(16.)), "{label}: {rect}");
+        assert!(rect[1].as_f64().unwrap() > top);
+        top = rect[1].as_f64().unwrap();
+        let x = rect[0].as_f64().unwrap() + width / 2.;
+        let pixel = pixels.get_pixel((x * 2.) as u32, ((top + 8.) * 2.) as u32);
+        assert_eq!(pixel.0, if width == 32. { [255, 0, 0] } else { [0, 0, 255] }, "{label}");
+    }
+    let narrow = ["--size", "340x740"];
+    let click = (json!({"type": "click", "key": "option:q0:0"}), 0.5);
+    let scroll = (json!({"type": "wheel", "key": "option:q0:1", "dy": 180}), 0.5);
+    let (stdout, _) = play_with("pictures-submit", &path, &[click, scroll, key("2"), typed("today"), key("Enter")], &narrow);
+    let sent = completions(&stdout);
+    assert_eq!(sent[0]["answers"]["q0"]["value"]["value"], "0");
+    assert_eq!(sent[0]["answers"]["q1"]["value"]["value"], json!(["1"]));
+    assert_eq!(sent[0]["answers"]["q1"]["value"]["freeformValues"], json!(["today"]));
+    let (stdout, _) = play_with("pictures-dismiss", &path, &[key("Escape")], &narrow);
+    assert_eq!(completions(&stdout)[0]["response"], "decline");
 }
 
 #[test]

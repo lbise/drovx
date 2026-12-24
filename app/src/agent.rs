@@ -46,6 +46,7 @@
 //! sends goes to the check's log instead of a host.
 
 pub mod images;
+mod inline;
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
@@ -221,6 +222,7 @@ pub struct View {
     /// The composer's unsent text.
     pub draft: String,
     images: images::Images,
+    inline: inline::Inline,
     /// The question the chat answered or dismissed, until the host says (its card goes at once).
     answered: Option<String>,
     /// The host speaks another drovx protocol than this drovx (it comes from another build):
@@ -283,6 +285,9 @@ impl View {
             }
             return Next::Nothing;
         }
+        if self.inline.reply(msg) {
+            return Next::Nothing;
+        }
         if self.listing.take_if(|id| msg["id"].as_u64() == Some(*id)).is_some() {
             match msg["result"]["items"].as_array() {
                 Some(items) => {
@@ -329,6 +334,7 @@ impl View {
             }
             self.incompatible = None;
             self.images.supported = r["_meta"]["drovx/images"] == true;
+            self.inline.supported = r["_meta"]["drovx/readImage"] == true;
         }
         if let Some(run) = r["_meta"]["drovx/instance"].as_str() {
             self.instance = run.to_owned();
@@ -379,6 +385,7 @@ impl View {
         {
             self.chat_uri = s["resource"].as_str().unwrap_or(&self.chat_uri).to_owned();
             self.images.history = images::revision();
+            self.inline.reset();
             self.chat = Some(chat);
             self.seq = self.seq.max(s["fromSeq"].as_i64().unwrap_or(0));
         }
@@ -443,6 +450,7 @@ impl View {
             apply_drovx(chat, raw);
             if raw["type"] == "drovx/conversationChanged" {
                 self.images.history = images::revision();
+                self.inline.reset();
                 self.images.sending.clear();
                 // A prompt in flight went to the conversation left; the list's current one changed.
                 self.pending = None;
@@ -781,7 +789,10 @@ impl Conversation {
     /// (`install.rs`), why the host could not be installed, and the offer to set up the agent
     /// skills (`skills.rs`).
     pub fn describe(&self) -> Value {
-        let mut d = self.view.lock().unwrap().describe(&self.id);
+        let mut v = self.view.lock().unwrap();
+        let mut d = v.describe(&self.id);
+        v.inline.project(&mut d);
+        drop(v);
         if !self.recorded && !self.id.starts_with("ssh:") {
             let offer = crate::install::current_offer().map(|o| json!({ "line": o.line, "file": o.file }));
             d["setup"] = json!({ "trust": offer, "problem": crate::install::problem(), "skills": crate::skills::current_offer() });
@@ -1146,6 +1157,8 @@ impl Conversation {
                     v.pending = None;
                     v.images.sending.clear();
                     v.images.supported = false;
+                    v.inline.supported = false;
+                    v.inline.reset();
                     v.listing = None;
                     v.tree_listing = None;
                     // The host may have gone back meanwhile: the replay or snapshot shows it.
@@ -1511,12 +1524,58 @@ mod tests {
         rx
     }
 
-    fn wait(what: &str, done: impl Fn() -> bool) {
+    fn wait(what: &str, mut done: impl FnMut() -> bool) {
         let end = std::time::Instant::now() + Duration::from_secs(5);
         while !done() {
             assert!(std::time::Instant::now() < end, "timed out waiting for {what}");
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn inline_files_only_come_from_the_current_agent_even_if_the_desktop_has_them() {
+        use base64::Engine;
+        let chat = Arc::new(Conversation::new("ssh:test:pane", false));
+        let (tx, rx) = channel();
+        *chat.out.lock().unwrap() = Some(tx);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("same name.png");
+        let path = file.to_str().unwrap();
+        let uri = url::Url::from_file_path(&file).unwrap();
+        let mut desktop = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::new(12, 9).write_to(&mut desktop, image::ImageFormat::Png).unwrap();
+        std::fs::write(&file, desktop.into_inner()).unwrap();
+        let remote = base64::engine::general_purpose::STANDARD.encode(include_bytes!("../../rex-client/resources/icons/32x32/apps/dev.shuv.rex-rune.png"));
+        let take = |msg: Value| { chat.view.lock().unwrap().take(&msg, "me"); };
+        take(snapshot());
+        assert!(chat.inline_image(path).is_none(), "old host");
+        assert!(rx.try_recv().is_err());
+        take(json!({"result":{"_meta":{"drovx/instance":"a","drovx/readImage":true}}}));
+        for bad in ["https://example.org/p.png", "//example.org/p.png", "file://another/p.png", "data:image/svg+xml;base64,AAAA"] {
+            assert!(chat.inline_image(bad).is_none());
+        }
+        assert!(rx.try_recv().is_err());
+        let request = |src: &str, file: &str| {
+            assert!(chat.inline_image(src).is_none());
+            let msg: Value = serde_json::from_str(&rx.recv_timeout(Duration::from_secs(1)).unwrap()).unwrap();
+            assert_eq!(msg["method"], "drovx/readImage");
+            assert_eq!(msg["params"]["path"], file);
+            msg["id"].clone()
+        };
+        let stale = request(path, path);
+        take(action(6, json!({"type":"drovx/conversationChanged"}), None));
+        let current = request(path, path);
+        take(json!({"id": stale, "result": remote}));
+        take(json!({"id": current, "result": null}));
+        let good = request(uri.as_str(), path);
+        take(json!({"id": good, "result": remote}));
+        wait("remote image", || chat.inline_image(uri.as_str()).is_some());
+        assert_eq!(chat.inline_image(uri.as_str()).unwrap().size(), Some([32, 32]));
+        assert!(chat.inline_image(path).is_none(), "neither the old reply nor the desktop image");
+        let relative = request("plots/x.png", "plots/x.png");
+        take(json!({"id": relative, "error":{"message":"not available"}}));
+        assert!(chat.inline_image("plots/x.png").is_none());
+        assert!(rx.try_recv().is_err(), "no retries on redraw");
     }
 
     #[test]

@@ -634,9 +634,15 @@ fn install_chat(host: &mut Host<'_>, id: &str) -> JsResult<()> {
         let r = crate::agent::get(&reuse).ok_or_else(|| missing(&reuse)).and_then(|c| c.reuse_images(&turn));
         answer(ctx, r)
     });
-    let module = ctx.new_object(29);
+    let pane = id.to_owned();
+    let markdown = ctx.new_local_fn("markdown", move |ctx, args| {
+        let key = ctx.as_str(args.get(0)).unwrap_or_default();
+        let source = crate::agent::get(&pane).and_then(|c| c.markdown(&key)).ok_or_else(|| ctx.error("The reply changed"))?;
+        Ok(ctx.new_str(&source))
+    });
+    let module = ctx.new_object(30);
     for (name, f) in [
-        ("subagent", subagent),
+        ("subagent", subagent), ("markdown", markdown),
         ("startAgain", start_again), ("trustRule", trust_rule), ("skillsSetup", skills_setup),
         ("pickImages", pick_images), ("removeImage", remove_image), ("copyImage", copy_image), ("reuseImages", reuse_images),
         ("state", state), ("step", step), ("send", send), ("cancel", cancel),

@@ -175,15 +175,18 @@ fn main() {
     log(&format!("drovx agent host {}: `{}` in {}", env!("CARGO_PKG_VERSION"), launch.argv().join(" "), launch.cwd.display()));
     log("this is an agent pane: drovx shows it as a chat");
     let new_pane = launch.session.is_none();
+    let cwd = launch.cwd.clone();
     pi::start(&shared, launch, new_pane);
     for stream in listener.incoming().flatten() {
         let shared = shared.clone();
-        std::thread::spawn(move || serve(shared, stream));
+        let cwd = cwd.clone();
+        std::thread::spawn(move || serve(shared, stream, cwd));
     }
 }
 
 /// One client connection: JSON-RPC requests and notifications in, results and actions out.
-fn serve(shared: Shared, stream: UnixStream) {
+fn serve(shared: Shared, stream: UnixStream, cwd: PathBuf) {
+    let mut images = None;
     let Ok(mut writer) = stream.try_clone() else { return };
     let (tx, rx) = channel::<String>();
     std::thread::spawn(move || {
@@ -205,6 +208,17 @@ fn serve(shared: Shared, stream: UnixStream) {
             continue;
         };
         let (id, method, params) = (msg.get("id").cloned(), msg["method"].as_str().unwrap_or(""), &msg["params"]);
+        if method == "drovx/readImage" && client.is_some() {
+            if let Some(id) = id {
+                let jobs = images.get_or_insert_with(|| image_reader(tx.clone()));
+                let queued = params["path"].as_str().filter(|p| p.len() <= 4096)
+                    .is_some_and(|p| jobs.try_send((id.clone(), cwd.join(p))).is_ok());
+                if !queued {
+                    let _ = tx.send(result(&id, Value::Null));
+                }
+            }
+            continue;
+        }
         // The reply is queued under the lock, so it reaches the client before any action
         // published after the snapshot it carries.
         let mut h = shared.lock().unwrap();
@@ -221,6 +235,39 @@ fn serve(shared: Shared, stream: UnixStream) {
         shared.lock().unwrap().hub.drop_client(id);
         log(&format!("{} left", name(&who)));
     }
+}
+
+/// A slow file must not hold the hub lock or delay prompts on this connection.
+fn image_reader(tx: std::sync::mpsc::Sender<String>) -> std::sync::mpsc::SyncSender<(Value, PathBuf)> {
+    let (jobs, rx) = std::sync::mpsc::sync_channel::<(Value, PathBuf)>(4);
+    std::thread::spawn(move || {
+        for (id, path) in rx {
+            let data = read_image(&path).map(Value::String).unwrap_or(Value::Null);
+            if tx.send(result(&id, data)).is_err() {
+                break;
+            }
+        }
+    });
+    jobs
+}
+
+fn read_image(path: &Path) -> Option<String> {
+    use base64::Engine;
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    const MAX: u64 = 5 * 1024 * 1024;
+    // Even a FIFO swapped in before open must not strand the reader.
+    let file = std::fs::File::options().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY).open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX + 1).read_to_end(&mut bytes).ok()?;
+    let image = bytes.starts_with(b"\x89PNG\r\n\x1a\n") || bytes.starts_with(b"\xff\xd8\xff")
+        || bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")
+        || (bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"));
+    (image && bytes.len() <= MAX as usize).then(|| base64::engine::general_purpose::STANDARD.encode(bytes))
 }
 
 /// A client as the status log names it: drovx, or the ID it gave.
@@ -267,7 +314,7 @@ fn respond(h: &mut Host, client: &mut Option<(u64, String)>, tx: &std::sync::mps
                 "protocolVersion": version,
                 "serverSeq": h.hub.seq(),
                 "serverInfo": { "name": "drovx-agent-host", "version": env!("CARGO_PKG_VERSION") },
-                "_meta": { "drovx/chat": h.hub.chat_uri, "drovx/instance": h.hub.instance, "drovx/protocol": PROTOCOL, "drovx/images": true },
+                "_meta": { "drovx/chat": h.hub.chat_uri, "drovx/instance": h.hub.instance, "drovx/protocol": PROTOCOL, "drovx/images": true, "drovx/readImage": true },
                 "snapshots": snapshots,
                 "completionTriggerCharacters": ["/"],
             });
@@ -285,7 +332,7 @@ fn respond(h: &mut Host, client: &mut Option<(u64, String)>, tx: &std::sync::mps
             // A client of an earlier run of the host (the pane's program came back after a Rex
             // restart) gets a fresh snapshot: that run's sequence numbers mean nothing here.
             let same_run = params["_meta"]["drovx/instance"].as_str().is_none_or(|i| i == h.hub.instance);
-            let meta = json!({ "drovx/instance": h.hub.instance, "drovx/protocol": PROTOCOL, "drovx/images": true });
+            let meta = json!({ "drovx/instance": h.hub.instance, "drovx/protocol": PROTOCOL, "drovx/images": true, "drovx/readImage": true });
             let value = match h.hub.replay(last, &subs).filter(|_| same_run) {
                 Some(actions) => json!({ "type": "replay", "actions": actions, "missing": missing, "_meta": meta }),
                 None => {
