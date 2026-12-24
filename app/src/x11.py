@@ -4,7 +4,9 @@ disappear with their owner. The explicit unix: transport forbids TCP fallback.
 import os
 import re
 import select
+import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -35,6 +37,7 @@ def serve(listener, target):
         if 0 in ready:
             if not os.read(0, 4096):
                 return
+            os.write(1, b".")
             deadline = time.monotonic() + 10
         if listener in ready:
             client, _ = listener.accept()
@@ -55,6 +58,9 @@ def main(owner):
     with open(f"/proc/{os.getppid()}/environ", "rb") as environ:
         if b"DISPLAY=" + os.fsencode(display) not in environ.read().split(b"\0"):
             return
+    print("\ndrovx-x11?", flush=True)
+    if not select.select([0], [], [], 5)[0] or os.read(0, 1) != b"+":
+        return
     # Even X11UseLocalhost=no listens locally. Don't resolve the hostname
     # and risk sending authorization off the remote machine.
     target = ("localhost", 6000 + int(match[2]))
@@ -73,17 +79,31 @@ def main(owner):
                 if attempt == 10:
                     raise
                 time.sleep(0.1)
-        os.mkdir(directory, 0o700)
+        # Binding proves the old relay is gone, even after SIGKILL. Never
+        # follow a symlink or reuse a shared or foreign directory.
+        try:
+            os.mkdir(directory, 0o700)
+        except FileExistsError:
+            info = os.lstat(directory)
+            if info.st_uid != os.getuid() or info.st_mode != (stat.S_IFDIR | 0o700):
+                return
+            if os.path.lexists(auth):
+                old = os.lstat(auth)
+                if old.st_uid != os.getuid() or not stat.S_ISREG(old.st_mode):
+                    return
+                os.unlink(auth)
         try:
             # Snapshot this login's SSH cookie once. Only xauth and this process
             # see it; never pass it as an argument, in a layout, or over stdout.
-            record = subprocess.check_output(["xauth", "list", display], timeout=2).split()
+            # Read without locking: killing a slow reader must not leave
+            # lock files on the user's shared authority.
+            record = subprocess.check_output(["xauth", "-i", "list", display], timeout=2).split()
             if len(record) != 3 or record[1] != b"MIT-MAGIC-COOKIE-1" or not re.fullmatch(b"[0-9a-fA-F]{32}", record[2]):
                 return
-            subprocess.run(["xauth", "-f", auth], input=b"add " + alias.encode() + b" " + b" ".join(record[1:]) + b"\n",
+            subprocess.run(["xauth", "-i", "-f", auth], input=b"add " + alias.encode() + b" " + b" ".join(record[1:]) + b"\n",
                            stdout=subprocess.DEVNULL, check=True, timeout=2)
             listener.listen()
-            print("\ndrovx-x11", alias + "." + match[3], auth, sep="\n", flush=True)
+            print("drovx-x11", alias + "." + match[3], auth, sep="\n", flush=True)
             # If drovx timed out waiting for the report, disable only X11.
             if not select.select([0], [], [], 5)[0]:
                 return
@@ -95,5 +115,7 @@ def main(owner):
             os.rmdir(directory)
 
 
+for sig in (signal.SIGHUP, signal.SIGTERM):
+    signal.signal(sig, lambda *_: sys.exit(0))
 main(sys.argv[1])
 sys.exit(1)
