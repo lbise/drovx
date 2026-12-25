@@ -1,21 +1,26 @@
 # drovx · 25 December 2026
 
-Three independent changes for maintainer review. **No automatic merges.** Last change: 10:52 UTC. Refresh this page for updates.
+**Priority: restore the reading position in agent chats.** Four independent changes for maintainer review. **No automatic merges.** Last change: 11:03 UTC. Refresh this page for updates.
 
 | Ticket | Work | Pull request · head | Independent review | Linux CI |
 | --- | --- | --- | --- | --- |
+| [#45 · Agent reading position](https://github.com/lbise/drovx/issues/45) | Implementing | — | Not started | — |
 | [#42 · SSH host nicknames](https://github.com/lbise/drovx/issues/42) | Implementation · build requested | — | Not started | — |
-| [#24 · @file completion in chat](https://github.com/lbise/drovx/issues/24) | Implementation · build requested | — | Not started | — |
-| [#19 · Themed shard charts](https://github.com/lbise/drovx/issues/19) | Focused tests requested | — | Not started | — |
+| [#24 · @file completion in chat](https://github.com/lbise/drovx/issues/24) | Paused · build capacity | — | Not started | — |
+| [#19 · Themed shard charts](https://github.com/lbise/drovx/issues/19) | Paused · build capacity | — | Not started | — |
 
 ## What to check
 
+- **#45** — Keep your place on return, even with new messages below. Preserve bottom-following, Latest and Ctrl+End. New, focused chat-only change; [#64](https://github.com/lbise/drovx/pull/64) stays available for comparison. Nested views and other scroll surfaces remain separate.
 - **#42** — Add, edit and clear display names without changing an SSH destination or disconnecting panes. Confirm old settings and duplicate names still route correctly.
 - **#24** — Complete paths on the pane’s own machine, respect ignore rules and keep typing responsive. Check both the composer and host behavior.
 - **#19** — Render line, bar and sparkline charts with hover details, light and dark themes, and a documented example.
 
 ## Activity · UTC
 
+- 11:03 · #19: Paused · build capacity
+- 11:03 · #24: Paused · build capacity
+- 11:02 · Prioritized #45 and started a fresh agent-transcript fix. Resumed #42 with a single compiler job. Paused #24 and #19 for build capacity.
 - 10:52 · #19: Focused tests requested
 - 10:51 · #19: Implementation · build requested
 - 10:51 · #24: Implementation · build requested
