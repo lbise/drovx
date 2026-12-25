@@ -1,0 +1,180 @@
+//! One original per conversation. Zoom is in physical pixels per source pixel;
+//! only the final placement converts to Rune's layout points.
+use super::{Conversation, Inline, Picture, images};
+use crate::State;
+use rune::{Cursor, El, ImageFilter, Phase, TextStyle, col, el, row, text};
+use std::sync::Arc;
+
+#[derive(Clone, Default)]
+pub(super) struct Viewer {
+    request: u64,
+    id: String,
+    name: String,
+    picture: Option<Picture>,
+    full: bool,
+    zoom: Option<f32>,
+    pan: [f32; 2],
+    reading_y: Option<f32>,
+}
+
+impl Inline {
+    pub(super) fn select(&mut self, id: &str, name: &str, reading_y: Option<f32>) -> u64 {
+        let request = images::revision();
+        self.viewer = Some(Viewer {
+            request, id: id.into(), name: name.into(),
+            full: self.viewer.as_ref().is_some_and(|v| v.full),
+            reading_y: self.viewer.as_ref().map_or(reading_y, |v| v.reading_y),
+            ..Viewer::default()
+        });
+        request
+    }
+
+    pub(super) fn complete(&mut self, request: u64, picture: Picture) {
+        if let Some(v) = &mut self.viewer && v.request == request {
+            v.picture = Some(picture);
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::agent) fn viewed_size(&self) -> Option<[u32; 2]> {
+        self.viewer.as_ref()?.picture.as_ref()?.as_ref().ok()?.size()
+    }
+
+    pub(in crate::agent) fn disconnect(&mut self) {
+        let viewer = self.viewer.take();
+        *self = Self::default();
+        if let Some(mut v) = viewer {
+            v.request = images::revision();
+            v.picture = Some(Err(super::OFFLINE));
+            self.viewer = Some(v);
+        }
+    }
+}
+
+impl Conversation {
+    fn adjust(&self, request: u64, change: impl FnOnce(&mut Viewer)) {
+        if let Some(v) = &mut self.view.lock().unwrap().inline.viewer && v.request == request {
+            change(v);
+        }
+    }
+
+    pub fn fullscreen(&self) -> bool {
+        self.view.lock().unwrap().inline.viewer.as_ref().is_some_and(|v| v.full)
+    }
+
+    // Keep the same chat subtree mounted, even under the fullscreen overlay.
+    pub fn beside(self: &Arc<Self>, chat: El, s: &State, w: f32, h: f32, scale: f32) -> El {
+        let viewer = self.view.lock().unwrap().inline.viewer.clone();
+        let wide = w >= 48. * s.settings.font_size;
+        let (vw, vh) = if wide { ((w * 0.46).round(), h) } else { (w, (h * 0.42).round()) };
+        let mut split = if wide { row() } else { col() }.w_full().h_full();
+        let body = col().key("conversation").min_w(0.).min_h(0.).clip_soft(0.).child(chat);
+        let Some(v) = viewer else { return split.child(body.w_full().h_full()) };
+        split = split.child(if wide { body.size(w - vw, h) } else { body.size(w, h - vh) });
+        if v.full { split } else { split.child(v.panel(self, s, vw, vh, scale)) }
+    }
+
+    pub fn overlay(self: &Arc<Self>, s: &State, (w, h): (f32, f32), scale: f32) -> Option<El> {
+        let v = self.view.lock().unwrap().inline.viewer.clone().filter(|v| v.full)?;
+        let chat = self.clone();
+        let request = v.request;
+        Some(v.panel(self, s, w, h, scale).absolute(0., 0.)
+            .modal(false, move |_: &mut State| chat.adjust(request, |v| v.full = false)))
+    }
+}
+
+impl Viewer {
+    fn panel(&self, chat: &Arc<Conversation>, s: &State, w: f32, h: f32, scale: f32) -> El {
+        let theme = s.theme();
+        let size = s.settings.font_size;
+        let font = TextStyle::new(size - 1., 500.);
+        let side = size + 14.;
+        let bar = side + 10.;
+        let request = self.request;
+        let button = |key: &str, label: &'static str, icon: Option<&str>| {
+            let content = match icon {
+                Some(name) => rune::icon(crate::icons::get(name, "regular").unwrap(), size + 2.),
+                None => text(label).font(font),
+            };
+            el().key(format!("viewer:{}:{key}", chat.id)).role("button").label(label).help(label)
+                .min_w(side).h(side).px(6.).center().radius(4.).cursor(Cursor::Pointer)
+                .hover(theme.c("hover")).press(theme.c("selected")).preserve_focus_on_press(true)
+                .child(content.color(theme.c("text")))
+        };
+        let toolbar = || row().w_full().h(bar).items_center().px(6.).gap(4.).fill(theme.c("card"));
+        let toggle = chat.clone();
+        let close = chat.clone();
+        let expand = if self.full { ("Back to chat (Esc)", "arrows-in") } else { ("Fullscreen", "arrows-out") };
+        let title = toolbar()
+            .child(text(self.name.clone()).font(font).color(theme.c("text")).grow(1.).min_w(0.).truncate_middle().help(self.name.clone()))
+            .child(button("fullscreen", expand.0, Some(expand.1)).on_press_tx(move |s: &mut State, tx| {
+                if let Some(pane) = s.agents.get(&toggle.id) {
+                    crate::rex::client::focus_agent(s, &pane.block, tx);
+                }
+                toggle.adjust(request, |v| v.full = !v.full);
+            }))
+            .child(button("close", "Close image", Some("x")).on_press_tx_any(move |tx| {
+                // Reflow can pin the transcript to the bottom on widening.
+                if let Some(v) = close.view.lock().unwrap().inline.viewer.take() {
+                    let key = format!("transcript:{}", close.id);
+                    if let Some(y) = v.reading_y { tx.scroll_to_instant(key, 0., y); }
+                    else { tx.scroll_to_bottom_instant(key); }
+                }
+            }));
+        let panel = col().key(format!("viewer:{}", chat.id)).size(w, h).clip_soft(0.).fill(theme.c("canvas"))
+            .preserve_focus_on_press(true).child(title);
+        let Some(Ok(image)) = &self.picture else {
+            let mut status = col().grow(1.).min_h(0.).w_full().padding(12.).center().gap(8.);
+            let reason = self.picture.as_ref().and_then(|p| p.as_ref().err());
+            status = status.child(text(reason.copied().unwrap_or("Loading image…")).font(font)
+                .color(theme.c("muted")).w_full().wrap());
+            if reason.is_some() && chat.view.lock().unwrap().inline.sources.contains_key(&self.id) {
+                let (chat, id) = (chat.clone(), self.id.clone());
+                status = status.child(button("retry", "Retry", None).fill(theme.c("surface")).on_press_tx_any(move |_| chat.inspect(&id, None)));
+            }
+            return panel.child(status);
+        };
+        let [iw, ih] = image.size().unwrap();
+        let (iw, ih) = (iw as f32, ih as f32);
+        let vh = (h - 2. * bar).max(1.);
+        let fit = (w / iw).min(vh / ih) * scale;
+        let zoom = self.zoom.unwrap_or(fit);
+        let (pw, ph) = (iw * zoom / scale, ih * zoom / scale);
+        let limit = [((pw - w) / 2.).max(0.), ((ph - vh) / 2.).max(0.)];
+        let clamp = move |p: [f32; 2]| [p[0].clamp(-limit[0], limit[0]), p[1].clamp(-limit[1], limit[1])];
+        let pan = clamp(self.pan);
+        let (x, y) = ((w - pw) / 2. + pan[0], (vh - ph) / 2. + pan[1]);
+        let drag = chat.clone();
+        let stage = el().key(format!("viewer:{}:stage", chat.id)).size(w, vh).clip_soft(0.)
+            .cursor(Cursor::Grab).on_drag_any(move |d, _| {
+                if d.phase == Phase::Down { d.set_data_xy(pan); }
+                let [x, y] = d.data_xy();
+                drag.adjust(request, |v| v.pan = clamp([x + d.dx, y + d.dy]));
+            });
+        thread_local! {
+            static CHECKS: rune::Pixels = rune::Pixels::from_rgba(2, 2,
+                [[0, 0, 0, 45], [255, 255, 255, 36], [255, 255, 255, 36], [0, 0, 0, 45]].concat());
+        }
+        let pixels = el().key(format!("viewer:{}:pixels", chat.id)).absolute(x, y).size(pw, ph).pixel_snap(true)
+            .pixels_tile(&CHECKS.with(Clone::clone), [16., 16.]).image_filter(ImageFilter::Nearest)
+            .child(el().w_full().h_full().pixels(image.pixels()).image_filter(if zoom >= 1. { ImageFilter::Nearest } else { ImageFilter::Linear }));
+        let control = |key, label, icon, next: Option<f32>, reset| {
+            let chat = chat.clone();
+            let mut b = button(key, label, icon);
+            if self.zoom == next && reset { b = b.fill(theme.c("selected")); }
+            b.on_press_tx_any(move |_| chat.adjust(request, |v| {
+                v.zoom = next;
+                v.pan = if reset { [0.; 2] } else { pan.map(|x| x * next.unwrap() / zoom) };
+            }))
+        };
+        let step = |factor: f32| Some((zoom * factor).clamp(fit.min(0.01), fit.max(32.)));
+        let dimensions = format!("{iw} × {ih}");
+        let tools = toolbar()
+            .child(text(dimensions.clone()).help(dimensions).font(font).color(theme.c("muted")).min_w(0.).grow(1.).truncate())
+            .child(control("fit", "Fit", None, None, true))
+            .child(control("actual", "1:1", None, Some(1.), true))
+            .child(control("out", "Zoom out", Some("minus"), step(0.8), false))
+            .child(control("in", "Zoom in", Some("plus"), step(1.25), false));
+        panel.child(stage.child(pixels)).child(tools)
+    }
+}

@@ -815,7 +815,8 @@ fn sync_agents(s: &mut State, tx: &mut Tx) -> bool {
     } else {
         s.rex.focused().map(|b| s.rex.agent_id(&b)).filter(|b| s.agents.contains_key(b))
     };
-    if let Some(block) = chat && s.rex.input_focus.is_none() && s.rex.dialog.is_none() && tx.text_selection().is_none() {
+    if let Some(block) = chat && !agent::get(&block).is_some_and(|chat| chat.fullscreen())
+        && s.rex.input_focus.is_none() && s.rex.dialog.is_none() && tx.text_selection().is_none() {
         tx.focus_when_shown(agent::composer_key(&block), false);
     }
     changed
@@ -829,12 +830,16 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let t = s.theme();
     cx.foreground(t.c("text"));
     if s.only.is_some() {
-        let panel = col().w_full().h_full().fill(t.c("canvas")).child(s.shards[0].script.view(cx));
+        let panel = col().w_full().h_full().fill(t.c("canvas"));
+        let body = s.shards[0].script.view(cx);
         // A recorded chat has no Rex pane to receive background clicks.
-        return if s.shards[0].chat.is_some() {
+        return if let Some(chat) = focused_chat(s) {
+            let (w, h) = cx.window_size();
+            let split = chat.beside(body, s, w, h, cx.env().scale);
+            let panel = panel.child(split).children(chat.overlay(s, (w, h), cx.env().scale));
             links::window(panel.preserve_focus_on_press(true).on_background_press_tx(nodes::finish_picker_click), s)
         } else {
-            panel
+            panel.child(body)
         };
     }
     let body = rex::client::view(s, cx);
@@ -843,6 +848,10 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let mut window = frame::wrap(body, s, own_frame(), cx);
     if let Some(dialog) = &s.rex.dialog {
         window = window.child(rex::client::dialog(s, dialog));
+    } else if let Some(chat) = focused_chat(s)
+        && let Some(viewer) = chat.overlay(s, cx.window_size(), cx.env().scale)
+    {
+        window = window.child(viewer);
     }
     links::window(window, s)
         .on_paste(|s: &mut State, text: &str, _: &mut Tx| {
@@ -858,12 +867,20 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         })
 }
 
+fn focused_chat(s: &State) -> Option<std::sync::Arc<agent::Conversation>> {
+    if s.only.is_some() {
+        return agent::get(s.shards.first()?.chat.as_deref()?);
+    }
+    let block = s.rex.focused()?;
+    Some(s.agents.get(&s.rex.agent_id(&block))?.conversation.clone())
+}
+
 /// Keys the window takes before anything that has focus (a text field, the chat's composer): a
 /// key the settings tab is recording, and the leader and the key after it.
 fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let input = keymap::Input { event: ev, code: tx.physical_key(), base: tx.key_base() };
     // Don't run window shortcuts behind Rune's modal.
-    if s.rex.dialog.is_some() {
+    if s.rex.dialog.is_some() || focused_chat(s).is_some_and(|chat| chat.fullscreen()) {
         return false;
     }
     if let Some(rec) = keymap::recording() {

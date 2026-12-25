@@ -584,6 +584,11 @@ fn inline_images_come_from_the_agents_directory_or_an_absolute_path() {
     for file in ["outside.png", "script.json", "missing", ".", "/dev/zero"] {
         assert!(read(file).is_null());
     }
+    for (file, reason) in [("outside.png", "large"), ("script.json", "format"), ("missing", "missing")] {
+        let response = Client::connect(&h.socket, "viewer").request("drovx/readImage",
+            json!({ "path": file, "instance": c.instance, "explain": true }));
+        assert_eq!(response["reason"], reason);
+    }
     let mut slow = Client::connect(&h.socket, "slow");
     std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(5 * 1024 * 1024).unwrap();
     slow.send(json!({"jsonrpc":"2.0","id":1,"method":"drovx/readImage","params":{"path":path,"instance":c.instance}}));

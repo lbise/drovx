@@ -213,9 +213,15 @@ fn serve(shared: Shared, stream: UnixStream, cwd: PathBuf) {
         if method == "drovx/readImage" && client.is_none() {
             let current = params["instance"] == shared.lock().unwrap().hub.instance;
             let data = params["path"].as_str().filter(|p| current && p.len() <= 4096)
-                .and_then(|p| read_image(&cwd.join(p)));
+                .ok_or("stale").and_then(|p| read_image(&cwd.join(p)));
             if let Some(id) = id {
-                let _ = tx.send(result(&id, data.map(Value::String).unwrap_or(Value::Null)));
+                // Older clients expect null for every failure.
+                let value = match data {
+                    Ok(data) => Value::String(data),
+                    Err(reason) if params["explain"] == true => json!({"reason": reason}),
+                    Err(_) => Value::Null,
+                };
+                let _ = tx.send(result(&id, value));
             }
             return;
         }
@@ -237,26 +243,27 @@ fn serve(shared: Shared, stream: UnixStream, cwd: PathBuf) {
     }
 }
 
-fn read_image(path: &Path) -> Option<String> {
+fn read_image(path: &Path) -> Result<String, &'static str> {
     use base64::Engine;
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
     const MAX: u64 = 5 * 1024 * 1024;
     if !path.is_file() {
-        return None;
+        return Err("missing");
     }
     // Even a FIFO swapped in before open must not strand the reader.
-    let file = std::fs::File::options().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY).open(path).ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() > MAX {
-        return None;
-    }
+    let file = std::fs::File::options().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY).open(path).map_err(|_| "unreadable")?;
+    let meta = file.metadata().map_err(|_| "unreadable")?;
+    if !meta.is_file() { return Err("missing"); }
+    if meta.len() > MAX { return Err("large"); }
     let mut bytes = Vec::new();
-    file.take(MAX + 1).read_to_end(&mut bytes).ok()?;
+    file.take(MAX + 1).read_to_end(&mut bytes).map_err(|_| "unreadable")?;
+    if bytes.len() > MAX as usize { return Err("large"); }
     let image = bytes.starts_with(b"\x89PNG\r\n\x1a\n") || bytes.starts_with(b"\xff\xd8\xff")
         || bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")
         || (bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"));
-    (image && bytes.len() <= MAX as usize).then(|| base64::engine::general_purpose::STANDARD.encode(bytes))
+    if !image { return Err("format"); }
+    Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
 }
 
 /// A client as the status log names it: drovx, or the ID it gave.

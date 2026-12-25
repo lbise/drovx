@@ -12,6 +12,7 @@ use std::sync::{Arc, atomic::Ordering};
 use std::time::Duration;
 
 mod markdown;
+mod viewer;
 
 const MAX_ENCODED: usize = images::MAX_BYTES.div_ceil(3) * 4;
 
@@ -32,6 +33,7 @@ pub(super) struct Inline {
     previews: HashMap<String, Option<rune::Image>>,
     loaded: VecDeque<String>,
     bytes: usize,
+    viewer: Option<viewer::Viewer>,
 }
 
 impl Inline {
@@ -40,26 +42,35 @@ impl Inline {
     }
 
     // Part content grows only by appended deltas. A replacement history resets this map.
-    pub fn answer(&mut self, turn: &str, part: &str, text: &str) -> String {
-        if !text.contains("![") {
-            return text.to_owned();
+    pub fn answer(&mut self, turn: &str, part: &str, text: &str) -> Value {
+        if !text.contains("![") && !text.contains('.') {
+            return json!({"kind":"markdown", "id":part, "text":text});
         }
         let Answer { length, display, ids } = self.answers.entry((turn.into(), part.into())).or_default();
         if *length != text.len() {
             *length = text.len();
             let mut next = Vec::new();
-            *display = markdown::prepare(text, |src| {
-                let id = ids.get(next.len()).filter(|id| self.sources[*id].as_ref() == src).cloned()
-                    .unwrap_or_else(|| register(&mut self.sources, src));
+            let mut reference = |src: &str, plain: bool| {
+                let id = ids.get(next.len()).filter(|id| id.starts_with("path:") == plain && self.sources[*id].as_ref() == src).cloned()
+                    .unwrap_or_else(|| register(&mut self.sources, src, plain));
                 next.push(id.clone());
                 id
-            });
+            };
+            *display = markdown::prepare(text, |src| reference(src, false));
+            for path in markdown::mentions(display) {
+                reference(&path, true);
+            }
             for (_, id) in ids.iter().enumerate().filter(|(i, id)| next.get(*i) != Some(*id)) {
                 self.sources.remove(id);
             }
             *ids = next;
         }
-        display.clone()
+        let pictures: Vec<_> = ids.iter().filter_map(|id| {
+            let src = &self.sources[id];
+            if src.is_empty() { return None; }
+            Some(json!({"id":id, "name":name(src)}))
+        }).collect();
+        json!({"kind":"markdown", "id":part, "text":display, "pictures":pictures})
     }
 
     pub fn ask(&mut self, part: &InputRequestResponsePart) -> Value {
@@ -67,7 +78,7 @@ impl Inline {
             let mut ask = crate::ask::describe(part);
             let mut prepare = |field: &mut Value| {
                 if let Value::String(text) = field {
-                    *text = markdown::prepare(text, |src| register(&mut self.sources, src));
+                    *text = markdown::prepare(text, |src| register(&mut self.sources, src, false));
                 }
             };
             for q in ask["questions"].as_array_mut().unwrap() {
@@ -103,8 +114,15 @@ impl Inline {
     }
 }
 
-fn register(sources: &mut HashMap<String, Arc<str>>, src: &str) -> String {
-    let id = format!("preview:{}", images::revision());
+fn name(src: &str) -> &str {
+    if src.starts_with("data:") { "Embedded image" }
+    else if src.len() > 4096 { "Image" }
+    else { src }
+}
+
+fn register(sources: &mut HashMap<String, Arc<str>>, src: &str, plain: bool) -> String {
+    let kind = if plain { "path" } else { "preview" };
+    let id = format!("{kind}:{}", images::revision());
     sources.insert(id.clone(), Arc::from(src));
     id
 }
@@ -126,33 +144,52 @@ fn embedded(src: &str) -> Option<&str> {
     (matches!(mime, "png" | "jpeg" | "webp" | "gif") && data.len() <= MAX_ENCODED).then_some(data)
 }
 
-fn decode(data: &str) -> Option<rune::Image> {
+const LARGE: &str = "Image exceeds 5 MiB. Export a smaller file.";
+const FORMAT: &str = "Unsupported or damaged image. Use PNG, JPEG, WebP or GIF.";
+const OFFLINE: &str = "Cannot reach the agent host. Check the connection and try again.";
+type Picture = Result<rune::Image, &'static str>;
+
+fn decode(data: &str, original: bool) -> Picture {
     use image::ImageFormat::{Gif, Jpeg, Png, WebP};
-    let bytes = STANDARD.decode(data).ok()?;
-    if bytes.len() > images::MAX_BYTES || !matches!(image::guess_format(&bytes), Ok(Png | Jpeg | WebP | Gif)) {
-        return None;
+    let bytes = STANDARD.decode(data).map_err(|_| FORMAT)?;
+    if bytes.len() > images::MAX_BYTES { return Err(LARGE); }
+    if !matches!(image::guess_format(&bytes), Ok(Png | Jpeg | WebP | Gif)) {
+        return Err(FORMAT);
     }
     let limits = rune::ImageLimits::new().with_max_source_side(32_768).with_max_pixels(16_000_000).with_max_alloc(96 << 20);
-    let picture = rune::ImageCache::new(Arc::new(|| {})).load_scaled_with_limits(bytes, 2048., 1., limits);
-    picture.wait().ok()?;
-    Some(picture)
+    let cache = rune::ImageCache::new(Arc::new(|| {}));
+    let picture = if original {
+        cache.load_with_limits(bytes, limits.with_first_frame_only(true))
+    } else {
+        cache.load_scaled_with_limits(bytes, 2048., 1., limits)
+    };
+    picture.wait().map_err(|_| "Cannot decode image. Check for damage or export within 8192 px per side and 16 megapixels.")?;
+    Ok(picture)
 }
 
 /// One short-lived connection through the same Unix socket (or SSH forward).
 /// The action stream never queues behind a multi-megabyte preview.
-fn read_remote(socket: &Path, instance: &str, path: &str) -> Option<String> {
-    let mut stream = UnixStream::connect(socket).ok()?;
+fn read_remote(socket: &Path, instance: &str, path: &str) -> Result<String, &'static str> {
+    let mut stream = UnixStream::connect(socket).map_err(|_| OFFLINE)?;
     let timeout = Some(Duration::from_secs(15));
-    stream.set_read_timeout(timeout).ok()?;
-    stream.set_write_timeout(timeout).ok()?;
-    let msg = json!({"jsonrpc":"2.0","id":1,"method":"drovx/readImage","params":{"instance":instance,"path":path}});
-    writeln!(stream, "{msg}").ok()?;
+    stream.set_read_timeout(timeout).map_err(|_| OFFLINE)?;
+    stream.set_write_timeout(timeout).map_err(|_| OFFLINE)?;
+    let msg = json!({"jsonrpc":"2.0","id":1,"method":"drovx/readImage","params":{"instance":instance,"path":path,"explain":true}});
+    writeln!(stream, "{msg}").map_err(|_| OFFLINE)?;
     let mut line = String::new();
-    BufReader::new(stream.take((MAX_ENCODED + 256) as u64)).read_line(&mut line).ok()?;
-    let mut reply: Value = serde_json::from_str(&line).ok()?;
+    BufReader::new(stream.take((MAX_ENCODED + 256) as u64)).read_line(&mut line).map_err(|_| OFFLINE)?;
+    let mut reply: Value = serde_json::from_str(&line).map_err(|_| OFFLINE)?;
     match reply["result"].take() {
-        Value::String(data) if data.len() <= MAX_ENCODED => Some(data),
-        _ => None,
+        Value::String(data) if data.len() <= MAX_ENCODED => Ok(data),
+        failure => Err(match failure["reason"].as_str() {
+            Some("missing") => "File not found on the agent host. Check the path and try again.",
+            Some("unreadable") => "Cannot read this file. Check permissions on the agent host.",
+            Some("large") => LARGE,
+            Some("format") => FORMAT,
+            Some("stale") => OFFLINE,
+            // The previous host returns null without a reason.
+            _ => "Check the agent path and permissions. Use PNG, JPEG, WebP or GIF up to 5 MiB.",
+        }),
     }
 }
 
@@ -162,26 +199,49 @@ impl Conversation {
     }
 
     pub fn load_preview(self: &Arc<Self>, id: &str) {
+        if id.starts_with("preview:") { self.load_image(id, false, None); }
+    }
+
+    pub fn inspect(self: &Arc<Self>, id: &str, reading_y: Option<f32>) {
+        self.load_image(id, true, reading_y);
+    }
+
+    fn load_image(self: &Arc<Self>, id: &str, original: bool, reading_y: Option<f32>) {
         let mut v = self.view.lock().unwrap();
         let Some(src) = v.inline.sources.get(id).cloned() else { return };
-        if v.inline.previews.contains_key(id) {
-            return;
-        }
-        let remote = self.socket.clone().filter(|_| v.inline.supported).map(|socket| (socket, v.instance.clone()));
         let id = id.to_owned();
-        v.inline.previews.insert(id.clone(), None);
+        let request = if original {
+            Some(v.inline.select(&id, name(&src), reading_y))
+        } else {
+            if v.inline.previews.contains_key(&id) { return; }
+            v.inline.previews.insert(id.clone(), None);
+            None
+        };
+        let remote = self.socket.clone().filter(|_| v.inline.supported).map(|socket| (socket, v.instance.clone()));
+        let connected = v.connected;
+        drop(v);
         let chat = Arc::downgrade(self);
         crate::host::PENDING.fetch_add(1, Ordering::SeqCst);
         rune_psychoscript::spawn_blocking(move || {
-            let picture = if let Some(data) = embedded(&src) {
-                decode(data)
-            } else if let Some((socket, instance)) = remote && let Some(path) = path(&src) {
-                read_remote(&socket, &instance, &path).as_deref().and_then(decode)
-            } else {
-                None
-            };
+            let picture = (|| {
+                if let Some(data) = embedded(&src) { return decode(data, original); }
+                if src.starts_with("data:") {
+                    return Err(if src.len() > MAX_ENCODED { LARGE } else { FORMAT });
+                }
+                let path = path(&src).ok_or("Only agent files and embedded images can open. Web images are not fetched.")?;
+                let (socket, instance) = remote.ok_or(if connected {
+                    "This host cannot read images. Start a new agent pane with an updated host."
+                } else { OFFLINE })?;
+                decode(&read_remote(&socket, &instance, &path)?, original)
+            })();
             if let Some(chat) = chat.upgrade() {
-                chat.view.lock().unwrap().inline.finish(id, picture);
+                let mut v = chat.view.lock().unwrap();
+                if let Some(request) = request {
+                    v.inline.complete(request, picture);
+                } else {
+                    v.inline.finish(id, picture.ok());
+                }
+                drop(v);
                 chat.changed(&crate::wake);
             }
             crate::host::PENDING.fetch_sub(1, Ordering::SeqCst);
@@ -197,12 +257,12 @@ mod tests {
     fn a_new_visible_picture_can_displace_an_old_one() {
         let mut cache = Inline::default();
         for _ in 0..512 {
-            let id = register(&mut cache.sources, "missing.png");
+            let id = register(&mut cache.sources, "missing.png", false);
             cache.finish(id, None);
         }
-        let id = register(&mut cache.sources, "new.png");
+        let id = register(&mut cache.sources, "new.png", false);
         let png = include_bytes!("../../../rex-client/resources/icons/32x32/apps/dev.shuv.rex-rune.png");
-        cache.finish(id.clone(), decode(&STANDARD.encode(png)));
+        cache.finish(id.clone(), decode(&STANDARD.encode(png), false).ok());
         assert_eq!(cache.previews.len(), 512);
         assert_eq!(cache.previews[&id].as_ref().unwrap().size(), Some([32, 32]));
     }
@@ -212,7 +272,7 @@ mod tests {
         for (w, h, accept) in [(1, 8193, true), (4001, 4000, false)] {
             let mut bytes = std::io::Cursor::new(Vec::new());
             image::GrayImage::new(w, h).write_to(&mut bytes, image::ImageFormat::Png).unwrap();
-            assert_eq!(decode(&STANDARD.encode(bytes.into_inner())).is_some(), accept);
+            assert_eq!(decode(&STANDARD.encode(bytes.into_inner()), false).is_ok(), accept);
         }
     }
 
@@ -223,10 +283,12 @@ mod tests {
             let mut bytes = std::io::Cursor::new(Vec::new());
             image::RgbImage::new(17, 9).write_to(&mut bytes, format).unwrap();
             let src = format!("data:image/{mime};base64,{}", STANDARD.encode(bytes.into_inner()));
-            assert_eq!(decode(embedded(&src).unwrap()).unwrap().size(), Some([17, 9]));
+            for original in [true, false] {
+                assert_eq!(decode(embedded(&src).unwrap(), original).unwrap().size(), Some([17, 9]));
+            }
         }
         assert!(embedded(&format!("data:image/png;base64,{}", "A".repeat(MAX_ENCODED + 1))).is_none());
-        assert!(decode(&STANDARD.encode(b"\x89PNG\r\n\x1a\n")).is_none());
-        assert!(decode(&STANDARD.encode(b"<svg/>")).is_none());
+        assert!(decode(&STANDARD.encode(b"\x89PNG\r\n\x1a\n"), true).is_err());
+        assert!(decode(&STANDARD.encode(b"<svg/>"), true).is_err());
     }
 }

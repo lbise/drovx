@@ -392,6 +392,7 @@ pub fn markdown(size: f32, pane: Option<String>) -> HostNode {
             if !selectable {
                 style = style.text(muted).body_font(TextStyle::new(size - 2., 400.)).paragraph_margin(4., 4.);
             }
+            let inspect = a.press_later("onInspect");
             let cache = conversation.clone();
             md = md.images(move |id| {
                 cache.preview(id).or_else(|| Some(MISSING.with(Clone::clone)))
@@ -404,7 +405,12 @@ pub fn markdown(size: f32, pane: Option<String>) -> HostNode {
                         .on_visible_any(move |visible, _| { if visible { chat.load_preview(&id); } }));
                 }
                 let [w, h] = frame.image.size().unwrap();
-                picture.aspect_ratio(w as f32 / h as f32).cursor(rune::Cursor::Default)
+                let picture = picture.aspect_ratio(w as f32 / h as f32);
+                if let Some(open) = &inspect {
+                    open.attach(picture.cursor(rune::Cursor::Pointer).help("Open image"), vec![("id", Data::String(frame.src.into()))])
+                } else {
+                    picture.cursor(rune::Cursor::Default)
+                }
             });
         }
         if let Some(copy) = a.press_later("onCopyCode") {
@@ -439,7 +445,7 @@ pub fn markdown(size: f32, pane: Option<String>) -> HostNode {
         // As for ui.message, refocusing the composer between down and drag loses the anchor.
         Ok(md.render(&style).w_full().preserve_focus_on_press(chat && selectable))
     })
-    .props(|p| matches!(p, "source" | "streaming" | "agentImages" | "selectable" | "onCopyCode" | "copiedCode" | "key"))
+    .props(|p| matches!(p, "source" | "streaming" | "agentImages" | "onInspect" | "selectable" | "onCopyCode" | "copiedCode" | "key"))
 }
 
 /// rune-kit's Markdown look in the theme's colours (by name) and the text size.

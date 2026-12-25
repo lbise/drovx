@@ -639,6 +639,14 @@ fn install_chat(host: &mut Host<'_>, id: &str) -> JsResult<()> {
         Ok(Val::UNDEFINED)
     });
     let reuse = id.to_owned();
+    let pane = id.to_owned();
+    let inspect = ctx.new_local_fn("inspect", move |ctx, args| {
+        if let Some(chat) = crate::agent::get(&pane) && let Some(id) = ctx.as_str(args.get(0)) {
+            let reading_y = args.get(1).as_f64().filter(|y| y.is_finite() && *y >= 0.).map(|y| y as f32);
+            chat.inspect(&id, reading_y);
+        }
+        Ok(Val::NULL)
+    });
     let reuse_images = ctx.new_local_fn("reuseImages", move |ctx, args| {
         let turn = ctx.as_str(args.get(0)).unwrap_or_default();
         let r = crate::agent::get(&reuse).ok_or_else(|| missing(&reuse)).and_then(|c| c.reuse_images(&turn));
@@ -648,7 +656,7 @@ fn install_chat(host: &mut Host<'_>, id: &str) -> JsResult<()> {
     for (name, f) in [
         ("subagent", subagent), ("copyAnswer", copy_answer),
         ("startAgain", start_again), ("trustRule", trust_rule), ("skillsSetup", skills_setup),
-        ("pickImages", pick_images), ("removeImage", remove_image), ("copyImage", copy_image), ("reuseImages", reuse_images),
+        ("pickImages", pick_images), ("removeImage", remove_image), ("copyImage", copy_image), ("reuseImages", reuse_images), ("inspect", inspect),
         ("state", state), ("step", step), ("send", send), ("cancel", cancel),
         ("steer", steer), ("followUp", follow_up), ("complete", complete), ("setDraft", set_draft), ("keys", keys),
         ("models", models), ("setModel", set_model), ("setThinking", set_thinking), ("cycleThinking", cycle_thinking),

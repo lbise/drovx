@@ -1416,6 +1416,41 @@ fn ask_line(seq: u64, request: Value) -> Value {
 }
 
 #[test]
+fn keyboard_viewer_shows_source_pixels_on_a_scaled_display() {
+    use base64::Engine;
+    let dir = tempfile::tempdir().unwrap();
+    let rec = dir.path().join("detail.jsonl");
+    let stripes = image::RgbaImage::from_fn(3072, 64, |x, _| {
+        if x % 2 == 0 { image::Rgba([255, 0, 0, 255]) } else { image::Rgba([0, 0, 255, 255]) }
+    });
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    stripes.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+    let data = base64::engine::general_purpose::STANDARD.encode(bytes.into_inner());
+    let mut rows: Vec<Value> = std::fs::read_to_string(fixture("conversation.jsonl")).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    rows[3]["params"]["action"]["content"] = format!("![detail](data:image/png;base64,{data})").into();
+    rows.drain(4..rows.len() - 1);
+    std::fs::write(&rec, rows.iter().map(Value::to_string).collect::<Vec<_>>().join("\n")).unwrap();
+    let (script, end) = keys_script("viewer", &[
+        typed("draft"), ctrl_shift("m"), typed("image"), key("Enter"), key("Enter"),
+        (json!({"type":"click", "key":"viewer:check:actual"}), 0.5),
+    ]);
+    let (code, stdout, tree) = check_in(dir.path(), &rec, &["--size", "920x680", "--script", script.to_str().unwrap(), "--wait", &end.to_string()]);
+    let _ = std::fs::remove_file(script);
+    assert_eq!(code, 0, "{stdout}");
+    assert_eq!(composer_text(&tree), "draft");
+    assert!(tree.contains("3072 × 64") && !tree.contains("base64"));
+    let tree: Value = serde_json::from_str(&tree).unwrap();
+    let stage = tree["elements"].as_array().unwrap().iter().find(|e| e["key"] == "viewer:check:stage").unwrap();
+    let r = &stage["rect"];
+    let center = |i: usize| (2. * r[i].as_f64().unwrap() + r[i+2].as_f64().unwrap()) as u32;
+    let (x, y) = (center(0), center(1));
+    let png = image::open(dir.path().join("chat.png")).unwrap().to_rgb8();
+    let mut pair = [png.get_pixel(x, y).0, png.get_pixel(x + 1, y).0];
+    pair.sort();
+    assert_eq!(pair, [[0, 0, 255], [255, 0, 0]], "adjacent screen pixels, not a scaled preview");
+}
+
+#[test]
 fn markdown_images_render_in_order_in_replies_context_and_options() {
     use base64::Engine;
     let dir = tempfile::tempdir().unwrap();
