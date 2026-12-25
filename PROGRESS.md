@@ -1,6 +1,6 @@
 # drovx · 25 December 2026
 
-**Priority: restore the reading position in agent chats.** Four independent changes for maintainer review. **No automatic merges.** Last change: 11:09 UTC. Refresh this page for updates.
+**Priority: restore the reading position in agent chats.** Four independent changes for maintainer review. **No automatic merges.** Last change: 11:42 UTC. Refresh this page for updates.
 
 | Ticket | Work | Pull request · head | Independent review | Linux CI |
 | --- | --- | --- | --- | --- |
@@ -16,12 +16,17 @@
 - **#24** — Complete paths on the pane’s own machine, respect ignore rules and keep typing responsive. Check both the composer and host behavior.
 - **#19** — Render line, bar and sparkline charts with hover details, light and dark themes, and a documented example.
 
+## Local verification
+
+- **#45:** Reproduced the jump in a failing headless test. Two focused checks now pass with the first implementation; broader verification is still in progress.
+- **#42:** Nickname and Settings checks passed. A full run exposed a test comparing the agent-host executable path through a symlink. The focused test passed with a canonical build path; rerunning the entire workspace before publishing.
+
 ## Activity · UTC
 
 - 11:09 · #42: Workspace checks requested
 - 11:05 · #45: Focused tests requested
 - 11:03 · #42: Focused tests requested
-- 11:03 · #45: Checking results
+- 11:03 · #45: Confirmed scope for the replacement and restarted the session
 - 11:03 · #19: Paused · build capacity
 - 11:03 · #24: Paused · build capacity
 - 11:02 · Prioritized #45 and started a fresh agent-transcript fix. Resumed #42 with a single compiler job. Paused #24 and #19 for build capacity.
