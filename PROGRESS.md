@@ -1,13 +1,13 @@
 # drovx · 25 December 2026
 
-**Priority: restore the reading position in agent chats.** Four independent changes for maintainer review. **No automatic merges.** Last change: 12:27 UTC. Refresh this page for updates.
+**Priority: restore the reading position in agent chats.** Four independent changes for maintainer review. **No automatic merges.** Last change: 12:37 UTC. Refresh this page for updates.
 
 | Ticket | Work | Pull request · head | Independent review | Linux CI |
 | --- | --- | --- | --- | --- |
 | [#45 · Agent reading position](https://github.com/lbise/drovx/issues/45) | Workspace checks requested | — | Not started | — |
 | [#42 · SSH host nicknames](https://github.com/lbise/drovx/issues/42) | Ready to merge | [#87](https://github.com/lbise/drovx/pull/87) · [`f096864`](https://github.com/lbise/drovx/commit/f0968648cf0d49de20e87072e93aa045ade9f7cc) | Round 1 · no findings | [Success](https://github.com/lbise/drovx/actions/runs/51781267982/job/160086830075) |
 | [#24 · @file completion in chat](https://github.com/lbise/drovx/issues/24) | Focused tests requested | — | Not started | — |
-| [#19 · Themed shard charts](https://github.com/lbise/drovx/issues/19) | Workspace checks requested | — | Not started | — |
+| [#19 · Themed shard charts](https://github.com/lbise/drovx/issues/19) | PR open | [#88](https://github.com/lbise/drovx/pull/88) · [`dedba69`](https://github.com/lbise/drovx/commit/dedba69aed8e5b81d9d82e31dfbd59793955143a) | Awaiting first review | [In progress](https://github.com/lbise/drovx/actions/runs/51786108912/job/160096494536) |
 
 ## What to check
 
@@ -24,6 +24,7 @@
 
 ## Activity · UTC
 
+- 12:37 · #19: PR open · [#88](https://github.com/lbise/drovx/pull/88) · [`dedba69`](https://github.com/lbise/drovx/commit/dedba69aed8e5b81d9d82e31dfbd59793955143a) · Awaiting first review · [In progress](https://github.com/lbise/drovx/actions/runs/51786108912/job/160096494536)
 - 12:27 · #24: Focused tests requested
 - 12:25 · #24: Implementation · build requested
 - 12:25 · #42: Ready to merge
