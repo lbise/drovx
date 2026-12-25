@@ -118,13 +118,14 @@ pub struct Client {
     pub dialog: Option<Dialog>,
     // Rune can write back to the field after the key that closed the dialog.
     name_edit: TextEdit,
+    pub(super) closed_search: TextEdit,
     /// Closing a pane asks first (the settings' `confirm_close`).
     pub confirm_close: bool,
     navigation: u64,
     local: LocalTabs,
     /// The window has the system's focus: the tab on screen is seen (Done reads Idle).
     window_focused: bool,
-    /// The shard text field that has keyboard focus, if any.
+    /// The shard field or Find bar that has keyboard focus, if any.
     pub input_focus: Option<String>,
     /// Each tab's agent status, by tab, as of the last poll.
     statuses: std::collections::HashMap<String, Status>,
@@ -173,6 +174,7 @@ impl Client {
             drag: None,
             dialog: None,
             name_edit: TextEdit::default(),
+            closed_search: TextEdit::default(),
             confirm_close: true,
             navigation: 0,
             local: LocalTabs::default(),
@@ -343,6 +345,11 @@ impl Client {
         {
             self.set_dialog(None);
         }
+        if self.model.focused() != model.focused()
+            && let Some(t) = self.model.focused().and_then(|b| self.terms.get_mut(b))
+        {
+            t.close_find();
+        }
         self.model = model;
         if !self.background {
             self.claim_visible();
@@ -357,6 +364,15 @@ impl Client {
             self.window_focused = focused;
             self.invalidate();
         }
+    }
+
+    pub fn input_focus_changed(&mut self, key: &str, focused: bool) {
+        if focused {
+            self.input_focus = Some(key.to_owned());
+        } else if self.input_focus.as_deref() == Some(key) {
+            self.input_focus = None;
+        }
+        self.invalidate();
     }
 
     fn clipboard_focused(&self) -> bool {
@@ -804,10 +820,23 @@ impl Client {
         }
     }
 
+    fn find_target(&self) -> Option<String> {
+        self.focused().filter(|b| self.terms.contains_key(b) && crate::agent::get(&self.agent_id(b)).is_none())
+    }
+
     /// A key press: the keymap's `action` for it, if any (`keymap.rs`), else the focused pane's.
     pub fn key(&mut self, ev: &KeyEvent, action: Option<keymap::Action>, tx: &mut Tx) -> bool {
         use keymap::Action as A;
-        let Some(action) = action else { return self.type_key(ev, tx) };
+        let Some(action) = action else {
+            if ev.key == rune::Key::Escape && let Some(t) = self.focused().and_then(|b| self.terms.get_mut(&b))
+                && t.close_find()
+            {
+                tx.blur();
+                return true;
+            }
+            // Commands the editor declines (e.g. Ctrl+D) must not reach the shell.
+            return tx.focus_within("terminal-find") || self.type_key(ev, tx);
+        };
         match action {
             A::Leader => return false,
             A::Shard(action) => self.shard_action(action),
@@ -846,7 +875,19 @@ impl Client {
                     tx.copy(text);
                 }
             }
+            A::Paste if tx.focus_within("terminal-find") => {
+                if tx.text_focused() && let Some(block) = self.focused()
+                    && let Some(find) = self.terms.get(&block).and_then(|t| t.search.as_ref())
+                {
+                    find.paste(block, tx);
+                }
+            }
             A::Paste => tx.request_paste(),
+            A::Find | A::FindNext | A::FindPrevious => {
+                if let Some(block) = self.find_target() && let Some(t) = self.terms.get_mut(&block) {
+                    t.find(action, &block, tx);
+                }
+            }
             A::PageUp | A::PageDown => {
                 let cell = self.metrics.cell;
                 if let Some(t) = self.focused().and_then(|b| self.terms.get_mut(&b)) {
@@ -1037,6 +1078,7 @@ fn leader_bar(s: &State) -> El {
     let mut grid = row().w_full().flex_wrap().gap(8.);
     for (keys, label) in s.keymap.leader_menu(|a| match a {
         keymap::Action::Shard(action) => s.rex.shard_available(action),
+        keymap::Action::Find | keymap::Action::FindNext | keymap::Action::FindPrevious => s.rex.find_target().is_some(),
         _ => true,
     }) {
         let mut item = row().w(LEADER_ITEM_W).gap(4.).items_center();
@@ -1232,6 +1274,20 @@ fn agent_pane(s: &State, p: &Placement, aw: f32, ah: f32, outlined: bool, agent:
     card
 }
 
+fn cursor_look(term: &Term, focused: bool) -> CursorLook {
+    // A filled cursor would paint over a one-cell match, even after the
+    // keyboard returns to the program with the bar still open.
+    let over_match = term.frame.as_ref().is_some_and(|frame| {
+        let (Some((x, y)), Some(results)) = (frame.cursor, term.find_results()) else { return false };
+        results.on_row(y as usize).iter().any(|&(a, b, _)| (a..=b).contains(&(x as usize)))
+    });
+    if !focused || term.search.as_ref().is_some_and(|f| f.edit.focused) || over_match {
+        CursorLook::Hollow
+    } else {
+        CursorLook::Block
+    }
+}
+
 fn pane(s: &State, p: &Placement, aw: f32, ah: f32, outlined: bool) -> El {
     let t = s.theme();
     let c = &s.rex;
@@ -1241,7 +1297,7 @@ fn pane(s: &State, p: &Placement, aw: f32, ah: f32, outlined: bool) -> El {
         return card.child(empty(s, "Opening…", ""));
     };
     let focused = c.focused().as_deref() == Some(p.block.as_str());
-    let look = GridLook { cursor: Some(if focused { CursorLook::Block } else { CursorLook::Hollow }), cursor_force: None, ime: None, colors: c.colors };
+    let look = GridLook { cursor: Some(cursor_look(term, focused)), cursor_force: None, ime: None, colors: c.colors };
     let block = p.block.clone();
     let (b1, b2, b3) = (block.clone(), block.clone(), block.clone());
     let hover_block = block.clone();
@@ -1298,6 +1354,9 @@ fn pane(s: &State, p: &Placement, aw: f32, ah: f32, outlined: bool) -> El {
     }
     if let Some(notice) = &term.notice {
         card = card.child(el().pin(None, None, Some(PAD), Some(PAD)).px(8.).py(4.).radius(4.).fill(t.c("warning-bg")).child(text(notice.clone()).font(small(s)).color(t.c("warning"))));
+    }
+    if let Some(find) = &term.search {
+        card = card.child(super::find::bar(s, &block, term, find, PAD));
     }
     card
 }
@@ -1507,6 +1566,40 @@ mod tests {
     }
 
     #[test]
+    fn a_cropped_search_keeps_wide_characters_and_excludes_blank_space_after_a_link() {
+        use rex_client::terminal::{Renderer, search::{Controller, Query}};
+        let mut vt = ghostty_vt::Terminal::new(ghostty_vt::TerminalOptions { cols: 48, rows: 3, ..Default::default() }).unwrap();
+        vt.vt_write(&[b' '; 42]);
+        vt.vt_write("界\r\n".as_bytes());
+        vt.vt_write(&[b' '; 43]);
+        vt.vt_write(b"\x1b]8;;https://example.org\x1b\\alpha\x1b]8;;\x1b\\");
+        vt.vt_write(b"\r\nX\r");
+        let mut term = link_term(145., 60.);
+        let mut search = Controller::default();
+        let mut renderer = Renderer::new().unwrap();
+        let mut find = |needle: &str| {
+            search.set_query(Some(&vt), Query::new(0, needle)).unwrap();
+            while search.update(&vt).unwrap().pending {}
+            let mut frame = renderer.frame(&vt).unwrap();
+            frame.search = search.results(&vt).unwrap();
+            Arc::new(frame)
+        };
+        let cell = (10., 20.);
+        term.frame = Some(find("界"));
+        assert_eq!(term.display_col(cell), 30, "columns 42 and 43 must both be visible");
+        term.frame = Some(find("alpha"));
+        assert_eq!(term.display_col(cell), 34);
+        assert!(term.link_at(139., 25., cell).is_some());
+        assert!(term.link_at(142., 25., cell).is_none());
+        assert!(cursor_look(&term, true) == CursorLook::Block);
+        term.frame = Some(find("x"));
+        assert_eq!(term.frame.as_ref().unwrap().cursor, Some((0, 2)));
+        assert!(cursor_look(&term, true) == CursorLook::Hollow);
+        term.search.get_or_insert_default().edit.focused = true;
+        assert!(cursor_look(&term, true) == CursorLook::Hollow);
+    }
+
+    #[test]
     fn terminal_never_opens_the_visible_prefix_of_a_wrapped_host() {
         use ghostty_vt::terminal::ScrollViewport;
         let mut vt = ghostty_vt::Terminal::new(ghostty_vt::TerminalOptions { cols: 19, rows: 2, max_scrollback: 100 }).unwrap();
@@ -1555,6 +1648,300 @@ mod tests {
         assert_eq!(hit(30, 3), None);
         assert_eq!(hit(20, 4).as_deref(), Some("https://localhost:5001/"));
         assert_eq!(hit(45, 4).as_deref(), Some("http://localhost:5000/"));
+    }
+
+    #[test]
+    fn find_searches_the_screen_and_scrollback_without_typing_into_the_program() {
+        use rex_client::connection::{Connection, TerminalSender};
+        use rex_client::terminal::{Renderer, search::Controller};
+        use rune::{Key, Runtime};
+        if !crate::shard_tabs::isolated() { return; }
+        let size = (480., 240.);
+        let spec = rune::AppSpec {
+            on_key: Some(crate::on_key),
+            ..rune::AppSpec::new("Test", size, crate::init, |s, cx| panes(s, cx).on_paste(crate::on_paste))
+        };
+        let mut rt = rune::App::new(spec).on_key_capture(crate::on_key_capture).headless_runtime(size, rune::Env::new(true, 1.));
+        let (send, recv) = flume::unbounded();
+        let c = &mut rt.state.rex;
+        c.model.selected = Some("session".into());
+        c.model.views.insert("session".into(), serde_json::from_value(json!({
+            "revision": 1, "windows": [{"window_id":"tab", "focused_block_id":"shell",
+                "layers":[{"kind":"tiled","layout":{"block_id":"shell"},"blocks":[{"block_id":"shell"}]}]}]
+        })).unwrap());
+        c.terms.insert("shell".into(), Term::new(Connection {
+            model: Default::default(),
+            commands: TerminalSender::new(send, "session".into(), "shell".into()),
+            wake: flume::unbounded().1,
+        }));
+        c.terms["shell"].connection.model.lock().unwrap().connected = true;
+        let mut vt = ghostty_vt::Terminal::new(ghostty_vt::TerminalOptions { cols: 48, rows: 10, max_scrollback: 100 }).unwrap();
+        vt.vt_write(b"oldest: alpha\r\nolder:                 ALPHA\r\n1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8\r\n9\r\nnewest:                                    alpha\r\n$ ");
+        let mut search = Controller::default();
+        let revision = std::cell::Cell::new(0);
+        // Run the worker's search on the commands the real input handlers sent.
+        let mut work = |rt: &mut Runtime<State>| {
+            // Dispatch queued keys and the asynchronous clipboard result.
+            rt.frame(0.05);
+            rt.frame(0.05);
+            for cmd in recv.try_iter() {
+                let HostCommand::Terminal { command, .. } = cmd else { continue };
+                match command {
+                    Command::Search(query) => search.set_query(Some(&vt), query).unwrap(),
+                    Command::Selection(input) => revision.set(input.revision),
+                    Command::CopyMode(_) => panic!("Find must not enter copy mode"),
+                    Command::SearchStep(older) => search.step(older),
+                    Command::Key(_) | Command::Paste(_) => panic!("input leaked to the shell"),
+                    _ => {}
+                }
+            }
+            while search.update(&vt).unwrap().pending {}
+            let mut frame = Renderer::new().unwrap().frame(&vt).unwrap();
+            frame.selection_revision = revision.get();
+            frame.search = search.results(&vt).unwrap();
+            rt.update(move |s, _| {
+                let term = s.rex.terms.get_mut("shell").unwrap();
+                term.connection.model.lock().unwrap().frame = Some(Arc::new(frame));
+                term.refresh();
+            });
+            for _ in 0..8 { rt.frame(0.05); }
+        };
+        let press = |rt: &mut Runtime<State>, key, mods| { rt.key(KeyEvent { key, mods }); rt.frame(0.05); };
+        let leader = |rt: &mut Runtime<State>, key: &str| {
+            press(rt, Key::Command(' '), Mods { ctrl: true, ..Mods::default() });
+            press(rt, Key::Text(key.into()), Mods::default());
+        };
+        let count = |rt: &Runtime<State>| rt.elements().into_iter().find(|e| !e.exiting && e.role == "status").and_then(|e| e.label);
+        work(&mut rt);
+        let grid = rt.state.rex.terms["shell"].rect;
+        let c = &mut rt.state.rex;
+        let mut model = c.model.clone();
+        model.connected = true;
+        model.visible = true;
+        model.terminals.insert("shell".into(), c.terms["shell"].connection.clone());
+        let shared = Arc::new(std::sync::Mutex::new(model));
+        c.host = Some(HostConnection {
+            model: shared.clone(), commands: flume::unbounded().0, wake: flume::unbounded().1,
+        });
+        c.window_focus(true);
+        let can_copy = || clipboard::accepts(&shared.lock().unwrap(), "session", "shell");
+        let queue_copy = || {
+            shared.lock().unwrap().clipboard = Some(clipboard::ClipboardCopy {
+                session: "session".into(), block: "shell".into(), text: "terminal".into(),
+            });
+        };
+        assert!(can_copy());
+        leader(&mut rt, "/");
+        work(&mut rt);
+        assert!(rt.state.rex.terms["shell"].search.as_ref().unwrap().edit.focused);
+        let clip = rune::clipboard::memory();
+        rt.use_clipboard(&clip);
+        clip.set_text("alpha");
+        assert!(!can_copy(), "the query owns clipboard focus");
+        queue_copy();
+        rt.update(|s, tx| assert!(s.rex.poll(tx)));
+        assert_eq!(clip.text().unwrap().as_str(), "alpha");
+        let paste = KeyEvent { key: Key::Command('v'), mods: Mods { ctrl: true, shift: true, ..Mods::default() } };
+        rt.key(paste.clone());
+        work(&mut rt);
+        assert_eq!(count(&rt).as_deref(), Some("1 of 3"));
+        // A partial count is not a final answer, even when it is zero.
+        for (total, expected) in [(3, "1 of 3+"), (0, "Searching…")] {
+            rt.update(move |s, _| {
+                let term = s.rex.terms.get_mut("shell").unwrap();
+                let results = Arc::make_mut(term.frame.as_mut().unwrap()).search.as_mut().unwrap();
+                results.complete = false;
+                results.total = total;
+                if total == 0 { results.index = None; }
+            });
+            rt.frame(0.05);
+            assert_eq!(count(&rt).as_deref(), Some(expected));
+        }
+        // A replacement snapshot keeps the query but resets the worker's
+        // selection revision. Navigation must not require another edit.
+        revision.set(0);
+        rt.state.rex.terms["shell"].connection.model.lock().unwrap().restore_generation += 1;
+        work(&mut rt);
+        press(&mut rt, Key::Enter, Mods::default());
+        work(&mut rt);
+        assert_eq!(count(&rt).as_deref(), Some("2 of 3"));
+        rt.click("prev");
+        work(&mut rt);
+        assert_eq!(count(&rt).as_deref(), Some("1 of 3"));
+        // Both right corners cover the newest match in a two-row split.
+        rt.set_viewport((656., 60.), 1.);
+        work(&mut rt);
+        assert_eq!(rt.presented("terminal-find").unwrap().0[0], grid[0]);
+        rt.set_viewport(size, 1.);
+        work(&mut rt);
+        clip.set_text("not for the shell");
+        press(&mut rt, Key::Tab, Mods::default());
+        assert!(!rt.state.rex.terms["shell"].search.as_ref().unwrap().edit.focused);
+        rt.update(|_, tx| assert!(tx.focus_within("terminal-find")));
+        press(&mut rt, Key::Command('v'), Mods { ctrl: true, shift: true, ..Mods::default() });
+        rt.paste("nor this");
+        work(&mut rt);
+        assert!(!can_copy(), "tabbing to a Find button must not enable terminal copies");
+        queue_copy();
+        press(&mut rt, Key::Escape, Mods::default());
+        work(&mut rt);
+        assert!(rt.find("terminal-find").is_none());
+        assert!(can_copy());
+        rt.update(|s, tx| assert!(s.rex.poll(tx)));
+        assert_eq!(clip.text().unwrap().as_str(), "not for the shell", "no replay on Esc");
+        queue_copy();
+        rt.update(|s, tx| {
+            s.rex.news.store(true, Ordering::SeqCst);
+            assert!(s.rex.poll(tx));
+        });
+        assert_eq!(clip.text().unwrap().as_str(), "terminal");
+        rt.state.rex.host = None;
+        leader(&mut rt, "g");
+        work(&mut rt);
+        leader(&mut rt, "/");
+        press(&mut rt, Key::Enter, Mods::default());
+        work(&mut rt);
+        assert_eq!(count(&rt).as_deref(), Some("2 of 3"));
+        let term = &rt.state.rex.terms["shell"];
+        assert_eq!(term.rect, grid);
+        let results = term.frame.as_ref().unwrap().search.as_ref().unwrap();
+        assert!(results.on_row(0).iter().any(|piece| piece.2), "{results:?}");
+        assert!(rt.presented("terminal-find").unwrap().0[1] > grid[1] + rt.state.rex.metrics.cell.1);
+        press(&mut rt, Key::Enter, Mods { shift: true, ..Mods::default() });
+        work(&mut rt);
+        assert_eq!(count(&rt).as_deref(), Some("1 of 3"));
+        rt.set_viewport((656., 60.), 1.);
+        work(&mut rt);
+        let term = &rt.state.rex.terms["shell"];
+        let cell = rt.state.rex.metrics.cell;
+        assert!(term.display_row(cell) + term.visible_rows(cell) > 8);
+        rt.set_viewport(size, 1.);
+        work(&mut rt);
+        rt.click("next");
+        work(&mut rt);
+        assert_eq!(count(&rt).as_deref(), Some("2 of 3"));
+        let next = rt.find("next").unwrap();
+        rt.click("next");
+        work(&mut rt);
+        assert_eq!(count(&rt).as_deref(), Some("3 of 3"));
+        assert_eq!(rt.find("next"), Some(next), "the bottom corner is still clear");
+        rt.click("prev");
+        work(&mut rt);
+        assert_eq!(count(&rt).as_deref(), Some("2 of 3"));
+        rt.click("prev");
+        work(&mut rt);
+        assert_eq!(count(&rt).as_deref(), Some("1 of 3"));
+        rt.state.keymap = keymap::Keymap::build(&json!({"pane.find_previous": "ctrl+g"}));
+        press(&mut rt, Key::Command('g'), Mods { ctrl: true, ..Mods::default() });
+        work(&mut rt);
+        assert_eq!(count(&rt).as_deref(), Some("3 of 3"));
+        rt.set_viewport((156., 240.), 1.);
+        work(&mut rt);
+        let fits = |rt: &Runtime<State>| {
+            let [x, y, w, h] = rt.presented("terminal-find").unwrap().0;
+            assert!(x >= 0. && x + w <= rt.viewport.0 && y >= 0. && y + h <= rt.viewport.1);
+            for key in ["find-input:shell", "status", "prev", "next", "close"] {
+                let [left, top, width, height] = rt.presented(key).unwrap().0;
+                assert!(left >= x && left + width <= x + w && top >= y && top + height <= y + h, "{key}");
+                if key == "find-input:shell" { assert!(width >= 90.); }
+            }
+        };
+        fits(&rt);
+        rt.click("status");
+        work(&mut rt);
+        assert!(rt.state.rex.terms["shell"].search.as_ref().unwrap().edit.focused);
+        // The field does not handle Ctrl+D. The program must not get it either.
+        press(&mut rt, Key::Command('d'), Mods { ctrl: true, ..Mods::default() });
+        press(&mut rt, Key::Text("x".into()), Mods::default());
+        work(&mut rt);
+        fits(&rt);
+        assert_eq!(count(&rt).as_deref(), Some("No matches"));
+        rt.set_viewport((156., 60.), 1.);
+        work(&mut rt);
+        fits(&rt);
+        press(&mut rt, Key::Backspace, Mods::default());
+        work(&mut rt);
+        fits(&rt);
+        // A wider terminal still shows the rightmost hit. Drawing, links,
+        // mouse reports and selection all use the same column origin.
+        rt.set_viewport((156., 240.), 1.);
+        work(&mut rt);
+        assert_eq!(count(&rt).as_deref(), Some("1 of 3"));
+        let term = &rt.state.rex.terms["shell"];
+        let cell = rt.state.rex.metrics.cell;
+        let offset = term.display_col(cell);
+        assert_eq!(offset + term.visible_cols(cell), 48);
+        let x = (43 - offset) as f32 * cell.0 + 1.;
+        let y = 8. * cell.1 + 1.;
+        assert_eq!(term.cell_at(x, y, cell), (43, 8));
+        assert_eq!(term.index(x, y, cell), 8 * 48 + 43);
+        let row = rt.presented("gshell/r8:All").unwrap().0;
+        assert!((row[0] + offset as f32 * cell.0 - grid[0]).abs() < 1.);
+        // A whole paste and dismissal can arrive before Rune draws another frame.
+        let esc = KeyEvent { key: Key::Escape, mods: Mods::default() };
+        rt.key(paste);
+        rt.key(esc.clone());
+        rt.key_up(esc);
+        work(&mut rt);
+        assert!(rt.find("terminal-find").is_none());
+        assert!(rt.state.rex.terms["shell"].frame.as_ref().unwrap().search.is_none());
+        leader(&mut rt, "g");
+        work(&mut rt);
+        assert_eq!(count(&rt).as_deref(), Some("1 of 3"));
+        rt.click("close");
+        work(&mut rt);
+        assert!(rt.state.rex.terms["shell"].search.is_none());
+        leader(&mut rt, "/");
+        press(&mut rt, Key::Text("alph".into()), Mods::default());
+        work(&mut rt);
+        press(&mut rt, Key::Text("a".into()), Mods::default());
+        assert_eq!(count(&rt), None, "the previous query has the same number of hits");
+        press(&mut rt, Key::Enter, Mods::default());
+        work(&mut rt);
+        work(&mut rt);
+        assert_eq!(count(&rt).as_deref(), Some("2 of 3"));
+        press(&mut rt, Key::Escape, Mods::default());
+        work(&mut rt);
+        for paste in [
+            KeyEvent { key: Key::Command('v'), mods: Mods { ctrl: true, ..Mods::default() } },
+            KeyEvent { key: Key::Insert, mods: Mods { shift: true, ..Mods::default() } },
+        ] {
+            leader(&mut rt, "/");
+            rt.key(paste);
+            rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+            rt.key(KeyEvent { key: Key::Command(' '), mods: Mods { ctrl: true, ..Mods::default() } });
+            rt.key(KeyEvent { key: Key::Text("/".into()), mods: Mods::default() });
+            rt.key(KeyEvent { key: Key::Text("new".into()), mods: Mods::default() });
+            work(&mut rt);
+            assert_eq!(rt.state.rex.terms["shell"].search.as_ref().unwrap().edit.text, "new");
+            press(&mut rt, Key::Escape, Mods::default());
+            work(&mut rt);
+        }
+        // Navigation cannot break a button gesture already sent to the PTY.
+        leader(&mut rt, "/");
+        press(&mut rt, Key::Text("alpha".into()), Mods::default());
+        work(&mut rt);
+        let term = rt.state.rex.terms.get_mut("shell").unwrap();
+        let mut model = term.connection.model.lock().unwrap();
+        model.connected = true;
+        model.control_connected = true;
+        drop(model);
+        Arc::make_mut(term.frame.as_mut().unwrap()).mouse_tracking = true;
+        let (x, y) = (grid[0] + 15., grid[1] + 100.);
+        rt.pointer_down(x, y);
+        rt.frame(0.05);
+        leader(&mut rt, "g");
+        rt.pointer_up(x, y);
+        rt.frame(0.05);
+        let events = recv.try_iter().filter_map(|cmd| match cmd {
+            HostCommand::Terminal { command: Command::Mouse(payload), .. } => Some(payload["action"].as_str()?.to_owned()),
+            HostCommand::Terminal { command: Command::SearchStep(_), .. } => Some("step".to_owned()),
+            _ => None,
+        }).collect::<Vec<_>>();
+        assert_eq!(events, ["press", "step", "release"]);
+        press(&mut rt, Key::Escape, Mods::default());
+        press(&mut rt, Key::Text("q".into()), Mods::default());
+        assert!(recv.try_iter().any(|cmd| matches!(cmd, HostCommand::Terminal { command: Command::Key(_), .. })));
     }
 
     #[test]
