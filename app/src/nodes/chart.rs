@@ -1,7 +1,9 @@
 //! `ui.chart({ kind, data, color, label })`: one series, with a native tooltip per sample.
 
 use rune::{LineCap, Shape, TextStyle, col, row, text};
-use rune_psychoscript::{Data, HostNode};
+use rune_psychoscript::{Data, HostNode, Prop};
+
+const MAX_LABEL_BYTES: usize = 64 * 1024;
 
 // Keep very large or small numbers compact on the axis; retain all digits on hover.
 fn tick(value: f64) -> String {
@@ -25,16 +27,21 @@ pub fn node(font: TextStyle) -> HostNode {
         let grid = a.palette("border").unwrap();
         let font = font.features("'tnum' 1");
         let caption = |s: String| text(s).font(font).color(muted).truncate().a11y_hidden();
-        let root = row().w_full().h(if spark { 32. } else { 144. }).clip_rounded(0.)
-            .role("group").label(a.string("label").unwrap_or(kind).to_owned());
-        let Some(Data::List(data)) = a.data("data") else { return Err("ui.chart needs a data array".into()) };
+        let Some(Prop::Data(Data::List(data))) = a.get("data") else { return Err("ui.chart needs a data array".into()) };
         let n = data.len();
-        if n == 0 {
-            return Ok(root.center().child(text("No data").font(font).color(muted)));
-        }
-        // Each sample owns a native hit target, outside the script's heap budget.
+        // Hit targets and their tooltip and accessibility strings live outside the script's heap.
         if n > 1024 {
             return Err("ui.chart takes at most 1024 samples; aggregate the data first".into());
+        }
+        let label = a.string("label");
+        let sample_bytes: usize = data.iter().filter_map(|d| d.get("label").as_str()).map(str::len).sum();
+        if label.map_or(0, str::len) + sample_bytes > MAX_LABEL_BYTES {
+            return Err(format!("ui.chart labels exceed {MAX_LABEL_BYTES} bytes in total; shorten the labels"));
+        }
+        let root = row().w_full().h(if spark { 32. } else { 144. }).clip_rounded(0.)
+            .role("group").label(label.unwrap_or(kind).to_owned());
+        if n == 0 {
+            return Ok(root.center().child(text("No data").font(font).color(muted)));
         }
         let labels = !spark && n <= 8 && data.iter().any(|d| d.get("label").as_str().is_some());
         let mut plot = row().role("list").grow(1.).min_w(0.).h_full();
@@ -63,7 +70,8 @@ pub fn node(font: TextStyle) -> HostNode {
             root
         } else {
             let axis = col().items_end().h_full().max_w(7. * font.size).pb(footer).mr(6.).child(caption(tick(hi)));
-            root.child(if hi == lo { axis.justify_center() } else { axis.justify_between().child(caption(tick(lo))) })
+            // Reserve both tick rows so the footer and padding can't flatten the plot.
+            root.min_h(2. * lh + footer).child(if hi == lo { axis.justify_center() } else { axis.justify_between().child(caption(tick(lo))) })
         };
         Ok(root.child(plot.shape_with(move |[w, h], _| {
             let pad = if spark { 2. } else { lh / 2. };
