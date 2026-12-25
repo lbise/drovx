@@ -384,6 +384,75 @@ fn settle(rt: &mut Runtime<State>) {
 }
 
 #[test]
+fn inspect_beside_chat_and_return_without_losing_the_draft_or_focus() {
+    use base64::Engine;
+    let png = include_bytes!("../../../../rex-client/resources/icons/32x32/apps/dev.shuv.rex-rune.png");
+    let data = base64::engine::general_purpose::STANDARD.encode(png);
+    chat(&format!("See renders/front.png or `/tmp/side.webp`.\n\n![sample](data:image/png;base64,{data})"), |rt, _, conv| {
+        rt.paste("keep this");
+        wait("embedded preview", || {
+            settle(rt);
+            rt.elements().iter().any(|e| e.label.as_deref() == Some("sample"))
+        });
+        let rect = |rt: &Runtime<State>, key: &str| rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap().rect;
+        let before = rect(rt, "transcript:check");
+        let pic = rt.elements().into_iter().find(|e| e.label.as_deref() == Some("sample")).unwrap().rect;
+        rt.pointer_down(pic[0] + 8., pic[1] + 8.);
+        rt.pointer_up(pic[0] + 8., pic[1] + 8.);
+        wait("inspector", || { settle(rt); rt.find("viewer:check:actual").is_some() });
+        rt.click("viewer:check:actual");
+        settle(rt);
+        assert_eq!(rect(rt, "viewer:check:pixels")[2..], [32., 32.]);
+        rt.click("viewer:check:in");
+        settle(rt);
+        assert!(rect(rt, "viewer:check:pixels")[2] > 32.);
+        rt.click("viewer:check:fullscreen");
+        settle(rt);
+        assert!(conv.fullscreen());
+        assert_eq!(rect(rt, "viewer:check")[2..], [780., 900.]);
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        settle(rt);
+        assert!(!conv.fullscreen());
+        rt.click("viewer:check:close");
+        settle(rt);
+        assert_eq!(rect(rt, "transcript:check"), before);
+        rt.paste(" draft");
+        settle(rt);
+        assert_eq!(crate::nodes::edit(&mut rt.state, "composer:check").text, "keep this draft");
+        let path = conv.describe()["turns"][0]["parts"][0]["pictures"][1]["id"].as_str().unwrap().to_owned();
+        rt.click(&path);
+        wait("disconnected file", || { settle(rt); rt.find("viewer:check:retry").is_some() });
+    });
+}
+
+#[test]
+fn viewer_keeps_the_reading_position_in_a_long_answer() {
+    let source = format!("renders/front.png\n\n{}", "Words that wrap across the reading column. ".repeat(100));
+    chat(&source, |rt, _, _| {
+        rt.update(|_, tx| tx.scroll_to_instant("transcript:check", 0., 150.));
+        settle(rt);
+        let top = |rt: &Runtime<State>| rt.elements().into_iter().find(|e| e.key.as_deref() == Some("t1")).unwrap().rect[1];
+        let before = top(rt);
+        assert!(before < 0.);
+        let mods = Mods { ctrl: true, shift: true, ..Default::default() };
+        rt.key_with(KeyEvent { key: Key::Command('m'), mods }, rune::PhysicalKeyCode::KeyM, Some('m'));
+        settle(rt);
+        rt.paste("image");
+        settle(rt);
+        for _ in 0..2 {
+            rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+            settle(rt);
+        }
+        wait("viewer", || { settle(rt); rt.find("viewer:check:close").is_some() });
+        let during = top(rt);
+        rt.click("viewer:check:close");
+        settle(rt);
+        let after = top(rt);
+        assert!((after - before).abs() < 1., "before {before}, split {during}, after {after}");
+    });
+}
+
+#[test]
 fn an_image_split_across_deltas_renders_and_copies_the_original_markdown() {
     use base64::Engine;
     let png = include_bytes!("../../../../rex-client/resources/icons/32x32/apps/dev.shuv.rex-rune.png");

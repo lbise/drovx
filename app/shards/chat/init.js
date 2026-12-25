@@ -452,6 +452,7 @@ const MENU = [
   { key: "menu:new", icon: "plus", label: "New conversation", detail: "Start again, empty", run: () => newConversation() },
   { key: "menu:resume", icon: "clock-counter-clockwise", label: "Resume…", detail: "One of this folder's conversations", run: () => openPicker("resume") },
   { key: "menu:fork", icon: "git-fork", label: "Fork…", detail: "A new conversation from one of your messages", run: () => openPicker("fork") },
+  { key: "menu:images", icon: "image", label: "Open image…", detail: "Inspect an image from an agent reply", run: () => openPicker("images") },
   { key: "menu:compact", icon: "arrows-in-simple", label: "Compact…", detail: "Summarize the conversation to free the context", run: () => openPicker("compact") },
   { key: "menu:tree", icon: "tree-view", label: "Tree…", detail: "Go back to one of your messages, on any branch", run: () => openPicker("tree") },
 ];
@@ -495,6 +496,12 @@ function pickerRows(st) {
       };
     });
   }
+  if (picker.kind === "images") {
+    return st.turns.slice().reverse().flatMap((t) => t.parts.flatMap((p) => (p.pictures || [])
+      .filter((img) => matches(img.name, f))
+      .map((img) => ({ key: `pick:${img.id}`, label: img.name, icon: "image", detail: t.user && oneLine(t.user).slice(0, 160),
+        run: () => { picker = null; inspectImage(img.id); } }))));
+  }
   if (picker.kind === "menu") return MENU.filter((m) => matches(m.label, f));
   if (picker.kind === "resume") {
     const list = (st.conversations && st.conversations.items) || [];
@@ -524,6 +531,7 @@ function pickerRows(st) {
 // What the picker says when it has no rows.
 function pickerEmpty(st) {
   const f = picker.filter;
+  if (picker.kind === "images") return f ? `No image matches "${f}"` : "No images in agent replies yet";
   if (picker.kind === "model") return chat.models().length === 0 ? "The agent has not listed its models yet" : `No model matches "${f}"`;
   if (picker.kind === "resume") {
     const c = st.conversations;
@@ -548,7 +556,7 @@ function pickedAt(rows) {
 }
 
 const LABELS = {
-  model: "Filter the models", menu: "Filter the conversation menu", resume: "Filter the conversations", fork: "Filter your messages",
+  images: "Filter images in agent replies", model: "Filter the models", menu: "Filter the conversation menu", resume: "Filter the conversations", fork: "Filter your messages",
   compact: "What the summary should keep", tree: "Filter your messages", summary: "What to do with the branch you leave", treeInstructions: "What the summary of the branch should keep",
 };
 
@@ -1580,16 +1588,27 @@ function errorMessage(key, text, tone) {
 // The answer: Markdown as it streams, errors in their colour.
 function answerParts(t) {
   const running = t.state === "running";
-  return t.parts.map((p, i) => {
+  return t.parts.flatMap((p, i) => {
     if (p.kind === "error") {
       return ui.box({ key: `e${i}`, w: "full", fill: "danger-bg", radius: 6, px: 12, py: 8 }, [errorMessage(`${t.id}:${i}`, p.text)]);
     }
     const prefix = `block:${t.id}:${p.id}:`;
-    return ui.markdown(p.text, {
+    const md = ui.markdown(p.text, {
       key: p.id, agentImages: true, streaming: running && i === t.parts.length - 1,
+      onInspect: (e) => inspectImage(e.id),
       onCopyCode: (e) => copy(prefix + e.block, e.text),
       copiedCode: copied?.startsWith(prefix) ? copied.slice(prefix.length) : null,
     });
+    if (!p.pictures?.length) return md;
+    return [md, ...p.pictures.map((img) => ui.row({
+      key: img.id, w: "full", minH: kit.CONTROL, gap: 6, px: 6, align: "center", radius: 4,
+      hover: "hover", cursor: "pointer", help: withKey("Open image · Conversation menu", chat.keys().conversations),
+      onPress: () => inspectImage(img.id),
+    }, [
+      kit.icon("image", { size: kit.size.md, color: "accent" }),
+      kit.meta(img.name, { grow: 1, minW: 0, truncate: true, color: "text" }),
+      kit.meta("Open", { color: "accent" }),
+    ]))];
   });
 }
 
@@ -1711,6 +1730,8 @@ const COLUMN = kit.size.md * 66;
 
 // Whether the transcript shows its end (it follows the answer then); else "Jump to latest" shows.
 let atBottom = true;
+let readingY = null;
+function inspectImage(id) { chat.inspect(id, readingY); }
 
 const scrollerKey = (st) => `transcript:${st.id}`;
 
@@ -1749,6 +1770,7 @@ function transcript(st) {
       key: scrollerKey(st), w: "full", h: "full", align: "center", scrollY: true, stickBottom: true,
       onScroll: (e) => {
         const bottom = e.maxY - e.y < 48;
+        readingY = e.maxY - e.y < 1 ? null : e.y;
         if (bottom !== atBottom) atBottom = bottom;
         if (bottom) focusTurn = null;
       },

@@ -1169,8 +1169,7 @@ impl Conversation {
                     v.pending = None;
                     v.images.sending.clear();
                     v.images.supported = false;
-                    v.inline.supported = false;
-                    v.inline.reset();
+                    v.inline.disconnect();
                     v.listing = None;
                     v.tree_listing = None;
                     // The host may have gone back meanwhile: the replay or snapshot shows it.
@@ -1566,7 +1565,7 @@ mod tests {
         let show = |turn: &str, src: &str| {
             let text = format!("![chart]({src})");
             let md = chat.view.lock().unwrap().inline.answer(turn, "part", &text);
-            let id = md.strip_prefix("![chart](").unwrap().strip_suffix(')').unwrap();
+            let id = md["text"].as_str().unwrap().strip_prefix("![chart](").unwrap().strip_suffix(')').unwrap();
             chat.load_preview(id);
             id.to_owned()
         };
@@ -1608,6 +1607,30 @@ mod tests {
         reply("plots/x.png").shutdown(std::net::Shutdown::Both).unwrap();
         assert!(chat.preview(&lost).is_none());
         assert!(requests.try_recv().is_err(), "no retries on redraw");
+
+        let refs = chat.view.lock().unwrap().inline.answer("files", "part", &format!("renders/front.png and `{path}`"));
+        let id = |i: usize| refs["pictures"][i]["id"].as_str().unwrap();
+        chat.load_preview(id(0));
+        assert!(requests.try_recv().is_err(), "mentioning a file never reads it");
+        chat.inspect(id(0), None);
+        let mut slow = reply("renders/front.png");
+        chat.inspect(id(1), None);
+        writeln!(reply(path), "{}", json!({"id":1,"result":remote})).unwrap();
+        let size = || chat.view.lock().unwrap().inline.viewed_size();
+        wait("viewer reads remote, not desktop", || size() == Some([32, 32]));
+        chat.news.store(false, Ordering::SeqCst);
+        writeln!(slow, "{}", json!({"id":1,"result":encode(desktop.get_ref())})).unwrap();
+        wait("first selection completed", || chat.news.load(Ordering::SeqCst));
+        assert_eq!(size(), Some([32, 32]));
+        chat.inspect(id(0), None);
+        let mut late = reply("renders/front.png");
+        take(action(7, json!({"type":"drovx/conversationChanged"}), None));
+        chat.news.store(false, Ordering::SeqCst);
+        writeln!(late, "{}", json!({"id":1,"result":remote})).unwrap();
+        wait("old history completed", || chat.news.load(Ordering::SeqCst));
+        assert_eq!(size(), None);
+        chat.inspect(id(1), None);
+        assert!(requests.try_recv().is_err(), "a previous history cannot start another read");
     }
 
     #[test]

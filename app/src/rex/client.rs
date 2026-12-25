@@ -1225,7 +1225,7 @@ fn agent_pane(s: &State, p: &Placement, aw: f32, ah: f32, outlined: bool, agent:
             crate::nodes::finish_picker_click(s, tx);
             focus_agent(s, &block, tx);
         })
-        .child(agent.shard.script.view(cx));
+        .child(agent.conversation.beside(agent.shard.script.view(cx), s, w * aw, h * ah, cx.env().scale));
     if outlined {
         card = card.outline(1., -1., t.c("accent").alpha(0.7));
     }
