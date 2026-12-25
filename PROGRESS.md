@@ -1,12 +1,12 @@
 # drovx · 25 December 2026
 
-**Priority: restore the reading position in agent chats.** Four independent changes for maintainer review. **No automatic merges.** Last change: 13:42 UTC. Refresh this page for updates.
+**Priority: restore the reading position in agent chats.** Four independent changes for maintainer review. **No automatic merges.** Last change: 13:48 UTC. Refresh this page for updates.
 
 | Ticket | Work | Pull request · head | Independent review | Linux CI |
 | --- | --- | --- | --- | --- |
-| [#45 · Agent reading position](https://github.com/lbise/drovx/issues/45) | Workspace checks requested | — | Not started | — |
+| [#45 · Agent reading position](https://github.com/lbise/drovx/issues/45) | Checking results | — | Not started | — |
 | [#42 · SSH host nicknames](https://github.com/lbise/drovx/issues/42) | Ready to merge | [#87](https://github.com/lbise/drovx/pull/87) · [`f096864`](https://github.com/lbise/drovx/commit/f0968648cf0d49de20e87072e93aa045ade9f7cc) | Round 1 · no findings | [Success](https://github.com/lbise/drovx/actions/runs/51781267982/job/160086830075) |
-| [#24 · @file completion in chat](https://github.com/lbise/drovx/issues/24) | Workspace checks requested | — | Not started | — |
+| [#24 · @file completion in chat](https://github.com/lbise/drovx/issues/24) | Checking results | — | Not started | — |
 | [#19 · Themed shard charts](https://github.com/lbise/drovx/issues/19) | Merged | [#88](https://github.com/lbise/drovx/pull/88) · [`dedba69`](https://github.com/lbise/drovx/commit/dedba69aed8e5b81d9d82e31dfbd59793955143a) | Awaiting first review | [Success](https://github.com/lbise/drovx/actions/runs/51786108912/job/160096494536) |
 
 ## What to check
@@ -25,6 +25,8 @@
 
 ## Activity · UTC
 
+- 13:48 · #24: Checking results
+- 13:48 · #45: Checking results
 - 13:42 · #19: Merged
 - 12:53 · #24: Workspace checks requested
 - 12:49 · #19: [Success](https://github.com/lbise/drovx/actions/runs/51786108912/job/160096494536)
