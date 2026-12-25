@@ -437,12 +437,16 @@ fn open_image_picker(rt: &mut Runtime<State>) {
 
 #[test]
 fn image_picker_scrolls_to_the_keyboard_selection_and_wraps() {
-    let source = (0..12).map(|i| format!("sprites/f{i:04}.png ")).collect::<String>();
+    let source = (0..12).map(|i| format!("sprites/f{i:04}.png ")).collect::<String>() + "one.jpg two.jpg";
     chat(&source, |rt, _, conv| {
         let files = &conv.describe()["turns"][0]["parts"][0]["pictures"];
         open_image_picker(rt);
-        for (key, i) in [(Key::Up, 11), (Key::Down, 0)] {
-            rt.key(KeyEvent { key, mods: Mods::default() });
+        for (key, i) in [(Some(Key::Up), 13), (Some(Key::Down), 0), (Some(Key::Up), 13), (None, 0)] {
+            if let Some(key) = key {
+                rt.key(KeyEvent { key, mods: Mods::default() });
+            } else {
+                rt.paste("sprites");
+            }
             settle(rt);
             let row = format!("pick:{}", files[i]["id"].as_str().unwrap());
             let list = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("picker-images")).unwrap().rect;

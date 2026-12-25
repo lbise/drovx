@@ -681,6 +681,14 @@ function composerKeys(st, items, K) {
   return keys;
 }
 
+function movePicker(st, at, rows) {
+  picker.at = at;
+  if (picker.kind === "images") {
+    const row = (rows || pickerRows(st))[at];
+    if (row) app.scrollCenter(row.key);
+  }
+}
+
 // A key while the picker is open: its rows' keys (compact's Enter compacts); Esc or the
 // picker's own key closes it, the other picker's key opens that one.
 function onPickerKey(e, st, K) {
@@ -703,8 +711,7 @@ function onPickerKey(e, st, K) {
   if (rows.length === 0) return;
   const at = pickedAt(rows);
   if (e.chord === "up" || e.chord === "down") {
-    picker.at = (at + (e.chord === "up" ? rows.length - 1 : 1)) % rows.length;
-    if (picker.kind === "images") app.scrollCenter(rows[picker.at].key);
+    movePicker(st, (at + (e.chord === "up" ? rows.length - 1 : 1)) % rows.length, rows);
   } else if (e.chord === "shift+enter") rows[at].ask();
   else rows[at].run();
 }
@@ -1985,7 +1992,7 @@ function composer(st) {
               if (ask.questions[asking.at].freeform) asking.replies[asking.at].words = e.value;
             } else if (picker) {
               picker.filter = e.value;
-              picker.at = 0;
+              movePicker(st, 0);
             } else setDraft(e.value);
           },
           newlineOnEnter: !ask && !picker && !enterSends,
