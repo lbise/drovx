@@ -205,6 +205,41 @@ fn switching_tabs_reanchors_after_wrap_and_releases_a_closed_chat() {
 }
 
 #[test]
+fn metadata_and_branch_identity_do_not_depend_on_seeing_paired_actions() {
+    let mut v = View::default();
+    let mut initial = snapshot();
+    initial["result"]["snapshot"]["state"]["_meta"]["drovx/conversation"] = json!({"id":"a","cwd":"/project"});
+    v.take(&initial, "me");
+    act(&mut v, 4, started("live", "new prompt"));
+    initial["result"]["snapshot"]["state"] = json!(v.chat);
+    // A late subscriber has only the old resumable ID during the first answer.
+    let mut late = View::default();
+    late.take(&initial, "me");
+    let place = late.transcript;
+    act(&mut late, 5, json!({"type":"drovx/conversation","id":"b","cwd":"/project"}));
+    assert_eq!(late.transcript, place);
+
+    let change = |reason| json!({"type":"drovx/conversationChanged","reason":reason});
+    act(&mut v, 5, change("new"));
+    act(&mut v, 6, change("resume")); // Same saved ID: the host needn't publish it again.
+    act(&mut v, 7, started("past-0", "shared"));
+    let a = v.transcript;
+    act(&mut v, 8, change("restart"));
+    assert_eq!(v.transcript, a);
+
+    act(&mut v, 9, change("fork"));
+    act(&mut v, 10, started("past-0", "shared"));
+    act(&mut v, 11, json!({"type":"chat/turnComplete","turnId":"past-0","duration":5}));
+    act(&mut v, 12, started("past-2", "fork"));
+    let fork = v.transcript;
+    let mut parent = snapshot();
+    parent["result"]["snapshot"]["state"] = json!(v.chat);
+    parent["result"]["snapshot"]["state"]["activeTurn"]["message"]["text"] = json!("parent");
+    v.take(&parent, "me");
+    assert_ne!(v.transcript, fork);
+}
+
+#[test]
 fn reconnect_preserves_the_saved_history_but_replacements_start_at_the_end() {
     chat(&answer(), |rt, _, c| {
         receive(c, action(6, json!({"type":"drovx/conversation","id":"a","cwd":"/project"}), None));
@@ -232,11 +267,25 @@ fn reconnect_preserves_the_saved_history_but_replacements_start_at_the_end() {
         assert_eq!(rt.presented("r:check:past-0").unwrap().0[1], one);
         settle(rt);
         assert_eq!(rt.presented("r:check:past-0").unwrap().0[1], one);
+        // On the next restart the key is reused. A tall prompt alone can scroll
+        // but the saved inset is in the answer, which has not arrived yet.
+        let prompt = "a line\n".repeat(65);
+        snap["state"]["activeTurn"]["id"] = json!("past-0");
+        snap["state"]["activeTurn"]["message"]["text"] = json!(prompt);
+        reconnect(&snap, "run2");
+        settle(rt);
+        let inside = read(rt, "check", 470.);
+        reconnect(&loading, "run3");
+        settle(rt);
+        receive(c, action(7, started("past-0", &prompt), None));
+        settle(rt);
+        receive(c, action(8, json!({"type":"chat/responsePart","turnId":"past-0","part":{"kind":"markdown","id":"p","content":answer()}}), None));
+        rt.frame(0.016);
+        assert_eq!(top(rt, "check"), inside);
         show(rt, "away");
         // A client outside the replay buffer gets a branch replacement only as a snapshot.
-        snap["state"]["activeTurn"]["id"] = json!("past-0");
         snap["state"]["activeTurn"]["message"]["text"] = json!("different branch");
-        reconnect(&snap, "run2");
+        reconnect(&snap, "run3");
         show(rt, "session");
         assert_eq!(rt.scroll_pinned("transcript:check"), Some(true));
         settle(rt);
