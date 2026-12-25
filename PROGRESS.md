@@ -1,10 +1,10 @@
 # drovx · 25 December 2026
 
-**Resumed:** finish #89, then a small follow-up for the two chart findings. Last update: 17:52 UTC.
+**Resumed:** finish #89, then a small follow-up for the two chart findings. Last update: 17:53 UTC.
 
 | Ticket | Work | Pull request · head | Independent review | Linux CI |
 | --- | --- | --- | --- | --- |
-| [#45 · Agent reading position](https://github.com/lbise/drovx/issues/45) | Resumed · history identity fix | [#89](https://github.com/lbise/drovx/pull/89) · [`79c2e5f`](https://github.com/lbise/drovx/commit/79c2e5fa9e4e5f81365135c40f21715d2f8fb63e) | Round 5 on current head | [In progress](https://github.com/lbise/drovx/actions/runs/51824392454/job/160218494872) |
+| [#45 · Agent reading position](https://github.com/lbise/drovx/issues/45) | Hold · failed-resume fix | [#89](https://github.com/lbise/drovx/pull/89) · [`79c2e5f`](https://github.com/lbise/drovx/commit/79c2e5fa9e4e5f81365135c40f21715d2f8fb63e) | Round 5 on current head | [In progress](https://github.com/lbise/drovx/actions/runs/51824392454/job/160218494872) |
 | [#42 · SSH host nicknames](https://github.com/lbise/drovx/issues/42) | Merged | [#87](https://github.com/lbise/drovx/pull/87) · [`f096864`](https://github.com/lbise/drovx/commit/f0968648cf0d49de20e87072e93aa045ade9f7cc) | Round 1 · no findings | [Success](https://github.com/lbise/drovx/actions/runs/51781267982/job/160086830075) |
 | [#24 · @file completion in chat](https://github.com/lbise/drovx/issues/24) | Merged | [#90](https://github.com/lbise/drovx/pull/90) · [`920d1f8`](https://github.com/lbise/drovx/commit/920d1f8eb62e8db617c1e861176f54f483fc79e0) | Round 3 · no findings | [Success](https://github.com/lbise/drovx/actions/runs/51820465309/job/160205974268) |
 | [#19 · Themed shard charts](https://github.com/lbise/drovx/issues/19) | Merged | [#88](https://github.com/lbise/drovx/pull/88) · [`dedba69`](https://github.com/lbise/drovx/commit/dedba69aed8e5b81d9d82e31dfbd59793955143a) | Post-merge · two findings | [Success](https://github.com/lbise/drovx/actions/runs/51786108912/job/160096494536) |
@@ -19,13 +19,14 @@
 ## Handoff
 
 - **Merged: [#90](https://github.com/lbise/drovx/pull/90)** — File completion on the pane’s own machine. All five review findings addressed, including ignore-file handling, repository boundaries, and undo/redo. Both changed packages passed local tests and strict Clippy. Full Linux CI passed at `920d1f8`; independent round 3 found no issues. Tested a 12,000-file tree and simulated SSH. Some punctuation still needs a space before @.
-- **Do not merge [#89](https://github.com/lbise/drovx/pull/89)** — The published scroll fix passed workspace tests, strict Clippy and CI, including first-frame, append, bottom-following, explicit jumps and image-viewer regressions. Nine review findings addressed, [one remains](https://github.com/lbise/drovx/pull/89#discussion_r5056181871): an unsaved fork can lose its place after disconnect and a first live append. Resumed verification of an optional host history identity and compatibility fallback. Independent review continues at round 5 of 10. This is the focused replacement for the chat portion of #64.
+- **Hold: [#89](https://github.com/lbise/drovx/pull/89)** — `79c2e5f` resolved the missed first append on an unsaved fork using optional snapshot history IDs. Round 5 verified that fix but flagged a failed resume that starts a new conversation without resetting the reader. Adding regression coverage and correcting that transition.
 - **Merged: [#87](https://github.com/lbise/drovx/pull/87)** — Live SSH host nicknames without changing connection identity. Workspace tests, strict Clippy, CI, and independent review passed. Tested editing, clearing, duplicate-name routing and simulated connected clients.
 - **Merged: [#88](https://github.com/lbise/drovx/pull/88)** — Themed line, bar and sparkline charts. Workspace tests, strict Clippy and CI passed, including scripted hover and light and dark rendering. The post-merge review found two issues: printed labels can collapse a small chart, and repeated large labels can use excessive memory. A separate fix is queued after #89.
 - **Limits:** No live desktop or external SSH validation. Local checks ran serially under memory pressure; CI used the normal workspace profile. Neither the orchestrator nor the workers merged any PR.
 
 ## Activity · UTC
 
+- 17:53 · #45: Hold · failed-resume fix
 - 17:52 · #45: Round 5 on current head
 - 17:50 · #45: [#89](https://github.com/lbise/drovx/pull/89) · [`79c2e5f`](https://github.com/lbise/drovx/commit/79c2e5fa9e4e5f81365135c40f21715d2f8fb63e) · Round 4 on earlier head · [In progress](https://github.com/lbise/drovx/actions/runs/51824392454/job/160218494872)
 - 17:37 · #19: Post-merge · two findings
