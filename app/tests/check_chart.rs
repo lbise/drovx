@@ -58,20 +58,20 @@ fn charts_draw_in_the_current_palette_and_report_the_hovered_sample() {
 
 #[test]
 fn compact_labeled_charts_keep_their_vertical_range_at_large_text_sizes() {
-    for kind in ["line", "bar"] {
+    for (kind, py) in [("line", 0), ("bar", 0), ("line", 10), ("bar", 10)] {
         let source = format!(r#"ui.col({{ w: "full" }}, [
             ui.box({{ w: 10, h: 10, fill: "blue" }}),
-            ui.chart({{ kind: "{kind}", h: 40, data: [{{ label: "A", value: 1 }}, {{ label: "B", value: 4 }}] }}),
+            ui.chart({{ kind: "{kind}", h: 40, py: {py}, data: [{{ label: "A", value: 1 }}, {{ label: "B", value: 4 }}] }}),
         ])"#);
-        let (_, tree, png) = check(&source, "light", 20, 0);
+        let (_, tree, png) = check(&source, "light", 30, 0);
         assert_eq!(tree["tooltip"]["text"], "B: 4");
         let scale = png.height() / 320;
         let ink = png.get_pixel(5 * scale, 5 * scale);
-        // Below the swatch, only the right sample should reach the top of the plot.
-        let has_mark = |left, top| (top * scale..(top + 15) * scale).any(|y| {
+        // Below the swatch, compare the top of the ink in each half of the plot.
+        let top = |left| (10 * scale..50 * scale).find(|&y| {
             (left * scale..(left + 160) * scale).any(|x| png.get_pixel(x, y) == ink)
-        });
-        assert!(has_mark(0, 35) && has_mark(160, 10) && !has_mark(0, 10), "{kind}");
+        }).expect("missing chart mark");
+        assert!(top(160) + 4 * scale < top(0), "{kind} with py: {py}");
     }
 }
 
