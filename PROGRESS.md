@@ -1,10 +1,10 @@
 # drovx · 25 December 2026
 
-**Priority: restore the reading position in agent chats.** Four independent changes for maintainer review. Maintainer merges only. Last change: 14:59 UTC. Refresh this page for updates.
+**Priority: restore the reading position in agent chats.** Four independent changes for maintainer review. Maintainer merges only. Last change: 15:02 UTC. Refresh this page for updates.
 
 | Ticket | Work | Pull request · head | Independent review | Linux CI |
 | --- | --- | --- | --- | --- |
-| [#45 · Agent reading position](https://github.com/lbise/drovx/issues/45) | PR open | [#89](https://github.com/lbise/drovx/pull/89) · [`f600b12`](https://github.com/lbise/drovx/commit/f600b1287c115a7323849513e9cb07e5c1a22bc8) | Awaiting first review | [In progress](https://github.com/lbise/drovx/actions/runs/51803375041/job/160151525336) |
+| [#45 · Agent reading position](https://github.com/lbise/drovx/issues/45) | PR open | [#89](https://github.com/lbise/drovx/pull/89) · [`f600b12`](https://github.com/lbise/drovx/commit/f600b1287c115a7323849513e9cb07e5c1a22bc8) | Round 1 on current head | [In progress](https://github.com/lbise/drovx/actions/runs/51803375041/job/160151525336) |
 | [#42 · SSH host nicknames](https://github.com/lbise/drovx/issues/42) | Merged | [#87](https://github.com/lbise/drovx/pull/87) · [`f096864`](https://github.com/lbise/drovx/commit/f0968648cf0d49de20e87072e93aa045ade9f7cc) | Round 1 · no findings | [Success](https://github.com/lbise/drovx/actions/runs/51781267982/job/160086830075) |
 | [#24 · @file completion in chat](https://github.com/lbise/drovx/issues/24) | Rebased · validating locally | — | Not started | — |
 | [#19 · Themed shard charts](https://github.com/lbise/drovx/issues/19) | Merged | [#88](https://github.com/lbise/drovx/pull/88) · [`dedba69`](https://github.com/lbise/drovx/commit/dedba69aed8e5b81d9d82e31dfbd59793955143a) | Read-only review underway | [Success](https://github.com/lbise/drovx/actions/runs/51786108912/job/160096494536) |
@@ -25,6 +25,7 @@
 
 ## Activity · UTC
 
+- 15:02 · #45: Round 1 on current head
 - 14:59 · #45: PR open · [#89](https://github.com/lbise/drovx/pull/89) · [`f600b12`](https://github.com/lbise/drovx/commit/f600b1287c115a7323849513e9cb07e5c1a22bc8) · Awaiting first review · [In progress](https://github.com/lbise/drovx/actions/runs/51803375041/job/160151525336)
 - 14:17 · #24: Rebased · validating locally
 - 14:17 · #45: Rebased · validating locally
