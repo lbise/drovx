@@ -1,11 +1,11 @@
 # drovx · 25 December 2026
 
-**Priority: restore the reading position in agent chats.** Four independent changes for maintainer review. **No automatic merges.** Last change: 11:59 UTC. Refresh this page for updates.
+**Priority: restore the reading position in agent chats.** Four independent changes for maintainer review. **No automatic merges.** Last change: 12:02 UTC. Refresh this page for updates.
 
 | Ticket | Work | Pull request · head | Independent review | Linux CI |
 | --- | --- | --- | --- | --- |
 | [#45 · Agent reading position](https://github.com/lbise/drovx/issues/45) | Focused tests requested | — | Not started | — |
-| [#42 · SSH host nicknames](https://github.com/lbise/drovx/issues/42) | PR open | [#87](https://github.com/lbise/drovx/pull/87) · [`f096864`](https://github.com/lbise/drovx/commit/f0968648cf0d49de20e87072e93aa045ade9f7cc) | Awaiting first review | [In progress](https://github.com/lbise/drovx/actions/runs/51781267982/job/160081047073) |
+| [#42 · SSH host nicknames](https://github.com/lbise/drovx/issues/42) | PR open | [#87](https://github.com/lbise/drovx/pull/87) · [`f096864`](https://github.com/lbise/drovx/commit/f0968648cf0d49de20e87072e93aa045ade9f7cc) | Round 1 · no findings | [In progress](https://github.com/lbise/drovx/actions/runs/51781267982/job/160081047073) |
 | [#24 · @file completion in chat](https://github.com/lbise/drovx/issues/24) | Paused · build capacity | — | Not started | — |
 | [#19 · Themed shard charts](https://github.com/lbise/drovx/issues/19) | Workspace checks requested | — | Not started | — |
 
@@ -23,6 +23,7 @@
 
 ## Activity · UTC
 
+- 12:02 · #42: Round 1 · no findings
 - 11:59 · #19: Workspace checks requested
 - 11:58 · #42: PR open · [#87](https://github.com/lbise/drovx/pull/87) · [`f096864`](https://github.com/lbise/drovx/commit/f0968648cf0d49de20e87072e93aa045ade9f7cc) · Awaiting first review · [In progress](https://github.com/lbise/drovx/actions/runs/51781267982/job/160081047073)
 - 11:56 · #19: Focused tests requested
