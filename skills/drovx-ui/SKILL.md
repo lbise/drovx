@@ -178,7 +178,9 @@ ui.box({ key: "field", w: "full", fill: "surface", border: "border", borderWidth
 
 **Charts**: `ui.chart({ kind, data, color, label, w, h })` draws one series in array order. Use `"line"` for a trend, `"bar"` for comparisons from zero (negative values go below it), or `"sparkline"` for a small trend without axes. `color` is a theme name (default `"blue"`), never hex. Give the chart a descriptive `label` for screen readers.
 
-Pass finite numbers or `{ label, value }` points. Hover a column for its label (otherwise its position, starting at 1) and value. Up to eight labelled points also show their labels below the plot. An empty array shows “No data”. Aggregate longer series in the helper first (maximum 1024 points). Width defaults to `"full"`, height to 144 points (32 for a sparkline); use the usual layout props to change them.
+Pass finite numbers or `{ label, value }` points. Hover a column for its label (otherwise its position, starting at 1) and value. Up to eight labelled points also show their labels below the plot. An empty array shows “No data”. Aggregate longer series in the helper first (maximum 1024 points). The chart label and all point labels together may use up to 64 KiB of UTF-8 text; repeated labels count each time.
+
+Width defaults to `"full"`, height to 144 points (32 for a sparkline); use the usual layout props to change them. Line and bar charts reserve a minimum height for two axis ticks and any printed labels.
 
 ```js
 const ui = require("@rune/ui");

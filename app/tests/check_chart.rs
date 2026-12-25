@@ -57,6 +57,35 @@ fn charts_draw_in_the_current_palette_and_report_the_hovered_sample() {
 }
 
 #[test]
+fn compact_labeled_charts_keep_their_vertical_range_at_large_text_sizes() {
+    for kind in ["line", "bar"] {
+        let source = format!(r#"ui.col({{ w: "full" }}, [
+            ui.box({{ w: 10, h: 10, fill: "blue" }}),
+            ui.chart({{ kind: "{kind}", h: 40, data: [{{ label: "A", value: 1 }}, {{ label: "B", value: 4 }}] }}),
+        ])"#);
+        let (_, tree, png) = check(&source, "light", 20, 0);
+        assert_eq!(tree["tooltip"]["text"], "B: 4");
+        let scale = png.height() / 320;
+        let ink = png.get_pixel(5 * scale, 5 * scale);
+        // Below the swatch, only the right sample should reach the top of the plot.
+        let has_mark = |left, top| (top * scale..(top + 15) * scale).any(|y| {
+            (left * scale..(left + 160) * scale).any(|x| png.get_pixel(x, y) == ink)
+        });
+        assert!(has_mark(0, 35) && has_mark(160, 10) && !has_mark(0, 10), "{kind}");
+    }
+}
+
+#[test]
+fn chart_label_budget_counts_repeated_utf8_bytes_and_the_chart_label() {
+    // 64 × 1023 bytes leaves 64 bytes for the chart label.
+    let source = r#"ui.chart({ kind: "line", label: "x".repeat(64),
+        data: Array(64).fill({ label: "é".repeat(511) + "x", value: 1 }) })"#;
+    check(source, "dark", 200, 0);
+    let (log, ..) = check(&source.replace("repeat(64)", "repeat(65)"), "dark", 200, 1);
+    assert!(log.contains("65536") && log.contains("label"), "{log}");
+}
+
+#[test]
 fn chart_rejects_bad_samples_and_hard_coded_colors() {
     let (log, ..) = check(r#"ui.chart({ kind: "line", data: [1, null] })"#, "dark", 0, 1);
     assert!(log.contains("data[1]"), "{log}");
