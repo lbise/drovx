@@ -331,8 +331,10 @@ impl View {
             }
             self.incompatible = None;
             self.images.supported = r["_meta"]["drovx/images"] == true;
-            // A replay keeps the transcript, including fallbacks cached while offline.
-            self.inline.reset();
+            // Only a replay from this run can keep the selected file. Snapshots
+            // and conversationChanged invalidate it along with the transcript.
+            let replay = r["type"] == "replay" && !self.instance.is_empty() && r["_meta"]["drovx/instance"] == self.instance;
+            self.inline.reconnect(replay);
             self.inline.supported = r["_meta"]["drovx/readImage"] == true;
         }
         if let Some(run) = r["_meta"]["drovx/instance"].as_str() {
@@ -1624,12 +1626,27 @@ mod tests {
         assert_eq!(size(), Some([32, 32]));
         chat.inspect(id(0), None);
         let mut late = reply("renders/front.png");
+        // Adding a Markdown image replaces the plain mention's display handle.
+        chat.view.lock().unwrap().inline.answer("files", "part", &format!("renders/front.png and `{path}` ![side](side.png)"));
+        chat.news.store(false, Ordering::SeqCst);
+        writeln!(late, "{}", json!({"id":1,"result":null})).unwrap();
+        wait("failed original", || chat.news.load(Ordering::SeqCst));
+        chat.inspect(id(0), None);
+        let mut before_drop = reply("renders/front.png");
+        chat.view.lock().unwrap().inline.disconnect();
+        take(json!({"result":{"type":"replay","actions":[],"_meta":{"drovx/instance":"a","drovx/readImage":true}}}));
+        chat.news.store(false, Ordering::SeqCst);
+        writeln!(before_drop, "{}", json!({"id":1,"result":remote})).unwrap();
+        wait("disconnected read completed", || chat.news.load(Ordering::SeqCst));
+        assert_eq!(size(), None);
+        chat.inspect(id(0), None);
+        let mut late = reply("renders/front.png");
         take(action(7, json!({"type":"drovx/conversationChanged"}), None));
         chat.news.store(false, Ordering::SeqCst);
         writeln!(late, "{}", json!({"id":1,"result":remote})).unwrap();
         wait("old history completed", || chat.news.load(Ordering::SeqCst));
         assert_eq!(size(), None);
-        chat.inspect(id(1), None);
+        chat.inspect(id(0), None);
         assert!(requests.try_recv().is_err(), "a previous history cannot start another read");
     }
 

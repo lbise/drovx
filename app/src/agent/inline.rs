@@ -208,10 +208,11 @@ impl Conversation {
 
     fn load_image(self: &Arc<Self>, id: &str, original: bool, reading_y: Option<f32>) {
         let mut v = self.view.lock().unwrap();
-        let Some(src) = v.inline.sources.get(id).cloned() else { return };
+        let src = v.inline.sources.get(id).cloned();
+        let Some(src) = (if original { src.or_else(|| v.inline.selected(id)) } else { src }) else { return };
         let id = id.to_owned();
         let request = if original {
-            Some(v.inline.select(&id, name(&src), reading_y))
+            Some(v.inline.select(&id, src.clone(), reading_y))
         } else {
             if v.inline.previews.contains_key(&id) { return; }
             v.inline.previews.insert(id.clone(), None);
