@@ -2,14 +2,19 @@
 //! typing ahead supersedes a walk rather than starting a second one.
 
 use std::collections::BinaryHeap;
+use std::fs::File;
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender, TryRecvError};
 
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use serde_json::{Value, json};
 
 pub fn worker(cwd: PathBuf, out: Sender<String>) -> Sender<(Value, String)> {
     let (tx, rx) = mpsc::channel::<(Value, String)>();
     std::thread::spawn(move || {
+        let cwd = cwd.canonicalize().unwrap_or(cwd);
         let mut pending = None;
         while let Some((id, token)) = pending.take().or_else(|| rx.recv().ok()) {
             let items = search(&cwd, &token, || match rx.try_recv() {
@@ -24,23 +29,59 @@ pub fn worker(cwd: PathBuf, out: Sender<String>) -> Sender<(Value, String)> {
     tx
 }
 
+// WalkBuilder opens ignore files itself, including links and pipes. Only parse
+// bounded, regular .gitignore files; never wait on a checkout-supplied stream.
+fn rules(dir: &Path) -> Option<Gitignore> {
+    const MAX: u64 = 1024 * 1024;
+    let file = File::options().read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(dir.join(".gitignore")).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX { return None; }
+    let mut bytes = Vec::new();
+    file.take(MAX + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > MAX { return None; }
+    let mut builder = GitignoreBuilder::new(dir);
+    for line in String::from_utf8_lossy(&bytes).trim_start_matches('\u{feff}').lines() {
+        let _ = builder.add_line(None, line);
+    }
+    builder.build().ok()
+}
+
 fn search(cwd: &Path, token: &str, mut cancelled: impl FnMut() -> bool) -> Vec<Value> {
     let quoted = token.starts_with("@\"");
     let query = &token[if quoted { 2 } else { 1 }..];
     let relative = query.starts_with("./");
     let query = query.strip_prefix("./").unwrap_or(query).to_lowercase();
-    let walk = ignore::WalkBuilder::new(cwd)
-        .hidden(false).require_git(false).ignore(false)
-        .filter_entry(|e| e.file_name() != ".git")
-        .build();
+    // Load parent rules only within this repository. A standalone pane is its own root.
+    let root = cwd.ancestors().find(|p| p.join(".git").exists()).unwrap_or(cwd);
+    let mut active: Vec<_> = cwd.ancestors().skip(1).take_while(|p| p.starts_with(root)).filter_map(rules).collect();
+    active.reverse();
+    let mut walk = walkdir::WalkDir::new(cwd).into_iter();
     // Bound both memory and the SSH reply, not which files can match.
     let mut best = BinaryHeap::new();
-    for entry in walk.flatten() {
-        if cancelled() {
-            return Vec::new();
+    while let Some(entry) = walk.next() {
+        if cancelled() { return Vec::new(); }
+        let Ok(entry) = entry else { continue };
+        let path = entry.path();
+        let dir = entry.file_type().is_dir();
+        // Depth-first traversal: drop rules on leaving a directory, nearest match wins.
+        while active.last().is_some_and(|r| !path.starts_with(r.path())) {
+            active.pop();
         }
-        if !entry.file_type().is_some_and(|t| t.is_file()) { continue; }
-        let Some(path) = entry.path().strip_prefix(cwd).ok().and_then(Path::to_str) else { continue };
+        let ignored = active.iter().rev().map(|r| {
+            if entry.depth() == 0 { r.matched_path_or_any_parents(path, dir) } else { r.matched(path, dir) }
+        }).find(|m| !m.is_none()).is_some_and(|m| m.is_ignore());
+        if entry.file_name() == ".git" || ignored {
+            if dir { walk.skip_current_dir(); }
+            continue;
+        }
+        if dir {
+            active.extend(rules(path));
+            continue;
+        }
+        if !entry.file_type().is_file() { continue; }
+        let Some(path) = path.strip_prefix(cwd).ok().and_then(Path::to_str) else { continue };
         if path.contains(['\n', '\r']) { continue; }
         if let Some(rank) = rank(&path.to_lowercase(), &query) {
             best.push((rank, entry.depth(), path.len(), path.to_owned()));
