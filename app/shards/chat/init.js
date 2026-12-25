@@ -1789,7 +1789,7 @@ function transcript(st) {
     // The host attaches the keyed rows to the column and restores the viewport before paint.
     ui.transcript({
       history: st.transcript, revision: st.historyRevision, latest,
-      replay: last?.id.startsWith("past-"), working: last?.state === "running",
+      replay: last?.id.startsWith("past-") ? last.id : null, working: last?.state === "running",
     }, [
       ui.col({
         key: scrollerKey(st), w: "full", h: "full", align: "center", scrollY: true, stickBottom: true,

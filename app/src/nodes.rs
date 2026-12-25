@@ -87,7 +87,8 @@ pub fn transcript() -> HostNode {
     HostNode::new("transcript", move |a| {
         let history = a.number("history").ok_or("missing history")?;
         let revision = a.number("revision").ok_or("missing revision")?;
-        let (replay, working) = (a.flag("replay"), a.flag("working"));
+        let (replay, working) = (a.string("replay").map(str::to_owned), a.flag("working"));
+        let rebuilding = replay.is_some();
         let latest = a.number("latest").unwrap_or_default();
         let mut children = a.children.drain(..);
         let viewport = children.next().ok_or("missing viewport")?;
@@ -117,10 +118,12 @@ pub fn transcript() -> HostNode {
                 let Some((id, rect)) = anchor else { return tx.scroll_to_instant(&key, 0., p.offset) };
                 let (row, at) = (format!("{key}/{column_key}/{id}"), rect.get()[1] - top);
                 let (key, offset) = (key.clone(), p.offset);
+                let incomplete = p.revision != revision && working && replay.as_ref() == Some(id);
                 tx.read_layout(row.clone(), move |_: &mut State, now, tx| {
                     // Widening can shorten an answer past the old inset. Show its start then.
                     if let Some([_, _, _, height]) = now {
-                        tx.scroll_key_to(row, if -at < height { at } else { 0. });
+                        // A partial replay instead clamps at the end so the next part can retry.
+                        tx.scroll_key_to(row, if incomplete || -at < height { at } else { 0. });
                     } else {
                         tx.scroll_to_instant(key, 0., offset);
                     }
@@ -132,7 +135,7 @@ pub fn transcript() -> HostNode {
                 let mut saved = saved.borrow_mut();
                 // On a restart the host streams saved turns as separate actions. If the
                 // position doesn't fit yet, retry on the next render of the growing history.
-                if replay && let Some(p) = saved.as_ref()
+                if rebuilding && let Some(p) = saved.as_ref()
                     && p.history == history && p.revision != revision && p.latest == latest && !p.jumping
                     && (working || layout.rows.len() < p.layout.rows.len())
                     && pos.max[1] - pos.offset[1] <= 0.5 && pos.source != rune::ScrollSource::Direct
