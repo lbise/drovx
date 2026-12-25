@@ -1,6 +1,6 @@
 # drovx · 25 December 2026
 
-**Priority: restore the reading position in agent chats.** Four independent changes for maintainer review. **No automatic merges.** Last change: 13:06 UTC. Refresh this page for updates.
+**Priority: restore the reading position in agent chats.** Four independent changes for maintainer review. **No automatic merges.** Last change: 13:40 UTC. Refresh this page for updates.
 
 | Ticket | Work | Pull request · head | Independent review | Linux CI |
 | --- | --- | --- | --- | --- |
@@ -18,9 +18,9 @@
 
 ## Local verification
 
-- **#45:** Reproduced the jump in a failing headless test. Five focused transcript tests now pass, including a reconnect and conversation-replacement regression. The full run caught a missing transcript-frame target in a model-picker test. That test passes again in isolation. Waiting for a full rerun.
+- **#45:** Reproduced the jump in a failing headless test. Five focused transcript tests now pass, including a reconnect and conversation-replacement regression. The full run caught a missing transcript-frame target in a model-picker test. That regression is fixed; the rerun reached a timeout in an unrelated Rex search test. Rerunning it and the workspace suite before opening the PR.
 - **#42:** Workspace tests and strict Clippy passed using the canonical build path. Checked editing and clearing, duplicate-name routing, and simulated connected clients. No external SSH session.
-- **#24:** Focused agent-host test passed. Full workspace testing is underway in a separate cache.
+- **#24:** Focused agent-host test passed. The optimized Rune compilation hit the memory limit. Retrying with local-only lower optimization for Rune; CI still uses the normal profile.
 - **#19:** Both chart rendering checks, workspace tests, and strict Clippy passed on the initial PR. Includes scripted hover checks and light and dark renders.
 
 ## Activity · UTC
