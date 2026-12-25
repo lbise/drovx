@@ -175,24 +175,22 @@ fn saved_id(chat: &ChatState) -> Option<&str> {
     chat.meta.as_ref()?.get(CONVERSATION)?["id"].as_str()
 }
 
-fn same_history(old: &ChatState, new: &ChatState, unbound: bool) -> bool {
+/// Across host runs only a saved ID survives. On older hosts a missed switch can
+/// reuse every past-N key: prefer resetting over guessing from a common prefix.
+fn matches_snapshot(old: &ChatState, new: &ChatState, unbound: bool, new_run: bool) -> bool {
     fn prompts(c: &ChatState) -> impl Iterator<Item = (&str, Option<&str>, &str)> {
         c.turns.iter().map(|t| (t.id.as_str(), t.started_at.as_deref(), t.message.text.as_str()))
             .chain(c.active_turn.iter().map(|t| (t.id.as_str(), Some(t.started_at.as_str()), t.message.text.as_str())))
     }
-    // A tree jump can reuse both the saved ID and past-N keys. Check the whole overlap;
-    // a restarting host can initially send an empty or partial snapshot.
     let mut shared_live_turn = false;
     for (a, b) in prompts(old).zip(prompts(new)) {
         if a.2 != b.2 { return false; }
-        // A missed first save can change the ID. Only a live turn links the two
-        // histories in this case, not a replayed prompt shared with the parent.
         shared_live_turn |= a == b && !a.0.starts_with("past-");
     }
     if !unbound && let Some(id) = saved_id(old) {
-        return saved_id(new) == Some(id);
+        return saved_id(new) == Some(id) && (new_run || shared_live_turn);
     }
-    shared_live_turn || (saved_id(old) == saved_id(new) && prompts(old).eq(prompts(new)))
+    !new_run && shared_live_turn
 }
 
 /// What the chat shows of one conversation.
@@ -202,6 +200,8 @@ pub struct View {
     pub chat: Option<ChatState>,
     /// Unlike image handles, the reading position survives a snapshot of the same conversation.
     transcript: u64,
+    /// Server sequence of the last history switch within this host run (hub.rs).
+    generation: Option<u64>,
     /// New and Fork initially carry the previous history's resumable ID, not their own.
     unbound: bool,
     /// The root channel: the agent and the models it can use.
@@ -365,19 +365,16 @@ impl View {
             self.inline.reconnect(replay);
             self.inline.supported = r["_meta"]["drovx/readImage"] == true;
         }
-        if let Some(run) = r["_meta"]["drovx/instance"].as_str() {
-            // Without a saved ID an identical first prompt on a new host is not proof of identity.
-            if run != self.instance && (self.unbound || self.chat.as_ref().is_some_and(|c| saved_id(c).is_none())) {
-                self.transcript = images::revision();
-                self.unbound = false;
-            }
+        let run = r["_meta"]["drovx/instance"].as_str();
+        let new_run = run.is_some_and(|run| run != self.instance);
+        if let Some(run) = run {
             self.instance = run.to_owned();
         }
         if let Some(chat) = r["_meta"]["drovx/chat"].as_str() {
             self.seq = r["serverSeq"].as_i64().unwrap_or(0);
             // The root's, asked for at once.
             for s in r["snapshots"].as_array().into_iter().flatten() {
-                self.snapshot(s);
+                self.snapshot(s, new_run);
             }
             if self.chat_uri != chat {
                 self.chat = None;
@@ -391,10 +388,10 @@ impl View {
             self.pending = None;
         }
         if r.get("snapshot").is_some() {
-            self.snapshot(&r["snapshot"]);
+            self.snapshot(&r["snapshot"], new_run);
         }
         for s in r["snapshots"].as_array().into_iter().flatten() {
-            self.snapshot(s);
+            self.snapshot(s, new_run);
         }
         if r["type"] == "replay" {
             for a in r["actions"].as_array().into_iter().flatten() {
@@ -406,7 +403,7 @@ impl View {
         Next::Nothing
     }
 
-    fn snapshot(&mut self, s: &Value) {
+    fn snapshot(&mut self, s: &Value, new_run: bool) {
         if s["resource"] == ahp_types::ROOT_RESOURCE_URI {
             if let Ok(root) = serde_json::from_value::<RootState>(s["state"].clone()) {
                 self.root = Some(root);
@@ -419,8 +416,17 @@ impl View {
         {
             let uri = s["resource"].as_str().unwrap_or(&self.chat_uri);
             self.images.history = images::revision();
-            let same = uri == self.chat_uri && self.chat.as_ref().is_some_and(|old| same_history(old, &chat, self.unbound));
-            self.unbound &= same && self.chat.as_ref().and_then(saved_id) == saved_id(&chat);
+            let history = &s["state"]["_meta"]["drovx/history"];
+            let generation = history["generation"].as_u64();
+            let unbound = history["unbound"].as_bool();
+            let same = uri == self.chat_uri && self.chat.as_ref().is_some_and(|old| {
+                match (self.generation, generation) {
+                    (Some(a), Some(b)) if !new_run => a == b,
+                    _ => unbound != Some(true) && matches_snapshot(old, &chat, self.unbound, new_run),
+                }
+            });
+            self.generation = generation;
+            self.unbound = unbound.unwrap_or_else(|| same && self.unbound && self.chat.as_ref().and_then(saved_id) == saved_id(&chat));
             if !same {
                 self.transcript = self.images.history;
             }
@@ -495,9 +501,12 @@ impl View {
             } else if raw["type"] == "drovx/conversationChanged" {
                 self.images.history = images::revision();
                 if raw["reason"] != "restart" || self.unbound || saved_id(chat).is_none() {
+                    self.generation = Some(env.server_seq);
                     self.transcript = self.images.history;
                 }
-                self.unbound = matches!(raw["reason"].as_str(), Some("new" | "fork"));
+                if raw["reason"] != "tree" {
+                    self.unbound = matches!(raw["reason"].as_str(), Some("new" | "fork"));
+                }
                 self.inline.reset();
                 self.images.sending.clear();
                 // A prompt in flight went to the conversation left; the list's current one changed.

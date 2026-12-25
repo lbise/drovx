@@ -101,6 +101,10 @@ pub struct Hub {
     pub root: RootState,
     pub chat: ChatState,
     seq: u64,
+    /// Sequence of the last switch, scoped to this host instance. New/Fork keep the
+    /// parent's resumable ID until the first save; it cannot identify their history.
+    generation: u64,
+    unbound: bool,
     buffer: VecDeque<ActionEnvelope>,
     replay_cap: usize,
     pub clients: Vec<Client>,
@@ -129,7 +133,7 @@ impl Hub {
         }))
         .expect("chat state");
         let instance = format!("{}-{}", std::process::id(), jiff::Timestamp::now().as_nanosecond());
-        Hub { chat_uri: chat_uri.to_owned(), root, chat, seq: 0, buffer: VecDeque::new(), replay_cap, clients: Vec::new(), next_client: 1, loaded: 0, instance }
+        Hub { chat_uri: chat_uri.to_owned(), root, chat, seq: 0, generation: 0, unbound: false, buffer: VecDeque::new(), replay_cap, clients: Vec::new(), next_client: 1, loaded: 0, instance }
     }
 
     pub fn seq(&self) -> u64 {
@@ -142,6 +146,17 @@ impl Hub {
         if channel == self.chat_uri {
             let _ = ahp::reducers::apply_action_to_chat(&mut self.chat, &action);
             if let StateAction::Unknown(raw) = &action {
+                if raw["type"] == CONVERSATION_CHANGED {
+                    let saved = self.chat.meta.as_ref().and_then(|m| m.get(CONVERSATION)).is_some_and(|c| c["id"].is_string());
+                    if raw["reason"] != "restart" || self.unbound || !saved {
+                        self.generation = self.seq + 1;
+                    }
+                    if raw["reason"] != "tree" {
+                        self.unbound = matches!(raw["reason"].as_str(), Some("new" | "fork"));
+                    }
+                } else if raw["type"] == CONVERSATION {
+                    self.unbound = false;
+                }
                 apply_drovx(&mut self.chat, raw);
             }
             self.report_status();
@@ -191,7 +206,11 @@ impl Hub {
 
     pub fn snapshot(&self, resource: &str) -> Option<Snapshot> {
         let state = if resource == self.chat_uri {
-            SnapshotState::Chat(Box::new(self.chat.clone()))
+            let mut chat = self.chat.clone();
+            chat.meta.get_or_insert_with(Default::default).insert("drovx/history".into(), json!({
+                "generation": self.generation, "unbound": self.unbound
+            }));
+            SnapshotState::Chat(Box::new(chat))
         } else if resource == ahp_types::ROOT_RESOURCE_URI {
             SnapshotState::Root(Box::new(self.root.clone()))
         } else {
