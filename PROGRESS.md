@@ -1,12 +1,12 @@
 # drovx · 25 December 2026
 
-**Priority: restore the reading position in agent chats.** Four independent changes for maintainer review. Maintainer merges only. Last change: 13:49 UTC. Refresh this page for updates.
+**Priority: restore the reading position in agent chats.** Four independent changes for maintainer review. Maintainer merges only. Last change: 14:17 UTC. Refresh this page for updates.
 
 | Ticket | Work | Pull request · head | Independent review | Linux CI |
 | --- | --- | --- | --- | --- |
-| [#45 · Agent reading position](https://github.com/lbise/drovx/issues/45) | Committed locally | — | Not started | — |
+| [#45 · Agent reading position](https://github.com/lbise/drovx/issues/45) | Rebased · validating locally | — | Not started | — |
 | [#42 · SSH host nicknames](https://github.com/lbise/drovx/issues/42) | Merged | [#87](https://github.com/lbise/drovx/pull/87) · [`f096864`](https://github.com/lbise/drovx/commit/f0968648cf0d49de20e87072e93aa045ade9f7cc) | Round 1 · no findings | [Success](https://github.com/lbise/drovx/actions/runs/51781267982/job/160086830075) |
-| [#24 · @file completion in chat](https://github.com/lbise/drovx/issues/24) | Committed locally | — | Not started | — |
+| [#24 · @file completion in chat](https://github.com/lbise/drovx/issues/24) | Rebased · validating locally | — | Not started | — |
 | [#19 · Themed shard charts](https://github.com/lbise/drovx/issues/19) | Merged | [#88](https://github.com/lbise/drovx/pull/88) · [`dedba69`](https://github.com/lbise/drovx/commit/dedba69aed8e5b81d9d82e31dfbd59793955143a) | Read-only review underway | [Success](https://github.com/lbise/drovx/actions/runs/51786108912/job/160096494536) |
 
 ## What to check
@@ -25,12 +25,14 @@
 
 ## Activity · UTC
 
+- 14:17 · #24: Rebased · validating locally
+- 14:17 · #45: Rebased · validating locally
 - 13:48 · #19: Read-only review underway
 - 13:48 · #24: Committed locally
 - 13:48 · #42: Merged
 - 13:48 · #45: Committed locally
-- 13:48 · #24: Checking results
-- 13:48 · #45: Checking results
+- 13:48 · #24: Restarted for the updated base
+- 13:48 · #45: Restarted for the updated base
 - 13:42 · #19: Merged
 - 12:53 · #24: Workspace checks requested
 - 12:49 · #19: [Success](https://github.com/lbise/drovx/actions/runs/51786108912/job/160096494536)
