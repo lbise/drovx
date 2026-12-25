@@ -240,6 +240,40 @@ fn metadata_and_branch_identity_do_not_depend_on_seeing_paired_actions() {
 }
 
 #[test]
+fn an_unsaved_history_can_be_saved_offline_or_restart_on_its_parent() {
+    for reason in ["new", "fork"] {
+        let mut v = View::default();
+        v.take(&snapshot(), "me");
+        act(&mut v, 4, json!({"type":"drovx/conversation","id":"parent","cwd":"/project"}));
+        let change = |v: &mut View| {
+            act(v, 5, json!({"type":"drovx/conversationChanged","reason":reason}));
+            if reason == "fork" {
+                act(v, 6, started("past-0", "shared"));
+                act(v, 7, json!({"type":"chat/turnComplete","turnId":"past-0","duration":5}));
+            }
+        };
+        change(&mut v);
+        let unsaved = v.transcript;
+        act(&mut v, 8, json!({"type":"drovx/conversationChanged","reason":"restart"}));
+        assert_ne!(v.transcript, unsaved, "restart reloads the parent");
+
+        change(&mut v);
+        act(&mut v, 9, started("live", "new prompt"));
+        let reading = v.transcript;
+        let mut host = View { chat: v.chat.clone(), chat_uri: v.chat_uri.clone(), ..Default::default() };
+        act(&mut host, 10, json!({"type":"chat/turnComplete","turnId":"live","duration":5}));
+        let mut saved = snapshot()["result"]["snapshot"].clone();
+        saved["state"] = json!(host.chat);
+        // The first save was outside the replay buffer; only a snapshot arrives.
+        saved["state"]["_meta"]["drovx/conversation"]["id"] = json!("child");
+        v.take(&json!({"result":{"type":"snapshot","snapshots":[saved]}}), "me");
+        assert_eq!(v.transcript, reading, "same live turn after first save");
+        act(&mut v, 10, json!({"type":"drovx/conversationChanged","reason":"restart"}));
+        assert_eq!(v.transcript, reading, "restart reloads the now saved child");
+    }
+}
+
+#[test]
 fn reconnect_preserves_the_saved_history_but_replacements_start_at_the_end() {
     chat(&answer(), |rt, _, c| {
         receive(c, action(6, json!({"type":"drovx/conversation","id":"a","cwd":"/project"}), None));

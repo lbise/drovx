@@ -175,25 +175,24 @@ fn saved_id(chat: &ChatState) -> Option<&str> {
     chat.meta.as_ref()?.get(CONVERSATION)?["id"].as_str()
 }
 
-fn same_history(old: &ChatState, new: &ChatState) -> bool {
-    // A tree jump can reuse both the saved ID and past-N keys. Compare overlapping
-    // prompts; a restarting host can initially send an empty or partial snapshot.
-    fn prompts(c: &ChatState) -> impl Iterator<Item = &str> {
-        c.turns.iter().map(|t| t.message.text.as_str())
-            .chain(c.active_turn.iter().map(|t| t.message.text.as_str()))
+fn same_history(old: &ChatState, new: &ChatState, unbound: bool) -> bool {
+    fn prompts(c: &ChatState) -> impl Iterator<Item = (&str, Option<&str>, &str)> {
+        c.turns.iter().map(|t| (t.id.as_str(), t.started_at.as_deref(), t.message.text.as_str()))
+            .chain(c.active_turn.iter().map(|t| (t.id.as_str(), Some(t.started_at.as_str()), t.message.text.as_str())))
     }
-    if prompts(old).zip(prompts(new)).any(|(a, b)| a != b) {
-        return false;
+    // A tree jump can reuse both the saved ID and past-N keys. Check the whole overlap;
+    // a restarting host can initially send an empty or partial snapshot.
+    let mut shared_live_turn = false;
+    for (a, b) in prompts(old).zip(prompts(new)) {
+        if a.2 != b.2 { return false; }
+        // A missed first save can change the ID. Only a live turn links the two
+        // histories in this case, not a replayed prompt shared with the parent.
+        shared_live_turn |= a == b && !a.0.starts_with("past-");
     }
-    if let Some(id) = saved_id(old) {
+    if !unbound && let Some(id) = saved_id(old) {
         return saved_id(new) == Some(id);
     }
-    // An unsaved first prompt may still be streaming (or just finished) on reconnect.
-    fn first(c: &ChatState) -> Option<(&str, Option<&str>, &str)> {
-        c.turns.first().map(|t| (t.id.as_str(), t.started_at.as_deref(), t.message.text.as_str()))
-            .or_else(|| c.active_turn.as_ref().map(|t| (t.id.as_str(), Some(t.started_at.as_str()), t.message.text.as_str())))
-    }
-    first(old).is_some_and(|prompt| first(new) == Some(prompt))
+    shared_live_turn || (saved_id(old) == saved_id(new) && prompts(old).eq(prompts(new)))
 }
 
 /// What the chat shows of one conversation.
@@ -203,6 +202,8 @@ pub struct View {
     pub chat: Option<ChatState>,
     /// Unlike image handles, the reading position survives a snapshot of the same conversation.
     transcript: u64,
+    /// New and Fork initially carry the previous history's resumable ID, not their own.
+    unbound: bool,
     /// The root channel: the agent and the models it can use.
     pub root: Option<RootState>,
     /// The last server sequence seen (for `reconnect`).
@@ -366,8 +367,9 @@ impl View {
         }
         if let Some(run) = r["_meta"]["drovx/instance"].as_str() {
             // Without a saved ID an identical first prompt on a new host is not proof of identity.
-            if run != self.instance && self.chat.as_ref().is_some_and(|c| saved_id(c).is_none()) {
+            if run != self.instance && (self.unbound || self.chat.as_ref().is_some_and(|c| saved_id(c).is_none())) {
                 self.transcript = images::revision();
+                self.unbound = false;
             }
             self.instance = run.to_owned();
         }
@@ -417,7 +419,9 @@ impl View {
         {
             let uri = s["resource"].as_str().unwrap_or(&self.chat_uri);
             self.images.history = images::revision();
-            if uri != self.chat_uri || !self.chat.as_ref().is_some_and(|old| same_history(old, &chat)) {
+            let same = uri == self.chat_uri && self.chat.as_ref().is_some_and(|old| same_history(old, &chat, self.unbound));
+            self.unbound &= same && self.chat.as_ref().and_then(saved_id) == saved_id(&chat);
+            if !same {
                 self.transcript = self.images.history;
             }
             self.chat_uri = uri.to_owned();
@@ -486,11 +490,14 @@ impl View {
             // Only conversationChanged switches a live history. CONVERSATION publishes
             // the resumable ID, possibly long after New/Fork or not at all on Resume.
             apply_drovx(chat, raw);
-            if raw["type"] == "drovx/conversationChanged" {
+            if raw["type"] == CONVERSATION {
+                self.unbound = false;
+            } else if raw["type"] == "drovx/conversationChanged" {
                 self.images.history = images::revision();
-                if raw["reason"] != "restart" || saved_id(chat).is_none() {
+                if raw["reason"] != "restart" || self.unbound || saved_id(chat).is_none() {
                     self.transcript = self.images.history;
                 }
+                self.unbound = matches!(raw["reason"].as_str(), Some("new" | "fork"));
                 self.inline.reset();
                 self.images.sending.clear();
                 // A prompt in flight went to the conversation left; the list's current one changed.
