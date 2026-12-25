@@ -1741,11 +1741,14 @@ const COLUMN = kit.size.md * 66;
 let atBottom = true;
 let readingY = null;
 function inspectImage(id) { chat.inspect(id, readingY); }
+let latest = 0;
+let transcriptId;
 
 const scrollerKey = (st) => `transcript:${st.id}`;
 
 function jumpToLatest(st) {
   focusTurn = null;
+  latest++;
   app.scrollToBottom(scrollerKey(st));
 }
 
@@ -1761,6 +1764,12 @@ function goToMessage(st, by) {
 }
 
 function transcript(st) {
+  if (st.transcript !== transcriptId) {
+    transcriptId = st.transcript;
+    readingY = null;
+    atBottom = true;
+    focusTurn = null;
+  }
   if (!st.loaded) return ui.col({ key: "loading", grow: 1, minH: 0, w: "full", center: true }, []);
   const compactions = st.compactions || [];
   if (st.turns.length === 0 && compactions.length === 0) {
@@ -1774,28 +1783,32 @@ function transcript(st) {
     ]);
   }
   const K = chat.keys();
+  const last = st.turns.at(-1);
   return ui.box({ key: "transcript-frame", w: "full", grow: 1, minH: 0 }, [
-    ui.col({
-      key: scrollerKey(st), w: "full", h: "full", align: "center", scrollY: true, stickBottom: true,
-      onScroll: (e) => {
-        const bottom = e.maxY - e.y < 48;
-        readingY = e.maxY - e.y < 1 ? null : e.y;
-        if (bottom !== atBottom) atBottom = bottom;
-        if (bottom) focusTurn = null;
-      },
+    // The host attaches the keyed rows to the column and restores the viewport before paint.
+    ui.transcript({
+      history: st.transcript, revision: st.historyRevision, latest,
+      replay: last?.id.startsWith("past-"), working: last?.state === "running",
     }, [
-      ui.col({ w: "full", maxW: COLUMN, px: kit.PAD, py: 16, gap: 20 }, [
-        ...compactions.filter((c) => !c.turns).map(compactionLine),
-        ...st.turns.flatMap((t, i) => [
-          ui.col({ key: t.id, w: "full", gap: 14, layout: true }, [
-            t.notification ? completionLine(t) : userBox(st, t),
-            (!t.notification || t.state === "running" || t.parts.length || t.work) && replyBox(st, t),
-          ]),
-          ...compactions.filter((c) => c.turns === i + 1).map(compactionLine),
+      ui.col({
+        key: scrollerKey(st), w: "full", h: "full", align: "center", scrollY: true, stickBottom: true,
+        onScroll: (e) => {
+          readingY = e.maxY - e.y < 1 ? null : e.y;
+          atBottom = e.maxY - e.y < 48;
+          if (atBottom) focusTurn = null;
+        },
+      }, []),
+      ui.col({ w: "full", maxW: COLUMN, px: kit.PAD, py: 16, gap: 20 }, []),
+      ...compactions.filter((c) => !c.turns).map(compactionLine),
+      ...st.turns.flatMap((t, i) => [
+        ui.col({ key: t.id, w: "full", gap: 14, layout: true }, [
+          t.notification ? completionLine(t) : userBox(st, t),
+          (!t.notification || t.state === "running" || t.parts.length || t.work) && replyBox(st, t),
         ]),
-        // Any after the turns shown (a turn still on its way).
-        ...compactions.filter((c) => c.turns > st.turns.length).map(compactionLine),
+        ...compactions.filter((c) => c.turns === i + 1).map(compactionLine),
       ]),
+      // Any after the turns shown (a turn still on its way).
+      ...compactions.filter((c) => c.turns > st.turns.length).map(compactionLine),
     ]),
     !atBottom && ui.row({ key: "jump", pin: { bottom: 12, left: 0, right: 0 }, w: "full", justify: "center" }, [
       ui.row({
@@ -2038,7 +2051,7 @@ module.exports = {
     return picker?.kind === "model" && !st.ask ? ui.pickerRegion({ pane: true }, [pane]) : pane;
   },
   saveHotState() {
-    return { draft, lastSent, editorHeight, viewing, choosing, openWork, openSteps, openCompactions, openReports, fileHistory, openFileLists, openFiles, atBottom };
+    return { draft, lastSent, editorHeight, viewing, choosing, openWork, openSteps, openCompactions, openReports, fileHistory, openFileLists, openFiles, atBottom, transcriptId, latest };
   },
   loadHotState(s) {
     if (!s) return;
@@ -2055,5 +2068,7 @@ module.exports = {
     if (s.openFileLists) openFileLists = s.openFileLists;
     if (s.openFiles) openFiles = s.openFiles;
     if (typeof s.atBottom === "boolean") atBottom = s.atBottom;
+    transcriptId = s.transcriptId;
+    latest = s.latest || 0;
   },
 };
