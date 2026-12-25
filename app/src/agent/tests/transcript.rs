@@ -36,7 +36,7 @@ fn viewport(id: &str) -> String {
 }
 
 fn top(rt: &Runtime<State>, id: &str) -> f32 {
-    rt.presented(&format!("r:{id}:t1")).unwrap().0[1]
+    rt.presented(&format!("r:{id}:t1")).or_else(|| rt.presented(&format!("r:{id}:past-0"))).unwrap().0[1]
 }
 
 fn read(rt: &mut Runtime<State>, id: &str, distance: f32) -> f32 {
@@ -81,6 +81,7 @@ fn independent_readers_return_before_paint_with_and_without_appends() {
         show(rt, "two");
         assert_eq!(top(rt, "two"), two);
         append(c, 6);
+        rt.update(|s, _| crate::restyle_all(s));
         settle(rt);
         show(rt, "session");
         assert_eq!(top(rt, "check"), one, "streaming");
@@ -124,6 +125,46 @@ fn follows_output_including_after_latest_and_ctrl_end() {
             settle(rt);
             assert!(rt.find("pill").is_none());
         }
+    });
+}
+
+#[test]
+fn a_message_jump_supersedes_latest() {
+    chat(&answer(), |rt, _, _| {
+        read(rt, "check", 1800.);
+        let key = |rt: &mut Runtime<State>, key, mods| {
+            rt.key(rune::KeyEvent { key, mods });
+            rt.frame(0.016);
+        };
+        key(rt, rune::Key::End, rune::Mods { ctrl: true, ..Default::default() });
+        key(rt, rune::Key::Up, rune::Mods { alt: true, ..Default::default() });
+        settle(rt);
+        let before = top(rt, "check");
+        assert!(before > 0.);
+        show(rt, "away");
+        settle(rt);
+        show(rt, "session");
+        assert_eq!(top(rt, "check"), before);
+    });
+}
+
+#[test]
+fn widening_a_split_keeps_the_shortened_turn_on_screen() {
+    chat(&"Words that wrap across the reading column. ".repeat(100), |rt, _, c| {
+        receive(c, action(6, json!({"type":"chat/turnComplete","turnId":"t1","duration":5}), None));
+        receive(c, action(7, started("t2", "later"), None));
+        receive(c, action(8, json!({"type":"chat/responsePart","turnId":"t2","part":{"kind":"markdown","id":"p","content":answer()}}), None));
+        rt.set_viewport((360., 900.), 1.);
+        settle(rt);
+        let height = rt.presented("t1").unwrap().0[3];
+        rt.update(|_, tx| tx.scroll_to_instant("transcript:check", 0., height - 100.));
+        settle(rt);
+        show(rt, "away");
+        rt.set_viewport((850., 900.), 1.);
+        settle(rt);
+        show(rt, "session");
+        let [_, y, _, h] = rt.presented("t1").unwrap().0;
+        assert!(h < height - 100. && y + h > rt.presented("transcript:check").unwrap().0[1]);
     });
 }
 
@@ -192,6 +233,15 @@ fn reconnect_preserves_the_saved_history_but_replacements_start_at_the_end() {
         settle(rt);
         assert_eq!(rt.presented("r:check:past-0").unwrap().0[1], one);
         show(rt, "away");
+        // A client outside the replay buffer gets a branch replacement only as a snapshot.
+        snap["state"]["activeTurn"]["id"] = json!("past-0");
+        snap["state"]["activeTurn"]["message"]["text"] = json!("different branch");
+        reconnect(&snap, "run2");
+        show(rt, "session");
+        assert_eq!(rt.scroll_pinned("transcript:check"), Some(true));
+        settle(rt);
+        read(rt, "check", 470.);
+        show(rt, "away");
         snap["state"]["_meta"]["drovx/conversation"]["id"] = json!("b");
         reconnect(&snap, "run3");
         show(rt, "session");
@@ -206,5 +256,11 @@ fn reconnect_preserves_the_saved_history_but_replacements_start_at_the_end() {
         assert_eq!(rt.scroll_pinned(&viewport("check")), Some(true));
         settle(rt);
         assert!(rt.find("pill").is_none());
+        let first = read(rt, "check", 470.);
+        show(rt, "away");
+        receive(c, action(10, json!({"type":"chat/turnComplete","turnId":"t1","duration":5}), None));
+        receive(c, action(11, json!({"type":"drovx/conversation","id":"c","cwd":"/project"}), None));
+        show(rt, "session");
+        assert_eq!(top(rt, "check"), first, "the first save is not another replacement");
     });
 }
