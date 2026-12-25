@@ -240,6 +240,41 @@ fn metadata_and_branch_identity_do_not_depend_on_seeing_paired_actions() {
 }
 
 #[test]
+fn a_missed_first_append_preserves_only_the_same_fork() {
+    chat(&answer(), |rt, _, c| {
+        receive(c, action(6, json!({"type":"drovx/conversation","id":"parent","cwd":"/project"}), None));
+        receive(c, action(7, json!({"type":"drovx/conversationChanged","reason":"fork"}), None));
+        receive(c, action(8, started("past-0", "shared"), None));
+        receive(c, action(9, json!({"type":"chat/responsePart","turnId":"past-0","part":{"kind":"markdown","id":"p","content":answer()}}), None));
+        receive(c, action(10, json!({"type":"chat/turnComplete","turnId":"past-0","duration":5}), None));
+        settle(rt);
+        let place = read(rt, "check", 470.);
+        show(rt, "away");
+        let mut host = View { chat: c.view.lock().unwrap().chat.clone(), chat_uri: "ahp-chat:/x".into(), ..Default::default() };
+        act(&mut host, 11, started("live", "first prompt"));
+        let mut snap = snapshot()["result"]["snapshot"].clone();
+        snap["state"] = json!(host.chat);
+        snap["fromSeq"] = json!(20);
+        snap["state"]["_meta"]["drovx/history"] = json!({"generation":7,"unbound":true});
+        let reconnect = |snap: &Value| receive(c, json!({"result":{"type":"snapshot","snapshots":[snap]}}));
+        reconnect(&snap);
+        show(rt, "session");
+        assert_eq!(top(rt, "check"), place, "appending to this fork keeps its place");
+        show(rt, "away");
+        // Even the live turn can look identical. Only the switch sequence differs.
+        snap["state"]["_meta"]["drovx/history"]["generation"] = json!(21);
+        snap["fromSeq"] = json!(30);
+        reconnect(&snap);
+        show(rt, "session");
+        assert_eq!(rt.scroll_pinned(&viewport("check")), Some(true));
+        let mut v = c.view.lock().unwrap();
+        let fork = v.transcript;
+        act(&mut v, 31, json!({"type":"drovx/conversationChanged","reason":"restart"}));
+        assert_ne!(v.transcript, fork, "a snapshot still naming the parent is not a save");
+    });
+}
+
+#[test]
 fn an_unsaved_history_can_be_saved_offline_or_restart_on_its_parent() {
     for reason in ["new", "fork"] {
         let mut v = View::default();
@@ -253,6 +288,14 @@ fn an_unsaved_history_can_be_saved_offline_or_restart_on_its_parent() {
             }
         };
         change(&mut v);
+        let unsaved = v.transcript;
+        if reason == "fork" {
+            let mut legacy = snapshot();
+            legacy["result"]["snapshot"]["state"] = json!(v.chat);
+            v.take(&legacy, "me");
+            assert_ne!(v.transcript, unsaved, "a legacy snapshot with just past-0 could be a different fork");
+            change(&mut v);
+        }
         let unsaved = v.transcript;
         act(&mut v, 8, json!({"type":"drovx/conversationChanged","reason":"restart"}));
         assert_ne!(v.transcript, unsaved, "restart reloads the parent");
@@ -270,6 +313,16 @@ fn an_unsaved_history_can_be_saved_offline_or_restart_on_its_parent() {
         assert_eq!(v.transcript, reading, "same live turn after first save");
         act(&mut v, 10, json!({"type":"drovx/conversationChanged","reason":"restart"}));
         assert_eq!(v.transcript, reading, "restart reloads the now saved child");
+
+        // With host metadata the missed save need not share any live turns.
+        change(&mut v);
+        let reading = v.transcript;
+        saved["state"]["_meta"]["drovx/conversation"]["id"] = json!("next-child");
+        saved["state"]["_meta"]["drovx/history"] = json!({"generation":5,"unbound":false});
+        v.take(&json!({"result":{"type":"snapshot","snapshots":[saved]}}), "me");
+        assert_eq!(v.transcript, reading);
+        act(&mut v, 12, json!({"type":"drovx/conversationChanged","reason":"restart"}));
+        assert_eq!(v.transcript, reading);
     }
 }
 
@@ -287,6 +340,7 @@ fn reconnect_preserves_the_saved_history_but_replacements_start_at_the_end() {
         show(rt, "session");
         assert_eq!(top(rt, "check"), one);
         show(rt, "away");
+        snap["state"]["_meta"]["drovx/history"] = json!({"generation":0,"unbound":false});
         let mut loading = snap.clone();
         loading["state"].as_object_mut().unwrap().remove("activeTurn");
         reconnect(&loading, "run2");
@@ -317,7 +371,8 @@ fn reconnect_preserves_the_saved_history_but_replacements_start_at_the_end() {
         rt.frame(0.016);
         assert_eq!(top(rt, "check"), inside);
         show(rt, "away");
-        // A client outside the replay buffer gets a branch replacement only as a snapshot.
+        // A legacy client outside the replay buffer gets a branch replacement only as a snapshot.
+        snap["state"]["_meta"].as_object_mut().unwrap().remove("drovx/history");
         snap["state"]["activeTurn"]["message"]["text"] = json!("different branch");
         reconnect(&snap, "run3");
         show(rt, "session");

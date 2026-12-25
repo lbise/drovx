@@ -1686,6 +1686,7 @@ fn forking_from_a_message_starts_a_new_conversation_before_it() {
     let echo = converse(&mut c, 3, json!({ "type": "drovx/forkConversation", "turnId": "t2" }));
     assert!(echo.rejection_reason.is_none(), "{echo:?}");
     let changed = c.until("the switch", |e| kind(e) == "drovx/conversationChanged");
+    let generation = changed.server_seq;
     let changed = serde_json::to_value(&changed.action).unwrap();
     assert_eq!((changed["reason"].as_str(), changed["text"].as_str()), (Some("fork"), Some("second")), "the message forked from comes back");
     while c.chat().turns.is_empty() {
@@ -1696,6 +1697,12 @@ fn forking_from_a_message_starts_a_new_conversation_before_it() {
     c.request("ping", json!({}));
     let texts: Vec<&str> = c.chat().turns.iter().map(|t| t.message.text.as_str()).collect();
     assert_eq!(texts, ["go"], "the conversation up to the message forked from");
+    // An older client can still subscribe and decode the snapshot without any new capability.
+    let mut late = Client::connect(&h.socket, "late");
+    late.old = true;
+    late.open();
+    assert_eq!(late.chat().turns, c.chat().turns);
+    assert_eq!(late.chat().meta.as_ref().unwrap()["drovx/history"], json!({"generation":generation,"unbound":true}));
     let forked = agent_commands(&h).into_iter().find(|c| c["type"] == "fork").expect("fork");
     assert!(forked["entryId"].as_str().is_some_and(|e| e.starts_with('e')), "{forked}");
     let refused = converse(&mut c, 4, json!({ "type": "drovx/forkConversation", "turnId": "nope" }));
@@ -2430,6 +2437,9 @@ fn an_agent_that_crashes_says_why_and_starts_again_on_the_same_conversation() {
     c.wait("the agent running again", |c| agent_report(c)["state"] == "running");
     c.wait("its saved turns", |c| c.chat().turns.len() == 1 && c.chat().active_turn.is_none());
     assert_eq!(answer(c.chat(), 0), "Hello world!", "the conversation as Pi saved it");
+    let mut late = Client::connect(&h.socket, "after-restart");
+    late.open();
+    assert_eq!(late.chat().meta.as_ref().unwrap()["drovx/history"], json!({"generation":0,"unbound":false}), "first save and saved restart keep the generation");
     assert!(agent_seen(&h)["pin"].is_null(), "a restart must not reapply the new-pane pin");
     let argv = agent_seen(&h)["argv"].clone();
     assert_eq!(argv.as_array().unwrap()[1..], [json!("--session"), json!(SESSION)], "on the same conversation");
