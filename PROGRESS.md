@@ -1,12 +1,12 @@
 # drovx · 25 December 2026
 
-Three independent changes for maintainer review. **No automatic merges.** Last change: 10:51 UTC. Refresh this page for updates.
+Three independent changes for maintainer review. **No automatic merges.** Last change: 10:52 UTC. Refresh this page for updates.
 
 | Ticket | Work | Pull request · head | Independent review | Linux CI |
 | --- | --- | --- | --- | --- |
 | [#42 · SSH host nicknames](https://github.com/lbise/drovx/issues/42) | Implementation · build requested | — | Not started | — |
 | [#24 · @file completion in chat](https://github.com/lbise/drovx/issues/24) | Implementation · build requested | — | Not started | — |
-| [#19 · Themed shard charts](https://github.com/lbise/drovx/issues/19) | Implementation · build requested | — | Not started | — |
+| [#19 · Themed shard charts](https://github.com/lbise/drovx/issues/19) | Focused tests requested | — | Not started | — |
 
 ## What to check
 
@@ -16,6 +16,7 @@ Three independent changes for maintainer review. **No automatic merges.** Last c
 
 ## Activity · UTC
 
+- 10:52 · #19: Focused tests requested
 - 10:51 · #19: Implementation · build requested
 - 10:51 · #24: Implementation · build requested
 - 10:51 · #42: Implementation · build requested
