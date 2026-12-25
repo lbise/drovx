@@ -137,8 +137,10 @@ function hostsPage({ hosts, hostError: invalid, path }) {
   if (editing) {
     const h = editing;
     function submit() {
-      const next = { target: h.target.trim(), port: h.port.trim(), socket: h.socket.trim(), startup: h.startup };
-      save(h.original ? hosts.map(x => x.target === h.original ? next : x) : hosts.concat(next));
+      // A saved socket path can end in a space. Only trim a new or edited path.
+      const socket = h.original && h.socket === h.original.socket ? h.socket : h.socket.trim();
+      const next = { target: h.target.trim(), nickname: h.nickname, port: h.port.trim(), socket, startup: h.startup };
+      save(h.original ? hosts.map(x => x.target === h.original.target ? next : x) : hosts.concat(next));
     }
     function field(name, label, placeholder) {
       return ui.col({ w: "full", gap: 4, key: name }, [
@@ -150,13 +152,14 @@ function hostsPage({ hosts, hostError: invalid, path }) {
       ]);
     }
     return [block(h.original ? "Edit SSH host" : "Add SSH host", [
-      ui.col({ w: "full", gap: 12, px: kit.PAD }, [
+      ui.col({ w: "full", gap: 8, px: kit.PAD }, [
         field("target", "SSH destination", "Alias or user@hostname"),
+        field("nickname", "Nickname (optional)", "Use SSH destination"),
         field("port", "Port", "Use SSH config"),
         field("socket", "Rex socket", "Detect automatically"),
         kit.field("Connect on startup", kit.segmented(["Yes", "No"], h.startup ? "Yes" : "No", v => { h.startup = v === "Yes"; }), { px: 0 }),
         note("Use an SSH key or agent. Sign in once in a terminal to verify the host key. Rex must be installed on the host."),
-        hostError && note(hostError, "danger"),
+        !!hostError && note(hostError, "danger"),
         ui.row({ w: "full", justify: "end", gap: 8 }, [
           kit.button("Cancel", cancel), kit.button("Save", submit, { key: "save-host", tone: "primary" }),
         ]),
@@ -165,16 +168,18 @@ function hostsPage({ hosts, hostError: invalid, path }) {
   }
   function row(h) {
     const target = h.target;
+    const address = target + (h.port ? ":" + h.port : "");
     const c = live.find(x => x.target === target);
     const remove = removing === target;
     return ui.col({ key: target, w: "full", gap: 6, py: 8, px: kit.PAD }, [
       ui.row({ w: "full", align: "center", gap: 6 }, [
         kit.icon("hard-drive", { color: c && c.connected ? "success" : "muted" }),
-        kit.body(target + (h.port ? ":" + h.port : ""), { grow: 1, minW: 0, truncate: true, weight: "medium", help: target }),
+        kit.body(h.nickname || address, { grow: 1, minW: 0, truncate: true, weight: "medium", help: address }),
         !remove && kit.button(c ? "Disconnect" : "Connect", () => app.connection(target, !c), { key: "connect-" + target }),
-        !remove && kit.iconButton("pencil-simple", () => { cancel(); editing = { ...h, original: target }; }, { key: "edit-" + target, help: "Edit host" }),
+        !remove && kit.iconButton("pencil-simple", () => { cancel(); editing = { ...h, original: h }; }, { key: "edit-" + target, help: "Edit host" }),
         !remove && kit.iconButton("trash", () => { removing = target; }, { key: "remove-" + target, help: "Remove host" }),
       ]),
+      !!h.nickname && kit.meta(address, { w: "full", truncate: true, help: address }),
       remove ? note("Disconnect and remove this host? Remote workspaces and agents will keep running.") :
         note((!c ? "Disconnected" : c.connected ? "Connected" : "Connecting…") + (h.startup ? " · Connects on startup" : " · Manual connection")),
       !remove && c && c.status && note(c.status, "warning"),
@@ -188,7 +193,7 @@ function hostsPage({ hosts, hostError: invalid, path }) {
     ui.col({ w: "full", gap: 12, px: kit.PAD, pt: 8, align: "start" }, [
       !hosts.length && note("Connect to another machine to see its workspaces alongside your local ones."),
       hostError && note(hostError, "danger"),
-      kit.button("Add host", () => { cancel(); editing = { target: "", port: "", socket: "", startup: true }; }, { key: "add-host", tone: "primary" }),
+      kit.button("Add host", () => { cancel(); editing = { target: "", nickname: "", port: "", socket: "", startup: true }; }, { key: "add-host", tone: "primary" }),
     ]),
   ])];
 }

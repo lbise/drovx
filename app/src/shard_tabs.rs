@@ -266,6 +266,69 @@ fn discovery_keeps_the_focused_pane_and_a_workspace_change_restores_the_sidebar(
 }
 
 #[test]
+fn live_host_nicknames_leave_workspace_routes_and_agent_panes_on_their_targets() {
+    if !isolated() { return; }
+    let mut rt = window();
+    rt.update(|s, _| {
+        s.settings.hosts = ssh::hosts(&json!([
+            {"target":"one", "port":"2222", "socket":"/run/rex", "startup":true},
+            {"target":"two", "nickname":"  Lab  "}
+        ])).unwrap();
+        for h in &s.settings.hosts {
+            let mut client = rex::client::Client::new();
+            client.remote = Some(ssh::Tunnel::stub(h.clone()));
+            client.model.connected = true;
+            client.model.sessions = serde_json::from_value(json!([{"session_id":format!("ws-{}", h.target), "label":"Dev"}])).unwrap();
+            s.background.insert(h.target.clone(), client);
+        }
+        assert!(s.activate("one"));
+        s.rex.model.selected = Some("ws-one".into());
+        s.rex.model.views.insert("ws-one".into(), serde_json::from_value(json!({
+            "revision": 1,
+            "windows": [{"window_id":"chat", "focused_block_id":"agent",
+                "layers":[{"kind":"tiled","layout":{"block_id":"agent"},"blocks":[{"block_id":"agent"}]}]}]
+        })).unwrap());
+        let id = s.rex.agent_id("agent");
+        let conversation = agent::Conversation::recorded(&id, include_str!("../tests/fixtures/conversation.jsonl")).unwrap();
+        let dir = shard::dir(&s.root, shard::CHAT);
+        let shard = Shard::open_for(shard::CHAT, Some(&id), &dir, &s.log_dir, &s.looks, &s.settings, s.dark, &s.kit);
+        s.agents.insert(id, AgentPane { target: "one".into(), block: "agent".into(), conversation, shard });
+    });
+    settle(&mut rt);
+    let count = |rt: &Runtime<State>, text: &str| rt.elements().iter().filter(|e| e.text.as_deref() == Some(text)).count();
+    assert_eq!(count(&rt, "Local"), 1);
+    assert_eq!(count(&rt, "Lab"), 1);
+    let id = rt.state.rex.agent_id("agent");
+    let chat = rt.state.agents[&id].conversation.clone();
+    let rename = |rt: &mut Runtime<State>, name: &str| {
+        rt.update(|s, tx| {
+            let mut settings = s.settings.clone();
+            settings.hosts[0].nickname = name.into();
+            apply(s, settings, s.themes.clone(), tx);
+        });
+        settle(rt);
+    };
+    rename(&mut rt, "Lab");
+    assert_eq!(count(&rt, "Lab"), 2);
+    assert_eq!(count(&rt, "one"), 1);
+    assert_eq!(count(&rt, "two"), 1);
+    assert_eq!(rt.state.rex.target(), "one");
+    assert_eq!(rt.state.rex.focused().as_deref(), Some("agent"));
+    assert!(Arc::ptr_eq(&chat, &rt.state.agents[&id].conversation));
+
+    rt.click("ws-two");
+    settle(&mut rt);
+    assert_eq!(rt.state.rex.target(), "two");
+    rt.click("new-one");
+    settle(&mut rt);
+    assert_eq!(rt.state.rex.target(), "one");
+    rename(&mut rt, "");
+    assert_eq!(count(&rt, "Lab"), 1);
+    assert_eq!(count(&rt, "one"), 1);
+    assert!(Arc::ptr_eq(&chat, &rt.state.agents[&rt.state.rex.agent_id("agent")].conversation));
+}
+
+#[test]
 fn automatic_discovery_does_not_overwrite_a_broken_settings_edit() {
     if !isolated() { return; }
     install("build", json!({}));
