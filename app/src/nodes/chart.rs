@@ -70,12 +70,14 @@ pub fn node(font: TextStyle) -> HostNode {
             root
         } else {
             let axis = col().items_end().h_full().max_w(7. * font.size).pb(footer).mr(6.).child(caption(tick(hi)));
-            // Reserve both tick rows so the footer and padding can't flatten the plot.
-            root.min_h(2. * lh + footer).child(if hi == lo { axis.justify_center() } else { axis.justify_between().child(caption(tick(lo))) })
+            let axis = if hi == lo { axis.justify_center() } else { axis.justify_between().child(caption(tick(lo))) };
+            root.min_h(2. * lh + footer).child(axis)
         };
         Ok(root.child(plot.shape_with(move |[w, h], _| {
-            let pad = if spark { 2. } else { lh / 2. };
-            let height = (h - footer - 2. * pad).max(0.);
+            // Layout padding can shrink the plot inside the minimum height. Keep room for marks.
+            let plot_h = h - footer.min(h / 2.);
+            let pad = if spark { 2. } else { (lh / 2.).min(plot_h / 4.) };
+            let height = (plot_h - 2. * pad).max(0.);
             let y = |v: f64| {
                 let fraction = if hi == lo {
                     0.5
