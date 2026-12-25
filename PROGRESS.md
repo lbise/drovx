@@ -4,8 +4,8 @@
 
 | Ticket | Work | Pull request · head | Independent review | Linux CI |
 | --- | --- | --- | --- | --- |
-| [#45 · Agent reading position](https://github.com/lbise/drovx/issues/45) | Implementing | — | Not started | — |
-| [#42 · SSH host nicknames](https://github.com/lbise/drovx/issues/42) | Implementation · build requested | — | Not started | — |
+| [#45 · Agent reading position](https://github.com/lbise/drovx/issues/45) | Checking results | — | Not started | — |
+| [#42 · SSH host nicknames](https://github.com/lbise/drovx/issues/42) | Focused tests requested | — | Not started | — |
 | [#24 · @file completion in chat](https://github.com/lbise/drovx/issues/24) | Paused · build capacity | — | Not started | — |
 | [#19 · Themed shard charts](https://github.com/lbise/drovx/issues/19) | Paused · build capacity | — | Not started | — |
 
@@ -18,6 +18,8 @@
 
 ## Activity · UTC
 
+- 11:03 · #42: Focused tests requested
+- 11:03 · #45: Checking results
 - 11:03 · #19: Paused · build capacity
 - 11:03 · #24: Paused · build capacity
 - 11:02 · Prioritized #45 and started a fresh agent-transcript fix. Resumed #42 with a single compiler job. Paused #24 and #19 for build capacity.
