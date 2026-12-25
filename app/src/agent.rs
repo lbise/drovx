@@ -171,11 +171,30 @@ pub fn composer_key(block: &str) -> String {
 /// or when the host could not start.
 pub const LABEL: &str = "drovx agent";
 
+fn saved_id(chat: &ChatState) -> Option<&str> {
+    chat.meta.as_ref()?.get(CONVERSATION)?["id"].as_str()
+}
+
+fn same_history(old: &ChatState, new: &ChatState) -> bool {
+    // The URI names the block, and past-N turn IDs repeat across conversations.
+    if let Some(id) = saved_id(old) {
+        return saved_id(new) == Some(id);
+    }
+    // An unsaved first prompt may still be streaming (or just finished) on reconnect.
+    fn first(c: &ChatState) -> Option<(&str, Option<&str>, &str)> {
+        c.turns.first().map(|t| (t.id.as_str(), t.started_at.as_deref(), t.message.text.as_str()))
+            .or_else(|| c.active_turn.as_ref().map(|t| (t.id.as_str(), Some(t.started_at.as_str()), t.message.text.as_str())))
+    }
+    first(old).is_some_and(|prompt| first(new) == Some(prompt))
+}
+
 /// What the chat shows of one conversation.
 #[derive(Default)]
 pub struct View {
     pub chat_uri: String,
     pub chat: Option<ChatState>,
+    /// Unlike image handles, the reading position survives a snapshot of the same conversation.
+    transcript: u64,
     /// The root channel: the agent and the models it can use.
     pub root: Option<RootState>,
     /// The last server sequence seen (for `reconnect`).
@@ -338,6 +357,10 @@ impl View {
             self.inline.supported = r["_meta"]["drovx/readImage"] == true;
         }
         if let Some(run) = r["_meta"]["drovx/instance"].as_str() {
+            // Without a saved ID an identical first prompt on a new host is not proof of identity.
+            if run != self.instance && self.chat.as_ref().is_some_and(|c| saved_id(c).is_none()) {
+                self.transcript = images::revision();
+            }
             self.instance = run.to_owned();
         }
         if let Some(chat) = r["_meta"]["drovx/chat"].as_str() {
@@ -384,8 +407,12 @@ impl View {
         if s["state"]["turns"].is_array()
             && let Ok(chat) = serde_json::from_value::<ChatState>(s["state"].clone())
         {
-            self.chat_uri = s["resource"].as_str().unwrap_or(&self.chat_uri).to_owned();
+            let uri = s["resource"].as_str().unwrap_or(&self.chat_uri);
             self.images.history = images::revision();
+            if uri != self.chat_uri || !self.chat.as_ref().is_some_and(|old| same_history(old, &chat)) {
+                self.transcript = self.images.history;
+            }
+            self.chat_uri = uri.to_owned();
             self.inline.reset();
             self.chat = Some(chat);
             self.seq = self.seq.max(s["fromSeq"].as_i64().unwrap_or(0));
@@ -448,9 +475,15 @@ impl View {
         let Some(chat) = &mut self.chat else { return };
         let _ = ahp::reducers::apply_action_to_chat(chat, &env.action);
         if let StateAction::Unknown(raw) = &env.action {
+            if raw["type"] == CONVERSATION && saved_id(chat).is_some_and(|id| raw["id"] != id) {
+                self.transcript = images::revision();
+            }
             apply_drovx(chat, raw);
             if raw["type"] == "drovx/conversationChanged" {
                 self.images.history = images::revision();
+                if raw["reason"] != "restart" || saved_id(chat).is_none() {
+                    self.transcript = self.images.history;
+                }
                 self.inline.reset();
                 self.images.sending.clear();
                 // A prompt in flight went to the conversation left; the list's current one changed.
@@ -543,7 +576,7 @@ impl View {
         json!({
             "id": id, "title": title, "cwd": cwd, "connected": self.connected, "ended": self.ended, "status": self.status, "startAgain": self.can_start_again(),
             "loaded": self.chat.is_some(), "agent": agent, "agentStatus": agent_status, "notice": self.notice,
-            "working": working, "turns": turns, "historyRevision": self.images.history, "pending": pending, "subagents": subagents,
+            "working": working, "turns": turns, "historyRevision": self.images.history, "transcript": self.transcript, "pending": pending, "subagents": subagents,
             "completions": completions, "draft": self.draft, "images": self.images.refs("", &self.images.draft), "conversations": conversations, "compactions": compactions,
             "tree": tree, "moving": moving, "reload": reload,
             "contextWindow": context_window, "contextTokens": usage.and_then(|u| u["tokens"].as_u64()),
@@ -1275,6 +1308,7 @@ mod tests {
     use super::*;
 
     mod clipboard;
+    mod transcript;
 
     fn snapshot() -> Value {
         json!({ "jsonrpc": "2.0", "id": 2, "result": { "snapshot": { "resource": "ahp-chat:/x", "fromSeq": 3, "state": {

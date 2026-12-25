@@ -3,7 +3,7 @@ use super::*;
 use crate::State;
 use rune::{AppSpec, Key, KeyEvent, Mods, Runtime};
 
-fn chat(source: &str, test: impl FnOnce(&mut Runtime<State>, &rune::clipboard::MemoryClipboard, &Conversation)) {
+pub(super) fn chat(source: &str, test: impl FnOnce(&mut Runtime<State>, &rune::clipboard::MemoryClipboard, &Conversation)) {
     exchange("hi", source, test);
 }
 
@@ -379,7 +379,7 @@ fn has_copy_toast(rt: &Runtime<State>) -> bool {
     rt.elements().iter().any(|e| e.text.as_deref() == Some("Copied to clipboard"))
 }
 
-fn settle(rt: &mut Runtime<State>) {
+pub(super) fn settle(rt: &mut Runtime<State>) {
     for _ in 0..12 { rt.frame(0.05); }
 }
 

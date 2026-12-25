@@ -62,6 +62,90 @@ fn mirror(s: &mut State, key: &str) {
     EDITS.with(|m| m.borrow_mut().insert(key.to_owned(), e));
 }
 
+/// Rune drops unmounted scroll viewports. Keep just the last drawn geometry per chat,
+/// not the elements, markdown or a hidden renderer. Mount runs before the next draw.
+pub fn transcript() -> HostNode {
+    use rune::Live;
+    use std::rc::Rc;
+
+    struct Layout {
+        viewport: Live<[f32; 4]>,
+        rows: Vec<(String, Live<[f32; 4]>)>,
+    }
+
+    struct Place {
+        history: f64,
+        revision: f64,
+        latest: f64,
+        jumping: bool,
+        offset: f32,
+        layout: Rc<Layout>,
+    }
+
+    let saved = Rc::new(RefCell::new(None::<Place>));
+    let attempt = Rc::new(std::cell::Cell::new(0_u64));
+    HostNode::new("transcript", move |a| {
+        let history = a.number("history").ok_or("missing history")?;
+        let revision = a.number("revision").ok_or("missing revision")?;
+        let (replay, working) = (a.flag("replay"), a.flag("working"));
+        let latest = a.number("latest").unwrap_or_default();
+        let mut children = a.children.drain(..);
+        let viewport = children.next().ok_or("missing viewport")?;
+        let key = viewport.key_ref().ok_or("missing transcript key")?.to_owned();
+        let mut column = children.next().ok_or("missing column")?;
+        let mut rows = Vec::with_capacity(children.len());
+        for row in children {
+            let id = row.key_ref().ok_or("missing row key")?;
+            let rect = Live::new([0.; 4]);
+            rows.push((id.to_owned(), rect.clone()));
+            column.push_child(row.drawn_rect_into(&rect));
+        }
+        let layout = Rc::new(Layout { viewport: Live::new([0.; 4]), rows });
+        let (last, current) = (saved.clone(), layout.clone());
+        let (saved, attempt) = (saved.clone(), attempt.clone());
+        let column = column.key(format!("history:{}", attempt.get()))
+            .on_mount(move |_: &mut State, tx| {
+                tx.live_only();
+                let last = last.borrow();
+                let Some(p) = last.as_ref().filter(|p| p.history == history && p.latest == latest && !p.jumping) else { return };
+                let top = p.layout.viewport.get()[1];
+                let anchor = p.layout.rows.iter().find(|(_, rect)| {
+                    let [_, y, _, h] = rect.get();
+                    y + h > top
+                });
+                if let Some((id, rect)) = anchor && current.rows.iter().any(|(k, _)| k == id) {
+                    tx.scroll_key_to(format!("{key}/{id}"), rect.get()[1] - top);
+                } else {
+                    tx.scroll_to_instant(&key, 0., p.offset);
+                }
+            });
+        let viewport = viewport.child(column).drawn_rect_into(&layout.viewport)
+            .chain_scroll_offset(move |pos| {
+                if pos.viewport[1] <= 0. { return; }
+                let mut saved = saved.borrow_mut();
+                // On a restart the host streams saved turns as separate actions. If the
+                // position doesn't fit yet, retry on the next render of the growing history.
+                if replay && let Some(p) = saved.as_ref()
+                    && p.history == history && p.revision != revision && p.latest == latest && !p.jumping
+                    && (working || layout.rows.len() < p.layout.rows.len())
+                    && pos.max[1] - pos.offset[1] <= 0.5 && pos.source != rune::ScrollSource::Direct
+                {
+                    attempt.set(attempt.get() + 1);
+                    return;
+                }
+                // Navigating away during a Latest glide should finish it, not save a halfway point.
+                let jumping = saved.as_ref().is_some_and(|p| p.history == history && (p.jumping || p.latest != latest))
+                    && pos.source != rune::ScrollSource::Direct;
+                *saved = (pos.max[1] - pos.offset[1] > 0.5).then(|| Place {
+                    history, revision, latest, jumping, offset: pos.offset[1], layout: layout.clone(),
+                });
+            });
+        // The image viewer addresses the viewport by pane. Scope it to this conversation
+        // without changing that public key, even if old and new histories arrive in one frame.
+        Ok(rune::col().key(format!("conversation:{history}")).w_full().h_full().child(viewport))
+    }).props(|p| matches!(p, "history" | "revision" | "replay" | "working" | "latest"))
+}
+
 /// Mark the list and filter without adding a layout element or intercepting the target's click.
 pub fn picker_region(chat: String) -> HostNode {
     struct ChatPane(String);
