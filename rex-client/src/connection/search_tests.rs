@@ -150,6 +150,41 @@ fn log() -> String {
     "log line\r\n".repeat(20_000)
 }
 
+async fn replace_during_step(pane: &Pane, ws: &mut Socket) {
+    // Hold rendering until the worker has read the replacement. Otherwise a slow
+    // socket can let the scan finish before the next frame includes the redraw.
+    pane.send(DataCommand::Visible(false));
+    pane.send(DataCommand::SearchStep(true));
+    let output = format!("\r\x1b[2Kdone{}\r\nalpha later", "\r\nlog".repeat(24));
+    ws.send(Message::Binary(output.into_bytes().into()))
+        .await
+        .unwrap();
+    ws.send(Message::Ping(Default::default())).await.unwrap();
+    assert!(matches!(ws.next().await, Some(Ok(Message::Pong(_)))));
+    // Advance one render tick at a time, even when scanning takes longer than 16 ms.
+    tokio::time::pause();
+    pane.send(DataCommand::Visible(true));
+}
+
+#[tokio::test]
+async fn find_keeps_enter_when_the_newest_hit_is_replaced_without_copy_mode() {
+    let text = log() + "alpha older\r\nalpha newest";
+    with_pane(120, 24, &text, async |pane, mut ws| {
+        pane.search(1, "alpha");
+        pane.results(1, false).await;
+        replace_during_step(pane, &mut ws).await;
+        let frame = pane.results(1, true).await;
+        assert!(frame.copy.is_none());
+        selected(&frame, 1, 2, "alpha older");
+        pane.send(DataCommand::SearchStep(false));
+        let newer = pane
+            .frame(|f| f.search.as_ref().unwrap().index == Some(0))
+            .await;
+        selected(&newer, 0, 2, "alpha later");
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn replacing_the_newest_hit_and_refreshing_copy_mode_keeps_enter() {
     let text = log() + "alpha older\r\nalpha newest";
@@ -159,11 +194,7 @@ async fn replacing_the_newest_hit_and_refreshing_copy_mode_keeps_enter() {
         let partial = pane.results(11, false).await;
         assert_eq!(partial.search.as_ref().unwrap().index, Some(0));
         pane.copy(2, CopyModeOp::ToMatch);
-        pane.send(DataCommand::SearchStep(true));
-        let output = format!("\r\x1b[2Kdone{}\r\nalpha later", "\r\nlog".repeat(24));
-        ws.send(Message::Binary(output.into_bytes().into()))
-            .await
-            .unwrap();
+        replace_during_step(pane, &mut ws).await;
         // Refresh after the worker has consumed the replacement, still mid-scan.
         let replaced = pane
             .frame(|f| {

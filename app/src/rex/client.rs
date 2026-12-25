@@ -327,7 +327,7 @@ impl Client {
         self.claimed.retain(|block| model.terminals.contains_key(block));
         let cell = self.metrics.cell;
         for t in self.terms.values_mut() {
-            t.refresh(cell);
+            t.refresh();
             if let Some(text) = t.take_selected_text() && self.window_focused {
                 tx.copy(text);
             }
@@ -876,7 +876,7 @@ impl Client {
             A::Paste => tx.request_paste(),
             A::Find | A::FindNext | A::FindPrevious => {
                 if let Some(block) = self.find_target() && let Some(t) = self.terms.get_mut(&block) {
-                    t.find(action, &block, self.metrics.cell, tx);
+                    t.find(action, &block, tx);
                 }
             }
             A::PageUp | A::PageDown => {
@@ -1269,7 +1269,7 @@ fn cursor_look(term: &Term, focused: bool) -> CursorLook {
     // A filled cursor would paint over a one-cell match, even after the
     // keyboard returns to the program with the bar still open.
     let over_match = term.frame.as_ref().is_some_and(|frame| {
-        let (Some((x, y)), Some(results)) = (frame.cursor, &frame.search) else { return false };
+        let (Some((x, y)), Some(results)) = (frame.cursor, term.find_results()) else { return false };
         results.on_row(y as usize).iter().any(|&(a, b, _)| (a..=b).contains(&(x as usize)))
     });
     if !focused || term.search.as_ref().is_some_and(|f| f.edit.focused) || over_match {
@@ -1558,7 +1558,7 @@ mod tests {
 
     #[test]
     fn a_cropped_search_keeps_wide_characters_and_excludes_blank_space_after_a_link() {
-        use rex_rune::terminal::{Renderer, search::Controller};
+        use rex_client::terminal::{Renderer, search::{Controller, Query}};
         let mut vt = ghostty_vt::Terminal::new(ghostty_vt::TerminalOptions { cols: 48, rows: 3, ..Default::default() }).unwrap();
         vt.vt_write(&[b' '; 42]);
         vt.vt_write("界\r\n".as_bytes());
@@ -1569,8 +1569,8 @@ mod tests {
         let mut search = Controller::default();
         let mut renderer = Renderer::new().unwrap();
         let mut find = |needle: &str| {
-            search.set_needle(Some(&vt), needle.into()).unwrap();
-            while search.update(&vt).unwrap() {}
+            search.set_query(Some(&vt), Query::new(0, needle)).unwrap();
+            while search.update(&vt).unwrap().pending {}
             let mut frame = renderer.frame(&vt).unwrap();
             frame.search = search.results(&vt).unwrap();
             Arc::new(frame)
@@ -1643,8 +1643,8 @@ mod tests {
 
     #[test]
     fn find_searches_the_screen_and_scrollback_without_typing_into_the_program() {
-        use rex_rune::connection::{Connection, TerminalSender};
-        use rex_rune::terminal::{Renderer, search::Controller};
+        use rex_client::connection::{Connection, TerminalSender};
+        use rex_client::terminal::{Renderer, search::Controller};
         use rune::{Key, Runtime};
         if !crate::shard_tabs::isolated() { return; }
         let size = (480., 240.);
@@ -1669,7 +1669,6 @@ mod tests {
         let mut vt = ghostty_vt::Terminal::new(ghostty_vt::TerminalOptions { cols: 48, rows: 10, max_scrollback: 100 }).unwrap();
         vt.vt_write(b"oldest: alpha\r\nolder:                 ALPHA\r\n1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8\r\n9\r\nnewest:                                    alpha\r\n$ ");
         let mut search = Controller::default();
-        let mut copy = rex_rune::terminal::copy_mode::Controller::default();
         let revision = std::cell::Cell::new(0);
         // Run the worker's search on the commands the real input handlers sent.
         let mut work = |rt: &mut Runtime<State>| {
@@ -1679,34 +1678,22 @@ mod tests {
             for cmd in recv.try_iter() {
                 let HostCommand::Terminal { command, .. } = cmd else { continue };
                 match command {
-                    Command::Search(needle) => {
-                        search.set_needle(Some(&vt), needle).unwrap();
-                    }
+                    Command::Search(query) => search.set_query(Some(&vt), query).unwrap(),
                     Command::Selection(input) => revision.set(input.revision),
-                    Command::CopyMode(input) => {
-                        revision.set(input.revision);
-                        assert!(copy.apply(&mut vt, Some(&search), input).unwrap().accepted);
-                    }
-                    Command::SearchStep(older) => {
-                        assert!(copy.is_active());
-                        while search.update(&vt).unwrap() {}
-                        search.step(&vt, older).unwrap();
-                        copy.move_to_match(&mut vt, &search).unwrap();
-                    }
+                    Command::CopyMode(_) => panic!("Find must not enter copy mode"),
+                    Command::SearchStep(older) => search.step(older),
                     Command::Key(_) | Command::Paste(_) => panic!("input leaked to the shell"),
                     _ => {}
                 }
             }
-            while search.update(&vt).unwrap() {}
-            copy.sync(&mut vt).unwrap();
+            while search.update(&vt).unwrap().pending {}
             let mut frame = Renderer::new().unwrap().frame(&vt).unwrap();
-            frame.copy = copy.view(&vt).unwrap();
             frame.selection_revision = revision.get();
             frame.search = search.results(&vt).unwrap();
             rt.update(move |s, _| {
                 let term = s.rex.terms.get_mut("shell").unwrap();
                 term.connection.model.lock().unwrap().frame = Some(Arc::new(frame));
-                term.refresh(s.rex.metrics.cell);
+                term.refresh();
             });
             for _ in 0..8 { rt.frame(0.05); }
         };
@@ -1728,6 +1715,18 @@ mod tests {
         rt.key(paste.clone());
         work(&mut rt);
         assert_eq!(count(&rt).as_deref(), Some("1 of 3"));
+        // A partial count is not a final answer, even when it is zero.
+        for (total, expected) in [(3, "1 of 3+"), (0, "Searching…")] {
+            rt.update(move |s, _| {
+                let term = s.rex.terms.get_mut("shell").unwrap();
+                let results = Arc::make_mut(term.frame.as_mut().unwrap()).search.as_mut().unwrap();
+                results.complete = false;
+                results.total = total;
+                if total == 0 { results.index = None; }
+            });
+            rt.frame(0.05);
+            assert_eq!(count(&rt).as_deref(), Some(expected));
+        }
         // A replacement snapshot keeps the query but resets the worker's
         // selection revision. Navigation must not require another edit.
         revision.set(0);
@@ -1854,6 +1853,7 @@ mod tests {
         press(&mut rt, Key::Text("alph".into()), Mods::default());
         work(&mut rt);
         press(&mut rt, Key::Text("a".into()), Mods::default());
+        assert_eq!(count(&rt), None, "the previous query has the same number of hits");
         press(&mut rt, Key::Enter, Mods::default());
         work(&mut rt);
         work(&mut rt);

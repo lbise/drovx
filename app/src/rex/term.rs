@@ -76,6 +76,7 @@ pub struct Term {
     pub search: Option<super::find::Find>,
     /// Find next/previous can reopen this terminal's last search.
     pub last_search: String,
+    pub(super) query_id: u64,
     /// Monotonically increasing copy-mode epoch allocated on this pane.
     copy_epoch: u64,
     /// Active copy-mode epoch on this pane, if any (for defense-in-depth guards).
@@ -291,6 +292,7 @@ impl Term {
             pressed_link: None,
             search: None,
             last_search: String::new(),
+            query_id: 0,
             copy_epoch: 0,
             copy_mode_active: None,
             copy_ended_epoch,
@@ -372,7 +374,7 @@ impl Term {
         self.local_echo.poll(self.local_echo_mode, rtt, now)
     }
 
-    pub fn refresh(&mut self, cell: (f32, f32)) {
+    pub fn refresh(&mut self) {
         let (frame, generation, notice, copy_yank, copy_ended_epoch, stream_epoch, live) = {
             let mut model = self.connection.model.lock().expect("terminal model");
             (
@@ -390,9 +392,6 @@ impl Term {
         }
         self.copy_ended_epoch = self.copy_ended_epoch.max(copy_ended_epoch);
         if generation != self.restore_generation {
-            // Rex keeps the query across a fresh snapshot, but starts the
-            // replacement terminal's selection revision at zero.
-            self.selection_revision = 0;
             self.selection = None;
             self.selection_anchor = None;
             self.selecting = false;
@@ -418,7 +417,7 @@ impl Term {
             {
                 self.notice = frame.selection_error.clone();
             }
-            if frame.copy.is_some_and(|view| self.copy_mode_is_active(view.epoch)) {
+            if frame.copy.is_some() {
                 // Copy mode owns Ghostty's selection; never fall back to pointer (0, 0)
                 // selection or let visual cursor motions trigger copy_on_selection.
                 self.selection = None;
@@ -452,8 +451,6 @@ impl Term {
         self.initial_size
             .observe(frame.as_ref().map(|frame| (frame.cols, frame.rows)));
         self.frame = frame;
-        self.clear_for_find();
-        self.flush_find(cell);
     }
 
     pub fn cache_images(&mut self, cache: Option<&rune::ImageCache>) {
@@ -545,12 +542,18 @@ impl Term {
             | Command::Clear => true,
             _ => false,
         };
-        // Editing or closing Find, scrolling, or starting a selection releases
-        // the worker's match cursor before it can pull the viewport back.
-        let leave_find = matches!(command, Command::Search(_) | Command::Scroll(_) | Command::Selection(_));
-        if is_pty_input || leave_find {
-            if let Some(find) = &mut self.search { find.steps = 0; }
-            self.end_copy_mode();
+        if is_pty_input && let Some(epoch) = self.copy_mode_active.take() {
+            self.selection_revision = self.selection_revision.wrapping_add(1);
+            let _ = self
+                .connection
+                .commands
+                .try_send(Command::CopyMode(super::copy_mode::input(
+                    self.restore_generation,
+                    epoch,
+                    self.selection_revision,
+                    None,
+                    CopyModeOp::End,
+                )));
         }
         if self.local_echo_mode == LocalEcho::Off {
             return self.forward(command);
@@ -644,70 +647,6 @@ impl Term {
         self.copy_ended_epoch
     }
 
-    // The clear also stamps the first frame that can contain this query.
-    // Unlike Search, Rex drops selection events until it has a terminal.
-    pub(super) fn clear_for_find(&mut self) {
-        let Some(find) = self.search.as_mut().filter(|f| f.clear_pending) else { return };
-        {
-            let model = self.connection.model.lock().unwrap();
-            if !model.connected || model.restore_generation != self.restore_generation { return; }
-        }
-        find.clear_pending = false;
-        // This belongs to the query, not a pointer action cancelling its steps.
-        let input = self.selection_all_input(false);
-        self.forward(Command::Selection(input));
-    }
-
-    pub(super) fn step_find(&mut self, older: bool, cell: (f32, f32)) {
-        if let Some(find) = &mut self.search {
-            find.steps += if older { 1 } else { -1 };
-            self.flush_find(cell);
-        }
-    }
-
-    fn flush_find(&mut self, cell: (f32, f32)) {
-        let Some(find) = self.search.as_mut().filter(|f| !f.clear_pending) else { return };
-        let Some(frame) = &self.frame else { return };
-        // A copy cursor pins the viewport. Keep following live output until
-        // the first hit, including when a scan starts with a partial zero.
-        let current = frame.selection_revision == self.selection_revision;
-        let cursor = frame.copy.filter(|v| Some(v.epoch) == self.copy_mode_active && current);
-        let Some(results) = frame.search.as_ref().filter(|r| r.total > 0) else {
-            if cursor.is_some() { self.end_copy_mode(); }
-            return;
-        };
-        if find.steps == 0 {
-            // Output can replace the selected hit in one frame. Follow the
-            // replacement without advancing the index or undoing a manual scroll.
-            if let Some(view) = cursor && results.index.is_some() && results.selected.is_none() {
-                self.send_copy_mode(self.restore_generation, view.epoch, cell, CopyModeOp::ToMatch);
-            }
-            return;
-        }
-        if self.copy_mode_active.is_none() && !current { return; }
-        let steps = std::mem::take(&mut find.steps);
-        // Only copy mode queues SearchStep until Rex has scanned all scrollback.
-        // Keep the same epoch across repeated steps so none cancel earlier ones.
-        if self.copy_mode_active.is_none() {
-            let (generation, epoch) = self.begin_copy_mode(cell);
-            // Anchor even a visible hit before live output can push it away.
-            // Sending ToMatch later would replace the worker's pending steps.
-            self.send_copy_mode(generation, epoch, cell, CopyModeOp::ToMatch);
-        }
-        for _ in 0..steps.unsigned_abs() {
-            self.send(Command::SearchStep(steps > 0));
-        }
-    }
-
-    fn end_copy_mode(&mut self) {
-        if let Some(epoch) = self.copy_mode_active.take() {
-            self.selection_revision = self.selection_revision.wrapping_add(1);
-            self.forward(Command::CopyMode(super::copy_mode::input(
-                self.restore_generation, epoch, self.selection_revision, None, CopyModeOp::End,
-            )));
-        }
-    }
-
     pub fn copy_mode_is_active(&self, epoch: u64) -> bool {
         self.copy_mode_active == Some(epoch)
     }
@@ -744,6 +683,7 @@ impl Term {
         self.copy_wanted = None;
         self.last_selection_input = None;
         self.primary_press = None;
+        self.mouse = None;
         self.send_copy_mode(self.restore_generation, epoch, cell, CopyModeOp::Begin);
         (self.restore_generation, epoch)
     }
@@ -802,7 +742,7 @@ impl Term {
     /// reveal the selected match (its first piece if it wraps).
     pub fn display_col(&self, cell: (f32, f32)) -> usize {
         let Some(frame) = &self.frame else { return 0 };
-        let Some(found) = frame.search.as_ref().and_then(|r| r.selected) else { return 0 };
+        let Some(found) = self.find_results().and_then(|r| r.selected) else { return 0 };
         let end = if found.start.1 == found.end.1 {
             Self::match_end(&frame.cells[usize::from(found.end.1)], usize::from(found.end.0))
         } else {
@@ -812,16 +752,9 @@ impl Term {
     }
 
     pub fn display_row(&self, cell: (f32, f32)) -> usize {
-        let Some(frame) = &self.frame else { return 0 };
-        let visible = self.visible_rows(cell);
-        let start = frame.display_row_start(visible);
-        // The worker's copy crop uses the pane height at the first step.
-        // A split can shrink locally without resizing the shared terminal.
-        if frame.copy.is_some() && let Some(found) = frame.search.as_ref().and_then(|r| r.selected) {
-            let row = usize::from(found.start.1);
-            return start.clamp((row + 1).saturating_sub(visible), row);
-        }
-        start
+        self.frame
+            .as_ref()
+            .map_or(0, |f| f.display_row_start(self.visible_rows(cell)))
     }
 
     pub fn hidden_rows(&self, cell: (f32, f32)) -> usize {
@@ -1113,11 +1046,6 @@ impl Term {
     /// the selection on its terminal, so the marked rows and the text to copy arrive with
     /// its next frame; until then nothing is selected.
     pub fn select_all(&mut self) {
-        let input = self.selection_all_input(true);
-        self.send(Command::Selection(input));
-    }
-
-    fn selection_all_input(&mut self, all: bool) -> rex_client::terminal::selection::Input {
         use rex_client::terminal::selection::{Geometry, Input, Phase};
         self.selection = None;
         self.selection_anchor = None;
@@ -1127,7 +1055,7 @@ impl Term {
         let input = Input {
             generation: self.restore_generation,
             revision: self.selection_revision,
-            phase: if all { Phase::All } else { Phase::Clear },
+            phase: Phase::All,
             at: (0, 0),
             position: (0., 0.),
             geometry: Geometry {
@@ -1138,8 +1066,8 @@ impl Term {
             },
         };
         // Kept so that the next click, or anything else that clears, reaches the worker.
-        self.last_selection_input = all.then_some(input);
-        input
+        self.last_selection_input = Some(input);
+        self.send(Command::Selection(input));
     }
 
     /// Whether `copy_text` has text to give, without building it.
@@ -1900,7 +1828,7 @@ pub fn grid(key: &str, term: &Term, m: &Metrics, look: GridLook, hovered: Option
             .children(look.ime.map(|mode| ime_anchor(0., 0., mode)));
     };
     let visible = term.visible_rows(m.cell);
-    let start = term.display_row(m.cell);
+    let start = frame.display_row_start(visible);
     let colors = &look.colors;
     let body = colors.body(frame.bg, frame.bg_from_program);
     // The terminal owns the selection, so only its own rows are drawn. Guessing the range
@@ -1921,9 +1849,8 @@ pub fn grid(key: &str, term: &Term, m: &Metrics, look: GridLook, hovered: Option
                         selected_on(y + 1),
                     )
                 }),
-                search: frame
-                    .search
-                    .as_ref()
+                search: term
+                    .find_results()
                     .map(|search| search.on_row(y))
                     .unwrap_or_default(),
             };
@@ -2052,7 +1979,7 @@ pub fn grid(key: &str, term: &Term, m: &Metrics, look: GridLook, hovered: Option
         .size(cells.len() as f32 * cw, ch);
         grid = grid.child(layer);
     }
-    if let Some(view) = frame.copy.filter(|_| term.search.is_none()) {
+    if let Some(view) = frame.copy {
         let (x, y) = view.cursor;
         if let Some(cursor_look) = look.cursor
             && (y as usize) >= start
