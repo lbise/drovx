@@ -9,7 +9,7 @@ use std::sync::Arc;
 pub(super) struct Viewer {
     request: u64,
     id: String,
-    name: String,
+    source: Arc<str>,
     picture: Option<Picture>,
     full: bool,
     zoom: Option<f32>,
@@ -18,10 +18,22 @@ pub(super) struct Viewer {
 }
 
 impl Inline {
-    pub(super) fn select(&mut self, id: &str, name: &str, reading_y: Option<f32>) -> u64 {
+    pub(in crate::agent) fn reconnect(&mut self, replay: bool) {
+        let viewer = self.viewer.take();
+        self.reset();
+        if replay { self.viewer = viewer; }
+    }
+
+    // Streaming Markdown can retire a display handle. Keep the selected
+    // source for Retry, scoped to this viewer, never for automatic previews.
+    pub(super) fn selected(&self, id: &str) -> Option<Arc<str>> {
+        self.viewer.as_ref().filter(|v| v.id == id).map(|v| v.source.clone())
+    }
+
+    pub(super) fn select(&mut self, id: &str, source: Arc<str>, reading_y: Option<f32>) -> u64 {
         let request = images::revision();
         self.viewer = Some(Viewer {
-            request, id: id.into(), name: name.into(),
+            request, id: id.into(), source,
             full: self.viewer.as_ref().is_some_and(|v| v.full),
             reading_y: self.viewer.as_ref().map_or(reading_y, |v| v.reading_y),
             ..Viewer::default()
@@ -105,8 +117,9 @@ impl Viewer {
         let toggle = chat.clone();
         let close = chat.clone();
         let expand = if self.full { ("Back to chat (Esc)", "arrows-in") } else { ("Fullscreen", "arrows-out") };
+        let name = super::name(&self.source);
         let title = toolbar()
-            .child(text(self.name.clone()).font(font).color(theme.c("text")).grow(1.).min_w(0.).truncate_middle().help(self.name.clone()))
+            .child(text(name.to_owned()).font(font).color(theme.c("text")).grow(1.).min_w(0.).truncate_middle().help(name.to_owned()))
             .child(button("fullscreen", expand.0, Some(expand.1)).on_press_tx(move |s: &mut State, tx| {
                 if let Some(pane) = s.agents.get(&toggle.id) {
                     crate::rex::client::focus_agent(s, &pane.block, tx);
@@ -128,7 +141,7 @@ impl Viewer {
             let reason = self.picture.as_ref().and_then(|p| p.as_ref().err());
             status = status.child(text(reason.copied().unwrap_or("Loading image…")).font(font)
                 .color(theme.c("muted")).w_full().wrap());
-            if reason.is_some() && chat.view.lock().unwrap().inline.sources.contains_key(&self.id) {
+            if reason.is_some() {
                 let (chat, id) = (chat.clone(), self.id.clone());
                 status = status.child(button("retry", "Retry", None).fill(theme.c("surface")).on_press_tx_any(move |_| chat.inspect(&id, None)));
             }

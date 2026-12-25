@@ -702,8 +702,10 @@ function onPickerKey(e, st, K) {
   const rows = pickerRows(st);
   if (rows.length === 0) return;
   const at = pickedAt(rows);
-  if (e.chord === "up" || e.chord === "down") picker.at = (at + (e.chord === "up" ? rows.length - 1 : 1)) % rows.length;
-  else if (e.chord === "shift+enter") rows[at].ask();
+  if (e.chord === "up" || e.chord === "down") {
+    picker.at = (at + (e.chord === "up" ? rows.length - 1 : 1)) % rows.length;
+    if (picker.kind === "images") app.scrollCenter(rows[picker.at].key);
+  } else if (e.chord === "shift+enter") rows[at].ask();
   else rows[at].run();
 }
 

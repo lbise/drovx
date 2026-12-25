@@ -425,6 +425,33 @@ fn inspect_beside_chat_and_return_without_losing_the_draft_or_focus() {
     });
 }
 
+fn open_image_picker(rt: &mut Runtime<State>) {
+    let mods = Mods { ctrl: true, shift: true, ..Default::default() };
+    rt.key_with(KeyEvent { key: Key::Command('m'), mods }, rune::PhysicalKeyCode::KeyM, Some('m'));
+    settle(rt);
+    rt.paste("image");
+    settle(rt);
+    rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+    settle(rt);
+}
+
+#[test]
+fn image_picker_scrolls_to_the_keyboard_selection_and_wraps() {
+    let source = (0..12).map(|i| format!("sprites/f{i:04}.png ")).collect::<String>();
+    chat(&source, |rt, _, conv| {
+        let files = &conv.describe()["turns"][0]["parts"][0]["pictures"];
+        open_image_picker(rt);
+        for (key, i) in [(Key::Up, 11), (Key::Down, 0)] {
+            rt.key(KeyEvent { key, mods: Mods::default() });
+            settle(rt);
+            let row = format!("pick:{}", files[i]["id"].as_str().unwrap());
+            let list = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("picker-images")).unwrap().rect;
+            let (_, y) = rt.find(&row).unwrap();
+            assert!((list[1]..list[1] + list[3]).contains(&y), "{row} at {y} outside {list:?}");
+        }
+    });
+}
+
 #[test]
 fn viewer_keeps_the_reading_position_in_a_long_answer() {
     let source = format!("renders/front.png\n\n{}", "Words that wrap across the reading column. ".repeat(100));
@@ -434,15 +461,8 @@ fn viewer_keeps_the_reading_position_in_a_long_answer() {
         let top = |rt: &Runtime<State>| rt.elements().into_iter().find(|e| e.key.as_deref() == Some("t1")).unwrap().rect[1];
         let before = top(rt);
         assert!(before < 0.);
-        let mods = Mods { ctrl: true, shift: true, ..Default::default() };
-        rt.key_with(KeyEvent { key: Key::Command('m'), mods }, rune::PhysicalKeyCode::KeyM, Some('m'));
-        settle(rt);
-        rt.paste("image");
-        settle(rt);
-        for _ in 0..2 {
-            rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
-            settle(rt);
-        }
+        open_image_picker(rt);
+        rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
         wait("viewer", || { settle(rt); rt.find("viewer:check:close").is_some() });
         let during = top(rt);
         rt.click("viewer:check:close");

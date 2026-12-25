@@ -90,7 +90,9 @@ pub(super) fn mentions(text: &str) -> Vec<String> {
             paths.push(name.to_owned());
         }
     };
-    for (event, span) in Parser::new_ext(text, OPTIONS).into_offset_iter() {
+    // A bracket can split a path (or an IPv6 URL) into several text events.
+    let events = Parser::new_ext(text, OPTIONS).into_offset_iter();
+    for (event, span) in pulldown_cmark::TextMergeWithOffset::new(events) {
         if span.start < skip { continue; }
         match event {
             Event::Start(Tag::Link { .. } | Tag::Image { .. } | Tag::CodeBlock(_)) => skip = span.end,
@@ -157,6 +159,7 @@ mod tests {
         let text = "See (renders/front.png), `/tmp/a b.JPEG` and /abs/x.gif. renders/front.png\n\n\
             [a.png](https://site/b.png) https://site/c.webp ![d.png](preview:1)\n\n```\ne.png\n```";
         assert_eq!(mentions(text), ["renders/front.png", "/tmp/a b.JPEG", "/abs/x.gif"]);
+        assert_eq!(mentions("renders[2]/front.png https://[::1]/foo.png"), ["renders[2]/front.png"]);
     }
 
     #[test]
