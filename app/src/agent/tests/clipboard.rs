@@ -389,7 +389,7 @@ fn an_image_split_across_deltas_renders_and_copies_the_original_markdown() {
     let png = include_bytes!("../../../../rex-client/resources/icons/32x32/apps/dev.shuv.rex-rune.png");
     let data = base64::engine::general_purpose::STANDARD.encode(png);
     let start = format!("Before ![sample](data:image/png;base64,{}", &data[..100]);
-    let end = format!("{}) After\n\n`![literal](photo.png)`\n\n![](https://example.org/p.png) ![bad](data:image/png;base64,bad)", &data[100..]);
+    let end = format!("{} \"See [details](doc)\") After\n\n`![literal](photo.png)`\n\n![](https://example.org/p.png) ![bad](data:image/png;base64,bad)", &data[100..]);
     chat(&start, |rt, clip, conv| {
         assert!(!rt.elements().iter().any(|e| e.text.as_deref().is_some_and(|s| s.contains("base64"))));
         for (seq, update) in [

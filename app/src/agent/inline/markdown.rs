@@ -1,6 +1,6 @@
 //! Rune leaves images inside headings, links, emphasis and table cells as
 //! plain alt text. Lift them into paragraphs in the display copy only.
-use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd};
 use std::ops::Range;
 
 const OPTIONS: Options = Options::ENABLE_TABLES.union(Options::ENABLE_STRIKETHROUGH).union(Options::ENABLE_TASKLISTS);
@@ -10,29 +10,14 @@ pub(super) fn prepare(text: &str, mut register: impl FnMut(&str) -> String) -> S
     if !text.contains("![") {
         return text.to_owned();
     }
-    // Only complete the parser's input. A span consuming our suffix is an
-    // interrupted destination; never read its prefix or print its payload.
-    let tail = text.rsplit_once("](").map_or("", |(_, s)| s.trim_start());
-    let title = tail.split_once(char::is_whitespace).map_or("", |(_, s)| s.trim());
-    let unfinished = |open: char, close: char| title.strip_prefix(open).is_some_and(|rest| {
-        rest.strip_suffix(close).is_none_or(|before| before.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1)
-    });
-    // A space keeps a trailing backslash from escaping the synthetic delimiter.
-    let suffix = if tail.starts_with('<') && !tail.contains('>') { ">)" }
-        else if unfinished('"', '"') { " \")" }
-        else if unfinished('\'', '\'') { " ')" }
-        else if unfinished('(', ')') { " ))" }
-        else { ")" };
-    let source = format!("{text}{suffix}");
+    let source = parser_input(text);
+    let mut events = Parser::new_ext(&source, OPTIONS).into_offset_iter();
     let mut edits: Vec<Edit> = Vec::new();
     let mut wrapper = 0;
-    let mut image_end = 0;
     let mut cells = Vec::new();
     let (mut columns, mut first) = (0, 0);
-    for (event, span) in Parser::new_ext(&source, OPTIONS).into_offset_iter() {
-        if (span.start < image_end || span.start >= text.len()) && !matches!(event, Event::End(TagEnd::Table)) {
-            continue;
-        }
+    while let Some((event, span)) = events.next() {
+        if span.start >= text.len() { continue; }
         let end = span.end.min(text.len());
         match event {
             Event::Start(Tag::Table(align)) => {
@@ -63,11 +48,16 @@ pub(super) fn prepare(text: &str, mut register: impl FnMut(&str) -> String) -> S
             Event::Start(Tag::Heading { .. } | Tag::Emphasis | Tag::Strong | Tag::Strikethrough | Tag::Link { .. }) => {
                 wrapper = wrapper.max(end);
             }
-            Event::Start(Tag::Image { dest_url, .. }) => {
-                image_end = span.end;
-                let raw = &source[span.clone()];
-                let Some(close) = raw.rfind("](") else { continue };
-                let alt = &raw[2..close];
+            Event::Start(Tag::Image { link_type: LinkType::Inline, dest_url, .. }) => {
+                // The children cover exactly the label, excluding the destination
+                // and title. This is the same for partial and complete images.
+                let start = span.start + 2;
+                let mut close = start;
+                for (child, range) in events.by_ref() {
+                    if range == span && matches!(child, Event::End(TagEnd::Image)) { break; }
+                    close = range.end;
+                }
+                let alt = &source[start..close];
                 let id = register(if span.end > text.len() { "" } else { &dest_url });
                 let preview = format!("![{alt}]({id})");
                 if wrapper >= end {
@@ -83,6 +73,33 @@ pub(super) fn prepare(text: &str, mut register: impl FnMut(&str) -> String) -> S
         }
     }
     apply(text, 0..text.len(), &mut edits)
+}
+
+// Complete only the parser's input. Try the other delimiters only if
+// Markdown still sees an unmatched image opener. Prefer the outermost
+// interrupted image: its title can itself contain links or image syntax.
+fn parser_input(text: &str) -> String {
+    let mut source = String::with_capacity(text.len() + 3);
+    source.push_str(text);
+    let mut best = (text.len(), "");
+    for ending in [")", ">)", " \")", " ')", " ))"] {
+        source.truncate(text.len());
+        source.push_str(ending);
+        let mut unmatched = false;
+        for (event, span) in Parser::new_ext(&source, OPTIONS).into_offset_iter() {
+            match event {
+                Event::Text(s) if s.as_ref() == "![" => unmatched = true,
+                Event::Start(Tag::Image { .. }) if span.end > text.len() && span.start < best.0 => {
+                    best = (span.start, ending);
+                }
+                _ => {}
+            }
+        }
+        if !unmatched { return source; }
+    }
+    source.truncate(text.len());
+    source.push_str(best.1);
+    source
 }
 
 fn apply(text: &str, span: Range<usize>, edits: &mut [Edit]) -> String {
@@ -117,16 +134,23 @@ mod tests {
     #[test]
     fn stopping_anywhere_in_a_title_never_exposes_the_image_data() {
         let url = "data:image/png;base64,AAAA";
-        for (src, title) in [(url.to_owned(), r#""one ) \"two\"""#), (format!("<{url}>"), "'pic'"), (url.to_owned(), "(pic)")] {
-            let text = format!("![chart]({src} {title})");
-            for n in "![chart](".len()..text.len() {
+        for (label, src, title) in [
+            ("chart", url.to_owned(), r#""See [details](doc)""#),
+            ("chart", url.to_owned(), r#""See ![details](doc)""#),
+            (r"nested [link](x) \] label", url.to_owned(), r#""one ) \"two\"""#),
+            ("chart", format!("<{url}>"), "'pic'"),
+            ("chart", url.to_owned(), "(pic)"),
+        ] {
+            let prefix = format!("![{label}](");
+            let text = format!("{prefix}{src} {title})");
+            for n in prefix.len()..text.len() {
                 let shown = prepare(&text[..n], |s| {
                     assert_eq!(s, "");
                     "fallback".into()
                 });
-                assert_eq!(shown, "![chart](fallback)", "{}", &text[..n]);
+                assert_eq!(shown, format!("{prefix}fallback)"), "{}", &text[..n]);
             }
-            assert_eq!(prepare(&text, |s| { assert_eq!(s, url); "loaded".into() }), "![chart](loaded)");
+            assert_eq!(prepare(&text, |s| { assert_eq!(s, url); "loaded".into() }), format!("{prefix}loaded)"));
         }
     }
 
