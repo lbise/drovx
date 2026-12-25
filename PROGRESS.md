@@ -1,13 +1,13 @@
 # drovx · 25 December 2026
 
-**Priority: restore the reading position in agent chats.** Four independent changes for maintainer review. **No automatic merges.** Last change: 11:58 UTC. Refresh this page for updates.
+**Priority: restore the reading position in agent chats.** Four independent changes for maintainer review. **No automatic merges.** Last change: 11:59 UTC. Refresh this page for updates.
 
 | Ticket | Work | Pull request · head | Independent review | Linux CI |
 | --- | --- | --- | --- | --- |
 | [#45 · Agent reading position](https://github.com/lbise/drovx/issues/45) | Focused tests requested | — | Not started | — |
 | [#42 · SSH host nicknames](https://github.com/lbise/drovx/issues/42) | PR open | [#87](https://github.com/lbise/drovx/pull/87) · [`f096864`](https://github.com/lbise/drovx/commit/f0968648cf0d49de20e87072e93aa045ade9f7cc) | Awaiting first review | [In progress](https://github.com/lbise/drovx/actions/runs/51781267982/job/160081047073) |
 | [#24 · @file completion in chat](https://github.com/lbise/drovx/issues/24) | Paused · build capacity | — | Not started | — |
-| [#19 · Themed shard charts](https://github.com/lbise/drovx/issues/19) | Focused tests requested | — | Not started | — |
+| [#19 · Themed shard charts](https://github.com/lbise/drovx/issues/19) | Workspace checks requested | — | Not started | — |
 
 ## What to check
 
@@ -19,10 +19,11 @@
 ## Local verification
 
 - **#45:** Reproduced the jump in a failing headless test. Two focused checks now pass with the first implementation; broader verification is still in progress.
-- **#42:** Nickname and Settings checks passed. A full run exposed a test comparing the agent-host executable path through a symlink. The focused test passed with a canonical build path; rerunning the entire workspace before publishing.
+- **#42:** Workspace tests and strict Clippy passed using the canonical build path. Checked editing and clearing, duplicate-name routing, and simulated connected clients. No external SSH session.
 
 ## Activity · UTC
 
+- 11:59 · #19: Workspace checks requested
 - 11:58 · #42: PR open · [#87](https://github.com/lbise/drovx/pull/87) · [`f096864`](https://github.com/lbise/drovx/commit/f0968648cf0d49de20e87072e93aa045ade9f7cc) · Awaiting first review · [In progress](https://github.com/lbise/drovx/actions/runs/51781267982/job/160081047073)
 - 11:56 · #19: Focused tests requested
 - 11:09 · #42: Workspace checks requested
