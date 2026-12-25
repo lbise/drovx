@@ -176,6 +176,31 @@ ui.box({ key: "field", w: "full", fill: "surface", border: "border", borderWidth
 ]);
 ```
 
+**Charts**: `ui.chart({ kind, data, color, label, w, h })` draws one series in array order. Use `"line"` for a trend, `"bar"` for comparisons from zero (negative values go below it), or `"sparkline"` for a small trend without axes. `color` is a theme name (default `"blue"`), never hex. Give the chart a descriptive `label` for screen readers.
+
+Pass finite numbers or `{ label, value }` points. Hover a column for its label (otherwise its position, starting at 1) and value. Up to eight labelled points also show their labels below the plot. An empty array shows “No data”. Aggregate longer series in the helper first (maximum 1024 points). Width defaults to `"full"`, height to 144 points (32 for a sparkline); use the usual layout props to change them.
+
+```js
+const ui = require("@rune/ui");
+const kit = require("@drovx/kit");
+
+const data = [
+  { label: "Mon", value: 18 }, { label: "Tue", value: 11 },
+  { label: "Wed", value: 15 }, { label: "Thu", value: 9 },
+  { label: "Fri", value: 12 },
+];
+
+module.exports = {
+  render() {
+    return kit.panel({ title: "Build times (min)" }, [
+      ui.chart({ kind: "line", data, label: "Build minutes by day" }),
+      ui.chart({ kind: "bar", data, color: "violet", label: "Build minutes by day" }),
+      ui.chart({ kind: "sparkline", data, w: 120, h: 28, label: "Build times" }),
+    ]);
+  },
+};
+```
+
 **Images**: `ui.image({ src, label, maxW, maxH, radius, key })` draws a picture (PNG, JPEG, GIF, WebP, BMP, SVG). `src` is a `data:` URL (`data:image/png;base64,...`) or the absolute path of a file (a helper script can download one and print its path). It is as wide as its container allows, up to its own size in points or `maxW`, at its own aspect ratio, and no taller than `maxH` (default 480). `label` describes it for screen readers. A picture that cannot be read draws a short note saying why. Decoding happens once per picture; give it `key` in a list.
 
 ```js
@@ -225,7 +250,6 @@ then read the PNG whose path it prints. It starts a second drovx, offscreen, on 
 ## Limits
 
 - `render` and handlers have a 250 ms budget and the shard 64 MB; heavy work belongs in the helper script.
-- Not available to shards yet: **charts** (a helper script can draw one to a PNG for `ui.image`). If a request needs something missing, say so and propose the closest thing possible today, rather than faking it.
 - One shard is one panel. Several related panels are several shards.
 
 ## Done means

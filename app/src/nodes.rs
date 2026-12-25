@@ -1,4 +1,4 @@
-//! `@rune/ui` nodes drovx adds for every shard: `ui.markdown`, `ui.input` and `ui.image`.
+//! `@rune/ui` nodes drovx adds for every shard: `ui.markdown`, `ui.input`, `ui.image` and [`ui.chart`](chart).
 //!
 //! - `ui.markdown(source, { streaming, selectable, onCopyCode, copiedCode })`: Markdown as rune-kit draws it (headings,
 //!   lists, tables, code with highlighting, ```diff fences, ```mermaid diagrams), in the theme's
@@ -26,6 +26,8 @@
 //! A field's text, caret and selection live in the app's state (`State::inputs`, what Rune edits);
 //! the node draws from a copy kept beside it ([`EDITS`]), refreshed after each edit. A `value` the
 //! shard changes (cleared after a send) replaces the field's text at its next edit or focus.
+
+pub mod chart;
 
 use std::cell::RefCell;
 use std::collections::HashMap;

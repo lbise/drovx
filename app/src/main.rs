@@ -829,6 +829,10 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     let t = s.theme();
     cx.foreground(t.c("text"));
+    // Rune draws all help, including chart values, with one look per window.
+    cx.help_look(rune::HelpLook::system(s.dark)
+        .fill(t.c("popover")).ink(t.c("text")).ring(1., t.c("border"))
+        .font(s.settings.metadata_font()));
     if s.only.is_some() {
         let panel = col().w_full().h_full().fill(t.c("canvas"));
         let body = s.shards[0].script.view(cx);
