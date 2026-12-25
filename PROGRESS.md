@@ -1,13 +1,13 @@
 # drovx · 25 December 2026
 
-**Priority: restore the reading position in agent chats.** Four independent changes for maintainer review. **No automatic merges.** Last change: 11:42 UTC. Refresh this page for updates.
+**Priority: restore the reading position in agent chats.** Four independent changes for maintainer review. **No automatic merges.** Last change: 11:56 UTC. Refresh this page for updates.
 
 | Ticket | Work | Pull request · head | Independent review | Linux CI |
 | --- | --- | --- | --- | --- |
 | [#45 · Agent reading position](https://github.com/lbise/drovx/issues/45) | Focused tests requested | — | Not started | — |
 | [#42 · SSH host nicknames](https://github.com/lbise/drovx/issues/42) | Workspace checks requested | — | Not started | — |
 | [#24 · @file completion in chat](https://github.com/lbise/drovx/issues/24) | Paused · build capacity | — | Not started | — |
-| [#19 · Themed shard charts](https://github.com/lbise/drovx/issues/19) | Paused · build capacity | — | Not started | — |
+| [#19 · Themed shard charts](https://github.com/lbise/drovx/issues/19) | Focused tests requested | — | Not started | — |
 
 ## What to check
 
@@ -23,6 +23,7 @@
 
 ## Activity · UTC
 
+- 11:56 · #19: Focused tests requested
 - 11:09 · #42: Workspace checks requested
 - 11:05 · #45: Focused tests requested
 - 11:03 · #42: Focused tests requested
