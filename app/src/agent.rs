@@ -175,10 +175,15 @@ fn saved_id(chat: &ChatState) -> Option<&str> {
     chat.meta.as_ref()?.get(CONVERSATION)?["id"].as_str()
 }
 
-fn same_history(old: &ChatState, new: &ChatState) -> bool {
-    // The URI names the block, and past-N turn IDs repeat across conversations.
-    if let Some(id) = saved_id(old) {
-        return saved_id(new) == Some(id);
+fn same_history(old: &ChatState, new: &ChatState, awaiting_save: bool) -> bool {
+    // A tree jump can reuse both the saved ID and past-N keys. Compare overlapping
+    // prompts; a restarting host can initially send an empty or partial snapshot.
+    fn prompts(c: &ChatState) -> impl Iterator<Item = &str> {
+        c.turns.iter().map(|t| t.message.text.as_str())
+            .chain(c.active_turn.iter().map(|t| t.message.text.as_str()))
+    }
+    if !awaiting_save && let Some(id) = saved_id(old) {
+        return saved_id(new) == Some(id) && prompts(old).zip(prompts(new)).all(|(a, b)| a == b);
     }
     // An unsaved first prompt may still be streaming (or just finished) on reconnect.
     fn first(c: &ChatState) -> Option<(&str, Option<&str>, &str)> {
@@ -195,6 +200,8 @@ pub struct View {
     pub chat: Option<ChatState>,
     /// Unlike image handles, the reading position survives a snapshot of the same conversation.
     transcript: u64,
+    /// After New/Fork the host still reports the previous resumable ID until the first save.
+    awaiting_save: bool,
     /// The root channel: the agent and the models it can use.
     pub root: Option<RootState>,
     /// The last server sequence seen (for `reconnect`).
@@ -358,7 +365,7 @@ impl View {
         }
         if let Some(run) = r["_meta"]["drovx/instance"].as_str() {
             // Without a saved ID an identical first prompt on a new host is not proof of identity.
-            if run != self.instance && self.chat.as_ref().is_some_and(|c| saved_id(c).is_none()) {
+            if run != self.instance && (self.awaiting_save || self.chat.as_ref().is_some_and(|c| saved_id(c).is_none())) {
                 self.transcript = images::revision();
             }
             self.instance = run.to_owned();
@@ -409,8 +416,11 @@ impl View {
         {
             let uri = s["resource"].as_str().unwrap_or(&self.chat_uri);
             self.images.history = images::revision();
-            if uri != self.chat_uri || !self.chat.as_ref().is_some_and(|old| same_history(old, &chat)) {
+            if uri != self.chat_uri || !self.chat.as_ref().is_some_and(|old| same_history(old, &chat, self.awaiting_save)) {
                 self.transcript = self.images.history;
+                self.awaiting_save = false;
+            } else if self.chat.as_ref().and_then(saved_id) != saved_id(&chat) {
+                self.awaiting_save = false;
             }
             self.chat_uri = uri.to_owned();
             self.inline.reset();
@@ -475,15 +485,19 @@ impl View {
         let Some(chat) = &mut self.chat else { return };
         let _ = ahp::reducers::apply_action_to_chat(chat, &env.action);
         if let StateAction::Unknown(raw) = &env.action {
-            if raw["type"] == CONVERSATION && saved_id(chat).is_some_and(|id| raw["id"] != id) {
-                self.transcript = images::revision();
+            if raw["type"] == CONVERSATION {
+                if !self.awaiting_save && saved_id(chat).is_some_and(|id| raw["id"] != id) {
+                    self.transcript = images::revision();
+                }
+                self.awaiting_save = false;
             }
             apply_drovx(chat, raw);
             if raw["type"] == "drovx/conversationChanged" {
                 self.images.history = images::revision();
-                if raw["reason"] != "restart" || saved_id(chat).is_none() {
+                if raw["reason"] != "restart" || self.awaiting_save || saved_id(chat).is_none() {
                     self.transcript = self.images.history;
                 }
+                self.awaiting_save = matches!(raw["reason"].as_str(), Some("new" | "fork" | "resume"));
                 self.inline.reset();
                 self.images.sending.clear();
                 // A prompt in flight went to the conversation left; the list's current one changed.

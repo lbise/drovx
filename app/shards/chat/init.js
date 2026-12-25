@@ -1759,6 +1759,7 @@ function goToMessage(st, by) {
   const at = focusTurn == null ? ids.length : ids.indexOf(focusTurn);
   const next = Math.max(0, Math.min(ids.length, (at < 0 ? ids.length : at) + by));
   if (next === ids.length) return jumpToLatest(st);
+  latest = 0; // This message jump supersedes even an unfinished glide to Latest.
   focusTurn = ids[next];
   app.scrollCenter(`u:${st.id}:${focusTurn}`);
 }

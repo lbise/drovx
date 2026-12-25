@@ -101,9 +101,10 @@ pub fn transcript() -> HostNode {
             column.push_child(row.drawn_rect_into(&rect));
         }
         let layout = Rc::new(Layout { viewport: Live::new([0.; 4]), rows });
-        let (last, current) = (saved.clone(), layout.clone());
+        let last = saved.clone();
         let (saved, attempt) = (saved.clone(), attempt.clone());
-        let column = column.key(format!("history:{}", attempt.get()))
+        let column_key = format!("history:{}", attempt.get());
+        let column = column.key(column_key.clone())
             .on_mount(move |_: &mut State, tx| {
                 tx.live_only();
                 let last = last.borrow();
@@ -113,11 +114,17 @@ pub fn transcript() -> HostNode {
                     let [_, y, _, h] = rect.get();
                     y + h > top
                 });
-                if let Some((id, rect)) = anchor && current.rows.iter().any(|(k, _)| k == id) {
-                    tx.scroll_key_to(format!("{key}/{id}"), rect.get()[1] - top);
-                } else {
-                    tx.scroll_to_instant(&key, 0., p.offset);
-                }
+                let Some((id, rect)) = anchor else { return tx.scroll_to_instant(&key, 0., p.offset) };
+                let (row, at) = (format!("{key}/{column_key}/{id}"), rect.get()[1] - top);
+                let (key, offset) = (key.clone(), p.offset);
+                tx.read_layout(row.clone(), move |_: &mut State, now, tx| {
+                    // Widening can shorten an answer past the old inset. Show its start then.
+                    if let Some([_, _, _, height]) = now {
+                        tx.scroll_key_to(row, if -at < height { at } else { 0. });
+                    } else {
+                        tx.scroll_to_instant(key, 0., offset);
+                    }
+                });
             });
         let viewport = viewport.child(column).drawn_rect_into(&layout.viewport)
             .chain_scroll_offset(move |pos| {
@@ -134,7 +141,7 @@ pub fn transcript() -> HostNode {
                     return;
                 }
                 // Navigating away during a Latest glide should finish it, not save a halfway point.
-                let jumping = saved.as_ref().is_some_and(|p| p.history == history && (p.jumping || p.latest != latest))
+                let jumping = latest != 0. && saved.as_ref().is_some_and(|p| p.history == history && (p.jumping || p.latest != latest))
                     && pos.source != rune::ScrollSource::Direct;
                 *saved = (pos.max[1] - pos.offset[1] > 0.5).then(|| Place {
                     history, revision, latest, jumping, offset: pos.offset[1], layout: layout.clone(),
