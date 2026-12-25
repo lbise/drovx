@@ -371,7 +371,16 @@ fn reconnect_preserves_the_saved_history_but_replacements_start_at_the_end() {
         rt.frame(0.016);
         assert_eq!(top(rt, "check"), inside);
         show(rt, "away");
-        // A legacy client outside the replay buffer gets a branch replacement only as a snapshot.
+        // The saved session failed to load. A retry opened a fresh chat on the same host.
+        snap["state"]["_meta"]["drovx/history"]["generation"] = json!(12);
+        snap["state"]["_meta"]["drovx/conversation"]["id"] = json!("fresh");
+        reconnect(&snap, "run3");
+        show(rt, "session");
+        assert_eq!(rt.scroll_pinned(&viewport("check")), Some(true));
+        settle(rt);
+        read(rt, "check", 470.);
+        show(rt, "away");
+        // A legacy host outside the replay buffer sends a branch replacement only as a snapshot.
         snap["state"]["_meta"].as_object_mut().unwrap().remove("drovx/history");
         snap["state"]["activeTurn"]["message"]["text"] = json!("different branch");
         reconnect(&snap, "run3");

@@ -1370,10 +1370,14 @@ fn a_conversation_the_agent_cannot_find_is_not_offered_to_rex_again() {
     assert!(why.ends_with(&format!("No session found matching '{SESSION}'")), "the pane says why: {why}");
     assert!(osc(&h.terminal(), "7577").is_empty(), "nothing for Rex to bring back");
     c.dispatch(1, json!({ "type": "drovx/restartAgent" }));
+    let switch = c.until("switch to a fresh conversation", |e| kind(e) == "drovx/conversationChanged");
     c.until("the agent starting again", |e| matches!(&e.action, StateAction::Unknown(a) if a["type"] == "drovx/agent" && a["state"] == "starting"));
     c.wait("the agent ending again", |c| agent_report(c)["state"] == "exited");
     assert!(h.terminal().contains("starting the agent again on a new conversation"), "not on the one it cannot find: {}", h.terminal());
     assert_eq!(c.chat().meta.as_ref().unwrap()["drovx/conversation"]["id"], Value::Null, "nor does drovx keep it");
+    let mut late = Client::connect(&h.socket, "after-failed-resume");
+    late.open();
+    assert_eq!(late.chat().meta.as_ref().unwrap()["drovx/history"]["generation"], switch.server_seq, "the missing session's generation must not survive");
 }
 
 // ---- Model and thinking level ------------------------------------------------------------------
