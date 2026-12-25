@@ -5,8 +5,8 @@
 | Ticket | Work | Pull request · head | Independent review | Linux CI |
 | --- | --- | --- | --- | --- |
 | [#45 · Agent reading position](https://github.com/lbise/drovx/issues/45) | Workspace checks requested | — | Not started | — |
-| [#42 · SSH host nicknames](https://github.com/lbise/drovx/issues/42) | PR open | [#87](https://github.com/lbise/drovx/pull/87) · [`f096864`](https://github.com/lbise/drovx/commit/f0968648cf0d49de20e87072e93aa045ade9f7cc) | Round 1 · no findings | [Success](https://github.com/lbise/drovx/actions/runs/51781267982/job/160086830075) |
-| [#24 · @file completion in chat](https://github.com/lbise/drovx/issues/24) | Paused · build capacity | — | Not started | — |
+| [#42 · SSH host nicknames](https://github.com/lbise/drovx/issues/42) | Ready to merge | [#87](https://github.com/lbise/drovx/pull/87) · [`f096864`](https://github.com/lbise/drovx/commit/f0968648cf0d49de20e87072e93aa045ade9f7cc) | Round 1 · no findings | [Success](https://github.com/lbise/drovx/actions/runs/51781267982/job/160086830075) |
+| [#24 · @file completion in chat](https://github.com/lbise/drovx/issues/24) | Implementation · build requested | — | Not started | — |
 | [#19 · Themed shard charts](https://github.com/lbise/drovx/issues/19) | Workspace checks requested | — | Not started | — |
 
 ## What to check
@@ -24,6 +24,8 @@
 
 ## Activity · UTC
 
+- 12:25 · #24: Implementation · build requested
+- 12:25 · #42: Ready to merge
 - 12:25 · #42: [Success](https://github.com/lbise/drovx/actions/runs/51781267982/job/160086830075)
 - 12:23 · #45: Workspace checks requested
 - 12:12 · #42: [In progress](https://github.com/lbise/drovx/actions/runs/51781267982/job/160086830075)
