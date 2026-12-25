@@ -121,6 +121,12 @@ pub fn dismiss_picker(s: &mut State, tx: &mut rune::Tx) {
     }
 }
 
+// JavaScript strings and AHP count UTF-16 units; Rune's selections count bytes.
+fn caret(edit: &TextEdit) -> Data {
+    let (start, end) = edit.range();
+    if start == end { Data::Number(edit.text[..end].encode_utf16().count() as f64) } else { Data::Nil }
+}
+
 /// `ui.input`, in the settings' interface font at the text size.
 pub fn input(size: f32, owner: String, chat: Option<String>) -> HostNode {
     HostNode::new("input", move |a| {
@@ -130,6 +136,14 @@ pub fn input(size: f32, owner: String, chat: Option<String>) -> HostNode {
             && edit.text != value
         {
             let mut fresh = TextEdit::new(value);
+            if let Some(caret) = a.number("caret") {
+                let mut units = 0;
+                let at = value.char_indices().find(|(_, c)| {
+                    units += c.len_utf16();
+                    units > caret as usize
+                }).map_or(value.len(), |(i, _)| i);
+                fresh.set_caret(at);
+            }
             fresh.focused = edit.focused;
             edit = fresh;
             EDITS.with(|m| m.borrow_mut().insert(key.clone(), edit.clone()));
@@ -148,6 +162,7 @@ pub fn input(size: f32, owner: String, chat: Option<String>) -> HostNode {
             }
         };
         let selection = redraw.clone();
+        let moved = a.press_later("onSelection");
         let change = a.press_later("onChange");
         let submit = a.press_later("onSubmit");
         let placeholder = a.string("placeholder").unwrap_or("").to_owned();
@@ -161,7 +176,13 @@ pub fn input(size: f32, owner: String, chat: Option<String>) -> HostNode {
             .placeholder(placeholder, color("muted"))
             .caret(color("accent"), color("accent").alpha(0.32))
             .on_edit(move |s: &mut State| self::edit(s, &k1))
-            .on_input_selection(move |s: &mut State, _| selection(s, &k2))
+            .on_input_selection(move |s: &mut State, tx| {
+                selection(s, &k2);
+                if let Some(p) = &moved {
+                    let at = caret(self::edit(s, &k2));
+                    p.run(s, tx, vec![("caret", at)]);
+                }
+            })
             .on_focus_change({
                 let k = key.clone();
                 move |s: &mut State, focused, _| {
@@ -177,8 +198,9 @@ pub fn input(size: f32, owner: String, chat: Option<String>) -> HostNode {
             .on_input_change(move |s: &mut State, tx| {
                 mirror(s, &k3);
                 if let Some(p) = &change {
-                    let value = s.inputs.get(&k3).map(|e| e.text.clone()).unwrap_or_default();
-                    p.run(s, tx, vec![("value", Data::String(value))]);
+                    let e = self::edit(s, &k3);
+                    let args = vec![("value", Data::String(e.text.clone())), ("caret", caret(e))];
+                    p.run(s, tx, args);
                 }
             });
         let k4 = key.clone();
@@ -245,7 +267,7 @@ pub fn input(size: f32, owner: String, chat: Option<String>) -> HostNode {
         }
         Ok(field)
     })
-    .props(|p| matches!(p, "key" | "value" | "placeholder" | "label" | "onChange" | "onSubmit" | "onHeight" | "acceptImages" | "keys" | "onKey" | "newlineOnEnter" | "disabled"))
+    .props(|p| matches!(p, "key" | "value" | "placeholder" | "label" | "onChange" | "caret" | "onSelection" | "onSubmit" | "onHeight" | "acceptImages" | "keys" | "onKey" | "newlineOnEnter" | "disabled"))
 }
 
 /// Decoded pictures, by their `src`, so a redraw does not decode them again.
