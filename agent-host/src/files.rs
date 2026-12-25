@@ -48,6 +48,10 @@ fn rules(dir: &Path) -> Option<Gitignore> {
     builder.build().ok()
 }
 
+fn ignored(active: &[Gitignore], path: &Path, dir: bool) -> bool {
+    active.iter().rev().map(|r| r.matched(path, dir)).find(|m| !m.is_none()).is_some_and(|m| m.is_ignore())
+}
+
 fn search(cwd: &Path, token: &str, mut cancelled: impl FnMut() -> bool) -> Vec<Value> {
     let quoted = token.starts_with("@\"");
     let query = &token[if quoted { 2 } else { 1 }..];
@@ -55,8 +59,13 @@ fn search(cwd: &Path, token: &str, mut cancelled: impl FnMut() -> bool) -> Vec<V
     let query = query.strip_prefix("./").unwrap_or(query).to_lowercase();
     // Load parent rules only within this repository. A standalone pane is its own root.
     let root = cwd.ancestors().find(|p| p.join(".git").exists()).unwrap_or(cwd);
-    let mut active: Vec<_> = cwd.ancestors().skip(1).take_while(|p| p.starts_with(root)).filter_map(rules).collect();
-    active.reverse();
+    let parents: Vec<_> = cwd.ancestors().skip(1).take_while(|p| p.starts_with(root)).collect();
+    let mut active = Vec::new();
+    // Descend just as the walk does: a negation cannot reopen an excluded parent.
+    for parent in parents.into_iter().rev() {
+        if ignored(&active, parent, true) { return Vec::new(); }
+        active.extend(rules(parent));
+    }
     let mut walk = walkdir::WalkDir::new(cwd).into_iter();
     // Bound both memory and the SSH reply, not which files can match.
     let mut best = BinaryHeap::new();
@@ -69,10 +78,7 @@ fn search(cwd: &Path, token: &str, mut cancelled: impl FnMut() -> bool) -> Vec<V
         while active.last().is_some_and(|r| !path.starts_with(r.path())) {
             active.pop();
         }
-        let ignored = active.iter().rev().map(|r| {
-            if entry.depth() == 0 { r.matched_path_or_any_parents(path, dir) } else { r.matched(path, dir) }
-        }).find(|m| !m.is_none()).is_some_and(|m| m.is_ignore());
-        if entry.file_name() == ".git" || ignored {
+        if entry.file_name() == ".git" || ignored(&active, path, dir) {
             if dir { walk.skip_current_dir(); }
             continue;
         }

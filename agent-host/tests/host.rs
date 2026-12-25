@@ -834,6 +834,15 @@ fn file_search_stops_at_the_repository_and_does_not_follow_ignore_links_or_pipes
     assert_eq!(completions(&mut c, "@alpha"), ["alpha.txt"]);
     assert!(completions(&mut c, "@beta").is_empty());
 
+    let nested = host_in(&repo.join("build/keep"), json!({}), None, &[], &[]);
+    std::fs::write(nested.dir.join("gamma.txt"), "").unwrap();
+    let mut inside = Client::connect(&nested.socket, "excluded");
+    inside.open();
+    std::fs::write(repo.join(".gitignore"), "build/\n!build/keep/\n").unwrap();
+    assert!(completions(&mut inside, "@gamma").is_empty(), "an exception cannot unignore a child of an excluded directory");
+    std::fs::write(repo.join(".gitignore"), "build/*\n!build/keep/\n").unwrap();
+    assert_eq!(completions(&mut inside, "@gamma"), ["gamma.txt"]);
+
     let rules = sub.join(".gitignore");
     std::os::unix::fs::symlink(outer.dir.join(".gitignore"), &rules).unwrap();
     assert_eq!(completions(&mut c, "@gamma"), ["gamma.txt"]);
