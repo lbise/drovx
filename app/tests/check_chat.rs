@@ -588,6 +588,9 @@ fn file_mentions_complete_only_the_token_at_the_caret_and_escape_keeps_the_text(
     let undo = || (json!({ "type": "key", "name": "z", "ctrl": true, "cmd": true }), 0.5);
     let (_, tree) = play("files-undo", &rec, &[typed("See !"), key("ArrowLeft"), typed("@ma"), key("Tab"), undo(), typed("x")]);
     assert_eq!(composer_text(&tree), "See @max!", "undo restores the token and its caret");
+    let redo = (json!({ "type": "key", "name": "z", "ctrl": true, "cmd": true, "shift": true }), 0.5);
+    let (_, tree) = play("files-redo", &rec, &[typed("See !"), key("ArrowLeft"), typed("@ma"), key("Tab"), undo(), redo, typed("x")]);
+    assert_eq!(composer_text(&tree), "See src/main.rs x!", "redo restores the caret beside the inserted path");
     let (_, tree) = play("files-history", &rec, &[typed("See @ma"), key("Tab"), undo(), undo()]);
     assert!(composer_text(&tree).len() < "See @ma".len());
     let (stdout, tree) = play("files-dismiss", &rec, &[typed("a@b.org @m"), key("Escape")]);
