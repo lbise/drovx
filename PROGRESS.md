@@ -1,6 +1,6 @@
 # drovx · 25 December 2026
 
-**#89 is ready for the maintainer.** Chart follow-up underway. Last update: 18:54 UTC.
+**#89 and #91 are ready for the maintainer to merge.** CI and independent review passed for each final head. No unresolved threads. Final snapshot. Last update: 18:54 UTC.
 
 | Ticket | Work | Pull request · head | Independent review | Linux CI |
 | --- | --- | --- | --- | --- |
@@ -8,7 +8,7 @@
 | [#42 · SSH host nicknames](https://github.com/lbise/drovx/issues/42) | Merged | [#87](https://github.com/lbise/drovx/pull/87) · [`f096864`](https://github.com/lbise/drovx/commit/f0968648cf0d49de20e87072e93aa045ade9f7cc) | Round 1 · no findings | [Success](https://github.com/lbise/drovx/actions/runs/51781267982/job/160086830075) |
 | [#24 · @file completion in chat](https://github.com/lbise/drovx/issues/24) | Merged | [#90](https://github.com/lbise/drovx/pull/90) · [`920d1f8`](https://github.com/lbise/drovx/commit/920d1f8eb62e8db617c1e861176f54f483fc79e0) | Round 3 · no findings | [Success](https://github.com/lbise/drovx/actions/runs/51820465309/job/160205974268) |
 | [#19 · Themed shard charts](https://github.com/lbise/drovx/issues/19) | Merged | [#88](https://github.com/lbise/drovx/pull/88) · [`dedba69`](https://github.com/lbise/drovx/commit/dedba69aed8e5b81d9d82e31dfbd59793955143a) | Post-merge · two findings | [Success](https://github.com/lbise/drovx/actions/runs/51786108912/job/160096494536) |
-| [#88 · Chart follow-up](https://github.com/lbise/drovx/issues/88) | Reviewed · waiting for CI | [#91](https://github.com/lbise/drovx/pull/91) · [`194ff3e`](https://github.com/lbise/drovx/commit/194ff3e6e5f997a78fd529a7ad378fa41b956972) | Round 2 · no findings | [Success](https://github.com/lbise/drovx/actions/runs/51830877171/job/160239298827) |
+| [#88 · Chart follow-up](https://github.com/lbise/drovx/issues/88) | Ready to merge | [#91](https://github.com/lbise/drovx/pull/91) · [`194ff3e`](https://github.com/lbise/drovx/commit/194ff3e6e5f997a78fd529a7ad378fa41b956972) | Round 2 · no findings | [Success](https://github.com/lbise/drovx/actions/runs/51830877171/job/160239298827) |
 
 ## What to check
 
@@ -22,11 +22,12 @@
 - **Merged: [#90](https://github.com/lbise/drovx/pull/90)** — File completion on the pane’s own machine. All five review findings addressed, including ignore-file handling, repository boundaries, and undo/redo. Both changed packages passed local tests and strict Clippy. Full Linux CI passed at `920d1f8`; independent round 3 found no issues. Tested a 12,000-file tree and simulated SSH. Some punctuation still needs a space before @.
 - **Ready: [#89](https://github.com/lbise/drovx/pull/89)** — Published optional history identity and failed-resume fixes. All 11 review threads resolved; independent round 6 found no issues at `76e599a`. Workspace tests: 1,065 passed, six ignored; strict Clippy and hosted CI passed. Older hosts have a best-effort fallback for ambiguous reconnects.
 - **Merged: [#87](https://github.com/lbise/drovx/pull/87)** — Live SSH host nicknames without changing connection identity. Workspace tests, strict Clippy, CI, and independent review passed. Tested editing, clearing, duplicate-name routing and simulated connected clients.
-- **Merged: [#88](https://github.com/lbise/drovx/pull/88)** — Themed line, bar and sparkline charts. Post-merge review found two issues. [#91](https://github.com/lbise/drovx/pull/91) reserves plot height and limits supplied labels to 64 KiB before native copies. The four chart checks and full app suite passed locally.
+- **Merged: [#88](https://github.com/lbise/drovx/pull/88). Ready: [#91](https://github.com/lbise/drovx/pull/91)** — The follow-up preserves the vertical range of compact line and bar charts with or without padding, and limits supplied labels to 64 KiB before native copies. Four chart checks, 256 app tests, strict Clippy, and GitHub CI passed. Round 2 verified the fix at `194ff3e`. Rune’s initial decoding remains outside this limit.
 - **Limits:** No live desktop or external SSH validation. Local checks ran serially under memory pressure; CI used the normal workspace profile. Neither the orchestrator nor the workers merged any PR.
 
 ## Activity · UTC
 
+- 18:54 · #88: Ready to merge
 - 18:54 · #88: [Success](https://github.com/lbise/drovx/actions/runs/51830877171/job/160239298827)
 - 18:43 · #88: Reviewed · waiting for CI · Round 2 · no findings · [In progress](https://github.com/lbise/drovx/actions/runs/51830877171/job/160239298827)
 - 18:41 · #88: [#91](https://github.com/lbise/drovx/pull/91) · [`194ff3e`](https://github.com/lbise/drovx/commit/194ff3e6e5f997a78fd529a7ad378fa41b956972) · Round 1 on earlier head · [Queued](https://github.com/lbise/drovx/actions/runs/51830877171/job/160239298827)
