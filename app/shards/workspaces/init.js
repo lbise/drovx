@@ -24,13 +24,15 @@ function row(w, target) {
 
 function group(host) {
   const target = host.target;
-  const name = target || "Local";
+  const destination = target || "Local";
+  const nickname = target && host.nickname;
   return ui.col({ w: "full", key: "host-" + target, pb: 8 }, [
     ui.row({ w: "full", h: kit.ROW, pl: kit.PAD, pr: kit.PAD - 10, gap: 6, align: "center" }, [
       kit.icon(target ? "hard-drive" : "desktop", { color: host.connected ? "muted" : "warning" }),
-      kit.body(name, { weight: "medium", grow: 1, minW: 0, truncate: true, help: name }),
-      host.connected && kit.iconButton("plus", () => app.newWorkspace(target), { key: "new-" + target, help: "New workspace on " + name }),
+      kit.body(nickname || destination, { weight: "medium", grow: 1, minW: 0, truncate: true, help: destination }),
+      host.connected && kit.iconButton("plus", () => app.newWorkspace(target), { key: "new-" + target, help: "New workspace on " + destination }),
     ]),
+    !!nickname && kit.meta(target, { w: "full", px: kit.PAD, pb: 4, truncate: true, help: target }),
     ...host.workspaces.map(w => row(w, target)),
     host.status && ui.box({ w: "full", px: kit.PAD, py: 6 }, [kit.meta(host.status, { color: "warning", w: "full", wrap: true, noWrap: false })]),
   ]);

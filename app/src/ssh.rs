@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 pub struct Host {
     pub target: String,
     #[serde(default)]
+    pub nickname: String,
+    #[serde(default)]
     pub port: String,
     #[serde(default)]
     pub socket: String,
@@ -30,7 +32,7 @@ impl Host {
 }
 
 pub fn hosts(value: &serde_json::Value) -> Result<Vec<Host>, &'static str> {
-    let hosts = Vec::<Host>::deserialize(value).map_err(|_| "Expected a list of SSH hosts.")?;
+    let mut hosts = Vec::<Host>::deserialize(value).map_err(|_| "Expected a list of SSH hosts.")?;
     for (i, h) in hosts.iter().enumerate() {
         if h.target.is_empty()
             || h.target.starts_with('-')
@@ -50,6 +52,9 @@ pub fn hosts(value: &serde_json::Value) -> Result<Vec<Host>, &'static str> {
         if hosts[..i].iter().any(|other| other.target == h.target) {
             return Err("That host is already saved. Use a different SSH alias.");
         }
+    }
+    for h in &mut hosts {
+        h.nickname = h.nickname.trim().to_owned();
     }
     Ok(hosts)
 }
@@ -81,6 +86,11 @@ pub enum Update {
 }
 
 impl Tunnel {
+    #[cfg(test)]
+    pub fn stub(host: Host) -> Self {
+        Self { host, dir: PathBuf::new(), requests: mpsc::channel().0, updates: mpsc::channel().1, agents: HashSet::new(), status: String::new() }
+    }
+
     pub fn open(host: Host, wake: rune::Waker) -> Result<Self, String> {
         let tmp = socket_dir()?;
         let dir = tmp.path().to_owned();
@@ -234,7 +244,7 @@ fn x11_follows_the_live_master_only_on_opted_in_hosts() {
         let mut original = None;
         let mut occupied = Vec::new();
         for target in ["on", "off", "refused", "desktop", "stale", "other", "missing", "relative", "stalled", "old", "lost", "on"] {
-            let host = Host { target: target.into(), port: String::new(), socket: "/rex".into(), startup: false };
+            let host = Host { target: target.into(), nickname: String::new(), port: String::new(), socket: "/rex".into(), startup: false };
             // Keep the old port occupied. A stale route won't reach this listener.
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let port = listener.local_addr().unwrap().port();
@@ -385,7 +395,7 @@ fn skills_on_a_remote_machine() {
 
     if let Some(home) = std::env::var_os("DROVX_TEST_SKILLS_REMOTE") {
         let remote = Remote(Path::new(&home));
-        let mut host = Host { target: "user@lab".into(), port: "2200".into(), socket: String::new(), startup: false };
+        let mut host = Host { target: "user@lab".into(), nickname: String::new(), port: "2200".into(), socket: String::new(), startup: false };
         let preview = skills::run(&remote, &host.address(), &Op::Preview).unwrap();
         assert_eq!(Path::new(&preview.home), Path::new(&home));
         let file = Path::new(&home).join(".agents/skills/drovx-ui/SKILL.md");
