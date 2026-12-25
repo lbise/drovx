@@ -761,10 +761,16 @@ impl Agent {
             Some(id) => format!("starting the agent again on conversation {id}"),
             None => "starting the agent again on a new conversation".to_owned(),
         });
+        // After a failed resume, clear the stale target before both reducers classify the restart.
+        if launch.session.is_none() {
+            hub.conversation(None, &launch.cwd);
+        }
         let chat = hub.chat_uri.clone();
         hub.emit(&chat, StateAction::Unknown(json!({ "type": crate::hub::CONVERSATION_CHANGED, "reason": "restart" })), None);
         hub.loaded = 0;
-        hub.conversation(launch.session.as_deref(), &launch.cwd);
+        if let Some(id) = launch.session.as_deref() {
+            hub.conversation(Some(id), &launch.cwd);
+        }
         hub.agent("starting", "");
         let Some(shared) = crate::HOST.get().cloned() else { return };
         // Off the lock: checking Pi takes a moment.
