@@ -6,7 +6,7 @@
 | --- | --- | --- | --- | --- |
 | [#45 · Agent reading position](https://github.com/lbise/drovx/issues/45) | Hold · history identity fix | [#89](https://github.com/lbise/drovx/pull/89) · [`7b9ad8b`](https://github.com/lbise/drovx/commit/7b9ad8bdf8deeee55cea3b45c42f8ea3f4052ffa) | Round 4 on current head | [Success](https://github.com/lbise/drovx/actions/runs/51818259678/job/160198965009) |
 | [#42 · SSH host nicknames](https://github.com/lbise/drovx/issues/42) | Merged | [#87](https://github.com/lbise/drovx/pull/87) · [`f096864`](https://github.com/lbise/drovx/commit/f0968648cf0d49de20e87072e93aa045ade9f7cc) | Round 1 · no findings | [Success](https://github.com/lbise/drovx/actions/runs/51781267982/job/160086830075) |
-| [#24 · @file completion in chat](https://github.com/lbise/drovx/issues/24) | Hold · round 2 fixes | [#90](https://github.com/lbise/drovx/pull/90) · [`920d1f8`](https://github.com/lbise/drovx/commit/920d1f8eb62e8db617c1e861176f54f483fc79e0) | Round 2 on earlier head | [In progress](https://github.com/lbise/drovx/actions/runs/51820465309/job/160205974268) |
+| [#24 · @file completion in chat](https://github.com/lbise/drovx/issues/24) | Hold · verifying fixes | [#90](https://github.com/lbise/drovx/pull/90) · [`920d1f8`](https://github.com/lbise/drovx/commit/920d1f8eb62e8db617c1e861176f54f483fc79e0) | Round 2 on earlier head | [In progress](https://github.com/lbise/drovx/actions/runs/51820465309/job/160205974268) |
 | [#19 · Themed shard charts](https://github.com/lbise/drovx/issues/19) | Merged | [#88](https://github.com/lbise/drovx/pull/88) · [`dedba69`](https://github.com/lbise/drovx/commit/dedba69aed8e5b81d9d82e31dfbd59793955143a) | Read-only review underway | [Success](https://github.com/lbise/drovx/actions/runs/51786108912/job/160096494536) |
 
 ## What to check
@@ -20,11 +20,12 @@
 
 - **#45:** The initial jump was reproduced before the fix. Eight focused regressions, viewer tests, workspace tests, and strict Clippy passed on `7b9ad8b`. Round 4 flagged the first append during a disconnect before a fork is saved. Resuming with an optional host-provided history identity and a best-effort fallback for old hosts. No live SSH or native desktop test.
 - **#42:** Workspace tests and strict Clippy passed using the canonical build path. Checked editing and clearing, duplicate-name routing, and simulated connected clients. No external SSH session.
-- **#24:** Reconciled composer edits with the newly merged image viewer. Separate package tests and strict Clippy passed for the app and agent host. The combined workspace build hit local memory limits, so CI runs that check. Tested a 12,000-file tree and a simulated SSH connection, not a live SSH machine. `852cbda` addresses ignore-file safety, repository boundaries, and undo after completion. Package tests passed again. Round 2 found two more cases: nested Git exclusions and the caret position after redo. A space is still needed before @ after some punctuation.
+- **#24:** Package tests and strict Clippy passed on `920d1f8`. The first two rounds addressed ignore-file safety and repository boundaries, undo, nested Git exclusions, and the caret after redo. The local combined workspace build hit the memory limit, so CI runs it. Tested a 12,000-file tree and simulated SSH; some punctuation still needs a space before @.
 - **#19:** Both chart rendering checks, workspace tests, and strict Clippy passed on the initial PR. Includes scripted hover checks and light and dark renders. Merged by the maintainer before review finished; checking it read-only.
 
 ## Activity · UTC
 
+- 17:17 · #24: Hold · verifying fixes
 - 17:17 · #24: [#90](https://github.com/lbise/drovx/pull/90) · [`920d1f8`](https://github.com/lbise/drovx/commit/920d1f8eb62e8db617c1e861176f54f483fc79e0) · Round 2 on earlier head · [In progress](https://github.com/lbise/drovx/actions/runs/51820465309/job/160205974268)
 - 17:10 · #45: [Success](https://github.com/lbise/drovx/actions/runs/51818259678/job/160198965009)
 - 17:03 · #45: Hold · history identity fix
