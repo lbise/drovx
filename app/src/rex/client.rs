@@ -125,7 +125,7 @@ pub struct Client {
     local: LocalTabs,
     /// The window has the system's focus: the tab on screen is seen (Done reads Idle).
     window_focused: bool,
-    /// The shard text field that has keyboard focus, if any.
+    /// The shard field or Find bar that has keyboard focus, if any.
     pub input_focus: Option<String>,
     /// Each tab's agent status, by tab, as of the last poll.
     statuses: std::collections::HashMap<String, Status>,
@@ -364,6 +364,15 @@ impl Client {
             self.window_focused = focused;
             self.invalidate();
         }
+    }
+
+    pub fn input_focus_changed(&mut self, key: &str, focused: bool) {
+        if focused {
+            self.input_focus = Some(key.to_owned());
+        } else if self.input_focus.as_deref() == Some(key) {
+            self.input_focus = None;
+        }
+        self.invalidate();
     }
 
     fn clipboard_focused(&self) -> bool {
@@ -1705,12 +1714,33 @@ mod tests {
         let count = |rt: &Runtime<State>| rt.elements().into_iter().find(|e| !e.exiting && e.role == "status").and_then(|e| e.label);
         work(&mut rt);
         let grid = rt.state.rex.terms["shell"].rect;
+        let c = &mut rt.state.rex;
+        let mut model = c.model.clone();
+        model.connected = true;
+        model.visible = true;
+        model.terminals.insert("shell".into(), c.terms["shell"].connection.clone());
+        let shared = Arc::new(std::sync::Mutex::new(model));
+        c.host = Some(HostConnection {
+            model: shared.clone(), commands: flume::unbounded().0, wake: flume::unbounded().1,
+        });
+        c.window_focus(true);
+        let can_copy = || clipboard::accepts(&shared.lock().unwrap(), "session", "shell");
+        let queue_copy = || {
+            shared.lock().unwrap().clipboard = Some(clipboard::ClipboardCopy {
+                session: "session".into(), block: "shell".into(), text: "terminal".into(),
+            });
+        };
+        assert!(can_copy());
         leader(&mut rt, "/");
         work(&mut rt);
         assert!(rt.state.rex.terms["shell"].search.as_ref().unwrap().edit.focused);
         let clip = rune::clipboard::memory();
         rt.use_clipboard(&clip);
         clip.set_text("alpha");
+        assert!(!can_copy(), "the query owns clipboard focus");
+        queue_copy();
+        rt.update(|s, tx| assert!(s.rex.poll(tx)));
+        assert_eq!(clip.text().unwrap().as_str(), "alpha");
         let paste = KeyEvent { key: Key::Command('v'), mods: Mods { ctrl: true, shift: true, ..Mods::default() } };
         rt.key(paste.clone());
         work(&mut rt);
@@ -1751,9 +1781,21 @@ mod tests {
         press(&mut rt, Key::Command('v'), Mods { ctrl: true, shift: true, ..Mods::default() });
         rt.paste("nor this");
         work(&mut rt);
+        assert!(!can_copy(), "tabbing to a Find button must not enable terminal copies");
+        queue_copy();
         press(&mut rt, Key::Escape, Mods::default());
         work(&mut rt);
         assert!(rt.find("terminal-find").is_none());
+        assert!(can_copy());
+        rt.update(|s, tx| assert!(s.rex.poll(tx)));
+        assert_eq!(clip.text().unwrap().as_str(), "not for the shell", "no replay on Esc");
+        queue_copy();
+        rt.update(|s, tx| {
+            s.rex.news.store(true, Ordering::SeqCst);
+            assert!(s.rex.poll(tx));
+        });
+        assert_eq!(clip.text().unwrap().as_str(), "terminal");
+        rt.state.rex.host = None;
         leader(&mut rt, "g");
         work(&mut rt);
         leader(&mut rt, "/");

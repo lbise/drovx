@@ -181,6 +181,7 @@ pub fn bar(s: &State, block: &str, term: &Term, find: &Find, pad: f32) -> El {
     let (corner, x, y) = position(term, width, find, s.rex.metrics.cell);
     let max_height = term.rect[3] + 2. * pad;
     bar.key("terminal-find")
+        .on_focus_within_change(|s: &mut State, within, _| s.rex.input_focus_changed("terminal-find", within))
         .absolute(pad + x, (pad + y).min((max_height - find.height).max(0.)))
         .max_h(max_height).scroll(Default::default())
         .on_layout(move |s: &mut State, rect| {
