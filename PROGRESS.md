@@ -18,8 +18,9 @@
 
 ## Local verification
 
-- **#45:** Reproduced the jump in a failing headless test. Two focused checks now pass with the first implementation; broader verification is still in progress.
+- **#45:** Reproduced the jump in a failing headless test. Five focused transcript tests now pass, including a reconnect and conversation-replacement regression. Broader checks are queued.
 - **#42:** Workspace tests and strict Clippy passed using the canonical build path. Checked editing and clearing, duplicate-name routing, and simulated connected clients. No external SSH session.
+- **#19:** Both chart rendering checks passed. Rerunning the workspace tests after an unrelated Settings test binary from the nickname worktree was reused.
 
 ## Activity · UTC
 
