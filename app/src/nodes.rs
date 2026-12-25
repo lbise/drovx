@@ -135,17 +135,20 @@ pub fn input(size: f32, owner: String, chat: Option<String>) -> HostNode {
         if let Some(value) = a.string("value")
             && edit.text != value
         {
-            let mut fresh = TextEdit::new(value);
             if let Some(caret) = a.number("caret") {
+                // Picking a path is one undoable edit, unlike clearing a sent draft.
+                edit.replace_text_recorded(value);
                 let mut units = 0;
                 let at = value.char_indices().find(|(_, c)| {
                     units += c.len_utf16();
                     units > caret as usize
                 }).map_or(value.len(), |(i, _)| i);
-                fresh.set_caret(at);
+                edit.set_caret(at);
+            } else {
+                let mut fresh = TextEdit::new(value);
+                fresh.focused = edit.focused;
+                edit = fresh;
             }
-            fresh.focused = edit.focused;
-            edit = fresh;
             EDITS.with(|m| m.borrow_mut().insert(key.clone(), edit.clone()));
             RESETS.with(|r| r.borrow_mut().insert(key.clone(), edit.clone()));
         }

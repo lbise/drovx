@@ -817,6 +817,33 @@ fn file_completions_search_the_hosts_folder_over_ahp_not_the_clients() {
 }
 
 #[test]
+fn file_search_stops_at_the_repository_and_does_not_follow_ignore_links_or_pipes() {
+    let outer = host(json!({}), None, &[]);
+    let repo = outer.dir.join("inner");
+    let sub = repo.join("sub");
+    std::fs::create_dir(outer.dir.join(".git")).unwrap();
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::write(outer.dir.join(".gitignore"), "alpha.txt\ngamma.txt\n").unwrap();
+    std::fs::write(repo.join(".gitignore"), "beta.txt\n").unwrap();
+    let h = host_in(&sub, json!({}), None, &[], &[]);
+    for name in ["alpha.txt", "beta.txt", "gamma.txt"] {
+        std::fs::write(sub.join(name), "").unwrap();
+    }
+    let mut c = Client::connect(&h.socket, "ignore");
+    c.open();
+    assert_eq!(completions(&mut c, "@alpha"), ["alpha.txt"]);
+    assert!(completions(&mut c, "@beta").is_empty());
+
+    let rules = sub.join(".gitignore");
+    std::os::unix::fs::symlink(outer.dir.join(".gitignore"), &rules).unwrap();
+    assert_eq!(completions(&mut c, "@gamma"), ["gamma.txt"]);
+    std::fs::remove_file(&rules).unwrap();
+    assert!(Command::new("mkfifo").arg(&rules).status().unwrap().success());
+    assert_eq!(completions(&mut c, "@gamma"), ["gamma.txt"]);
+    assert_eq!(completions(&mut c, "@alpha"), ["alpha.txt"]);
+}
+
+#[test]
 fn slash_completes_the_agents_commands_skills_and_prompts_with_descriptions() {
     let h = host(json!({}), None, &[]);
     let mut c = Client::connect(&h.socket, "complete");

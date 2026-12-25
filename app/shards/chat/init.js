@@ -2037,6 +2037,7 @@ function composer(st) {
     ]),
     !ask && !picker && statusLine(st),
   ]);
+  insertCaret = undefined; // Only the file pick is an undoable replacement, not restoring a draft after a picker.
   return model ? ui.pickerRegion({ onOutside: (e) => {
     if (picker !== model) return;
     if (e.cancelled || e.heldHeight != null) model.heldHeight = e.heldHeight;

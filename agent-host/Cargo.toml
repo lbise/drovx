@@ -16,7 +16,8 @@ ahp-types = "=1.1.0"
 # Times for AHP (UTC) and the status log (local, from the system's zoneinfo).
 jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 serde_json = "1"
-ignore = "0.4" # walk the pane's files with Git's ignore rules, including on SSH hosts
+ignore = "0.4" # Git's ignore patterns
+walkdir = "2" # depth-first traversal without following links
 libc = "0.2" # O_NONBLOCK when opening agent-supplied image paths
 # OSC 7501 messages and OSC 7577 resume reports (base64 fields, a SHA-256 MAC).
 base64 = "0.22"
