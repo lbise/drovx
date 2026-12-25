@@ -1,10 +1,10 @@
 # drovx · 25 December 2026
 
-**Priority: restore the reading position in agent chats.** Four independent changes for maintainer review. Maintainer merges only. Last change: 16:15 UTC. Refresh this page for updates.
+**Priority: restore the reading position in agent chats.** Four independent changes for maintainer review. Maintainer merges only. Last change: 16:17 UTC. Refresh this page for updates.
 
 | Ticket | Work | Pull request · head | Independent review | Linux CI |
 | --- | --- | --- | --- | --- |
-| [#45 · Agent reading position](https://github.com/lbise/drovx/issues/45) | Hold · round 2 fixes | [#89](https://github.com/lbise/drovx/pull/89) · [`79ea14b`](https://github.com/lbise/drovx/commit/79ea14ba19da48f05baf1567ddfc4823c088b1fc) | Round 2 on earlier head | [In progress](https://github.com/lbise/drovx/actions/runs/51812846718/job/160181651085) |
+| [#45 · Agent reading position](https://github.com/lbise/drovx/issues/45) | Hold · verifying round 2 fixes | [#89](https://github.com/lbise/drovx/pull/89) · [`79ea14b`](https://github.com/lbise/drovx/commit/79ea14ba19da48f05baf1567ddfc4823c088b1fc) | Round 2 on earlier head | [In progress](https://github.com/lbise/drovx/actions/runs/51812846718/job/160181651085) |
 | [#42 · SSH host nicknames](https://github.com/lbise/drovx/issues/42) | Merged | [#87](https://github.com/lbise/drovx/pull/87) · [`f096864`](https://github.com/lbise/drovx/commit/f0968648cf0d49de20e87072e93aa045ade9f7cc) | Round 1 · no findings | [Success](https://github.com/lbise/drovx/actions/runs/51781267982/job/160086830075) |
 | [#24 · @file completion in chat](https://github.com/lbise/drovx/issues/24) | Hold · addressing review | [#90](https://github.com/lbise/drovx/pull/90) · [`d731da0`](https://github.com/lbise/drovx/commit/d731da08122be0efe09f32e491ef824d6d6a8ca6) | Round 1 on current head | [Success](https://github.com/lbise/drovx/actions/runs/51805918752/job/160159575867) |
 | [#19 · Themed shard charts](https://github.com/lbise/drovx/issues/19) | Merged | [#88](https://github.com/lbise/drovx/pull/88) · [`dedba69`](https://github.com/lbise/drovx/commit/dedba69aed8e5b81d9d82e31dfbd59793955143a) | Read-only review underway | [Success](https://github.com/lbise/drovx/actions/runs/51786108912/job/160096494536) |
@@ -18,13 +18,14 @@
 
 ## Local verification
 
-- **#45:** Reproduced the jump in a failing headless test. Five focused transcript tests now pass, including a reconnect and conversation-replacement regression. The model-picker regression also passed on retry. A Rex search test timed out, then passed on its own. After rebasing onto the merged image viewer, a long-answer viewer regression surfaced. All six focused scroll and viewer checks pass with the correction. Full workspace tests and strict Clippy passed on the rebased initial PR. `a49617e` addresses all five first-round findings (delayed saves, branch changes, restyling hidden chats, interrupting Latest and widening a pane). Full workspace tests and strict Clippy passed again. Round 2 found three additional cases at first save, a forked snapshot, and partial replay; fixes in progress. No live external SSH or native desktop test.
+- **#45:** Reproduced the jump in a failing headless test. Five focused transcript tests now pass, including a reconnect and conversation-replacement regression. The model-picker regression also passed on retry. A Rex search test timed out, then passed on its own. After rebasing onto the merged image viewer, a long-answer viewer regression surfaced. All six focused scroll and viewer checks pass with the correction. Full workspace tests and strict Clippy passed on the rebased initial PR. `a49617e` addresses all five first-round findings (delayed saves, branch changes, restyling hidden chats, interrupting Latest and widening a pane). Full workspace tests and strict Clippy passed again. Round 2 found three additional cases at first save, a forked snapshot, and partial replay. Fixed in `79ea14b`; workspace tests passed. No live external SSH or native desktop test.
 - **#42:** Workspace tests and strict Clippy passed using the canonical build path. Checked editing and clearing, duplicate-name routing, and simulated connected clients. No external SSH session.
 - **#24:** Reconciled composer edits with the newly merged image viewer. Separate package tests and strict Clippy passed for the app and agent host. The combined workspace build hit local memory limits, so CI runs that check. Tested a 12,000-file tree and a simulated SSH connection, not a live SSH machine. **Hold for fixes:** ignore-file safety, repository boundaries, and undo after completion.
 - **#19:** Both chart rendering checks, workspace tests, and strict Clippy passed on the initial PR. Includes scripted hover checks and light and dark renders. Merged by the maintainer before review finished; checking it read-only.
 
 ## Activity · UTC
 
+- 16:17 · #45: Hold · verifying round 2 fixes
 - 16:15 · #45: [#89](https://github.com/lbise/drovx/pull/89) · [`79ea14b`](https://github.com/lbise/drovx/commit/79ea14ba19da48f05baf1567ddfc4823c088b1fc) · Round 2 on earlier head · [In progress](https://github.com/lbise/drovx/actions/runs/51812846718/job/160181651085)
 - 15:51 · #45: [Success](https://github.com/lbise/drovx/actions/runs/51808453165/job/160167658091)
 - 15:46 · #45: Hold · round 2 fixes
