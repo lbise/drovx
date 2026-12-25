@@ -99,8 +99,14 @@ pub(super) fn mentions(text: &str) -> Vec<String> {
             Event::Code(code) => add(code.trim()),
             Event::Text(run) => {
                 for word in run.split_whitespace() {
-                    add(word.trim_start_matches(['(', '[', '{', '"', '\'', '“', '‘'])
-                        .trim_end_matches(['.', ',', ':', ';', '!', '?', ')', ']', '}', '"', '\'', '”', '’']));
+                    // Only remove paired wrappers. A leading bracket can belong
+                    // to the first directory, as in [v2]/tree.png.
+                    let mut name = word.trim_end_matches(['.', ',', ':', ';', '!', '?']);
+                    let pairs = [('(', ')'), ('[', ']'), ('{', '}'), ('"', '"'), ('\'', '\''), ('“', '”'), ('‘', '’')];
+                    while let Some(inner) = pairs.iter().find_map(|&(l, r)| name.strip_prefix(l)?.strip_suffix(r)) {
+                        name = inner;
+                    }
+                    add(name);
                 }
             }
             _ => {}
@@ -160,6 +166,7 @@ mod tests {
             [a.png](https://site/b.png) https://site/c.webp ![d.png](preview:1)\n\n```\ne.png\n```";
         assert_eq!(mentions(text), ["renders/front.png", "/tmp/a b.JPEG", "/abs/x.gif"]);
         assert_eq!(mentions("renders[2]/front.png https://[::1]/foo.png"), ["renders[2]/front.png"]);
+        assert_eq!(mentions("[v2]/tree.png [tree.png], (v3)/a.webp “{v4}/b.gif”."), ["[v2]/tree.png", "tree.png", "(v3)/a.webp", "{v4}/b.gif"]);
     }
 
     #[test]
