@@ -1,6 +1,6 @@
 # drovx · 25 December 2026
 
-**#89 is ready for the maintainer.** Chart follow-up underway. Last update: 18:31 UTC.
+**#89 is ready for the maintainer.** Chart follow-up underway. Last update: 18:33 UTC.
 
 | Ticket | Work | Pull request · head | Independent review | Linux CI |
 | --- | --- | --- | --- | --- |
@@ -8,7 +8,7 @@
 | [#42 · SSH host nicknames](https://github.com/lbise/drovx/issues/42) | Merged | [#87](https://github.com/lbise/drovx/pull/87) · [`f096864`](https://github.com/lbise/drovx/commit/f0968648cf0d49de20e87072e93aa045ade9f7cc) | Round 1 · no findings | [Success](https://github.com/lbise/drovx/actions/runs/51781267982/job/160086830075) |
 | [#24 · @file completion in chat](https://github.com/lbise/drovx/issues/24) | Merged | [#90](https://github.com/lbise/drovx/pull/90) · [`920d1f8`](https://github.com/lbise/drovx/commit/920d1f8eb62e8db617c1e861176f54f483fc79e0) | Round 3 · no findings | [Success](https://github.com/lbise/drovx/actions/runs/51820465309/job/160205974268) |
 | [#19 · Themed shard charts](https://github.com/lbise/drovx/issues/19) | Merged | [#88](https://github.com/lbise/drovx/pull/88) · [`dedba69`](https://github.com/lbise/drovx/commit/dedba69aed8e5b81d9d82e31dfbd59793955143a) | Post-merge · two findings | [Success](https://github.com/lbise/drovx/actions/runs/51786108912/job/160096494536) |
-| [#88 · Chart follow-up](https://github.com/lbise/drovx/issues/88) | PR open · verifying | [#91](https://github.com/lbise/drovx/pull/91) · [`6dd7c64`](https://github.com/lbise/drovx/commit/6dd7c6444a8ed7e5acf6297f65d68af70495ed6c) | Awaiting first review | [In progress](https://github.com/lbise/drovx/actions/runs/51829553696/job/160234952692) |
+| [#88 · Chart follow-up](https://github.com/lbise/drovx/issues/88) | PR open · verifying | [#91](https://github.com/lbise/drovx/pull/91) · [`6dd7c64`](https://github.com/lbise/drovx/commit/6dd7c6444a8ed7e5acf6297f65d68af70495ed6c) | Round 1 on current head | [In progress](https://github.com/lbise/drovx/actions/runs/51829553696/job/160234952692) |
 
 ## What to check
 
@@ -27,6 +27,7 @@
 
 ## Activity · UTC
 
+- 18:33 · #88: Round 1 on current head
 - 18:31 · #88: PR open · verifying
 - 18:31 · #88: PR open · [#91](https://github.com/lbise/drovx/pull/91) · [`6dd7c64`](https://github.com/lbise/drovx/commit/6dd7c6444a8ed7e5acf6297f65d68af70495ed6c) · Awaiting first review · [In progress](https://github.com/lbise/drovx/actions/runs/51829553696/job/160234952692)
 - 18:19 · #45: Ready to merge
