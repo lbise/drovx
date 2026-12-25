@@ -1,10 +1,10 @@
 # drovx · 25 December 2026
 
-**Priority: restore the reading position in agent chats.** Four independent changes for maintainer review. Maintainer merges only. Last change: 14:32 UTC. Refresh this page for updates.
+**Priority: restore the reading position in agent chats.** Four independent changes for maintainer review. Maintainer merges only. Last change: 14:59 UTC. Refresh this page for updates.
 
 | Ticket | Work | Pull request · head | Independent review | Linux CI |
 | --- | --- | --- | --- | --- |
-| [#45 · Agent reading position](https://github.com/lbise/drovx/issues/45) | Rebased · validating locally | — | Not started | — |
+| [#45 · Agent reading position](https://github.com/lbise/drovx/issues/45) | PR open | [#89](https://github.com/lbise/drovx/pull/89) · [`f600b12`](https://github.com/lbise/drovx/commit/f600b1287c115a7323849513e9cb07e5c1a22bc8) | Awaiting first review | [In progress](https://github.com/lbise/drovx/actions/runs/51803375041/job/160151525336) |
 | [#42 · SSH host nicknames](https://github.com/lbise/drovx/issues/42) | Merged | [#87](https://github.com/lbise/drovx/pull/87) · [`f096864`](https://github.com/lbise/drovx/commit/f0968648cf0d49de20e87072e93aa045ade9f7cc) | Round 1 · no findings | [Success](https://github.com/lbise/drovx/actions/runs/51781267982/job/160086830075) |
 | [#24 · @file completion in chat](https://github.com/lbise/drovx/issues/24) | Rebased · validating locally | — | Not started | — |
 | [#19 · Themed shard charts](https://github.com/lbise/drovx/issues/19) | Merged | [#88](https://github.com/lbise/drovx/pull/88) · [`dedba69`](https://github.com/lbise/drovx/commit/dedba69aed8e5b81d9d82e31dfbd59793955143a) | Read-only review underway | [Success](https://github.com/lbise/drovx/actions/runs/51786108912/job/160096494536) |
@@ -18,13 +18,14 @@
 
 ## Local verification
 
-- **#45:** Reproduced the jump in a failing headless test. Five focused transcript tests now pass, including a reconnect and conversation-replacement regression. The model-picker regression also passed on retry. A Rex search test timed out, then passed on its own. After rebasing onto the merged image viewer, a long-answer viewer regression surfaced. All six focused scroll and viewer checks pass with the correction. Retesting the full workspace.
+- **#45:** Reproduced the jump in a failing headless test. Five focused transcript tests now pass, including a reconnect and conversation-replacement regression. The model-picker regression also passed on retry. A Rex search test timed out, then passed on its own. After rebasing onto the merged image viewer, a long-answer viewer regression surfaced. All six focused scroll and viewer checks pass with the correction. Full workspace tests and strict Clippy passed on the rebased initial PR. No live external SSH or native desktop test.
 - **#42:** Workspace tests and strict Clippy passed using the canonical build path. Checked editing and clearing, duplicate-name routing, and simulated connected clients. No external SSH session.
 - **#24:** Reconciled composer edits with the newly merged image viewer. Focused agent-host test passed on the initial base. Workspace compilation hit a local memory limit. Testing packages separately; the normal CI profile remains unchanged.
 - **#19:** Both chart rendering checks, workspace tests, and strict Clippy passed on the initial PR. Includes scripted hover checks and light and dark renders. Merged by the maintainer before review finished; checking it read-only.
 
 ## Activity · UTC
 
+- 14:59 · #45: PR open · [#89](https://github.com/lbise/drovx/pull/89) · [`f600b12`](https://github.com/lbise/drovx/commit/f600b1287c115a7323849513e9cb07e5c1a22bc8) · Awaiting first review · [In progress](https://github.com/lbise/drovx/actions/runs/51803375041/job/160151525336)
 - 14:17 · #24: Rebased · validating locally
 - 14:17 · #45: Rebased · validating locally
 - 13:48 · #19: Read-only review underway
