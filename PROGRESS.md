@@ -1,13 +1,13 @@
 # drovx · 25 December 2026
 
-**Priority: restore the reading position in agent chats.** Four independent changes for maintainer review. **No automatic merges.** Last change: 13:48 UTC. Refresh this page for updates.
+**Priority: restore the reading position in agent chats.** Four independent changes for maintainer review. Maintainer merges only. Last change: 13:48 UTC. Refresh this page for updates.
 
 | Ticket | Work | Pull request · head | Independent review | Linux CI |
 | --- | --- | --- | --- | --- |
-| [#45 · Agent reading position](https://github.com/lbise/drovx/issues/45) | Checking results | — | Not started | — |
-| [#42 · SSH host nicknames](https://github.com/lbise/drovx/issues/42) | Ready to merge | [#87](https://github.com/lbise/drovx/pull/87) · [`f096864`](https://github.com/lbise/drovx/commit/f0968648cf0d49de20e87072e93aa045ade9f7cc) | Round 1 · no findings | [Success](https://github.com/lbise/drovx/actions/runs/51781267982/job/160086830075) |
-| [#24 · @file completion in chat](https://github.com/lbise/drovx/issues/24) | Checking results | — | Not started | — |
-| [#19 · Themed shard charts](https://github.com/lbise/drovx/issues/19) | Merged | [#88](https://github.com/lbise/drovx/pull/88) · [`dedba69`](https://github.com/lbise/drovx/commit/dedba69aed8e5b81d9d82e31dfbd59793955143a) | Awaiting first review | [Success](https://github.com/lbise/drovx/actions/runs/51786108912/job/160096494536) |
+| [#45 · Agent reading position](https://github.com/lbise/drovx/issues/45) | Committed locally | — | Not started | — |
+| [#42 · SSH host nicknames](https://github.com/lbise/drovx/issues/42) | Merged | [#87](https://github.com/lbise/drovx/pull/87) · [`f096864`](https://github.com/lbise/drovx/commit/f0968648cf0d49de20e87072e93aa045ade9f7cc) | Round 1 · no findings | [Success](https://github.com/lbise/drovx/actions/runs/51781267982/job/160086830075) |
+| [#24 · @file completion in chat](https://github.com/lbise/drovx/issues/24) | Committed locally | — | Not started | — |
+| [#19 · Themed shard charts](https://github.com/lbise/drovx/issues/19) | Merged | [#88](https://github.com/lbise/drovx/pull/88) · [`dedba69`](https://github.com/lbise/drovx/commit/dedba69aed8e5b81d9d82e31dfbd59793955143a) | Read-only review underway | [Success](https://github.com/lbise/drovx/actions/runs/51786108912/job/160096494536) |
 
 ## What to check
 
@@ -18,13 +18,17 @@
 
 ## Local verification
 
-- **#45:** Reproduced the jump in a failing headless test. Five focused transcript tests now pass, including a reconnect and conversation-replacement regression. The full run caught a missing transcript-frame target in a model-picker test. That regression is fixed; the rerun reached a timeout in an unrelated Rex search test. Rerunning it and the workspace suite before opening the PR.
+- **#45:** Reproduced the jump in a failing headless test. Five focused transcript tests now pass, including a reconnect and conversation-replacement regression. The model-picker regression also passed on retry. A Rex search test timed out, then passed on its own. Updating for the merged image viewer and retesting.
 - **#42:** Workspace tests and strict Clippy passed using the canonical build path. Checked editing and clearing, duplicate-name routing, and simulated connected clients. No external SSH session.
-- **#24:** Focused agent-host test passed. The optimized Rune compilation hit the memory limit. Retrying with local-only lower optimization for Rune; CI still uses the normal profile.
-- **#19:** Both chart rendering checks, workspace tests, and strict Clippy passed on the initial PR. Includes scripted hover checks and light and dark renders.
+- **#24:** Reconciling composer edits with the newly merged image viewer. Focused agent-host test passed on the initial base. The optimized Rune compilation hit the memory limit. Retrying with local-only lower optimization for Rune; CI still uses the normal profile.
+- **#19:** Both chart rendering checks, workspace tests, and strict Clippy passed on the initial PR. Includes scripted hover checks and light and dark renders. Merged by the maintainer before review finished; checking it read-only.
 
 ## Activity · UTC
 
+- 13:48 · #19: Read-only review underway
+- 13:48 · #24: Committed locally
+- 13:48 · #42: Merged
+- 13:48 · #45: Committed locally
 - 13:48 · #24: Checking results
 - 13:48 · #45: Checking results
 - 13:42 · #19: Merged
