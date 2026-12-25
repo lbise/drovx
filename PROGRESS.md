@@ -1,6 +1,6 @@
 # drovx · 25 December 2026
 
-**Priority: restore the reading position in agent chats.** Four independent changes for maintainer review. Maintainer merges only. Last change: 14:17 UTC. Refresh this page for updates.
+**Priority: restore the reading position in agent chats.** Four independent changes for maintainer review. Maintainer merges only. Last change: 14:32 UTC. Refresh this page for updates.
 
 | Ticket | Work | Pull request · head | Independent review | Linux CI |
 | --- | --- | --- | --- | --- |
@@ -18,9 +18,9 @@
 
 ## Local verification
 
-- **#45:** Reproduced the jump in a failing headless test. Five focused transcript tests now pass, including a reconnect and conversation-replacement regression. The model-picker regression also passed on retry. A Rex search test timed out, then passed on its own. Rebased onto the merged image viewer; retesting before publication.
+- **#45:** Reproduced the jump in a failing headless test. Five focused transcript tests now pass, including a reconnect and conversation-replacement regression. The model-picker regression also passed on retry. A Rex search test timed out, then passed on its own. After rebasing onto the merged image viewer, a long-answer viewer regression surfaced. All six focused scroll and viewer checks pass with the correction. Retesting the full workspace.
 - **#42:** Workspace tests and strict Clippy passed using the canonical build path. Checked editing and clearing, duplicate-name routing, and simulated connected clients. No external SSH session.
-- **#24:** Reconciled composer edits with the newly merged image viewer. Focused agent-host test passed on the initial base. The optimized Rune compilation hit the memory limit. Retrying with local-only lower optimization for Rune; CI still uses the normal profile.
+- **#24:** Reconciled composer edits with the newly merged image viewer. Focused agent-host test passed on the initial base. Workspace compilation hit a local memory limit. Testing packages separately; the normal CI profile remains unchanged.
 - **#19:** Both chart rendering checks, workspace tests, and strict Clippy passed on the initial PR. Includes scripted hover checks and light and dark renders. Merged by the maintainer before review finished; checking it read-only.
 
 ## Activity · UTC
