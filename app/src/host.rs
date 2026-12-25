@@ -400,8 +400,8 @@ fn json_of(d: &Data) -> serde_json::Value {
 /// - `steer(text)`, `followUp(text)` → null, or why not: a message for the agent while it works,
 ///   delivered after its current step (steering) or when it finishes (queued); `state()`'s
 ///   `pending: [{ id, kind: "steering" | "queued", text }]` lists them until the agent takes them
-/// - `complete(text)`: asks for the `/` completions of the composer's text (a command's name
-///   being typed; anything else clears them): `state()`'s `completions` becomes
+/// - `complete(text)`: asks for completions of a `/` command or `@` file token (anything else
+///   clears them): `state()`'s `completions` becomes
 ///   `{ text, items: [{ insert, label, description, source, start, end }] }` (insert `insert`
 ///   over `[start, end)`) once the agent host answers
 /// - `setDraft(text)`: keeps the composer's unsent text, across drovx restarts (`state()`'s `draft`)

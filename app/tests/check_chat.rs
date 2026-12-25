@@ -563,6 +563,39 @@ fn slash_lists_commands_skills_and_prompts_with_descriptions_and_inserts_the_one
 }
 
 #[test]
+fn file_mentions_complete_only_the_token_at_the_caret_and_escape_keeps_the_text() {
+    let item = |path: &str, insert: &str| json!({ "insertText": insert, "attachment": {
+        "type": "simple", "label": path, "_meta": { "drovx/source": "file" }
+    }});
+    let files = json!({ "jsonrpc": "2.0", "id": 100, "result": { "items": [
+        item("src/main.rs", "src/main.rs "), item("docs/Main Notes.md", "\"docs/Main Notes.md\" ")
+    ] } });
+    let rec = recording("files", "conversation.jsonl", None, &[files]);
+    let (_, tree) = play("files-menu", &rec, &[typed("@")]);
+    in_order(&tree, &["src/main.rs", "docs/Main Notes.md"]);
+    let (stdout, tree) = play("files-insert", &rec, &[
+        typed("See @mn"), key("ArrowDown"), key("Enter"), typed("and @ma"), key("Tab"),
+    ]);
+    assert!(actions(&stdout).is_empty(), "{stdout}");
+    assert_eq!(composer_text(&tree), "See \"docs/Main Notes.md\" and src/main.rs ");
+    let requests = sends(&stdout);
+    assert!(requests.iter().any(|r| r["params"]["text"] == "@mn"));
+    assert!(requests.iter().all(|r| r["params"]["text"].as_str().unwrap().starts_with('@')));
+    let (_, tree) = play("files-middle", &rec, &[
+        typed("𝄞 !"), key("ArrowLeft"), typed("@\"Main N"), key("ArrowDown"), key("Tab"), typed("here"),
+    ]);
+    assert_eq!(composer_text(&tree), "𝄞 \"docs/Main Notes.md\" here!");
+    let (stdout, tree) = play("files-dismiss", &rec, &[typed("a@b.org @m"), key("Escape")]);
+    assert_eq!(composer_text(&tree), "a@b.org @m");
+    assert!(!tree.contains("src/main.rs"));
+    assert_eq!(sends(&stdout).len(), 2, "no completion for an email: {stdout}");
+    let (_, tree) = play("files-move", &rec, &[typed("@m"), key("ArrowLeft"), typed("x ")]);
+    assert_eq!(composer_text(&tree), "@x m");
+    assert!(!tree.contains("src/main.rs"));
+    let _ = std::fs::remove_file(rec);
+}
+
+#[test]
 fn select_all_updates_the_visible_selection_without_editing_the_draft() {
     // Rune's primary shortcut modifier is cmd (Ctrl on Linux).
     let select = (json!({ "type": "key", "name": "a", "ctrl": true, "cmd": true }), 0.5);

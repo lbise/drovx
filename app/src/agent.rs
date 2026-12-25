@@ -12,7 +12,7 @@
 //! comes back whole. A socket nobody listens on is a host that is gone: the pane says its agent
 //! ended, and drovx keeps trying, since Rex may bring the host back (ADR 0005). The chat shard
 //! reads it through `@drovx/chat` (host.rs) and sends prompts, steering and queued messages
-//! (`chat/pendingMessageSet`) and cancels as AHP actions, and asks for `/` completions (AHP's
+//! (`chat/pendingMessageSet`) and cancels as AHP actions, and asks for `/` and `@` completions (AHP's
 //! `completions`). It also reads the root channel, which lists the models the agent can use; the
 //! chat's model and thinking level are its config values, set with `chat/configChanged`. The
 //! conversation changes with drovx's own actions (agent-host's `pi.rs`): `drovx/newConversation`,
@@ -193,7 +193,7 @@ pub struct View {
     pub notice: Option<String>,
     /// A prompt sent and not yet echoed: (turn ID, text).
     pub pending: Option<(String, String)>,
-    /// The last `/` completions: the text they complete, and their items as the chat reads them.
+    /// The last `/` or `@` completions: the text they complete, and their items as the chat reads them.
     pub completions: Option<(String, Vec<Value>)>,
     /// The `completions` request awaiting its answer: its JSON-RPC ID and text.
     completing: Option<(u64, String)>,
@@ -760,7 +760,7 @@ impl Conversation {
             for (i, line) in lines.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()) {
                 let msg: Value = serde_json::from_str(line).map_err(|e| format!("recording line {}: {e}", i + 1))?;
                 // A `listSessions` answer (session summaries): the conversations it lists; a
-                // `completions` answer: what the recording completes `/` commands from.
+                // `completions` answer: what the recording completes `/` and `@` from.
                 if let Some(items) = msg["result"]["items"].as_array() {
                     if items.iter().any(|i| i.get("entryId").is_some()) {
                         v.recorded_tree = Some(items.clone());
@@ -873,11 +873,11 @@ impl Conversation {
         self.pending_message(text, "queued")
     }
 
-    /// Asks for the `/` completions of `text` (the composer's), when it is a command's name being
-    /// typed; else there are none. A recording completes from its recorded items.
+    /// Complete one token on the pane's host. Older hosts return no items for `@`.
     pub fn complete(&self, text: &str) {
         let mut v = self.view.lock().unwrap();
-        if !command_typed(text) {
+        let file = text.starts_with('@');
+        if !file && !command_typed(text) {
             v.completions = None;
             v.completing = None;
             return;
@@ -886,11 +886,15 @@ impl Conversation {
             return;
         }
         let id = self.requests.fetch_add(1, Ordering::SeqCst) as u64;
+        v.completions = None;
         let offset = text.encode_utf16().count();
         let msg = json!({ "jsonrpc": "2.0", "id": id, "method": "completions", "params": { "channel": v.chat_uri, "kind": "userMessage", "text": text, "offset": offset } });
         if self.recorded {
             crate::shard::CHECK_LOG.lock().unwrap().push(format!("chat sends: {msg}"));
-            let items = v.recorded_items.iter().filter(|i| i["attachment"]["label"].as_str().is_some_and(|l| l.starts_with(text))).map(|i| {
+            let items = v.recorded_items.iter().filter(|i| {
+                let a = &i["attachment"];
+                if file { a["_meta"]["drovx/source"] == "file" } else { a["label"].as_str().is_some_and(|l| l.starts_with(text)) }
+            }).map(|i| {
                 let mut i = i.clone();
                 (i["rangeStart"], i["rangeEnd"]) = (json!(0), json!(offset));
                 completion(&i)
@@ -1160,6 +1164,8 @@ impl Conversation {
                     // An SSH forward accepts locally even when the remote socket is gone.
                     tries = if v.connected { 0 } else { tries.saturating_add(1) };
                     v.connected = false;
+                    v.completing = None;
+                    v.completions = None;
                     if tries >= 10 && self.id.starts_with("ssh:") {
                         v.ended = true;
                         v.status = "The remote agent host is not answering. Check the SSH connection or start the agent again.".into();
@@ -1775,6 +1781,30 @@ mod tests {
         let c = &v.describe("x")["completions"];
         assert_eq!(c["text"], "/sk");
         assert_eq!(c["items"][0], json!({ "insert": "/skill:tdd ", "label": "/skill:tdd", "description": "Test-driven development", "source": "skill", "start": 0, "end": 3 }));
+    }
+
+    #[test]
+    fn late_file_replies_cannot_replace_a_newer_completion_or_revive_a_dismissed_one() {
+        let c = Conversation::new("ssh:example:files", false);
+        let (out, requests) = channel();
+        *c.out.lock().unwrap() = Some(out);
+        let ask = |token: &str| {
+            c.complete(token);
+            let req: Value = serde_json::from_str(&requests.try_recv().unwrap()).unwrap();
+            assert_eq!(req["method"], "completions");
+            assert_eq!(req["params"]["text"], token);
+            json!({"id": req["id"], "result": {"items": []}})
+        };
+        let first = ask("@");
+        let second = ask("@src");
+        let latest = ask("@s");
+        let reply = |msg| { c.view.lock().unwrap().take(&msg, "me"); };
+        reply(latest);
+        reply(first);
+        assert_eq!(c.describe()["completions"]["text"], "@s");
+        c.complete("");
+        reply(second);
+        assert!(c.describe()["completions"].is_null());
     }
 
     #[test]

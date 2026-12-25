@@ -22,7 +22,7 @@
 //! prompt templates, `pi.rs`) and `drovx/restartAgent` (the agent exited, crashed or could not start: start it again, on
 //! the conversation it was on once saved);
 //! other actions are refused with a reason. The root channel lists the agent's models. The
-//! `completions` command completes `/` commands (`completionTriggerCharacters`); `listSessions`
+//! `completions` command completes `/` commands and `@` files (`completionTriggerCharacters`); `listSessions`
 //! lists the folder's conversations (`sessions.rs`), newest first; `drovx/conversationTree` lists
 //! Leo's messages on every branch of the conversation (`tree.rs`). A turn whose message is one of
 //! drovx's own `/` commands (from a drovx too old to run it) is refused.
@@ -33,6 +33,7 @@
 //! extensions, skills, prompts, AGENTS.md and settings as its TUI does.
 
 mod dialogs;
+mod files;
 mod hub;
 mod pi;
 mod sessions;
@@ -197,6 +198,7 @@ fn serve(shared: Shared, stream: UnixStream, cwd: PathBuf) {
         let _ = writer.shutdown(std::net::Shutdown::Both);
     });
     let mut client: Option<(u64, String)> = None;
+    let mut files = None;
     let mut reader = BufReader::new(stream);
     let mut buf = Vec::new();
     while reader.read_until(b'\n', &mut buf).map(|n| n > 0).unwrap_or(false) {
@@ -224,6 +226,15 @@ fn serve(shared: Shared, stream: UnixStream, cwd: PathBuf) {
                 let _ = tx.send(result(&id, value));
             }
             return;
+        }
+        // The composer sends only the active @ token. Never walk under the hub lock,
+        // or hold up this connection's next prompt, cancellation or ping.
+        if method == "completions" && let Some(token) = params["text"].as_str().filter(|t| t.starts_with('@')) {
+            if let Some(id) = id {
+                let worker = files.get_or_insert_with(|| files::worker(cwd.clone(), tx.clone()));
+                let _ = worker.send((id, token.to_owned()));
+            }
+            continue;
         }
         // The reply is queued under the lock, so it reaches the client before any action
         // published after the snapshot it carries.
@@ -312,7 +323,7 @@ fn respond(h: &mut Host, client: &mut Option<(u64, String)>, tx: &std::sync::mps
                 "serverInfo": { "name": "drovx-agent-host", "version": env!("CARGO_PKG_VERSION") },
                 "_meta": { "drovx/chat": h.hub.chat_uri, "drovx/instance": h.hub.instance, "drovx/protocol": PROTOCOL, "drovx/images": true, "drovx/readImage": true },
                 "snapshots": snapshots,
-                "completionTriggerCharacters": ["/"],
+                "completionTriggerCharacters": ["/", "@"],
             });
             register(h, client, tx, client_id, subs, params["_meta"]["drovx/asks"] == true, value)
         }

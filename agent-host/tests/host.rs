@@ -782,11 +782,46 @@ fn a_cancel_drops_the_pending_messages_and_clears_the_agents_queue_first() {
 }
 
 #[test]
+fn file_completions_search_the_hosts_folder_over_ahp_not_the_clients() {
+    let h = host(json!({}), None, &[]);
+    let mut c = Client::connect(&h.socket, "file-search");
+    c.open();
+    let dir = h.dir.join("src");
+    std::fs::create_dir_all(dir.join("cache")).unwrap();
+    std::fs::write(h.dir.join(".gitignore"), "cache/\n*.tmp\n").unwrap();
+    std::fs::write(dir.join(".gitignore"), "hidden*\n!hidden-ok\n").unwrap();
+    for file in ["Agent Notes.md", "cache/log", "scratch.tmp", "hidden-file", "hidden-ok"] {
+        std::fs::write(dir.join(file), "not part of a suggestion").unwrap();
+    }
+    std::fs::write(h.dir.join("!date"), "").unwrap();
+    std::os::unix::fs::symlink(env!("CARGO_MANIFEST_DIR"), dir.join("outside")).unwrap();
+    let mut files = |token: &str| {
+        c.request("completions", json!({ "channel": c.chat_uri, "kind": "userMessage",
+            "text": token, "offset": token.encode_utf16().count() }))["items"].as_array().unwrap().clone()
+    };
+    assert!(!files("@").is_empty());
+    let all = files("@src/");
+    let labels: Vec<_> = all.iter().filter_map(|i| i["attachment"]["label"].as_str()).collect();
+    assert!(labels.contains(&"src/hidden-ok") && labels.contains(&"src/Agent Notes.md"), "{labels:?}");
+    assert!(!labels.iter().any(|p| matches!(*p, "src/cache/log" | "src/scratch.tmp" | "src/hidden-file")));
+    assert!(files("@Cargo.toml").is_empty());
+    let found = files("@sAGntN");
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0]["insertText"], "\"src/Agent Notes.md\" ");
+    assert_eq!(found[0]["rangeEnd"], 7);
+    assert!(!found[0].to_string().contains("not part of a suggestion"));
+    assert_eq!(files("@hidden-ok")[0]["insertText"], "src/hidden-ok ");
+    assert_eq!(files("@./hidden-ok")[0]["insertText"], "./src/hidden-ok ");
+    assert_eq!(files("@\"hidden")[0]["insertText"], "\"src/hidden-ok\" ");
+    assert_eq!(files("@!")[0]["insertText"], "./!date ");
+}
+
+#[test]
 fn slash_completes_the_agents_commands_skills_and_prompts_with_descriptions() {
     let h = host(json!({}), None, &[]);
     let mut c = Client::connect(&h.socket, "complete");
     c.open();
-    assert_eq!(c.init["completionTriggerCharacters"], json!(["/"]));
+    assert_eq!(c.init["completionTriggerCharacters"], json!(["/", "@"]));
     let chat = c.chat_uri.clone();
     let mut complete = |text: &str| {
         let offset = text.encode_utf16().count();

@@ -6,7 +6,7 @@
 // (while the agent works, it steers: delivered after the current step), Alt+Enter queues a
 // follow-up while it works (delivered when it finishes), Shift+Enter breaks the line, Esc stops
 // the agent (its pending messages come back to the composer). Both kinds show above the composer
-// until the agent takes them. `/` completes the agent's commands, skills and prompt templates
+// until the agent takes them. `/` completes commands, skills and prompts; `@` files in the pane
 // (Up, Down, Tab or Enter to pick, Esc to close). Up in an empty composer brings back the last
 // message sent. The draft outlives drovx (@drovx/chat keeps it).
 //
@@ -76,8 +76,10 @@ let editorWidth = kit.size.md * 32;
 let dragStart = 0;
 // The last message sent (Up in an empty composer brings it back).
 let lastSent = null;
-// The completion picked in the `/` menu, and the text the menu was closed on (Esc).
+// The completion picked, the active file token, and the caret after inserting a path.
 let picked = 0;
+let mention = null;
+let insertCaret;
 let dismissed = null;
 // Why the last send did not go (the host's own refusals come in `notice`).
 let refused = null;
@@ -115,11 +117,16 @@ function seconds(ms) {
   return `${Math.floor(s / 3600)} h ${Math.floor(s / 60) % 60} min`;
 }
 
-function setDraft(text) {
+// Pi starts @ at a token boundary (not in an email), including inside prose wrappers.
+// Send only the token before the caret, never the surrounding draft.
+function setDraft(text, caret) {
   draft = text;
   chat.setDraft(text);
-  // Ask even prefix-only hosts for the whole list once; rank it here as the name changes.
-  chat.complete(/^\/\S*$/.test(text) ? "/" : "");
+  insertCaret = undefined;
+  const token = caret != null && /(?:^|[\s，。：；！？、])[([{<\x60]*(@"[^"\n]*|@[^\s"，。：；！？、]*)$/.exec(text.slice(0, caret))?.[1];
+  mention = token ? { token, end: caret } : null;
+  // Ask even prefix-only hosts for the whole command list once; rank it here.
+  chat.complete(token || (/^\/\S*$/.test(text) ? "/" : ""));
   picked = 0;
 }
 
@@ -629,7 +636,9 @@ function commandRank(label, query) {
 
 function menuItems(st) {
   const c = st.completions;
-  if (!c || !/^\/\S*$/.test(draft) || dismissed === draft) return [];
+  if (!c) return [];
+  if (mention) return c.text === mention.token ? c.items.map((it) => ({ ...it, mention })) : [];
+  if (c.text !== "/" || !/^\/\S*$/.test(draft) || dismissed === draft) return [];
   const query = draft.slice(1).toLowerCase();
   if (!query) return c.items;
   return c.items.map((it) => ({ it, rank: commandRank(it.label || "", query) }))
@@ -637,6 +646,15 @@ function menuItems(st) {
 }
 
 function pick(it) {
+  if (it.mention) {
+    if (it.mention !== mention) return;
+    const { token, end } = mention;
+    const before = draft.slice(0, end - token.length) + it.insert;
+    const close = token.startsWith('@"') && draft[end] === '"';
+    setDraft(before + draft.slice(close ? end + 1 : end));
+    insertCaret = before.length;
+    return;
+  }
   if (it.source === "drovx") {
     const run = builtin(it.label || "");
     if (run) {
@@ -663,7 +681,7 @@ function stop(st) {
   refused = chat.cancel();
 }
 
-// The `/` menu's own keys, which come before the composer's while it is open.
+// The completion menu's own keys, which come before the composer's while it is open.
 const MENU_KEYS = ["up", "down", "tab", "enter", "escape"];
 const MODEL_PREF_KEYS = ["shift+enter", "alt+enter"];
 
@@ -676,6 +694,7 @@ function composerKeys(st, items, K) {
   const keys = [...K.send.keys, ...K.followUp.keys, ...K.model.keys, ...K.cycleModel.keys, ...K.thinking.keys, ...K.conversations.keys,
     ...K.previous.keys, ...K.next.keys, ...K.latest.keys];
   if (items.length) keys.push(...MENU_KEYS);
+  else if (mention && !st.completions) keys.push("escape");
   if (st.working) keys.push(...K.stop.keys);
   if (draft === "") keys.push(...K.recall.keys);
   return keys;
@@ -728,7 +747,13 @@ function onKey(e, st, items, K) {
   if (K.previous.keys.includes(e.chord)) return goToMessage(st, -1);
   if (K.next.keys.includes(e.chord)) return goToMessage(st, 1);
   if (K.latest.keys.includes(e.chord)) return jumpToLatest(st);
+  if (mention && e.chord === "escape" && (items.length || !st.completions)) {
+    mention = null;
+    chat.complete("");
+    return;
+  }
   if (items.length && MENU_KEYS.includes(e.chord)) {
+    if (e.value !== draft) return;
     if (e.chord === "up" || e.chord === "down") picked = (picked + (e.chord === "up" ? items.length - 1 : 1)) % items.length;
     else if (e.chord === "escape") dismissed = draft;
     else pick(items[Math.min(picked, items.length - 1)]);
@@ -1875,7 +1900,7 @@ function pickerView(st) {
   }));
 }
 
-// The `/` menu: each command, skill or prompt template with what it does.
+// File paths get the whole row. Commands, skills and prompt templates include a description.
 function commandMenu(items) {
   const at = Math.min(picked, items.length - 1);
   return ui.col({ key: "commands", w: "full", fill: "popover", border: "border", borderWidth: 1, radius: 6, py: 4, maxH: 240, scrollY: true },
@@ -1886,9 +1911,10 @@ function commandMenu(items) {
     }, i === at && { fill: "raised" }), [
       ui.box(Object.assign({ key: "band", w: 3, h: "full" }, i === at && { fill: "accent" }), []),
       ui.row({ key: "words", grow: 1, minW: 0, pl: 7, pr: 10, gap: 10, align: "center" }, [
-        ui.text(it.label, { size: kit.size.sm, mono: true, color: "text", truncate: true, maxW: kit.size.md * 15, help: it.label }),
-        ui.text(it.description || "", { size: kit.size.sm, color: "muted", truncate: true, grow: 1, minW: 0 }),
-        it.source && kit.chip(it.source, "neutral", { key: "source" }),
+        ui.text(it.label, { size: kit.size.sm, mono: true, color: "text", truncate: true, help: it.label,
+          ...(it.mention ? { grow: 1, minW: 0 } : { maxW: kit.size.md * 15 }) }),
+        !it.mention && ui.text(it.description || "", { size: kit.size.sm, color: "muted", truncate: true, grow: 1, minW: 0 }),
+        !it.mention && it.source && kit.chip(it.source, "neutral", { key: "source" }),
       ]),
     ])));
 }
@@ -1971,6 +1997,13 @@ function composer(st) {
           acceptImages: resizable && !browsing,
           onHeight: (e) => { viewportHeight = e.height; editorWidth = e.width; },
           value: ask ? asking.replies[asking.at].words : picker ? picker.filter : draft,
+          caret: resizable ? insertCaret : undefined,
+          onSelection: resizable && mention ? (e) => {
+            if (mention && e.caret !== mention.end) {
+              mention = null;
+              chat.complete("");
+            }
+          } : undefined,
           label: ask ? "Your answer to the agent's question" : picker ? LABELS[picker.kind] : "Message to the agent",
           placeholder: ask ? askPlaceholder(ask) : picker ? LABELS[picker.kind] : st.working ? "Steer or queue a follow-up" : "Ask the agent",
           keys: [...keys, ...shortcuts],
@@ -1993,7 +2026,7 @@ function composer(st) {
             } else if (picker) {
               picker.filter = e.value;
               movePicker(st, 0);
-            } else setDraft(e.value);
+            } else setDraft(e.value, e.caret);
           },
           newlineOnEnter: !ask && !picker && !enterSends,
         }),
