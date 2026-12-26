@@ -118,22 +118,27 @@ fn host_in(dir: &Path, script: Value, agent: Option<&[&str]>, extra: &[&str], en
 /// Starts the host in folder `dir` (its socket in `dir/agents`) with `args` after its own
 /// `--socket` and `--cwd`, and `env` added to its environment.
 fn launch(dir: PathBuf, owns_dir: bool, args: &[String], env: &[(&str, &str)]) -> Host {
+    let (mut command, socket) = host_command(&dir);
+    let mut child = command.args(args).envs(env.iter().copied()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().expect("start the host");
+    let err = child.stderr.take().unwrap();
+    Host { child, dir, socket, terminal: capture(err), owns_dir }
+}
+
+fn host_command(dir: &Path) -> (Command, PathBuf) {
     let socket = dir.join("agents").join("test-block.sock");
-    let child = Command::new(env!("CARGO_BIN_EXE_drovx-agent-host"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_drovx-agent-host"));
+    command
         .arg("--socket")
         .arg(&socket)
         .arg("--cwd")
-        .arg(&dir)
-        .args(args)
-        .env_remove("OSC7577_TOKEN")
-        .envs(env.iter().copied())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("start the host");
-    let mut child = child;
+        .arg(dir)
+        .env_remove("OSC7577_TOKEN");
+    (command, socket)
+}
+
+fn capture(mut err: impl Read + Send + 'static) -> Arc<Mutex<Vec<u8>>> {
     let terminal = Arc::new(Mutex::new(Vec::new()));
-    let (mut err, sink) = (child.stderr.take().unwrap(), terminal.clone());
+    let sink = terminal.clone();
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
         while let Ok(n) = err.read(&mut buf) {
@@ -143,7 +148,7 @@ fn launch(dir: PathBuf, owns_dir: bool, args: &[String], env: &[(&str, &str)]) -
             sink.lock().unwrap().extend_from_slice(&buf[..n]);
         }
     });
-    Host { child, dir, socket, terminal, owns_dir }
+    terminal
 }
 
 /// An AHP client over the host's socket: JSON-RPC lines, chat actions reduced as drovx does.
@@ -2358,23 +2363,26 @@ fn initialize_names_the_host_its_version_and_drovxs_protocol() {
     assert_eq!(reply["error"]["code"], -32005, "an AHP version the host does not speak is refused: {reply}");
 }
 
-/// The host on Pi's default command (`pi --mode rpc`) with a `PATH` of `dir/bin` and the system's
-/// own folders: there, `pi` is the fake agent playing `script` and saying it is Pi `version`;
-/// without a version, there is no `pi`. Leo's login shell has no PATH to offer.
-fn host_with_pi(dir: &Path, script: Value, version: Option<&str>, extra: &[&str]) -> Host {
-    host_with_pi_and_shell(dir, script, version, extra, "/nonexistent/shell")
-}
-
-fn host_with_pi_and_shell(dir: &Path, script: Value, version: Option<&str>, extra: &[&str], shell: &str) -> Host {
-    let owns_dir = !dir.exists();
+/// The default command with a fixture PATH. If Pi is already there, the shell must not run.
+fn host_with_pi(dir: &Path, script: Value, version: Option<&str>) -> Host {
     std::fs::create_dir_all(dir.join("bin")).unwrap();
     std::fs::write(dir.join("script.json"), script.to_string()).unwrap();
     if let Some(version) = version {
         install_pi(dir, version);
     }
-    let path = format!("{}:/usr/local/bin:/usr/bin:/bin", dir.join("bin").display());
-    let args: Vec<String> = extra.iter().map(|s| s.to_string()).collect();
-    launch(dir.to_path_buf(), owns_dir, &args, &[("PATH", path.as_str()), ("SHELL", shell)])
+    let shell = login_shell(dir, r#": > "$HOME/probed""#);
+    // The host starts outside --cwd. Both the version check and RPC launch resolve bin there.
+    launch(dir.to_path_buf(), true, &[], &[("HOME", dir.to_str().unwrap()), ("PATH", "bin"), ("SHELL", shell.to_str().unwrap())])
+}
+
+/// An interactive greeting before the marked PATH, as in a real shell.
+fn login_shell(dir: &Path, hook: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let shell = dir.join("shell");
+    let body = format!("#!/bin/sh\n{hook}\necho hello\nPATH=\"$HOME/bin:$PATH\"\neval \"$4\"\n");
+    std::fs::write(&shell, body).unwrap();
+    std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+    shell
 }
 
 /// Puts the fake agent as Pi `version` in `dir/bin`, playing `dir/script.json`.
@@ -2382,7 +2390,7 @@ fn install_pi(dir: &Path, version: &str) {
     use std::os::unix::fs::PermissionsExt;
     let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake_pi.py");
     let pi = dir.join("bin/pi");
-    let body = format!("#!/bin/sh\nif [ \"$1\" = --version ]; then echo {version}; exit 0; fi\nexec python3 {} {} \"$@\"\n", fake.display(), dir.join("script.json").display());
+    let body = format!("#!/bin/sh\nif [ \"$1\" = --version ]; then echo {version}; exit 0; fi\nexec /usr/bin/python3 {} {} \"$@\"\n", fake.display(), dir.join("script.json").display());
     std::fs::write(&pi, body).unwrap();
     std::fs::set_permissions(&pi, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
@@ -2414,7 +2422,7 @@ fn open_when(h: &Host, client: &str, done: impl Fn(&Value) -> bool) -> Client {
 
 #[test]
 fn pi_not_installed_says_how_to_install_it() {
-    let h = host_with_pi(&temp("no-pi"), json!({}), None, &[]);
+    let h = host_with_pi(&temp("no-pi"), json!({}), None);
     let c = open_when(&h, "no-pi", |a| a["state"] != "starting");
     let a = agent_report(&c);
     assert_eq!(a["state"], "failed");
@@ -2423,22 +2431,129 @@ fn pi_not_installed_says_how_to_install_it() {
     assert!(why.contains("pi.dev/install.sh"), "what to do: {why}");
 }
 
-#[test]
-fn pi_only_on_the_login_shells_path_runs_with_that_path() {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = temp("shell-pi");
-    std::fs::create_dir_all(dir.join("profile")).unwrap();
+/// Like a Rex pane: the host can open /dev/tty even when a child has null stdin.
+fn pi_in_pty(dir: PathBuf, hook: &str) -> (Host, std::fs::File) {
+    use std::fs::File;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::process::CommandExt;
+    use std::ptr::null_mut;
+
     std::fs::create_dir_all(dir.join("bin")).unwrap();
     install_pi(&dir, "1.9.1");
-    std::fs::rename(dir.join("bin/pi"), dir.join("profile/pi")).unwrap();
-    // A shell that greets, as interactive ones may, then says its PATH.
-    let shell = dir.join("shell");
-    let body = format!("#!/bin/sh\necho hello\nPATH={}:/usr/bin:/bin\neval \"$4\"\n", dir.join("profile").display());
-    std::fs::write(&shell, body).unwrap();
-    std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let h = host_with_pi_and_shell(&dir, json!({ "reply": REPLY }), None, &[], shell.to_str().unwrap());
-    let mut c = open_when(&h, "shell-pi", |a| a["state"] != "starting");
+    std::fs::write(dir.join("script.json"), json!({ "reply": REPLY }).to_string()).unwrap();
+    let shell = login_shell(&dir, hook);
+    let (mut command, socket) = host_command(&dir);
+    command.env("HOME", &dir).env("PATH", "service").env("SHELL", &shell);
+    let (mut master, mut slave) = (-1, -1);
+    // openpty gives us both descriptors; keep only the slave's stdio duplicates across exec.
+    let master = unsafe {
+        assert_eq!(libc::openpty(&mut master, &mut slave, null_mut(), null_mut(), null_mut()), 0);
+        let master = File::from_raw_fd(master);
+        let slave = File::from_raw_fd(slave);
+        for fd in [master.as_raw_fd(), slave.as_raw_fd()] {
+            assert_eq!(libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC), 0);
+        }
+        command.stdin(slave.try_clone().unwrap()).stdout(slave.try_clone().unwrap()).stderr(slave);
+        command.pre_exec(|| {
+            if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+        master
+    };
+    let child = command.spawn().unwrap();
+    (Host { child, dir, socket, terminal: Default::default(), owns_dir: true }, master)
+}
+
+#[test]
+fn pi_only_on_the_login_shells_path_runs_without_prompting_in_the_pane() {
+    let (mut h, master) = pi_in_pty(temp("pi-tty"), r#"
+        if (exec 3<>/dev/tty) 2>/dev/null; then
+            echo 'Fixture passphrase:' >/dev/tty
+            read -r answer </dev/tty
+        fi
+    "#);
+    h.terminal = capture(master);
+    let mut c = open_when(&h, "pi-tty", |a| a["state"] != "starting");
+    assert!(!h.terminal().contains("Fixture passphrase:"), "{}: {}", h.terminal(), agent_report(&c));
     assert_eq!(agent_report(&c)["state"], "running", "{}", agent_report(&c));
+    c.prompt("t1", "hello");
+    c.until("turn end", |e| kind(e) == "chat/turnComplete");
+    assert_eq!(answer(c.chat(), 0), REPLY.concat());
+}
+
+#[test]
+fn a_non_executable_pi_does_not_hide_the_login_shells_pi() {
+    let dir = temp("pi-shadow");
+    std::fs::create_dir_all(dir.join("service")).unwrap();
+    std::fs::write(dir.join("service/pi"), "not a program").unwrap();
+    let (h, _pty) = pi_in_pty(dir, "");
+    let c = open_when(&h, "pi-shadow", |a| a["state"] != "starting");
+    assert_eq!(agent_report(&c)["state"], "running", "{}", agent_report(&c));
+}
+
+#[test]
+fn pi_shell_failure_is_not_a_missing_installation() {
+    let (h, _pty) = pi_in_pty(temp("pi-failure"), "exit 17");
+    let c = open_when(&h, "pi-failure", |a| a["state"] != "starting");
+    let a = agent_report(&c);
+    assert_eq!(a["state"], "failed");
+    let why = a["message"].as_str().unwrap();
+    assert!(why.contains("login shell") && why.contains("17") && !why.contains("not installed"), "{why}");
+}
+
+// A hook like timeout(1) may make a separate process group. The lock lives as long as the job.
+const BLOCKING_HOOK: &str = r#"
+    if [ ! -f "$HOME/recovered" ]; then
+        /usr/bin/python3 -c 'import fcntl, os, sys, time
+os.setpgrp()
+f = open(sys.argv[1], "w")
+fcntl.flock(f, fcntl.LOCK_EX)
+f.write("ready")
+f.flush()
+time.sleep(20)' "$HOME/helper"
+    fi
+"#;
+
+fn assert_helper_stopped(h: &Host) {
+    let helper = std::fs::File::open(h.dir.join("helper")).unwrap();
+    let end = Instant::now() + Duration::from_secs(1);
+    while helper.try_lock().is_err() {
+        assert!(Instant::now() < end, "the shell's helper is still running");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn closing_the_pty_during_pi_discovery_stops_the_helper() {
+    let (mut h, master) = pi_in_pty(temp("pi-hangup"), BLOCKING_HOOK);
+    let end = Instant::now() + Duration::from_secs(3);
+    while std::fs::read_to_string(h.dir.join("helper")).as_deref().ok() != Some("ready") {
+        assert!(Instant::now() < end, "the helper never started");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(master);
+    let end = Instant::now() + Duration::from_secs(2);
+    while h.child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < end, "the host ignored the hangup");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_helper_stopped(&h);
+}
+
+#[test]
+fn pi_shell_timeout_cleans_up_helpers_and_start_again_retries_discovery() {
+    let (h, _pty) = pi_in_pty(temp("pi-timeout"), BLOCKING_HOOK);
+    let mut c = open_when(&h, "pi-timeout", |a| a["state"] != "starting");
+    let a = agent_report(&c);
+    assert_eq!(a["state"], "failed");
+    let why = a["message"].as_str().unwrap();
+    assert!(why.contains("login shell") && why.contains("timed out") && !why.contains("not installed"), "{why}");
+    assert_helper_stopped(&h);
+    std::fs::write(h.dir.join("recovered"), "").unwrap();
+    c.dispatch(1, json!({ "type": "drovx/restartAgent" }));
+    c.wait("the agent running", |c| agent_report(c)["state"] == "running");
     c.prompt("t1", "hello");
     c.until("turn end", |e| kind(e) == "chat/turnComplete");
     assert_eq!(answer(c.chat(), 0), REPLY.concat());
@@ -2447,7 +2562,7 @@ fn pi_only_on_the_login_shells_path_runs_with_that_path() {
 #[test]
 fn once_pi_is_installed_start_again_runs_it() {
     let dir = temp("pi-later");
-    let h = host_with_pi(&dir, json!({ "reply": REPLY }), None, &[]);
+    let h = host_with_pi(&dir, json!({ "reply": REPLY }), None);
     let mut c = open_when(&h, "pi-later", |a| a["state"] == "failed");
     install_pi(&dir, "1.9.1");
     c.dispatch(1, json!({ "type": "drovx/restartAgent" }));
@@ -2459,7 +2574,7 @@ fn once_pi_is_installed_start_again_runs_it() {
 
 #[test]
 fn a_pi_older_than_the_host_supports_says_to_update_it_and_a_recent_one_runs() {
-    let h = host_with_pi(&temp("old-pi"), json!({}), Some("1.0.4"), &[]);
+    let h = host_with_pi(&temp("old-pi"), json!({}), Some("1.0.4"));
     let mut c = open_when(&h, "old-pi", |a| a["state"] != "starting");
     let a = agent_report(&c);
     assert_eq!(a["state"], "failed");
@@ -2471,9 +2586,10 @@ fn a_pi_older_than_the_host_supports_says_to_update_it_and_a_recent_one_runs() {
     let refused = c.until("refusal", |e| e.rejection_reason.is_some());
     assert!(refused.rejection_reason.unwrap().contains("older than"));
 
-    let h = host_with_pi(&temp("new-pi"), json!({ "reply": REPLY }), Some("1.9.1"), &[]);
+    let h = host_with_pi(&temp("new-pi"), json!({ "reply": REPLY }), Some("1.9.1"));
     let mut c = open_when(&h, "new-pi", |a| a["state"] != "starting");
     assert_eq!(agent_report(&c)["state"], "running");
+    assert!(!h.dir.join("probed").exists(), "Pi was already on PATH");
     let argv = agent_seen(&h)["argv"].clone();
     assert_eq!(argv.as_array().unwrap()[1..3], [json!("--mode"), json!("rpc")], "Pi in RPC mode");
     assert_eq!(argv[3], "-e", "with drovx's bridge extension: {argv}");
