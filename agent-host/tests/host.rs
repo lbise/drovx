@@ -121,7 +121,7 @@ fn launch(dir: PathBuf, owns_dir: bool, args: &[String], env: &[(&str, &str)]) -
     let (mut command, socket) = host_command(&dir);
     let mut child = command.args(args).envs(env.iter().copied()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().expect("start the host");
     let err = child.stderr.take().unwrap();
-    capture_host(dir, owns_dir, socket, child, err)
+    Host { child, dir, socket, terminal: capture(err), owns_dir }
 }
 
 fn host_command(dir: &Path) -> (Command, PathBuf) {
@@ -136,7 +136,7 @@ fn host_command(dir: &Path) -> (Command, PathBuf) {
     (command, socket)
 }
 
-fn capture_host(dir: PathBuf, owns_dir: bool, socket: PathBuf, child: Child, mut err: impl Read + Send + 'static) -> Host {
+fn capture(mut err: impl Read + Send + 'static) -> Arc<Mutex<Vec<u8>>> {
     let terminal = Arc::new(Mutex::new(Vec::new()));
     let sink = terminal.clone();
     std::thread::spawn(move || {
@@ -148,7 +148,7 @@ fn capture_host(dir: PathBuf, owns_dir: bool, socket: PathBuf, child: Child, mut
             sink.lock().unwrap().extend_from_slice(&buf[..n]);
         }
     });
-    Host { child, dir, socket, terminal, owns_dir }
+    terminal
 }
 
 /// An AHP client over the host's socket: JSON-RPC lines, chat actions reduced as drovx does.
@@ -2371,7 +2371,8 @@ fn host_with_pi(dir: &Path, script: Value, version: Option<&str>) -> Host {
         install_pi(dir, version);
     }
     let shell = login_shell(dir, r#": > "$HOME/probed""#);
-    launch(dir.to_path_buf(), true, &[], &[("HOME", dir.to_str().unwrap()), ("PATH", dir.join("bin").to_str().unwrap()), ("SHELL", shell.to_str().unwrap())])
+    // The host starts outside --cwd. Both the version check and RPC launch resolve bin there.
+    launch(dir.to_path_buf(), true, &[], &[("HOME", dir.to_str().unwrap()), ("PATH", "bin"), ("SHELL", shell.to_str().unwrap())])
 }
 
 /// An interactive greeting before the marked PATH, as in a real shell.
@@ -2431,7 +2432,7 @@ fn pi_not_installed_says_how_to_install_it() {
 }
 
 /// Like a Rex pane: the host can open /dev/tty even when a child has null stdin.
-fn pi_in_pty(dir: PathBuf, hook: &str) -> Host {
+fn pi_in_pty(dir: PathBuf, hook: &str) -> (Host, std::fs::File) {
     use std::fs::File;
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::process::CommandExt;
@@ -2462,17 +2463,18 @@ fn pi_in_pty(dir: PathBuf, hook: &str) -> Host {
         master
     };
     let child = command.spawn().unwrap();
-    capture_host(dir, true, socket, child, master)
+    (Host { child, dir, socket, terminal: Default::default(), owns_dir: true }, master)
 }
 
 #[test]
 fn pi_only_on_the_login_shells_path_runs_without_prompting_in_the_pane() {
-    let h = pi_in_pty(temp("pi-tty"), r#"
+    let (mut h, master) = pi_in_pty(temp("pi-tty"), r#"
         if (exec 3<>/dev/tty) 2>/dev/null; then
             echo 'Fixture passphrase:' >/dev/tty
             read -r answer </dev/tty
         fi
     "#);
+    h.terminal = capture(master);
     let mut c = open_when(&h, "pi-tty", |a| a["state"] != "starting");
     assert!(!h.terminal().contains("Fixture passphrase:"), "{}: {}", h.terminal(), agent_report(&c));
     assert_eq!(agent_report(&c)["state"], "running", "{}", agent_report(&c));
@@ -2483,7 +2485,7 @@ fn pi_only_on_the_login_shells_path_runs_without_prompting_in_the_pane() {
 
 #[test]
 fn pi_shell_failure_is_not_a_missing_installation() {
-    let h = pi_in_pty(temp("pi-failure"), "exit 17");
+    let (h, _pty) = pi_in_pty(temp("pi-failure"), "exit 17");
     let c = open_when(&h, "pi-failure", |a| a["state"] != "starting");
     let a = agent_report(&c);
     assert_eq!(a["state"], "failed");
@@ -2491,27 +2493,54 @@ fn pi_shell_failure_is_not_a_missing_installation() {
     assert!(why.contains("login shell") && why.contains("17") && !why.contains("not installed"), "{why}");
 }
 
-#[test]
-fn pi_shell_timeout_cleans_up_helpers_and_start_again_retries_discovery() {
-    let h = pi_in_pty(temp("pi-timeout"), r#"
-        if [ ! -f "$HOME/recovered" ]; then
-            /usr/bin/python3 -c 'import fcntl, sys, time
+// A hook like timeout(1) may make a separate process group. The lock lives as long as the job.
+const BLOCKING_HOOK: &str = r#"
+    if [ ! -f "$HOME/recovered" ]; then
+        /usr/bin/python3 -c 'import fcntl, os, sys, time
+os.setpgrp()
 f = open(sys.argv[1], "w")
 fcntl.flock(f, fcntl.LOCK_EX)
+f.write("ready")
+f.flush()
 time.sleep(20)' "$HOME/helper"
-        fi
-    "#);
-    let mut c = open_when(&h, "pi-timeout", |a| a["state"] != "starting");
-    let a = agent_report(&c);
-    assert_eq!(a["state"], "failed");
-    let why = a["message"].as_str().unwrap();
-    assert!(why.contains("login shell") && why.contains("timed out") && !why.contains("not installed"), "{why}");
+    fi
+"#;
+
+fn assert_helper_stopped(h: &Host) {
     let helper = std::fs::File::open(h.dir.join("helper")).unwrap();
     let end = Instant::now() + Duration::from_secs(1);
     while helper.try_lock().is_err() {
         assert!(Instant::now() < end, "the shell's helper is still running");
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+#[test]
+fn closing_the_pty_during_pi_discovery_stops_the_helper() {
+    let (mut h, master) = pi_in_pty(temp("pi-hangup"), BLOCKING_HOOK);
+    let end = Instant::now() + Duration::from_secs(3);
+    while std::fs::read_to_string(h.dir.join("helper")).as_deref().ok() != Some("ready") {
+        assert!(Instant::now() < end, "the helper never started");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(master);
+    let end = Instant::now() + Duration::from_secs(2);
+    while h.child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < end, "the host ignored the hangup");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_helper_stopped(&h);
+}
+
+#[test]
+fn pi_shell_timeout_cleans_up_helpers_and_start_again_retries_discovery() {
+    let (h, _pty) = pi_in_pty(temp("pi-timeout"), BLOCKING_HOOK);
+    let mut c = open_when(&h, "pi-timeout", |a| a["state"] != "starting");
+    let a = agent_report(&c);
+    assert_eq!(a["state"], "failed");
+    let why = a["message"].as_str().unwrap();
+    assert!(why.contains("login shell") && why.contains("timed out") && !why.contains("not installed"), "{why}");
+    assert_helper_stopped(&h);
     std::fs::write(h.dir.join("recovered"), "").unwrap();
     c.dispatch(1, json!({ "type": "drovx/restartAgent" }));
     c.wait("the agent running", |c| agent_report(c)["state"] == "running");
