@@ -494,7 +494,15 @@ fn check_pi(cwd: &std::path::Path, path: &std::ffi::OsStr) -> Result<(), String>
 fn path_for(program: &str, cwd: &std::path::Path) -> Result<std::ffi::OsString, String> {
     let own = std::env::var_os("PATH").unwrap_or_default();
     // The child changes to --cwd before searching PATH, including any relative entries.
-    let on_path = |path: &std::ffi::OsStr| std::env::split_paths(path).any(|d| cwd.join(d).join(program).is_file());
+    let on_path = |path: &std::ffi::OsStr| {
+        std::env::split_paths(path).any(|d| {
+            let file = cwd.join(d).join(program);
+            file.is_file() && std::ffi::CString::new(file.as_os_str().as_encoded_bytes()).is_ok_and(|name| {
+                // Like execvp, skip files this user cannot execute.
+                unsafe { libc::faccessat(libc::AT_FDCWD, name.as_ptr(), libc::X_OK, libc::AT_EACCESS) == 0 }
+            })
+        })
+    };
     if program.contains('/') || on_path(&own) {
         return Ok(own);
     }
