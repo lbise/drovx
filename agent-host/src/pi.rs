@@ -468,14 +468,14 @@ pub const MIN_PI: (u64, u64, u64) = (1, 1, 0);
 /// Checks that Pi is installed (`pi` on the PATH) and no older than [`MIN_PI`]; Err says what to
 /// do. A Pi whose version cannot be read is given its chance.
 fn check_pi(cwd: &std::path::Path, path: &std::ffi::OsStr) -> Result<(), String> {
-    let out = match Command::new("pi").arg("--version").env("PATH", path).current_dir(cwd).stdin(Stdio::null()).output() {
-        Ok(out) => out,
+    let out = match probe(Command::new("pi").arg("--version").env("PATH", path).current_dir(cwd)) {
+        Ok((_, out)) => out,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Err("Pi is not installed on this machine: `pi` is not on the PATH. Install it (curl -fsSL https://pi.dev/install.sh | sh), then start the agent again.".into());
         }
         Err(e) => return Err(format!("cannot run `pi --version`: {e}")),
     };
-    let said = String::from_utf8_lossy(&out.stdout);
+    let said = String::from_utf8_lossy(&out);
     let Some(version) = said.split_whitespace().find_map(semver) else {
         log(&format!("cannot tell Pi's version from `pi --version`: {:?}", said.trim()));
         return Ok(());
@@ -491,14 +491,14 @@ fn check_pi(cwd: &std::path::Path, path: &std::ffi::OsStr) -> Result<(), String>
 /// PATH of Leo's login shell (the host started by a Rex server that systemd runs has systemd's
 /// PATH, without what his shell profile adds, like `~/.pi/agent/bin`); then that PATH, followed
 /// by the host's own folders it lacks.
-fn path_for(program: &str) -> std::ffi::OsString {
+fn path_for(program: &str) -> Result<std::ffi::OsString, String> {
     let own = std::env::var_os("PATH").unwrap_or_default();
     if program.contains('/') || on_path(program, &own) {
-        return own;
+        return Ok(own);
     }
-    let Some(shell) = shell_path() else { return own };
+    let shell = shell_path()?;
     if !on_path(program, &shell) {
-        return own;
+        return Ok(own);
     }
     log(&format!("`{program}` is not on the host's PATH: using the login shell's"));
     let mut dirs: Vec<_> = std::env::split_paths(&shell).collect();
@@ -507,44 +507,85 @@ fn path_for(program: &str) -> std::ffi::OsString {
             dirs.push(d);
         }
     }
-    std::env::join_paths(dirs).unwrap_or(own)
+    Ok(std::env::join_paths(dirs).unwrap_or(own))
 }
 
 fn on_path(program: &str, path: &std::ffi::OsStr) -> bool {
     std::env::split_paths(path).any(|d| d.join(program).is_file())
 }
 
-/// The PATH of Leo's login shell (`$SHELL -l -i`, which reads his profile and rc files), if it
-/// says within a few seconds. Asked once.
-fn shell_path() -> Option<std::ffi::OsString> {
-    static PATH: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
-    PATH.get_or_init(|| {
-        const MARK: &str = ":drovx-path:";
-        let shell = std::env::var_os("SHELL").filter(|s| !s.is_empty()).unwrap_or("/bin/sh".into());
-        let mut child = Command::new(shell)
-            .args(["-l", "-i", "-c", &format!("printf '\\n{MARK}%s\\n' \"$PATH\"")])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
-        // An interactive shell may print other things (a title, a greeting): the PATH is the marked line.
-        let stdout = std::io::BufReader::new(child.stdout.take()?);
-        let (tx, rx) = channel();
-        std::thread::spawn(move || {
-            let line = std::io::BufRead::lines(stdout).map_while(Result::ok).find_map(|l| l.strip_prefix(MARK).map(str::to_string));
-            let _ = tx.send(line);
+/// Ask afresh on Start again: the shell or its PATH may have changed.
+fn shell_path() -> Result<std::ffi::OsString, String> {
+    use std::os::unix::ffi::OsStrExt;
+
+    const MARK: &str = ":drovx-path:";
+    let shell = std::env::var_os("SHELL").filter(|s| !s.is_empty()).unwrap_or("/bin/sh".into());
+    let (status, out) = probe(Command::new(shell).args(["-l", "-i", "-c", &format!("printf '\\n{MARK}%s\\n' \"$PATH\"")]))
+        .map_err(|e| format!("cannot get PATH from the login shell: {e}"))?;
+    if !status.success() {
+        return Err(format!("cannot get PATH from the login shell: {status}"));
+    }
+    // Ignore greetings, titles and other output from an interactive shell.
+    out.split(|&b| b == b'\n')
+        .find_map(|line| line.strip_prefix(MARK.as_bytes()))
+        .filter(|path| !path.is_empty())
+        .map(|path| std::ffi::OsStr::from_bytes(path).to_owned())
+        .ok_or_else(|| "the login shell did not report its PATH".into())
+}
+
+/// Neither the login shell nor `pi --version` may prompt in the pane or hold up startup.
+fn probe(command: &mut Command) -> std::io::Result<(std::process::ExitStatus, Vec<u8>)> {
+    use std::os::unix::process::CommandExt;
+
+    // Null stdin alone leaves /dev/tty accessible. setsid is async-signal-safe and gives
+    // the probe its own process group so we can stop its helpers too.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
         });
-        let path = rx.recv_timeout(std::time::Duration::from_secs(5));
-        let _ = child.kill();
-        let _ = child.wait();
-        let Ok(path) = path else {
-            log("the login shell did not say its PATH within 5 s");
-            return None;
-        };
-        path.map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).map(Into::into)
-    })
-    .clone()
+    }
+    let mut child = command.env("SSH_ASKPASS_REQUIRE", "never").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+    let out = read_probe(&mut child);
+    unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
+    Ok((child.wait()?, out?))
+}
+
+fn read_probe(child: &mut std::process::Child) -> std::io::Result<Vec<u8>> {
+    use std::io::{Error, ErrorKind, Read};
+    use std::os::fd::AsRawFd;
+    use std::time::Duration;
+
+    let pid = child.id();
+    let mut stdout = child.stdout.take().expect("piped").take(1024 * 1024);
+    // A background helper can keep stdout open after the shell exits. Don't wait for EOF.
+    if unsafe { libc::fcntl(stdout.get_ref().as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } == -1 {
+        return Err(Error::last_os_error());
+    }
+    let mut out = Vec::new();
+    let end = Instant::now() + Duration::from_secs(5);
+    loop {
+        // Leave the PID reserved until we have signalled the group.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        if unsafe { libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) } == -1 {
+            return Err(Error::last_os_error());
+        }
+        if let Err(e) = stdout.read_to_end(&mut out) && e.kind() != ErrorKind::WouldBlock {
+            return Err(e);
+        }
+        if stdout.limit() == 0 {
+            return Err(Error::other("too much output"));
+        }
+        if unsafe { info.si_pid() } != 0 {
+            return Ok(out);
+        }
+        if Instant::now() >= end {
+            return Err(Error::new(ErrorKind::TimedOut, "timed out after 5 s"));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// `1.9.1` (or `v1.9.1`, `1.9.1-beta`) as numbers.
@@ -567,7 +608,10 @@ pub fn start(shared: &Shared, launch: Launch, new_pane: bool) {
         h.hub.agent("failed", &why);
     };
     // Pi's own command: Pi must be there, and recent enough.
-    let path = path_for(&argv[0]);
+    let path = match path_for(&argv[0]) {
+        Ok(path) => path,
+        Err(why) => return failed(why),
+    };
     if pi && let Err(why) = check_pi(&cwd, &path) {
         return failed(why);
     }
