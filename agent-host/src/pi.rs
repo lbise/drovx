@@ -491,13 +491,15 @@ fn check_pi(cwd: &std::path::Path, path: &std::ffi::OsStr) -> Result<(), String>
 /// PATH of Leo's login shell (the host started by a Rex server that systemd runs has systemd's
 /// PATH, without what his shell profile adds, like `~/.pi/agent/bin`); then that PATH, followed
 /// by the host's own folders it lacks.
-fn path_for(program: &str) -> Result<std::ffi::OsString, String> {
+fn path_for(program: &str, cwd: &std::path::Path) -> Result<std::ffi::OsString, String> {
     let own = std::env::var_os("PATH").unwrap_or_default();
-    if program.contains('/') || on_path(program, &own) {
+    // The child changes to --cwd before searching PATH, including any relative entries.
+    let on_path = |path: &std::ffi::OsStr| std::env::split_paths(path).any(|d| cwd.join(d).join(program).is_file());
+    if program.contains('/') || on_path(&own) {
         return Ok(own);
     }
     let shell = shell_path()?;
-    if !on_path(program, &shell) {
+    if !on_path(&shell) {
         return Ok(own);
     }
     log(&format!("`{program}` is not on the host's PATH: using the login shell's"));
@@ -508,10 +510,6 @@ fn path_for(program: &str) -> Result<std::ffi::OsString, String> {
         }
     }
     Ok(std::env::join_paths(dirs).unwrap_or(own))
-}
-
-fn on_path(program: &str, path: &std::ffi::OsStr) -> bool {
-    std::env::split_paths(path).any(|d| d.join(program).is_file())
 }
 
 /// Ask afresh on Start again: the shell or its PATH may have changed.
@@ -533,6 +531,13 @@ fn shell_path() -> Result<std::ffi::OsString, String> {
         .ok_or_else(|| "the login shell did not report its PATH".into())
 }
 
+// One probe at a time per host. Defer pane hangup until its detached session is gone.
+static HUNG_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn defer_hangup(_: libc::c_int) {
+    HUNG_UP.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Neither the login shell nor `pi --version` may prompt in the pane or hold up startup.
 fn probe(command: &mut Command) -> std::io::Result<(std::process::ExitStatus, Vec<u8>)> {
     use std::os::unix::process::CommandExt;
@@ -547,10 +552,44 @@ fn probe(command: &mut Command) -> std::io::Result<(std::process::ExitStatus, Ve
             Ok(())
         });
     }
-    let mut child = command.env("SSH_ASKPASS_REQUIRE", "never").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
-    let out = read_probe(&mut child);
-    unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
-    Ok((child.wait()?, out?))
+    command.env("SSH_ASKPASS_REQUIRE", "never").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let previous = unsafe { libc::signal(libc::SIGHUP, defer_hangup as *const () as libc::sighandler_t) };
+    if previous == libc::SIG_ERR {
+        return Err(std::io::Error::last_os_error());
+    }
+    let result = command.spawn().and_then(|mut child| {
+        let out = read_probe(&mut child);
+        stop_probe(child.id() as libc::pid_t);
+        Ok((child.wait()?, out?))
+    });
+    unsafe { libc::signal(libc::SIGHUP, previous) };
+    if HUNG_UP.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        unsafe { libc::raise(libc::SIGHUP) };
+    }
+    result
+}
+
+/// The unreaped leader reserves the session ID. Jobs such as `timeout` can make their own
+/// process groups in that session. Pin each such process before signalling it: a recycled
+/// PID must never target an unrelated process.
+fn stop_probe(session: libc::pid_t) {
+    unsafe { libc::killpg(session, libc::SIGKILL) };
+    let Ok(entries) = std::fs::read_dir("/proc") else { return };
+    for entry in entries.flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<libc::pid_t>() else { continue };
+        if pid == session || unsafe { libc::getsid(pid) } != session {
+            continue;
+        }
+        unsafe {
+            let fd = libc::syscall(libc::SYS_pidfd_open, pid, 0) as libc::c_int;
+            if fd >= 0 {
+                if libc::getsid(pid) == session {
+                    libc::syscall(libc::SYS_pidfd_send_signal, fd, libc::SIGKILL, std::ptr::null::<libc::siginfo_t>(), 0);
+                }
+                libc::close(fd);
+            }
+        }
+    }
 }
 
 fn read_probe(child: &mut std::process::Child) -> std::io::Result<Vec<u8>> {
@@ -567,6 +606,9 @@ fn read_probe(child: &mut std::process::Child) -> std::io::Result<Vec<u8>> {
     let mut out = Vec::new();
     let end = Instant::now() + Duration::from_secs(5);
     loop {
+        if HUNG_UP.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(ErrorKind::Interrupted.into());
+        }
         // Leave the PID reserved until we have signalled the group.
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
         if unsafe { libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) } == -1 {
@@ -608,7 +650,7 @@ pub fn start(shared: &Shared, launch: Launch, new_pane: bool) {
         h.hub.agent("failed", &why);
     };
     // Pi's own command: Pi must be there, and recent enough.
-    let path = match path_for(&argv[0]) {
+    let path = match path_for(&argv[0], &cwd) {
         Ok(path) => path,
         Err(why) => return failed(why),
     };
