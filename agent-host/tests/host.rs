@@ -2443,7 +2443,7 @@ fn pi_in_pty(dir: PathBuf, hook: &str) -> (Host, std::fs::File) {
     std::fs::write(dir.join("script.json"), json!({ "reply": REPLY }).to_string()).unwrap();
     let shell = login_shell(&dir, hook);
     let (mut command, socket) = host_command(&dir);
-    command.env("HOME", &dir).env("PATH", dir.join("service")).env("SHELL", &shell);
+    command.env("HOME", &dir).env("PATH", "service").env("SHELL", &shell);
     let (mut master, mut slave) = (-1, -1);
     // openpty gives us both descriptors; keep only the slave's stdio duplicates across exec.
     let master = unsafe {
@@ -2481,6 +2481,16 @@ fn pi_only_on_the_login_shells_path_runs_without_prompting_in_the_pane() {
     c.prompt("t1", "hello");
     c.until("turn end", |e| kind(e) == "chat/turnComplete");
     assert_eq!(answer(c.chat(), 0), REPLY.concat());
+}
+
+#[test]
+fn a_non_executable_pi_does_not_hide_the_login_shells_pi() {
+    let dir = temp("pi-shadow");
+    std::fs::create_dir_all(dir.join("service")).unwrap();
+    std::fs::write(dir.join("service/pi"), "not a program").unwrap();
+    let (h, _pty) = pi_in_pty(dir, "");
+    let c = open_when(&h, "pi-shadow", |a| a["state"] != "starting");
+    assert_eq!(agent_report(&c)["state"], "running", "{}", agent_report(&c));
 }
 
 #[test]
