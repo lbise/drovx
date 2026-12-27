@@ -26,6 +26,32 @@ approval is part of the [release contract](signed-releases.md).
    for pinning. Rotation requires clients to trust the new key before changing
    the signer. Never use fixture keys.
 
+## Releasing with protected main
+
+1. Start on an up-to-date `main`. Run `scripts/release.sh` and answer **no**
+   to the combined push. It isn't atomic: required CI can reject the new main
+   commit while accepting its immutable tag. Only use the combined push if
+   main can already accept the exact commit and both refs can land together.
+2. Replace `vX.Y.Z` below with the local tag. Push the release commit to a
+   branch **without** the annotated tag, even if `push.followTags` is enabled:
+
+   ```sh
+   tag=vX.Y.Z
+   git push --no-follow-tags origin "HEAD:refs/heads/release/$tag"
+   ```
+
+   Open a PR to `main`, pass CI and merge with **Create a merge commit**.
+   Preserve the tagged SHA: squash and rebase rewrite it. If the exact commit
+   can't land, stop before pushing the tag.
+3. Fetch main and verify that it contains the tag's commit. Only then push
+   **just** that tag (the release approval):
+
+   ```sh
+   git fetch --no-tags origin refs/heads/main:refs/remotes/origin/main &&
+     git merge-base --is-ancestor "refs/tags/$tag^{commit}" refs/remotes/origin/main &&
+     git push --no-follow-tags origin "refs/tags/$tag:refs/tags/$tag"
+   ```
+
 The build runs without the environment or a write token. Signing uses a fresh
 runner without repository permissions, checks its signature with the public
 pin, and never executes the artifacts. Publication uses another fresh runner,

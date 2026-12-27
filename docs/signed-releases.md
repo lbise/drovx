@@ -1,9 +1,10 @@
 # Signed Linux releases
 
-Pushing a **new protected** `vX.Y.Z` tag is the approval. `scripts/release.sh`
-can push it with main or leave it local for a later push. A local tag, a branch
-push or a manual build cannot publish. [Operator setup](release-operator.md)
-must be complete first.
+Pushing a **new protected** `vX.Y.Z` tag is the approval. With required CI on
+main, decline the push in `scripts/release.sh`, land the exact release commit
+and verify main contains it before pushing only the tag. Follow the
+[operator setup and push sequence](release-operator.md). A local tag, a branch
+push or a manual build cannot publish.
 
 [Release](../.github/workflows/release.yml) requires the tagged commit to be
 reachable from main, `X.Y.Z` to equal `[workspace.package].version` and the
