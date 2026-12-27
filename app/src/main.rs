@@ -911,9 +911,9 @@ fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.leader = false;
         if s.keymap.is_leader(&input) {
             // The leader twice: the pane gets the leader.
-            s.rex.key(ev, None, tx);
+            s.key(ev, None, tx);
         } else if let Some(action) = s.keymap.after_leader(&input) {
-            s.rex.key(ev, Some(action), tx);
+            s.key(ev, Some(action), tx);
         }
         // Escape, and a key with no action, only end the sequence.
         return true;
@@ -922,10 +922,12 @@ fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.leader = true;
         return true;
     }
-    // Tab and workspace shortcuts work from the chat composer too.
-    use keymap::Action::{GoTab, NextTab, PreviousTab, RenameWorkspace, Settings, Shard, Usage};
-    if let Some(action @ (GoTab(_) | NextTab | PreviousTab | RenameWorkspace | Settings | Shard(_) | Usage)) = s.keymap.action(&input) {
-        return s.rex.key(ev, Some(action), tx);
+    // Rebound management shortcuts work from the chat composer too.
+    use keymap::Action::*;
+    if let Some(action @ (GoTab(_) | NextTab | PreviousTab | RenameTab | CloseTab | MoveTabLeft | MoveTabRight
+        | GoWorkspace(_) | NextWorkspace | PreviousWorkspace | RenameWorkspace | CloseWorkspace
+        | RenamePane | MovePane(_) | ResizePane(_) | Settings | Shard(_) | Usage)) = s.keymap.action(&input) {
+        return s.key(ev, Some(action), tx);
     }
     false
 }
@@ -938,12 +940,12 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     let input = keymap::Input { event: ev, code: tx.physical_key(), base: tx.key_base() };
     match s.keymap.action(&input) {
-        Some(action) => s.rex.key(ev, Some(action), tx),
+        Some(action) => s.key(ev, Some(action), tx),
         None if ev.key == rune::Key::Escape && s.rex.local_active() => {
             s.rex.close_pane(None);
             true
         }
-        None => s.rex.key(ev, None, tx),
+        None => s.key(ev, None, tx),
     }
 }
 

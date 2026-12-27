@@ -28,10 +28,11 @@
 use std::sync::Mutex;
 
 use rex_client::keymap::{Chord, Key as ChordKey, Modifiers};
+use rex_client::layout::Side;
 use rune::{Key, KeyEvent, PhysicalKeyCode as Code};
 use serde_json::{Value, json};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     /// Not an action: the key that starts a leader sequence.
     Leader,
@@ -40,7 +41,15 @@ pub enum Action {
     Shard(ShardAction),
     NewWorkspace,
     RenameWorkspace,
+    CloseWorkspace,
+    NextWorkspace,
+    PreviousWorkspace,
+    GoWorkspace(u8),
     NewTab,
+    RenameTab,
+    CloseTab,
+    MoveTabLeft,
+    MoveTabRight,
     NextTab,
     PreviousTab,
     /// Shows the workspace's tab N (1 to 9), as the top bar numbers them.
@@ -51,6 +60,9 @@ pub enum Action {
     SplitAgentRight,
     SplitAgentDown,
     ClosePane,
+    RenamePane,
+    ResizePane(Side),
+    MovePane(Side),
     Zoom,
     FocusLeft,
     FocusRight,
@@ -107,7 +119,23 @@ pub const ACTIONS: &[Spec] = &[
     Spec { action: Action::Shard(ShardAction::Close), name: "shard.close", label: "Close shard", group: APP, defaults: &["leader+shift+x"] },
     Spec { action: Action::NewWorkspace, name: "workspace.new", label: "New workspace", group: TABS, defaults: &["leader+shift+n"] },
     Spec { action: Action::RenameWorkspace, name: "workspace.rename", label: "Rename workspace", group: TABS, defaults: &["leader+r"] },
+    Spec { action: Action::CloseWorkspace, name: "workspace.close", label: "Close workspace", group: TABS, defaults: &["leader+shift+delete"] },
+    Spec { action: Action::NextWorkspace, name: "workspace.next", label: "Next workspace", group: TABS, defaults: &["leader+pagedown"] },
+    Spec { action: Action::PreviousWorkspace, name: "workspace.previous", label: "Previous workspace", group: TABS, defaults: &["leader+pageup"] },
+    Spec { action: Action::GoWorkspace(1), name: "workspace.go_1", label: "Go to workspace 1", group: TABS, defaults: &["leader+1"] },
+    Spec { action: Action::GoWorkspace(2), name: "workspace.go_2", label: "Go to workspace 2", group: TABS, defaults: &["leader+2"] },
+    Spec { action: Action::GoWorkspace(3), name: "workspace.go_3", label: "Go to workspace 3", group: TABS, defaults: &["leader+3"] },
+    Spec { action: Action::GoWorkspace(4), name: "workspace.go_4", label: "Go to workspace 4", group: TABS, defaults: &["leader+4"] },
+    Spec { action: Action::GoWorkspace(5), name: "workspace.go_5", label: "Go to workspace 5", group: TABS, defaults: &["leader+5"] },
+    Spec { action: Action::GoWorkspace(6), name: "workspace.go_6", label: "Go to workspace 6", group: TABS, defaults: &["leader+6"] },
+    Spec { action: Action::GoWorkspace(7), name: "workspace.go_7", label: "Go to workspace 7", group: TABS, defaults: &["leader+7"] },
+    Spec { action: Action::GoWorkspace(8), name: "workspace.go_8", label: "Go to workspace 8", group: TABS, defaults: &["leader+8"] },
+    Spec { action: Action::GoWorkspace(9), name: "workspace.go_9", label: "Go to workspace 9", group: TABS, defaults: &["leader+9"] },
     Spec { action: Action::NewTab, name: "tab.new", label: "New tab", group: TABS, defaults: &["leader+c"] },
+    Spec { action: Action::RenameTab, name: "tab.rename", label: "Rename tab", group: TABS, defaults: &["leader+shift+r"] },
+    Spec { action: Action::CloseTab, name: "tab.close", label: "Close tab", group: TABS, defaults: &["leader+delete"] },
+    Spec { action: Action::MoveTabLeft, name: "tab.move_left", label: "Move tab left", group: TABS, defaults: &["leader+shift+pageup"] },
+    Spec { action: Action::MoveTabRight, name: "tab.move_right", label: "Move tab right", group: TABS, defaults: &["leader+shift+pagedown"] },
     Spec { action: Action::NextTab, name: "tab.next", label: "Next tab", group: TABS, defaults: &["leader+n"] },
     Spec { action: Action::PreviousTab, name: "tab.previous", label: "Previous tab", group: TABS, defaults: &["leader+p"] },
     Spec { action: Action::GoTab(1), name: "tab.go_1", label: "Go to tab 1", group: TABS, defaults: &["ctrl+1"] },
@@ -125,6 +153,15 @@ pub const ACTIONS: &[Spec] = &[
     Spec { action: Action::SplitAgentRight, name: "pane.split_agent_right", label: "Split right with an agent", group: PANES, defaults: &["leader+shift+v"] },
     Spec { action: Action::SplitAgentDown, name: "pane.split_agent_down", label: "Split down with an agent", group: PANES, defaults: &["leader+shift+s"] },
     Spec { action: Action::ClosePane, name: "pane.close", label: "Close the pane", group: PANES, defaults: &["leader+x"] },
+    Spec { action: Action::RenamePane, name: "pane.rename", label: "Rename pane", group: PANES, defaults: &["leader+e"] },
+    Spec { action: Action::ResizePane(Side::Left), name: "pane.resize_left", label: "Resize pane left", group: PANES, defaults: &["leader+shift+left"] },
+    Spec { action: Action::ResizePane(Side::Right), name: "pane.resize_right", label: "Resize pane right", group: PANES, defaults: &["leader+shift+right"] },
+    Spec { action: Action::ResizePane(Side::Up), name: "pane.resize_up", label: "Resize pane up", group: PANES, defaults: &["leader+shift+up"] },
+    Spec { action: Action::ResizePane(Side::Down), name: "pane.resize_down", label: "Resize pane down", group: PANES, defaults: &["leader+shift+down"] },
+    Spec { action: Action::MovePane(Side::Left), name: "pane.move_left", label: "Swap pane left", group: PANES, defaults: &["leader+shift+h"] },
+    Spec { action: Action::MovePane(Side::Right), name: "pane.move_right", label: "Swap pane right", group: PANES, defaults: &["leader+shift+l"] },
+    Spec { action: Action::MovePane(Side::Up), name: "pane.move_up", label: "Swap pane up", group: PANES, defaults: &["leader+shift+k"] },
+    Spec { action: Action::MovePane(Side::Down), name: "pane.move_down", label: "Swap pane down", group: PANES, defaults: &["leader+shift+j"] },
     Spec { action: Action::Zoom, name: "pane.zoom", label: "Zoom the pane", group: PANES, defaults: &["leader+z"] },
     Spec { action: Action::FocusLeft, name: "pane.focus_left", label: "Focus the pane on the left", group: PANES, defaults: &["leader+h", "leader+left"] },
     Spec { action: Action::FocusRight, name: "pane.focus_right", label: "Focus the pane on the right", group: PANES, defaults: &["leader+l", "leader+right"] },
@@ -754,6 +791,42 @@ mod tests {
         assert!(menu.contains(&(vec!["H".into(), "Left".into()], "Focus the pane on the left")), "{menu:?}");
         assert_eq!(map.label(Action::ClosePane).as_deref(), Some("Leader X"));
         assert_eq!(map.label(Action::Leader).as_deref(), Some("Ctrl+Space"));
+    }
+
+    #[test]
+    fn management_defaults_are_leader_only_and_listed_in_settings_and_the_bar() {
+        let map = defaults();
+        let menu = map.leader_menu(|_| true);
+        let settings = map.describe();
+        let check = |key, shift, action: Action| {
+            let event = press(key, Mods { shift, ..Mods::default() });
+            assert_eq!(after_leader(&map, &event), Some(action));
+            // Without the leader, Shift+PageUp/PageDown still scroll the terminal.
+            let direct = match action {
+                Action::MoveTabLeft => Some(Action::PageUp),
+                Action::MoveTabRight => Some(Action::PageDown),
+                _ => None,
+            };
+            assert_eq!(action_of(&map, &event), direct);
+            let spec = action.spec();
+            assert!(menu.contains(&(vec![chord_caps(&chord_of(&input(&event)).unwrap())], spec.label)));
+            assert!(settings["actions"].as_array().unwrap().iter().any(|a| a["name"] == spec.name));
+        };
+        for n in 1..=9 {
+            check(Key::Text(n.to_string()), false, Action::GoWorkspace(n));
+        }
+        check(Key::PageDown, false, Action::NextWorkspace);
+        check(Key::PageUp, false, Action::PreviousWorkspace);
+        check(Key::Delete, true, Action::CloseWorkspace);
+        check(Key::Text("R".into()), true, Action::RenameTab);
+        check(Key::Delete, false, Action::CloseTab);
+        check(Key::PageUp, true, Action::MoveTabLeft);
+        check(Key::PageDown, true, Action::MoveTabRight);
+        check(Key::Text("e".into()), false, Action::RenamePane);
+        for (side, arrow, letter) in [(Side::Left, Key::Left, "H"), (Side::Down, Key::Down, "J"), (Side::Up, Key::Up, "K"), (Side::Right, Key::Right, "L")] {
+            check(arrow, true, Action::ResizePane(side));
+            check(Key::Text(letter.into()), true, Action::MovePane(side));
+        }
     }
 
     #[test]

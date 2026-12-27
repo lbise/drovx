@@ -19,7 +19,11 @@ use rex_client::terminal_theme::TerminalTheme;
 use rune::{Cursor, Cx, El, KeyEvent, Mods, Phase, PointerButton, TextEdit, TextStyle, Tx, Waker, col, el, row, text};
 use serde_json::{Value, json};
 
+#[cfg(test)]
+mod management_tests;
+mod rename;
 mod shards;
+use rename::{Rename, agent_name};
 pub use shards::Arrangement;
 use shards::LocalTabs;
 
@@ -62,21 +66,7 @@ pub enum Dialog {
         /// The connection it was asked on, when it must not outlive a reconnect.
         epoch: Option<u64>,
     },
-    Rename { session: String, epoch: u64 },
-}
-
-/// Rex's session.set_label treats a blank name as a reset, not a rename.
-fn workspace_name(input: &str) -> Result<&str, &'static str> {
-    let name = input.trim();
-    if name.is_empty() {
-        Err("Enter a workspace name.")
-    } else if name.chars().count() > 128 {
-        Err("Use 128 characters or fewer.")
-    } else if name.chars().any(char::is_control) {
-        Err("Remove control characters from the name.")
-    } else {
-        Ok(name)
-    }
+    Rename(Rename),
 }
 
 /// A close Leo asked for, done at once: Rex ends the programs now. rex-rune's own
@@ -335,11 +325,10 @@ impl Client {
         // Remote panes advertise themselves by label. Preserve forwards during a reconnect.
         if let Some(remote) = &mut self.remote && model.connected {
             let blocks = model.views.values().flat_map(|v| &v.windows).flat_map(|w| &w.layers).flat_map(|l| &l.blocks);
-            let agents = blocks.filter(|b| b.label.as_deref() == Some(crate::agent::LABEL)).filter_map(|b| b.block_id.clone());
+            let agents = blocks.filter(|b| b.label.as_deref().and_then(agent_name).is_some()).filter_map(|b| b.block_id.clone());
             remote.forward(agents.collect());
         }
-        if let Some(Dialog::Rename { session, epoch }) = &self.dialog
-            && (!model.connected || *epoch != model.connection_epoch || !model.sessions.iter().any(|w| w.session_id == *session))
+        if let Some(Dialog::Rename(rename)) = &self.dialog && !rename.valid(&model)
         {
             self.set_dialog(None);
         }
@@ -654,6 +643,20 @@ impl Client {
         self.show_tab(ids[next].clone());
     }
 
+    fn move_tab(&self, right: bool) {
+        if self.local_active() { return; }
+        let (Some(view), Some(id)) = (self.model.view(), self.current_tab()) else { return };
+        let ids: Vec<_> = view.windows.iter().filter_map(|w| w.window_id.as_deref()).collect();
+        let Some(i) = ids.iter().position(|&w| w == id) else { return };
+        // Rex inserts before the named window, or at the end if omitted.
+        let before = if right && i + 1 < ids.len() { i + 2 } else if !right && i > 0 { i - 1 } else { return };
+        let mut payload = json!({"window_id": id});
+        if let Some(next) = ids.get(before) {
+            payload["before_window_id"] = json!(next);
+        }
+        self.request("session.move_window", payload);
+    }
+
     fn set_dialog(&mut self, dialog: Option<Dialog>) {
         self.dialog = dialog;
         self.invalidate();
@@ -688,17 +691,6 @@ impl Client {
         }
     }
 
-    fn ask_rename_workspace(&mut self, session: String) {
-        if !self.model.connected {
-            return;
-        }
-        let Some(w) = self.model.sessions.iter().find(|w| w.session_id == session) else { return };
-        self.name_edit = TextEdit::new(&w.label);
-        self.name_edit.anchor = 0;
-        self.name_edit.focused = true;
-        self.set_dialog(Some(Dialog::Rename { session, epoch: self.model.connection_epoch }));
-    }
-
     fn accept_dialog(&mut self) {
         if let Some(command) = self.take_dialog_command() {
             self.send(command);
@@ -710,13 +702,14 @@ impl Client {
         let command = match dialog {
             Dialog::Shards { .. } => None,
             Dialog::Close { command, epoch, .. } => epoch.is_none_or(|e| e == self.model.connection_epoch).then_some(command),
-            Dialog::Rename { ref session, .. } => {
-                let Ok(label) = workspace_name(&self.name_edit.text) else {
+            Dialog::Rename(ref rename) if rename.valid(&self.model) => {
+                let Ok(label) = rename.name(&self.name_edit.text) else {
                     self.dialog = Some(dialog);
                     return None;
                 };
-                Some(HostCommand::Request { method: "session.set_label".into(), payload: json!({"session_id": session, "label": label}) })
+                Some(rename.command(label))
             }
+            Dialog::Rename(_) => None,
         };
         self.invalidate();
         command
@@ -764,13 +757,17 @@ impl Client {
                 let pane = panes.clone().find(|b| b.block_id == w.focused_block_id).or_else(|| panes.next());
                 let block = pane.and_then(|b| b.block_id.as_deref());
                 let title = block.and_then(|b| agent(&self.agent_id(b)));
-                let (name, icon) = if title.is_some() || pane.and_then(|b| b.label.as_deref()) == Some(crate::agent::LABEL) {
+                let pane_label = pane.and_then(|b| b.label.as_deref());
+                let agent = pane_label.and_then(agent_name);
+                let (name, icon) = if title.is_some() || agent.is_some() {
                     ("Agent", "robot")
                 } else {
                     terminal_label(block.and_then(|b| m.programs.get(b)).map(String::as_str))
                 };
-                // Keep explicit names, not Rex's default labels.
-                let label = w.label.as_deref().filter(|l| !l.is_empty() && *l != DEFAULT_TAB_LABEL && !l.starts_with("Window ")).unwrap_or(name);
+                // Explicit tab name first, then the focused pane's name, then its program.
+                let pane_name = agent.or(pane_label).filter(|l| !l.is_empty() && *l != "shell" && !generated_label(l, "Block ", block));
+                let label = w.label.as_deref().filter(|l| !l.is_empty() && *l != DEFAULT_TAB_LABEL && !generated_label(l, "Window ", Some(&id)))
+                    .or(pane_name).unwrap_or(name);
                 Some(json!({ "id": id, "label": label, "icon": icon, "title": title, "picked": current == Some(id.as_str()), "status": self.status_of(&id).name() }))
             })
             .collect();
@@ -803,53 +800,79 @@ impl Client {
             }
         }
     }
+}
 
-    /// A key press: the keymap's `action` for it, if any (`keymap.rs`), else the focused pane's.
+impl State {
+    /// Workspace navigation can change the foreground client. Other keys act on that client.
     pub fn key(&mut self, ev: &KeyEvent, action: Option<keymap::Action>, tx: &mut Tx) -> bool {
         use keymap::Action as A;
-        let Some(action) = action else { return self.type_key(ev, tx) };
+        let c = &mut self.rex;
+        let Some(action) = action else { return c.type_key(ev, tx) };
         match action {
             A::Leader => return false,
-            A::Shard(action) => self.shard_action(action),
-            A::Settings => self.toggle_settings(),
-            A::Usage if self.local.active.as_deref() == Some(USAGE_ID) => self.close_local(USAGE_ID),
-            A::Usage => self.show_local(USAGE_ID),
-            A::NewAgent => self.new_agent(),
-            A::SplitAgentRight => self.split(true, true),
-            A::SplitAgentDown => self.split(false, true),
-            A::GoTab(n) => self.go_tab(n),
+            A::Shard(action) => c.shard_action(action),
+            A::Settings => c.toggle_settings(),
+            A::Usage if c.local.active.as_deref() == Some(USAGE_ID) => c.close_local(USAGE_ID),
+            A::Usage => c.show_local(USAGE_ID),
+            A::NewAgent => c.new_agent(),
+            A::SplitAgentRight => c.split(true, true),
+            A::SplitAgentDown => c.split(false, true),
+            A::GoTab(n) => c.go_tab(n),
             // The composer's (`Keymap::action` never gives them): the key is the pane's.
-            A::ChatSend | A::ChatFollowUp | A::ChatStop | A::ChatRecall | A::ChatModel | A::ChatCycleModel | A::ChatThinking | A::ChatConversations | A::ChatSubagents | A::ChatPrevious | A::ChatNext | A::ChatLatest => return self.type_key(ev, tx),
-            A::NewWorkspace => self.new_workspace(),
-            A::RenameWorkspace => {
-                if let Some(id) = self.model.selected.clone() {
-                    self.ask_rename_workspace(id);
+            A::ChatSend | A::ChatFollowUp | A::ChatStop | A::ChatRecall | A::ChatModel | A::ChatCycleModel | A::ChatThinking | A::ChatConversations | A::ChatSubagents | A::ChatPrevious | A::ChatNext | A::ChatLatest => return c.type_key(ev, tx),
+            A::NewWorkspace => c.new_workspace(),
+            A::NextWorkspace | A::PreviousWorkspace | A::GoWorkspace(_) => self.navigate_workspace(action),
+            A::RenameWorkspace | A::CloseWorkspace => {
+                if let Some(id) = c.model.selected.clone() {
+                    if action == A::CloseWorkspace { c.ask_close_workspace(id) } else { c.ask_rename_workspace(id) }
                 }
             }
-            A::NewTab => self.new_tab(),
-            A::SplitRight => self.split(true, false),
-            A::SplitDown => self.split(false, false),
-            A::ClosePane => self.close_pane(None),
+            A::NewTab => c.new_tab(),
+            A::RenameTab => c.ask_rename_tab(),
+            A::CloseTab => {
+                if let Some(id) = c.current_tab() {
+                    c.close_tab(id.to_owned());
+                }
+            }
+            A::MoveTabLeft | A::MoveTabRight => c.move_tab(action == A::MoveTabRight),
+            A::SplitRight => c.split(true, false),
+            A::SplitDown => c.split(false, false),
+            A::ClosePane => c.close_pane(None),
+            A::RenamePane => c.ask_rename_pane(),
+            A::MovePane(side) => {
+                if let (Some(window), Some(block)) = (c.model.window(), c.focused())
+                    && let Some(other) = layout::neighbour(window, &block, side)
+                {
+                    c.request("session.swap_blocks", json!({"block_id": block, "other_block_id": other}));
+                }
+            }
+            A::ResizePane(side) => {
+                if let (Some(session), Some(window), Some(block)) = (&c.model.selected, c.model.window(), c.focused())
+                    && let Some(divider) = layout::resized(window, &block, side)
+                {
+                    c.resize(session, &divider, divider.ratio);
+                }
+            }
             A::Zoom => {
-                if let Some(block) = self.focused() {
-                    self.request("session.zoom_block", json!({"block_id": block}));
+                if let Some(block) = c.focused() {
+                    c.request("session.zoom_block", json!({"block_id": block}));
                 }
             }
-            A::FocusLeft => self.focus("left"),
-            A::FocusRight => self.focus("right"),
-            A::FocusUp => self.focus("up"),
-            A::FocusDown => self.focus("down"),
-            A::NextTab => self.step_tab(true),
-            A::PreviousTab => self.step_tab(false),
+            A::FocusLeft => c.focus("left"),
+            A::FocusRight => c.focus("right"),
+            A::FocusUp => c.focus("up"),
+            A::FocusDown => c.focus("down"),
+            A::NextTab => c.step_tab(true),
+            A::PreviousTab => c.step_tab(false),
             A::Copy => {
-                if let Some(text) = self.focused().and_then(|b| self.terms.get(&b)).and_then(Term::copy_text) {
+                if let Some(text) = c.focused().and_then(|b| c.terms.get(&b)).and_then(Term::copy_text) {
                     tx.copy(text);
                 }
             }
             A::Paste => tx.request_paste(),
             A::PageUp | A::PageDown => {
-                let cell = self.metrics.cell;
-                if let Some(t) = self.focused().and_then(|b| self.terms.get_mut(&b)) {
+                let cell = c.metrics.cell;
+                if let Some(t) = c.focused().and_then(|b| c.terms.get_mut(&b)) {
                     let page = t.visible_rows(cell).saturating_sub(1).max(1) as isize;
                     t.send(Command::Scroll(if action == A::PageUp { -page } else { page }));
                 }
@@ -857,7 +880,9 @@ impl Client {
         }
         true
     }
+}
 
+impl Client {
     fn focus(&self, direction: &str) {
         if !self.local_active() {
             self.request("session.focus_direction", json!({"direction": direction}));
@@ -895,17 +920,21 @@ impl Client {
 
     fn finish_drag(&mut self) {
         if let Some(drag) = self.drag.take() {
-            self.send(HostCommand::Request {
-                method: "session.resize_pane".into(),
-                payload: json!({
-                    "session_id": drag.session,
-                    "direction": if drag.divider.horizontal { "horizontal" } else { "vertical" },
-                    "before_block_id": drag.divider.before,
-                    "after_block_id": drag.divider.after,
-                    "ratio": drag.ratio,
-                }),
-            });
+            self.resize(&drag.session, &drag.divider, drag.ratio);
         }
+    }
+
+    fn resize(&self, session: &str, divider: &Divider, ratio: f64) {
+        self.send(HostCommand::Request {
+            method: "session.resize_pane".into(),
+            payload: json!({
+                "session_id": session,
+                "direction": if divider.horizontal { "horizontal" } else { "vertical" },
+                "before_block_id": divider.before,
+                "after_block_id": divider.after,
+                "ratio": ratio,
+            }),
+        });
     }
 }
 
@@ -925,6 +954,10 @@ pub enum Action {
     CloseTab(String),
     /// The agent pane of `block`, whose host is gone, starts again on `conversation` in `cwd`.
     RestartAgent { block: String, conversation: Option<String>, cwd: Option<String> },
+}
+
+fn generated_label(label: &str, prefix: &str, id: Option<&str>) -> bool {
+    label.strip_prefix(prefix).is_some_and(|suffix| suffix.len() == 8 && id.is_some_and(|id| id.ends_with(suffix)))
 }
 
 /// Use the process name, not a shell title or Rex's generated "program - directory".
@@ -991,10 +1024,11 @@ pub fn dialog(s: &State, dialog: &Dialog) -> El {
             text(*consequence).font(body(s, 400.)).color(t.c("muted")).w_full().wrap(),
             button("Close", "Enter", "danger", "danger").fill(t.c("danger-bg")).hover(t.c("danger").alpha(0.24)).autofocus(),
         ),
-        Dialog::Rename { .. } => {
+        Dialog::Rename(target) => {
+            let (title, label) = target.labels();
             let edit = &s.rex.name_edit;
             let input = rune::text_input(edit, body(s, 400.))
-                .key("workspace-name").label("Workspace name").single_line().w_full().autofocus()
+                .key("rename-input").label(label).single_line().w_full().autofocus()
                 .color(t.c("text")).caret(t.c("accent"), t.c("accent").alpha(0.32))
                 .on_edit(|s: &mut State| &mut s.rex.name_edit)
                 .on_submit(|s: &mut State, _| s.rex.accept_dialog());
@@ -1002,13 +1036,13 @@ pub fn dialog(s: &State, dialog: &Dialog) -> El {
                 el().w_full().px(10.).py(8.).radius(6.).fill(t.c("surface"))
                     .border(1., t.c(if edit.focused { "accent" } else { "border" })).child(input),
             );
-            let name = workspace_name(&edit.text);
+            let name = target.name(&edit.text);
             if let Err(message) = name {
                 field = field.child(text(message).font(small(s)).color(t.c("danger")).w_full().wrap());
             }
             let rename = button("Rename", "Enter", "accent-text", "accent-text").fill(t.c("accent"))
                 .disabled(name.is_err()).opacity(if name.is_err() { 0.6 } else { 1. });
-            ("rename-dialog", "dialog", "Rename workspace", field, rename)
+            ("rename-dialog", "dialog", title, field, rename)
         }
     };
     let dialog = col()
@@ -1046,9 +1080,9 @@ fn leader_bar(s: &State) -> El {
         grid = grid.child(item.child(text(label).font(small(s)).color(t.c("muted")).ml(4.).grow(1.).min_w(0.).truncate()));
     }
     let leader = s.keymap.label(keymap::Action::Leader).unwrap_or_default();
-    col()
+    let bar = col()
         .key("leader-bar")
-        .pin(Some(0.), None, Some(0.), Some(0.))
+        .w_full().min_h(0.).shrink()
         .px(16.)
         .py(10.)
         .gap(10.)
@@ -1063,11 +1097,12 @@ fn leader_bar(s: &State) -> El {
                 .child(el().grow(1.))
                 .child(text(format!("Esc cancels \u{b7} {leader} again sends it to the pane")).font(small(s)).color(t.c("dim"))),
         )
-        .child(grid)
+        .child(col().w_full().min_h(0.).shrink().scroll(Default::default()).child(grid));
+    col().pin(Some(0.), Some(0.), Some(0.), Some(0.)).justify_end().child(bar)
 }
 
 /// The width of one action in the leader bar.
-const LEADER_ITEM_W: f32 = 250.;
+const LEADER_ITEM_W: f32 = 240.;
 
 /// The workspace list: the `workspaces` shard, at its `shard.json` width.
 fn sidebar(s: &State, cx: &mut Cx<State>) -> El {
@@ -1289,7 +1324,7 @@ fn pane(s: &State, p: &Placement, aw: f32, ah: f32, outlined: bool) -> El {
     }
     // An agent pane whose host never served its socket and has exited: it could not start, and
     // its terminal shows what it said.
-    let labelled = c.model.window().into_iter().flat_map(|w| &w.layers).flat_map(|l| &l.blocks).any(|b| b.block_id.as_deref() == Some(p.block.as_str()) && b.label.as_deref() == Some(crate::agent::LABEL));
+    let labelled = c.model.window().into_iter().flat_map(|w| &w.layers).flat_map(|l| &l.blocks).any(|b| b.block_id.as_deref() == Some(p.block.as_str()) && b.label.as_deref().and_then(agent_name).is_some());
     if labelled && term.status().status.starts_with("Process exited") {
         let words = "The agent host did not start: what it said is above. Close this pane, and start a new agent once it is fixed.";
         card = card.child(
@@ -1463,11 +1498,16 @@ mod tests {
 
     #[test]
     fn workspace_names_follow_rex_limits_without_resetting_blank_names() {
-        assert_eq!(workspace_name("  build tools  "), Ok("build tools"));
-        assert!(workspace_name("  ").is_err());
-        assert!(workspace_name("two\nlines").is_err());
-        assert!(workspace_name(&"é".repeat(128)).is_ok());
-        assert!(workspace_name(&"é".repeat(129)).is_err());
+        let mut c = Client::new();
+        c.model.connected = true;
+        c.model.sessions = serde_json::from_value(json!([{"session_id": "one", "label": "Old"}])).unwrap();
+        c.ask_rename_workspace("one".into());
+        let Some(Dialog::Rename(target)) = c.dialog else { panic!() };
+        assert_eq!(target.name("  build tools  ").unwrap(), "build tools");
+        assert!(target.name("  ").is_err());
+        assert!(target.name("two\nlines").is_err());
+        assert!(target.name(&"é".repeat(128)).is_ok());
+        assert!(target.name(&"é".repeat(129)).is_err());
     }
 
     #[test]
@@ -1479,7 +1519,7 @@ mod tests {
             "windows": [
                 {"window_id": "one", "label": "Shell", "focused_block_id": "editor",
                  "layers": [{"kind": "tiled", "blocks": [{"block_id": "shell"}, {"block_id": "editor"}]}]},
-                {"window_id": "two", "label": "Window 12345678", "layers": [{"kind": "tiled", "blocks": [{"block_id": "agent"}]}]},
+                {"window_id": "window:12345678", "label": "Window 12345678", "layers": [{"kind": "tiled", "blocks": [{"block_id": "agent"}]}]},
                 {"window_id": "three", "label": "Build", "layers": [{"kind": "tiled", "blocks": [{"block_id": "shell"}]}]}
             ]
         })).unwrap());

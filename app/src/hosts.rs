@@ -104,18 +104,47 @@ impl State {
         self.rex.invalidate();
     }
 
-    pub fn snapshot(&self) -> String {
-        let mut snapshot = self.rex.snapshot(|id| self.agents.get(id).map(|p| p.conversation.title()));
-        // Labels come from current settings, not the tunnel's startup configuration.
-        let groups: Vec<_> = std::iter::once(("", ""))
+    /// The sidebar and workspace keys share one order: local, then Settings' hosts.
+    fn sidebar_hosts(&self) -> impl Iterator<Item = (&Client, &str)> {
+        std::iter::once(("", ""))
             .chain(self.settings.hosts.iter().map(|h| (h.target.as_str(), h.nickname.as_str())))
             .filter_map(|(target, nickname)| {
                 let client = if target == self.rex.target() { &self.rex } else { self.background.get(target)? };
+                Some((client, nickname))
+            })
+    }
+
+    pub fn navigate_workspace(&mut self, action: crate::keymap::Action) {
+        use crate::keymap::Action::*;
+        let workspaces: Vec<_> = self.sidebar_hosts().flat_map(|(client, _)| {
+            client.model.sessions.iter().map(move |s| (client.target(), s.session_id.as_str()))
+        }).collect();
+        if workspaces.is_empty() { return; }
+        let current = workspaces.iter().position(|&(host, id)| host == self.rex.target() && self.rex.model.selected.as_deref() == Some(id));
+        let count = workspaces.len();
+        let index = match action {
+            NextWorkspace => current.map_or(0, |i| (i + 1) % count),
+            PreviousWorkspace => current.map_or(count - 1, |i| (i + count - 1) % count),
+            GoWorkspace(n @ 1..=9) => usize::from(n) - 1,
+            _ => return,
+        };
+        let Some(&(target, session)) = workspaces.get(index) else { return };
+        let (target, session) = (target.to_owned(), session.to_owned());
+        if self.activate(&target) {
+            self.rex.show(session, None);
+        }
+    }
+
+    pub fn snapshot(&self) -> String {
+        let mut snapshot = self.rex.snapshot(|id| self.agents.get(id).map(|p| p.conversation.title()));
+        // Labels come from current settings, not the tunnel's startup configuration.
+        let groups: Vec<_> = self.sidebar_hosts()
+            .map(|(client, nickname)| {
                 let mut group = client.group();
                 if !nickname.is_empty() {
                     group["nickname"] = nickname.into();
                 }
-                Some(group)
+                group
             })
             .collect();
         snapshot["hosts"] = groups.into();
