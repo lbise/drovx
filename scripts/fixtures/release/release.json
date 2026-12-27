@@ -1,0 +1,10 @@
+{
+  "version": "1.2.3",
+  "target": "x86_64-unknown-linux-gnu",
+  "host_target": "x86_64-unknown-linux-musl",
+  "sha256": {
+    "drovx": "28d105fa30371cdc73a6a4290e282808201cf98d94a838cc97eb0e1b1e13434b",
+    "drovx-agent-host": "438978a9c528c18f436fa3f3f8da28ee19abfff7549a2153dc26d4ac9a36bf67",
+    "CHANGELOG.md": "3cb58f32346ef91b435b4a9ee6ff135f12d1642559387288ae75ef1b5ea3bfd5"
+  }
+}
