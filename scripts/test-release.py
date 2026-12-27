@@ -68,6 +68,11 @@ class Release(unittest.TestCase):
         shell('git -c user.name=test -c user.email=test@example.org commit -qm outside --allow-empty',
               self.root).check_returncode()
         self.assertNotEqual(gate(), 0)
+        # The same release commit is eligible once a merge preserves it on main.
+        shell('merged=$(git -c user.name=test -c user.email=test@example.org '
+              'commit-tree HEAD^{tree} -p refs/remotes/origin/main -p HEAD -m merge)\n'
+              'git update-ref refs/remotes/origin/main "$merged"', self.root).check_returncode()
+        self.assertEqual(gate(), 0)
 
     def test_pair(self):
         def check():
@@ -108,6 +113,16 @@ class Release(unittest.TestCase):
                                   PUBLIC_KEY=(FIXTURE / 'test-public.pem').read_text()).returncode, 0)
         (self.root / 'drovx-agent-host').unlink()
         self.assertNotEqual(shell(MANIFEST, self.root, GITHUB_REF_NAME='v1.2.3').returncode, 0)
+
+    def test_reject_matching_ed448_pair(self):
+        private = shell('openssl genpkey -algorithm Ed448', self.root)
+        private.check_returncode()
+        public = shell('openssl pkey -pubout <<< "$KEY"', self.root, KEY=private.stdout)
+        public.check_returncode()
+        (self.root / 'release.sig').unlink()
+        result = shell(SIGN, self.root, PRIVATE_KEY=private.stdout, PUBLIC_KEY=public.stdout)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.root / 'release.sig').exists())
 
     def test_failed_checks_block_publication(self):
         # GitHub's default success() guard must apply to every link in the chain.
