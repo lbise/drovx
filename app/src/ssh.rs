@@ -1,5 +1,7 @@
 //! Saved OpenSSH destinations. Authentication, keys and jump hosts belong in ~/.ssh/config.
+mod host_key;
 use crate::install::{self, Machine};
+use host_key::{Failure, Prompt};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
@@ -72,15 +74,19 @@ pub struct Tunnel {
     pub updates: Receiver<Update>,
     agents: HashSet<String>,
     pub status: String,
+    pub blocked: bool,
+    pub prompt: Option<Prompt>,
 }
 
 enum Request {
+    Accept,
     Agents(HashSet<String>),
     Install,
     Skills(crate::skills::Op, rune_psychoscript::Completer),
 }
 
 pub enum Update {
+    HostKey(Result<Prompt, String>),
     Status(String, Option<HashMap<String, String>>),
     Installed(Result<String, String>),
 }
@@ -88,7 +94,16 @@ pub enum Update {
 impl Tunnel {
     #[cfg(test)]
     pub fn stub(host: Host) -> Self {
-        Self { host, dir: PathBuf::new(), requests: mpsc::channel().0, updates: mpsc::channel().1, agents: HashSet::new(), status: String::new() }
+        Self {
+            host,
+            dir: PathBuf::new(),
+            requests: mpsc::channel().0,
+            updates: mpsc::channel().1,
+            agents: HashSet::new(),
+            status: String::new(),
+            blocked: false,
+            prompt: None,
+        }
     }
 
     pub fn open(host: Host, wake: rune::Waker) -> Result<Self, String> {
@@ -105,12 +120,41 @@ impl Tunnel {
             let mut agents = HashSet::new();
             let remote = Remote(tmp.path());
             loop {
-                match remote.session(&config, &rx, &mut agents, &send) {
+                let mut offer = None;
+                let retry = match remote.session(&config, &rx, &mut agents, &send) {
                     Ok(()) => break,
-                    Err(e) => send(Update::Status(format!("{e} Retrying…"), None)),
-                }
+                    Err(Failure::Retry(e)) => {
+                        send(Update::Status(format!("{e} Retrying…"), None));
+                        true
+                    }
+                    Err(Failure::Key(log)) => {
+                        match host_key::scan(&config, &log) {
+                            Ok(key) => {
+                                send(Update::HostKey(Ok(Prompt::new(&key))));
+                                offer = Some(key);
+                            }
+                            Err(e) => send(Update::HostKey(Err(e))),
+                        }
+                        false
+                    }
+                };
                 loop {
-                    match rx.recv_timeout(Duration::from_secs(3)) {
+                    // A key refusal pauses automatic retries until approval or detach.
+                    let request = if retry {
+                        rx.recv_timeout(Duration::from_secs(3))
+                    } else {
+                        rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+                    };
+                    match request {
+                        Ok(Request::Accept) => {
+                            if let Some(key) = offer.take() {
+                                send(Update::Status("Checking SSH host key…".into(), None));
+                                match host_key::trust(&key) {
+                                    Ok(()) => break,
+                                    Err(e) => send(Update::HostKey(Err(e))),
+                                }
+                            }
+                        }
                         Ok(Request::Agents(next)) => agents = next,
                         Ok(Request::Install) => send(Update::Installed(Err("SSH disconnected. Try New agent again.".into()))),
                         Ok(Request::Skills(_, done)) => crate::host::settle_skills(done, Err("SSH disconnected. Try again once it reconnects.".into())),
@@ -120,7 +164,23 @@ impl Tunnel {
                 }
             }
         });
-        Ok(Self { host, dir, requests, updates, agents: HashSet::new(), status: "Connecting over SSH…".into() })
+        Ok(Self {
+            host,
+            dir,
+            requests,
+            updates,
+            agents: HashSet::new(),
+            status: "Connecting over SSH…".into(),
+            blocked: false,
+            prompt: None,
+        })
+    }
+
+    pub fn accept(&mut self, id: &str) {
+        if self.prompt.as_ref().is_some_and(|p| p.id == id) {
+            self.prompt = None;
+            let _ = self.requests.send(Request::Accept);
+        }
     }
 
     pub fn endpoint(&self) -> String {
@@ -165,7 +225,7 @@ fn socket_dir() -> Result<tempfile::TempDir, String> {
 pub fn with_machine<T>(host: &Host, run: impl FnOnce(&dyn Machine) -> Result<T, String>) -> Result<T, String> {
     let tmp = socket_dir()?;
     let remote = Remote(tmp.path());
-    let _master = remote.master(host, None)?;
+    let _master = remote.master(host, None).map_err(host_key::message)?;
     run(&remote)
 }
 
@@ -299,15 +359,19 @@ fn x11_follows_the_live_master_only_on_opted_in_hosts() {
             result.unwrap();
             if let Some(vars) = rx.try_recv().unwrap() {
                 let path = Path::new(&vars["XAUTHORITY"]);
+                // The relay unlinks auth before removing its directory. Wait for both
+                // before recreating a stale authority, or the final rmdir can race us.
+                let dir = path.parent().unwrap();
                 for _ in 0..100 {
-                    if !path.exists() { break }
+                    if !dir.exists() {
+                        break;
+                    }
                     std::thread::sleep(Duration::from_millis(10));
                 }
-                assert!(!path.exists());
+                assert!(!path.exists() && !dir.exists());
                 if target == "on" {
                     if original.is_none() {
                         // Simulate SIGKILL leaving a stale private authority.
-                        let dir = path.parent().unwrap();
                         std::fs::create_dir_all(dir).unwrap();
                         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
                         std::fs::write(path, "stale").unwrap();
@@ -475,6 +539,10 @@ impl Remote<'_> {
         let mut cmd = Command::new("ssh");
         cmd.args(["-T", "-M", "-S"]).arg(&control).args([
             "-oBatchMode=yes",
+            "-oStrictHostKeyChecking=yes",
+            "-oUpdateHostKeys=no",
+            "-oLogLevel=INFO",
+            "-oFingerprintHash=sha256",
             "-oControlPersist=no",
             "-oConnectTimeout=10",
             "-oServerAliveInterval=5",
@@ -482,23 +550,27 @@ impl Remote<'_> {
             "-oClearAllForwardings=yes",
             "-oForwardAgent=no",
         ]);
-        if !host.port.is_empty() {
-            cmd.args(["-p", &host.port]);
-        }
+        let port: &[&str] = if host.port.is_empty() {
+            &[]
+        } else {
+            &["-p", &host.port]
+        };
         // A remote profile can set DISPLAY even on an alias without forwarding.
-        const CONFIRM: &str = "-oLogVerbose=clientloop.c:client_status_confirm():*,clientloop.c:client_request_x11():*";
+        const CONFIRM: &str =
+            ",clientloop.c:client_status_confirm():*,clientloop.c:client_request_x11():*";
         let command = x11_command(host);
         let report = report.filter(|_| {
             // Match exec can block even in config-only mode. Bound the whole process group.
-            Command::new("timeout").args(["-k", "1", "3", "ssh", "-G", CONFIRM]).args(cmd.get_args()).args(["--", &host.target, &command])
+            Command::new("timeout").args(["-k", "1", "3", "ssh", "-G"]).args(cmd.get_args()).args(port).args(["--", &host.target, &command])
                 .stderr(Stdio::null()).output()
                 .is_ok_and(|out| out.status.success() && out.stdout.split(|b| *b == b'\n').any(|line| line == b"forwardx11 yes"))
         });
+        // Request key and authentication diagnostics, not the environment.
+        let mut verbose = String::from(rex_client::ssh::LOGIN_LOG);
         if report.is_some() {
-            // Request only confirmations and X11 channel origins, not the environment.
-            cmd.arg(CONFIRM);
+            verbose.push_str(CONFIRM);
         }
-        cmd.args(["--", &host.target]);
+        cmd.arg(verbose).args(port).args(["--", &host.target]);
         // EOF when drovx exits also ends the master, even on a process::exit.
         let log = self.0.join("ssh.log");
         let err = std::fs::File::create(&log).map_err(|e| e.to_string())?;
@@ -513,7 +585,8 @@ impl Remote<'_> {
         let start = Instant::now();
         while !control.exists() {
             if master.0.try_wait().map_err(|e| e.to_string())?.is_some() {
-                return Err(std::fs::read_to_string(log).unwrap_or_default().trim().to_owned());
+                let bytes = std::fs::read(log).unwrap_or_default();
+                return Err(String::from_utf8_lossy(&bytes).trim().to_owned());
             }
             if start.elapsed() > Duration::from_secs(15) {
                 return Err("SSH timed out.".into());
@@ -523,10 +596,10 @@ impl Remote<'_> {
         Ok(master)
     }
 
-    fn session(&self, host: &Host, rx: &Receiver<Request>, agents: &mut HashSet<String>, send: &impl Fn(Update)) -> Result<(), String> {
+    fn session(&self, host: &Host, rx: &Receiver<Request>, agents: &mut HashSet<String>, send: &impl Fn(Update)) -> Result<(), Failure> {
         let (reader, writer) = std::env::var_os("DISPLAY").filter(|v| !v.is_empty())
             .and_then(|_| UnixStream::pair().ok()).unzip();
-        let mut master = self.master(host, writer)?;
+        let mut master = self.master(host, writer).map_err(Failure::login)?;
         let x11 = reader.as_ref().and_then(|s| x11_env(s, &mut master.0, &self.0.join("ssh.log")));
         let heartbeat = reader.filter(|_| x11.is_some()).map(|mut stream| {
             // Don't depend on the SSH worker finishing a host install. Dropping
@@ -569,6 +642,7 @@ impl Remote<'_> {
                 forwarded.clone_from(agents);
             }
             match rx.recv_timeout(Duration::from_millis(500)) {
+                Ok(Request::Accept) => {}
                 Ok(Request::Agents(next)) => *agents = next,
                 Ok(Request::Install) => send(Update::Installed(install::install(self, &install::carried()))),
                 Ok(Request::Skills(op, done)) => crate::host::settle_skills(done, crate::skills::run(self, &host.address(), &op)),

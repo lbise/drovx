@@ -279,6 +279,12 @@ fn install_app(host: &mut Host<'_>) -> JsResult<()> {
         crate::request(crate::Request::Connection(target, connect));
         Ok(Val::UNDEFINED)
     });
+    let accept_host_key = ctx.new_local_fn("acceptHostKey", move |ctx, args| {
+        let target = id(ctx, args.get(0), "acceptHostKey")?;
+        let offer = id(ctx, args.get(1), "acceptHostKey")?;
+        crate::request(crate::Request::AcceptHostKey(target, offer));
+        Ok(Val::UNDEFINED)
+    });
     let workspace = move |target: Option<String>, action: Action| {
         match target {
             Some(t) => crate::request(crate::Request::Workspace(t, action)),
@@ -309,7 +315,7 @@ fn install_app(host: &mut Host<'_>) -> JsResult<()> {
     for (name, f) in [
         ("settings", settings), ("skills", skills), ("themes", themes), ("fonts", fonts), ("set", set), ("close", close), ("copy", copy), ("scrollToBottom", scroll_to_bottom), ("scrollCenter", scroll_center), ("rex", rex),
         ("keys", keys), ("recordKey", record_key), ("unbindKey", unbind_key), ("resetKey", reset_key),
-        ("connection", connection), ("showWorkspace", show_workspace), ("showTab", show_tab), ("newWorkspace", new_workspace), ("newTab", new_tab), ("renameWorkspace", rename_workspace), ("closeWorkspace", close_workspace),
+        ("connection", connection), ("acceptHostKey", accept_host_key), ("showWorkspace", show_workspace), ("showTab", show_tab), ("newWorkspace", new_workspace), ("newTab", new_tab), ("renameWorkspace", rename_workspace), ("closeWorkspace", close_workspace),
         ("closeTab", close_tab), ("shard", shard), ("usage", usage), ("refreshUsage", refresh_usage),
     ] {
         ctx.obj_set_str(module, name, f);

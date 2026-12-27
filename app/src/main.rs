@@ -285,6 +285,7 @@ pub enum Request {
     /// Something of the Rex client's: show or make a workspace or tab.
     Rex(rex::client::Action),
     Connection(String, bool),
+    AcceptHostKey(String, String),
     Workspace(String, rex::client::Action),
     /// Put this text on the clipboard.
     Copy(String, rune_psychoscript::Completer),
@@ -638,6 +639,16 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             Request::UsageChanged => refresh(s, &["workspaces", "usage"]),
             Request::Rex(action) => s.rex.act(action),
             Request::Connection(target, connect) => s.connection(&target, connect),
+            Request::AcceptHostKey(target, id) => {
+                let client = if s.rex.target() == target {
+                    Some(&mut s.rex)
+                } else {
+                    s.background.get_mut(&target)
+                };
+                if let Some(remote) = client.and_then(|c| c.remote.as_mut()) {
+                    remote.accept(&id);
+                }
+            }
             Request::Workspace(target, action) => {
                 if s.activate(&target) {
                     s.rex.act(action);
