@@ -604,6 +604,40 @@ fn inline_images_come_from_the_agents_directory_or_an_absolute_path() {
 }
 
 #[test]
+fn viewer_lists_only_sibling_names_and_never_claims_a_partial_count() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = host(json!({}), None, &[]);
+    let mut c = Client::connect(&h.socket, "reader");
+    c.open();
+    assert_eq!(c.init["_meta"]["drovx/listImages"], true);
+    let list = |path: &Path| Client::connect(&h.socket, "viewer").request("drovx/listImages",
+        json!({"path":path, "instance":c.instance}));
+    let dir = h.dir.join("renders");
+    std::fs::create_dir_all(dir.join("nested.png")).unwrap();
+    let png = include_bytes!("../../rex-client/resources/icons/32x32/apps/dev.shuv.rex-rune.png");
+    let file = dir.join("front.png");
+    std::fs::write(&file, png).unwrap();
+    assert_eq!(list(&file), json!(["front.png"]));
+    for name in ["side.webp", "back.JPEG", "walk.gif", "left hand.jpg", "notes.txt", "nested.png/child.png", "x.svg"] {
+        std::fs::write(dir.join(name), []).unwrap();
+    }
+    let names = json!(["back.JPEG", "front.png", "left hand.jpg", "side.webp", "walk.gif"]);
+    assert_eq!(list(Path::new("renders/front.png")), names);
+    assert_eq!(list(&file), names);
+    assert!(Client::connect(&h.socket, "old").request("drovx/listImages", json!({"path":file, "instance":"old"})).is_null());
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o100)).unwrap();
+    if std::fs::read_dir(&dir).is_err() {
+        assert!(list(&file).is_null());
+        assert_eq!(Client::connect(&h.socket, "viewer").request("drovx/readImage", json!({"path":file, "instance":c.instance})), BASE64.encode(png));
+    }
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    for i in 0..600 {
+        std::fs::write(dir.join(format!("{i:0230}.png")), []).unwrap();
+    }
+    assert!(list(&file).is_null());
+}
+
+#[test]
 fn images_reach_pi_and_the_transcript_on_both_normal_and_queued_turns() {
     let h = host(json!({ "reply": ["one", "two"], "delay": 0.15 }), None, &[]);
     let mut c = Client::connect(&h.socket, "pictures");
