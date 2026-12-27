@@ -52,7 +52,7 @@ impl std::fmt::Display for KeyProblem {
 
 impl std::error::Error for KeyProblem {}
 
-fn key_problem(stderr: &str) -> Option<KeyProblem> {
+pub fn key_problem(stderr: &str) -> Option<KeyProblem> {
     if stderr.contains("REMOTE HOST IDENTIFICATION HAS CHANGED")
         || stderr.contains("REVOKED HOST KEY DETECTED")
         || stderr.contains("POSSIBLE DNS SPOOFING DETECTED")
@@ -98,6 +98,37 @@ fn auth_problem(stderr: &str) -> bool {
             || lower.contains("too many authentication failures")
             || lower.contains("no more authentication methods to try")
     })
+}
+
+/// Request only the negotiated key and public-key authentication diagnostics.
+pub const LOGIN_LOG: &str = "-oLogVerbose=sshconnect.c:verify_host_key():*,sshconnect2.c:userauth_pubkey():*,sshconnect2.c:get_agent_identities():*";
+
+pub fn auth_hint(log: &str) -> Option<&'static str> {
+    if log.contains("agent refused operation") {
+        return Some("SSH agent refused to sign. Unlock the key or confirm access in the agent.");
+    }
+    if !auth_problem(log) && !log.contains("Permission denied (") {
+        return None;
+    }
+    Some(
+        if log.contains("Offering public key:") || log.contains("Too many authentication failures")
+        {
+            "SSH authentication refused. Check the username and authorized public key on the server."
+        } else if log.contains("agent contains no identities") {
+            "SSH agent has no keys. Load your key with ssh-add."
+        } else if log.contains("ssh_get_authentication_socket:")
+            || log.contains("Error connecting to agent")
+        {
+            "SSH agent unavailable. Start it and check SSH_AUTH_SOCK or IdentityAgent."
+        } else if log.contains("Trying private key:")
+            || log.contains("no such identity:")
+            || log.contains("Load key ")
+        {
+            "No usable SSH key. Check IdentityFile or load the private key in your SSH agent with ssh-add."
+        } else {
+            "SSH authentication refused. Check the username, private key and SSH agent. Password prompts are disabled."
+        },
+    )
 }
 
 /// Facts from the last line of the read-only remote lookup. Legacy replies carry

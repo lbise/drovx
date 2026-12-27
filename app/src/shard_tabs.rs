@@ -329,6 +329,134 @@ fn live_host_nicknames_leave_workspace_routes_and_agent_panes_on_their_targets()
 }
 
 #[test]
+fn ssh_host_key_confirmation_is_bound_to_the_displayed_offer() {
+    use std::{
+        fs,
+        time::{Duration, Instant},
+    };
+    const KEY: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f";
+    const FP: &str = "SHA256:ZkAslGjFiUHdGf/WUL8rQvkib4PTvQatUV0OUQSncCA";
+    let Some(dir) = std::env::var_os("DROVX_TEST_HOST_KEY") else {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        fs::create_dir(dir.join("config")).unwrap();
+        fs::write(
+            dir.join("config/settings.json"),
+            r#"{"hosts":[{"target":"lab","port":"2222","socket":"/rex"}]}"#,
+        )
+        .unwrap();
+        // Only these stand-ins on PATH. ssh-keygen fingerprints a synthetic public key.
+        std::os::unix::fs::symlink("/usr/bin/ssh-keygen", dir.join("ssh-keygen")).unwrap();
+        install::tests::write_program(
+            &dir.join("ssh-keyscan"),
+            "#!/bin/sh\necho ignored \"$KEY\"\n",
+        );
+        install::tests::write_program(
+            &dir.join("ssh"),
+            r#"#!/bin/sh
+            cd "$DROVX_TEST_HOST_KEY" || exit 1
+            case " $* " in
+                *" -G "*) printf 'hostname box\nport 2222\nuserknownhostsfile %s/known\n' "$PWD"; exit 0;;
+                *" -O forward "*) : > forwarded; exit 0;;
+                *" -F /dev/null "*) printf /remote/agents; exit 0;;
+            esac
+            case " $* " in *BatchMode=yes*StrictHostKeyChecking=yes*UpdateHostKeys=no*) ;; *) exit 99;; esac
+            case " $* " in *" -p 2222 "*) ;; *) exit 98;; esac
+            if [ -f changed ]; then
+                echo 'WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!' >&2
+                echo 'SHA256:replacement.' >&2
+                exit 255
+            fi
+            if [ ! -f known ]; then
+                echo "debug1: sshconnect.c:verify_host_key():1 (pid=$$): Server host key: ssh-ed25519 $FP" >&2
+                echo 'No ED25519 host key is known for [box]:2222 and you have requested strict checking.' >&2
+                echo 'Host key verification failed.' >&2
+                exit 255
+            fi
+            if [ "$2" = -M ]; then : > "$4"; read line; fi
+            exit 0"#,
+        );
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env_clear()
+            .env("PATH", dir)
+            .env("HOME", dir)
+            .env("DROVX_HOME", dir)
+            .env("DROVX_TEST_HOST_KEY", dir)
+            .env("KEY", KEY)
+            .env("FP", FP)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    };
+    let dir = std::path::Path::new(&dir);
+    let known = dir.join("known");
+    let mut rt = window();
+    rt.update(|s, _| {
+        s.waker = Some(Arc::new(|| {}));
+        s.rex.toggle_settings();
+    });
+    settle(&mut rt);
+    let click = |rt: &mut Runtime<State>, key| {
+        rt.click(key);
+        settle(rt);
+    };
+    let wait = |rt: &mut Runtime<State>, ready: &dyn Fn(&Runtime<State>) -> bool| {
+        let end = Instant::now() + Duration::from_secs(5);
+        while !ready(rt) {
+            assert!(Instant::now() < end, "{}", rt.state.snapshot());
+            std::thread::sleep(Duration::from_millis(10));
+            settle(rt);
+        }
+    };
+    click(&mut rt, "section-hosts");
+    let prompt = |rt: &Runtime<State>| rt.find("accept-key-lab").is_some();
+    click(&mut rt, "connect-lab");
+    wait(&mut rt, &prompt);
+    assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some(FP)));
+    let stale = rt.state.background["lab"]
+        .remote
+        .as_ref()
+        .unwrap()
+        .prompt
+        .as_ref()
+        .unwrap()
+        .id
+        .clone();
+    click(&mut rt, "cancel-key-lab");
+    assert!(!rt.state.background.contains_key("lab") && !known.exists());
+    click(&mut rt, "connect-lab");
+    wait(&mut rt, &prompt);
+    request(Request::AcceptHostKey("lab".into(), stale));
+    settle(&mut rt);
+    assert!(prompt(&rt) && !known.exists());
+    click(&mut rt, "accept-key-lab");
+    wait(&mut rt, &|_| dir.join("forwarded").exists());
+    let record = format!("[box]:2222 {KEY}\n");
+    assert_eq!(fs::read_to_string(&known).unwrap(), record);
+    click(&mut rt, "connect-lab");
+    fs::write(dir.join("changed"), "").unwrap();
+    click(&mut rt, "connect-lab");
+    wait(&mut rt, &|rt| {
+        rt.elements().iter().any(|e| {
+            e.text.as_ref().is_some_and(|s| {
+                s.contains("Possible attack")
+                    && s.contains("SHA256:replacement")
+                    && s.contains("known_hosts")
+            })
+        })
+    });
+    assert!(!prompt(&rt));
+    assert_eq!(fs::read_to_string(known).unwrap(), record);
+}
+
+#[test]
 fn automatic_discovery_does_not_overwrite_a_broken_settings_edit() {
     if !isolated() { return; }
     install("build", json!({}));

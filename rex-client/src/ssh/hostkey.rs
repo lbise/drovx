@@ -1,6 +1,6 @@
 //! OpenSSH decides whether a key is known. Scanning only supplies the fingerprint
 //! and bytes that the person can choose to append.
-use super::{KeyProblem, Target, lookup};
+use super::{KeyProblem, LOGIN_LOG, Target, auth_hint, key_problem, last_line};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     ffi::OsStr,
@@ -18,6 +18,7 @@ pub struct Offer {
     pub fingerprint: String,
     pub file: PathBuf,
     target: Target,
+    endpoint: (String, u16),
     record: String,
     make_parent: bool,
 }
@@ -141,11 +142,72 @@ pub async fn known_host_name(target: &Target, agent: Option<&Path>) -> Result<St
     Ok(config(target, system_tools().ssh, agent).await?.name())
 }
 
-async fn check(target: &Target, ssh: &OsStr, agent: Option<&Path>) -> Result<bool> {
-    match lookup(target, ssh, agent).await {
-        Ok(_) => Ok(true),
-        Err(error) if error.downcast_ref::<KeyProblem>() == Some(&KeyProblem::Unknown) => Ok(false),
-        Err(error) => Err(error),
+/// OpenSSH's negotiated key, not just a key returned by ssh-keyscan.
+pub fn presented(stderr: &str) -> Option<(&str, &str)> {
+    stderr.lines().find_map(|line| {
+        let (_, key) = line
+            .strip_prefix("debug1: ")?
+            .split_once("Server host key: ")?;
+        let (algorithm, fingerprint) = key.split_once(' ')?;
+        fingerprint
+            .starts_with("SHA256:")
+            .then_some((algorithm, fingerprint))
+    })
+}
+
+pub fn changed_warning(stderr: &str) -> String {
+    let fingerprint = presented(stderr)
+        .map(|(_, fp)| fp)
+        .or_else(|| {
+            stderr
+                .split_ascii_whitespace()
+                .find(|word| word.starts_with("SHA256:"))
+        })
+        .unwrap_or("Fingerprint unavailable.");
+    format!(
+        "SSH host key changed or revoked. Possible attack! {fingerprint} Verify the key with the server administrator. Only after confirming a rotation, replace the old entry in known_hosts by hand and reconnect."
+    )
+}
+
+/// None means trusted. Only an explicit unknown-key refusal with a fingerprint
+/// may produce an offer or allow an append. Never run Rex during these checks.
+async fn check(
+    target: &Target,
+    ssh: &OsStr,
+    agent: Option<&Path>,
+) -> Result<Option<(String, String)>> {
+    let mut args = target.options();
+    args.extend([
+        "-oClearAllForwardings=yes".into(),
+        "-oLogLevel=INFO".into(),
+        "-oFingerprintHash=sha256".into(),
+        "-oForwardAgent=no".into(),
+        LOGIN_LOG.into(),
+        "-T".into(),
+        "--".into(),
+        target.destination(),
+        "true".into(),
+    ]);
+    let result = output(ssh, args, agent).await?;
+    if result.status.success() {
+        return Ok(None);
+    }
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    match key_problem(&stderr) {
+        Some(KeyProblem::Changed) => {
+            Err(anyhow::Error::new(KeyProblem::Changed).context(changed_warning(&stderr)))
+        }
+        Some(KeyProblem::Unknown) => {
+            let (algorithm, fingerprint) = presented(&stderr).context(MANUAL)?;
+            Ok(Some((algorithm.into(), fingerprint.into())))
+        }
+        None => {
+            let detail = last_line(&stderr).unwrap_or_else(|| "SSH check failed.".into());
+            if let Some(hint) = auth_hint(&stderr) {
+                bail!("{hint} {detail}");
+            }
+            bail!("{detail}");
+        }
     }
 }
 
@@ -168,10 +230,9 @@ async fn scan_with(
     let config = config(target, tools.ssh, agent).await?;
     let (file, make_parent) = config.file(home)?;
     // A fresh strict lookup, not a scan or the saved status, grants the offer.
-    ensure!(
-        !check(target, tools.ssh, agent).await?,
-        "OpenSSH already trusts this host's key."
-    );
+    let (negotiated, expected) = check(target, tools.ssh, agent)
+        .await?
+        .context("OpenSSH already trusts this host's key.")?;
     let name = config.name();
     ensure!(
         name.bytes()
@@ -206,7 +267,7 @@ async fn scan_with(
         keys.lines().find_map(|line| {
             let mut fields = line.split_ascii_whitespace();
             let _ = fields.next()?;
-            if fields.next()? != algorithm {
+            if algorithm != negotiated || fields.next()? != algorithm {
                 return None;
             }
             let key = fields.next()?;
@@ -232,6 +293,10 @@ async fn scan_with(
         .filter(|s| s.starts_with("SHA256:"))
         .context("OpenSSH did not report a SHA256 fingerprint")?
         .to_owned();
+    ensure!(
+        fingerprint == expected,
+        "The scanned key differs from the SSH handshake. {MANUAL}"
+    );
     let record = if config.hash {
         let result = output(
             tools.keygen,
@@ -259,6 +324,7 @@ async fn scan_with(
         fingerprint,
         file,
         target: target.clone(),
+        endpoint: (config.host, config.port),
         record,
         make_parent,
     })
@@ -285,16 +351,20 @@ async fn trust_with(
     ensure!(
         file == offer.file
             && config.name() == offer.name
+            && (config.host, config.port) == offer.endpoint
             && config.hash == offer.record.starts_with("|1|"),
-        "The SSH configuration changed. Close this dialog and check again."
+        "The SSH configuration changed. Disconnect and check again."
     );
+    let (_, fingerprint) = check(&offer.target, tools.ssh, agent)
+        .await?
+        .context("OpenSSH already trusts this host's key.")?;
     ensure!(
-        !check(&offer.target, tools.ssh, agent).await?,
-        "OpenSSH already trusts this host's key."
+        fingerprint == offer.fingerprint,
+        "The SSH host key changed since confirmation. Possible attack! {fingerprint} Verify the new key with the server administrator before reconnecting."
     );
     crate::platform::fs::append_ssh_key(&offer.file, &offer.record, offer.make_parent)
         .with_context(|| format!("Couldn't append the key to {}", offer.file.display()))?;
-    if !check(&offer.target, tools.ssh, agent)
+    if check(&offer.target, tools.ssh, agent)
         .await
         .with_context(|| {
             format!(
@@ -302,6 +372,7 @@ async fn trust_with(
                 offer.file.display()
             )
         })?
+        .is_some()
     {
         bail!(
             "Appended the key to {}, but OpenSSH still does not trust this host. {MANUAL}",
@@ -352,6 +423,7 @@ fi
 if [ -f recognized ] && grep -qs 'ssh-ed25519 cGlu' .ssh/known_hosts known; then
   echo 'none tester'; exit 0
 fi
+echo "debug1: sshconnect.c:verify_host_key():1 (pid=$$): Server host key: ssh-ed25519 SHA256:$(cat fingerprint 2>/dev/null || echo fixture)" >&2
 echo 'No ED25519 host key is known for fixture and you have requested strict checking.' >&2
 echo 'Host key verification failed.' >&2
 exit 255"#,
@@ -459,6 +531,44 @@ esac"#,
             f.trust(&offer).await.is_err(),
             "a second press must not append"
         );
+    }
+
+    #[tokio::test]
+    async fn rejects_a_different_scan_or_a_new_unknown_key_at_confirmation() {
+        let f = Fixture::new();
+        let known = f.dir.path().join("known");
+        f.config(known.to_str().unwrap(), "");
+        let offer = f.offer().await.unwrap();
+        fs::write(f.dir.path().join("fingerprint"), "different").unwrap();
+        assert!(f.offer().await.unwrap_err().to_string().contains("differs"));
+        let error = f.trust(&offer).await.unwrap_err().to_string();
+        assert!(error.contains("Possible attack") && error.contains("SHA256:different"));
+        assert!(!known.exists());
+    }
+
+    #[tokio::test]
+    async fn a_changed_destination_or_symlink_cannot_redirect_approval() {
+        let f = Fixture::new();
+        let known = f.dir.path().join("known");
+        f.config(known.to_str().unwrap(), "hostkeyalias fixed\n");
+        let offer = f.offer().await.unwrap();
+        let path = f.dir.path().join("config");
+        let config = fs::read_to_string(&path).unwrap();
+        fs::write(&path, config.replace("port 2201", "port 2202")).unwrap();
+        assert!(
+            f.trust(&offer)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("configuration changed")
+        );
+        assert!(!known.exists());
+        fs::write(&path, config).unwrap();
+        let other = f.dir.path().join("other");
+        fs::write(&other, "untouched").unwrap();
+        std::os::unix::fs::symlink(&other, &known).unwrap();
+        assert!(f.trust(&offer).await.is_err());
+        assert_eq!(fs::read_to_string(other).unwrap(), "untouched");
     }
 
     #[tokio::test]
