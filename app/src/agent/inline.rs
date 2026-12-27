@@ -8,7 +8,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::sync::{Arc, atomic::Ordering};
+use std::sync::{Arc, Mutex, Weak, atomic::Ordering};
 use std::time::Duration;
 
 mod markdown;
@@ -26,6 +26,7 @@ struct Answer {
 #[derive(Default)]
 pub(super) struct Inline {
     pub supported: bool,
+    pub can_list: bool,
     answers: HashMap<(String, String), Answer>,
     questions: HashMap<(String, bool), Value>,
     sources: HashMap<String, Arc<str>>,
@@ -38,7 +39,7 @@ pub(super) struct Inline {
 
 impl Inline {
     pub fn reset(&mut self) {
-        *self = Self { supported: self.supported, ..Self::default() };
+        *self = Self { supported: self.supported, can_list: self.can_list, ..Self::default() };
     }
 
     // Part content grows only by appended deltas. A replacement history resets this map.
@@ -167,19 +168,41 @@ fn decode(data: &str, original: bool) -> Picture {
     Ok(picture)
 }
 
+// Only the current viewer holds a strong reference. Replacing or closing it
+// interrupts both the directory request and the image read, even over SSH.
+#[derive(Default)]
+struct Transfers(Mutex<Vec<Weak<UnixStream>>>);
+
+impl Drop for Transfers {
+    fn drop(&mut self) {
+        for stream in self.0.get_mut().unwrap().iter().filter_map(Weak::upgrade) {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
 /// One short-lived connection through the same Unix socket (or SSH forward).
 /// The action stream never queues behind a multi-megabyte preview.
-fn read_remote(socket: &Path, instance: &str, path: &str) -> Result<String, &'static str> {
-    let mut stream = UnixStream::connect(socket).map_err(|_| OFFLINE)?;
+fn image_request(socket: &Path, instance: &str, path: &str, method: &str, transfers: Option<&Weak<Transfers>>) -> Result<Value, &'static str> {
+    let stream = Arc::new(UnixStream::connect(socket).map_err(|_| OFFLINE)?);
+    if let Some(active) = transfers {
+        active.upgrade().ok_or(OFFLINE)?.0.lock().unwrap().push(Arc::downgrade(&stream));
+    }
+    let mut stream = &*stream;
     let timeout = Some(Duration::from_secs(15));
     stream.set_read_timeout(timeout).map_err(|_| OFFLINE)?;
     stream.set_write_timeout(timeout).map_err(|_| OFFLINE)?;
-    let msg = json!({"jsonrpc":"2.0","id":1,"method":"drovx/readImage","params":{"instance":instance,"path":path,"explain":true}});
+    let msg = json!({"jsonrpc":"2.0","id":1,"method":method,"params":{"instance":instance,"path":path,"explain":true}});
     writeln!(stream, "{msg}").map_err(|_| OFFLINE)?;
     let mut line = String::new();
-    BufReader::new(stream.take((MAX_ENCODED + 256) as u64)).read_line(&mut line).map_err(|_| OFFLINE)?;
+    let limit = if method == "drovx/listImages" { 1 << 20 } else { MAX_ENCODED + 256 };
+    BufReader::new(stream.take(limit as u64)).read_line(&mut line).map_err(|_| OFFLINE)?;
     let mut reply: Value = serde_json::from_str(&line).map_err(|_| OFFLINE)?;
-    match reply["result"].take() {
+    Ok(reply["result"].take())
+}
+
+fn image_data(result: Value) -> Result<String, &'static str> {
+    match result {
         Value::String(data) if data.len() <= MAX_ENCODED => Ok(data),
         failure => Err(match failure["reason"].as_str() {
             Some("missing") => "File not found on the agent host. Check the path and try again.",
@@ -193,38 +216,62 @@ fn read_remote(socket: &Path, instance: &str, path: &str) -> Result<String, &'st
     }
 }
 
+enum Load<'a> {
+    Preview(&'a str),
+    Open(&'a str, Option<f32>),
+    Step(isize),
+}
+
 impl Conversation {
     pub fn preview(&self, id: &str) -> Option<rune::Image> {
         self.view.lock().unwrap().inline.previews.get(id).cloned().flatten()
     }
 
     pub fn load_preview(self: &Arc<Self>, id: &str) {
-        if id.starts_with("preview:") { self.load_image(id, false, None); }
+        if id.starts_with("preview:") { self.load_image(Load::Preview(id)); }
     }
 
     pub fn inspect(self: &Arc<Self>, id: &str, reading_y: Option<f32>) {
-        self.load_image(id, true, reading_y);
+        self.load_image(Load::Open(id, reading_y));
     }
 
-    fn load_image(self: &Arc<Self>, id: &str, original: bool, reading_y: Option<f32>) {
+    fn load_image(self: &Arc<Self>, load: Load<'_>) {
         let mut v = self.view.lock().unwrap();
-        let src = v.inline.sources.get(id).cloned();
-        let Some(src) = (if original { src.or_else(|| v.inline.selected(id)) } else { src }) else { return };
-        let id = id.to_owned();
-        let request = if original {
-            Some(v.inline.select(&id, src.clone(), reading_y))
-        } else {
-            if v.inline.previews.contains_key(&id) { return; }
-            v.inline.previews.insert(id.clone(), None);
-            None
+        let (id, src, viewer) = match load {
+            Load::Preview(id) => {
+                let Some(src) = v.inline.sources.get(id).cloned() else { return };
+                if v.inline.previews.contains_key(id) { return; }
+                v.inline.previews.insert(id.to_owned(), None);
+                (id.to_owned(), src, None)
+            }
+            Load::Open(id, reading_y) => {
+                let Some(src) = v.inline.sources.get(id).cloned().or_else(|| v.inline.selected(id)) else { return };
+                let viewer = v.inline.select(id, src.clone(), reading_y);
+                (id.to_owned(), src, Some(viewer))
+            }
+            Load::Step(delta) => {
+                let Some(viewer) = v.inline.viewer.as_mut().and_then(|v| v.step(delta)) else { return };
+                (viewer.id.clone(), viewer.source.clone(), Some(viewer))
+            }
         };
+        let request = viewer.map(|v| (v.request, Arc::downgrade(&v.transfers)));
         let remote = self.socket.clone().filter(|_| v.inline.supported).map(|socket| (socket, v.instance.clone()));
         let connected = v.connected;
+        let list = v.inline.can_list && matches!(load, Load::Open(..));
         drop(v);
+        if list && let Some((request, transfers)) = &request
+            && let Some((socket, instance)) = &remote && let Some(path) = path(&src)
+        {
+            self.list_images(socket.clone(), instance.clone(), path, *request, transfers.clone());
+        }
         let chat = Arc::downgrade(self);
         crate::host::PENDING.fetch_add(1, Ordering::SeqCst);
         rune_psychoscript::spawn_blocking(move || {
             let picture = (|| {
+                let original = request.is_some();
+                let transfers = request.as_ref().map(|(_, t)| t);
+                let cancelled = || transfers.is_some_and(|t| t.strong_count() == 0);
+                if cancelled() { return Err(OFFLINE); }
                 if let Some(data) = embedded(&src) { return decode(data, original); }
                 if src.starts_with("data:") {
                     return Err(if src.len() > MAX_ENCODED { LARGE } else { FORMAT });
@@ -233,11 +280,13 @@ impl Conversation {
                 let (socket, instance) = remote.ok_or(if connected {
                     "This host cannot read images. Start a new agent pane with an updated host."
                 } else { OFFLINE })?;
-                decode(&read_remote(&socket, &instance, &path)?, original)
+                let result = image_request(&socket, &instance, &path, "drovx/readImage", transfers)?;
+                if cancelled() { return Err(OFFLINE); }
+                decode(&image_data(result)?, original)
             })();
             if let Some(chat) = chat.upgrade() {
                 let mut v = chat.view.lock().unwrap();
-                if let Some(request) = request {
+                if let Some((request, _)) = request {
                     v.inline.complete(request, picture);
                 } else {
                     v.inline.finish(id, picture.ok());

@@ -815,7 +815,8 @@ fn sync_agents(s: &mut State, tx: &mut Tx) -> bool {
     } else {
         s.rex.focused().map(|b| s.rex.agent_id(&b)).filter(|b| s.agents.contains_key(b))
     };
-    if let Some(block) = chat && !agent::get(&block).is_some_and(|chat| chat.fullscreen())
+    if let Some(block) = chat && !tx.focus_within(&format!("viewer:{block}"))
+        && !agent::get(&block).is_some_and(|chat| chat.fullscreen())
         && s.rex.input_focus.is_none() && s.rex.dialog.is_none() && tx.text_selection().is_none() {
         tx.focus_when_shown(agent::composer_key(&block), false);
     }
