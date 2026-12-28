@@ -372,8 +372,12 @@ impl View {
             if s["resource"] == ahp_types::ROOT_RESOURCE_URI {
                 root = serde_json::from_value::<RootState>(state).ok();
             } else if state["turns"].is_array() {
+                let Some(from_seq) = s["fromSeq"].as_i64().filter(|&n| n >= 0) else { return Next::Nothing };
                 let Ok(decoded) = serde_json::from_value::<ChatState>(state) else { return Next::Nothing };
-                chat = Some((s, decoded));
+                if decoded.resource.is_empty() || s["resource"] != decoded.resource {
+                    return Next::Nothing;
+                }
+                chat = Some((decoded, from_seq));
             }
         }
         if r["type"] == "snapshot" && chat.is_none() {
@@ -404,8 +408,8 @@ impl View {
             self.seq = 0;
             self.pending = None;
         }
-        if let Some((s, chat)) = chat {
-            self.chat_snapshot(&s, chat, new_run);
+        if let Some((chat, from_seq)) = chat {
+            self.chat_snapshot(chat, from_seq, new_run);
         }
         if let Some(uri) = subscribe {
             if self.chat_uri != uri {
@@ -424,13 +428,12 @@ impl View {
         Next::Nothing
     }
 
-    fn chat_snapshot(&mut self, s: &Value, chat: ChatState, new_run: bool) {
-        let uri = s["resource"].as_str().unwrap_or(&self.chat_uri);
+    fn chat_snapshot(&mut self, chat: ChatState, from_seq: i64, new_run: bool) {
         self.images.history = images::revision();
         let history = chat.meta.as_ref().and_then(|m| m.get("drovx/history")).unwrap_or(&Value::Null);
         let generation = history["generation"].as_u64();
         let unbound = history["unbound"].as_bool();
-        let same = uri == self.chat_uri && self.chat.as_ref().is_some_and(|old| {
+        let same = chat.resource == self.chat_uri && self.chat.as_ref().is_some_and(|old| {
             match (self.generation, generation) {
                 (Some(a), Some(b)) if !new_run => a == b,
                 _ => unbound != Some(true) && matches_snapshot(old, &chat, self.unbound, new_run),
@@ -441,10 +444,10 @@ impl View {
         if !same {
             self.transcript = self.images.history;
         }
-        self.chat_uri = uri.to_owned();
+        self.chat_uri.clone_from(&chat.resource);
         self.inline.reset();
         self.chat = Some(chat);
-        self.seq = self.seq.max(s["fromSeq"].as_i64().unwrap_or(0));
+        self.seq = self.seq.max(from_seq);
     }
 
     fn apply(&mut self, env: &ActionEnvelope, me: &str) {
@@ -1510,19 +1513,29 @@ mod tests {
         v.pending = Some(("t1".into(), "hi".into()));
         let place = v.transcript;
         let images = v.images.history;
-        let root = json!({"resource":"ahp-root://","state":{"agents":[]}});
+        let root = json!({"resource":"ahp-root://","fromSeq":2,"state":{"agents":[]}});
         let reconnect = |chat: &Value| json!({"result":{"type":"snapshot","snapshots":[root,chat],"_meta":{"drovx/instance":"next"}}});
         let mut chat = snapshot()["result"]["snapshot"].take();
         chat["fromSeq"] = json!(2);
         chat["state"]["_meta"]["drovx/history"] = json!({"generation":1,"unbound":true});
-        chat["state"]["title"] = json!(false);
-        v.take(reconnect(&chat), "me");
-        assert_eq!((v.seq, v.instance.as_str()), (3, ""));
-        assert!(v.pending.is_some());
-        assert_eq!(v.chat.as_ref().unwrap().title, "drovx");
-        assert_eq!((v.transcript, v.images.history), (place, images));
-
         chat["state"]["title"] = json!("fork");
+        for (field, value) in [
+            ("/state/title", json!(false)),
+            ("/fromSeq", json!("broken")),
+            ("/fromSeq", json!(-1)),
+            ("/resource", json!("ahp-chat:/y")),
+            ("/resource", Value::Null),
+        ] {
+            let mut bad = chat.clone();
+            *bad.pointer_mut(field).unwrap() = value;
+            v.take(reconnect(&bad), "me");
+            assert_eq!((v.seq, v.instance.as_str()), (3, ""), "{field}");
+            assert!(v.pending.is_some());
+            assert_eq!(v.chat_uri, "ahp-chat:/x");
+            assert_eq!(v.chat.as_ref().unwrap().title, "drovx");
+            assert_eq!((v.transcript, v.images.history), (place, images));
+        }
+
         v.take(reconnect(&chat), "me");
         assert!(v.root.is_some());
         assert_eq!((v.seq, v.instance.as_str()), (2, "next"));
