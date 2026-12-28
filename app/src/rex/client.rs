@@ -124,11 +124,14 @@ pub struct Client {
     /// Closing a pane asks first (the settings' `confirm_close`).
     pub confirm_close: bool,
     navigation: u64,
+    /// A row selects a tab and then a block. Don't autofocus the tab's previous chat in between.
+    requested_block: Option<String>,
     local: LocalTabs,
     /// The window has the system's focus: the tab on screen is seen (Done reads Idle).
     window_focused: bool,
     /// The shard text field that has keyboard focus, if any.
     pub input_focus: Option<String>,
+    navigation_focused: bool,
     /// Each tab's agent status, by tab, as of the last poll.
     statuses: HashMap<String, Status>,
     pane_status: HashMap<String, Status>,
@@ -179,9 +182,11 @@ impl Client {
             name_edit: TextEdit::default(),
             confirm_close: true,
             navigation: 0,
+            requested_block: None,
             local: LocalTabs::default(),
             window_focused: false,
             input_focus: None,
+            navigation_focused: false,
             statuses: Default::default(),
             pane_status: Default::default(),
             seen: Seen::default(),
@@ -205,12 +210,14 @@ impl Client {
     pub fn switch_to(&mut self, mut next: Client) -> Client {
         self.drag = None;
         self.dialog = None;
+        self.requested_block = None;
         self.background = true;
         next.background = false;
         next.area = self.area;
         std::mem::swap(&mut self.local, &mut next.local);
         std::mem::swap(&mut self.window_focused, &mut next.window_focused);
         std::mem::swap(&mut self.input_focus, &mut next.input_focus);
+        std::mem::swap(&mut self.navigation_focused, &mut next.navigation_focused);
         self.send(HostCommand::Visibility(false));
         next.send(HostCommand::Visibility(true));
         self.invalidate();
@@ -380,7 +387,8 @@ impl Client {
     }
 
     fn clipboard_focused(&self) -> bool {
-        self.window_focused && !self.background && !self.local_active() && self.dialog.is_none() && self.input_focus.is_none()
+        self.window_focused && !self.background && !self.local_active() && self.dialog.is_none()
+            && self.input_focus.is_none() && !self.navigation_focused
     }
 
     // Local changes also affect the tab snapshot and which agent statuses count as seen.
@@ -511,6 +519,26 @@ impl Client {
         self.model.focused().filter(|_| !self.local_active()).map(str::to_owned)
     }
 
+    /// Navigation can publish the new tab before focus_block confirms the pane. A failed
+    /// request, removed destination or disconnect releases the normal focus policy too.
+    pub fn composer_target(&mut self, shown: &HashSet<String>) -> Option<String> {
+        let focused = self.focused();
+        if let Some(block) = &self.requested_block && focused.as_ref() != Some(block)
+            && self.model.connected && !self.local_active()
+        {
+            match self.model.navigation_result {
+                Some((id, ok)) if id == self.navigation => {
+                    if ok && self.model.notice.is_none() && shown.contains(&self.agent_id(block)) {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        self.requested_block = None;
+        focused.map(|b| self.agent_id(&b))
+    }
+
     /// A request about the workspace on screen.
     fn request(&self, method: &str, mut payload: Value) {
         let Some(session) = self.model.selected.clone() else { return };
@@ -545,6 +573,7 @@ impl Client {
 
     pub fn show(&mut self, session: String, window: Option<String>) {
         self.show_rex();
+        self.requested_block = None;
         self.navigation += 1;
         self.send(HostCommand::Navigate { id: self.navigation, deadline: Instant::now() + Duration::from_secs(5), session, window });
     }
@@ -852,6 +881,7 @@ impl Client {
                 // The old selection is still in our model until Navigate completes. Address the
                 // pane explicitly on the same worker queue, never via request()'s current session.
                 self.show(session.clone(), Some(window));
+                self.requested_block = Some(block.clone());
                 self.send(HostCommand::Request { method: "session.focus_block".into(), payload: json!({"session_id": session, "block_id": block}) });
             }
             Action::HostError { target, message } => self.set_dialog(Some(Dialog::HostError { target, message })),
@@ -1163,10 +1193,16 @@ pub fn sidebar_width(s: &State, cx: &Cx<State>) -> f32 {
     width.min((cx.window_size().0 - LOCAL_MIN_W).max(0.))
 }
 
+fn navigation_focus_changed(s: &mut State, _: bool, tx: &mut Tx) {
+    s.rex.navigation_focused = crate::navigation_focused(tx);
+    s.rex.invalidate();
+}
+
 fn sidebar(s: &State, cx: &mut Cx<State>) -> El {
     let t = s.theme();
     let sh = s.builtin("workspaces");
-    let bar = col().key("workspaces").w(sidebar_width(s, cx)).clip_soft(0.).h_full().min_h(0.).fill(t.c("chrome")).border_sides([0., 1., 0., 0.], t.c("border"));
+    let bar = col().key("workspaces").on_focus_within_change(navigation_focus_changed)
+        .w(sidebar_width(s, cx)).clip_soft(0.).h_full().min_h(0.).fill(t.c("chrome")).border_sides([0., 1., 0., 0.], t.c("border"));
     match sh {
         Some(sh) if sh.failure().is_none() => bar.child(sh.script.view(cx)),
         other => {
@@ -1182,7 +1218,7 @@ fn sidebar(s: &State, cx: &mut Cx<State>) -> El {
 
 /// The workspace's tabs, in the top bar (`frame.rs`): the `tabs` shard.
 pub fn tabs(s: &State, cx: &mut Cx<State>) -> El {
-    let bar = row().key("tabs").grow(1.).min_w(0.).h_full().clip_soft(0.);
+    let bar = row().key("tabs").on_focus_within_change(navigation_focus_changed).grow(1.).min_w(0.).h_full().clip_soft(0.);
     bar.child(match s.builtin("tabs") {
         Some(sh) if sh.failure().is_none() => sh.script.view(cx),
         other => {
@@ -1614,12 +1650,9 @@ mod tests {
         assert_eq!(ws["agents"].as_array().unwrap().len(), 3);
     }
 
-    #[test]
-    fn sidebar_keyboard_from_a_shell_pages_the_whole_error_and_returns_focus() {
-        use crate::shard_tabs::{isolated, leader, press, settle, window};
+    fn sidebar_shell() -> (rune::Runtime<State>, flume::Receiver<HostCommand>, flume::Receiver<HostCommand>) {
+        use crate::shard_tabs::{settle, window};
         use rex_client::connection::TerminalSender;
-        use rune::Key;
-        if !isolated() { return; }
         let mut rt = window();
         let (keys, received) = flume::unbounded();
         let (commands, navigation) = flume::unbounded();
@@ -1627,6 +1660,7 @@ mod tests {
             let host = HostConnection { model: Default::default(), commands, wake: flume::unbounded().1 };
             let mut m = host.model.lock().unwrap();
             m.connected = true;
+            m.visible = true;
             m.selected = Some("dev".into());
             m.sessions = serde_json::from_value(json!([{"session_id":"dev","label":"Development"}])).unwrap();
             m.views.insert("dev".into(), serde_json::from_value(json!({
@@ -1656,6 +1690,68 @@ mod tests {
             s.rex.invalidate();
         });
         settle(&mut rt);
+        (rt, received, navigation)
+    }
+
+    #[test]
+    fn sidebar_and_tab_focus_hold_off_terminal_clipboard_writes_until_return() {
+        use crate::shard_tabs::{isolated, leader, press, settle};
+        use rune::Key;
+        if !isolated() { return; }
+        let (mut rt, _, _) = sidebar_shell();
+        let clip = rune::clipboard::memory();
+        rt.use_clipboard(&clip);
+        rt.window_focus(true);
+        settle(&mut rt);
+        let model = rt.state.rex.host.as_ref().unwrap().model.clone();
+        let accepts = || clipboard::accepts(&model.lock().unwrap(), "dev", "shell");
+        let queue = |text: &str| {
+            model.lock().unwrap().clipboard = Some(clipboard::ClipboardCopy {
+                session: "dev".into(), block: "shell".into(), text: text.into(),
+            });
+        };
+        assert!(accepts());
+        leader(&mut rt, "f");
+        press(&mut rt, Key::Tab);
+        press(&mut rt, Key::Enter);
+        rt.click("Copy");
+        settle(&mut rt);
+        press(&mut rt, Key::Escape);
+        let diagnostic = clip.text().unwrap();
+        assert!(diagnostic.ends_with("Last line"));
+        for button in ["warning:lab", "agent-tab"] {
+            assert!(rt.elements().iter().any(|e| e.focused && e.key.as_deref() == Some(button)));
+            assert!(!accepts());
+            // Simulate a write already in flight, bypassing the worker's focus check.
+            queue("wrong");
+            rt.state.rex.news.store(true, Ordering::SeqCst);
+            settle(&mut rt);
+            assert!(model.lock().unwrap().clipboard.is_none());
+            assert_eq!(clip.text().unwrap().as_str(), diagnostic.as_str());
+            // A late copy queued without a wake must not replay when the pane regains focus.
+            queue("stale");
+            press(&mut rt, Key::Escape);
+            assert!(accepts());
+            assert!(model.lock().unwrap().clipboard.is_none());
+            assert_eq!(clip.text().unwrap().as_str(), diagnostic.as_str());
+            if button == "warning:lab" {
+                leader(&mut rt, "f");
+                rt.key(KeyEvent { key: Key::Tab, mods: Mods { shift: true, ..Mods::default() } });
+                settle(&mut rt);
+            }
+        }
+        queue("fresh");
+        rt.state.rex.news.store(true, Ordering::SeqCst);
+        settle(&mut rt);
+        assert_eq!(clip.text().unwrap().as_str(), "fresh");
+    }
+
+    #[test]
+    fn sidebar_keyboard_from_a_shell_pages_the_whole_error_and_returns_focus() {
+        use crate::shard_tabs::{isolated, leader, press, settle};
+        use rune::Key;
+        if !isolated() { return; }
+        let (mut rt, received, navigation) = sidebar_shell();
         let input = || received.try_iter().filter_map(|cmd| match cmd {
             HostCommand::Terminal { block, command: Command::Key(k), .. } => Some(json!([block, k["key"]])),
             HostCommand::Terminal { block, command: Command::Paste(_), .. } => Some(json!([block, "paste"])),

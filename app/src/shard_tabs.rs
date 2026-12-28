@@ -542,6 +542,72 @@ fn ssh_host_key_confirmation_is_bound_to_the_displayed_offer() {
 }
 
 #[test]
+fn sidebar_hands_typing_to_the_selected_chat_after_separate_tab_and_pane_updates() {
+    if !isolated() { return; }
+    let mut rt = window();
+    rt.update(|s, _| {
+        s.settings.hosts = ssh::hosts(&json!([{"target":"lab"}])).unwrap();
+        let mut c = rex::client::Client::new();
+        c.remote = Some(ssh::Tunnel::stub(s.settings.hosts[0].clone()));
+        let m = &mut c.model;
+        m.connected = true;
+        m.selected = Some("dev".into());
+        m.sessions = serde_json::from_value(json!([{"session_id":"dev","label":"Dev"}])).unwrap();
+        m.views.insert("dev".into(), serde_json::from_value(json!({
+            "revision":1, "active_window_id":"other", "windows":[{"window_id":"other"},
+                {"window_id":"split", "focused_block_id":"a", "layers":[{"kind":"tiled",
+                 "layout":{"split":{"direction":"horizontal","ratio":0.5,"before":{"block_id":"a"},"after":{"block_id":"b"}}},
+                 "blocks":[{"block_id":"a"},{"block_id":"b"}]}]}]
+        })).unwrap());
+        for block in ["a", "b"] {
+            let id = c.agent_id(block);
+            let conversation = agent::Conversation::recorded(&id, include_str!("../tests/fixtures/conversation.jsonl")).unwrap();
+            let dir = shard::dir(&s.root, shard::CHAT);
+            let shard = Shard::open_for(shard::CHAT, Some(&id), &dir, &s.log_dir, &s.looks, &s.settings, s.dark, &s.kit);
+            s.agents.insert(id, AgentPane { target: "lab".into(), block: block.into(), conversation, shard });
+        }
+        s.background.insert("lab".into(), c);
+    });
+    settle(&mut rt);
+    rt.click("agent:lab:b");
+    settle(&mut rt);
+    assert_eq!(rt.state.rex.target(), "lab");
+    let a = agent::composer_key(&rt.state.rex.agent_id("a"));
+    let b = agent::composer_key(&rt.state.rex.agent_id("b"));
+    // Rex publishes Navigate before the separate focus_block request completes.
+    rt.update(|s, _| {
+        s.rex.model.views.get_mut("dev").unwrap().active_window_id = Some("split".into());
+        s.rex.model.navigation_result = Some((1, true));
+        s.rex.invalidate();
+    });
+    settle(&mut rt);
+    assert_eq!(rt.state.rex.focused().as_deref(), Some("a"));
+    assert!(rt.find(&a).is_some() && rt.find(&b).is_some());
+    let intermediate = rt.state.rex.input_focus.clone();
+    rt.update(|s, _| {
+        s.rex.model.views.get_mut("dev").unwrap().windows[1].focused_block_id = Some("b".into());
+        s.rex.invalidate();
+    });
+    settle(&mut rt);
+    assert_eq!(rt.state.rex.focused().as_deref(), Some("b"));
+    press(&mut rt, Key::Text("private".into()));
+    assert_eq!(crate::nodes::edit(&mut rt.state, &a).text, "");
+    assert_eq!(crate::nodes::edit(&mut rt.state, &b).text, "private");
+    assert_ne!(intermediate.as_ref(), Some(&a));
+    assert_eq!(rt.state.rex.input_focus.as_ref(), Some(&b));
+
+    // A later rejected switch must not leave ordinary composer focus suspended.
+    rt.click("agent:lab:a");
+    settle(&mut rt);
+    rt.update(|s, _| {
+        s.rex.model.navigation_result = Some((2, false));
+        s.rex.invalidate();
+    });
+    settle(&mut rt);
+    assert_eq!(rt.state.rex.input_focus.as_ref(), Some(&b));
+}
+
+#[test]
 fn automatic_discovery_does_not_overwrite_a_broken_settings_edit() {
     if !isolated() { return; }
     install("build", json!({}));

@@ -849,7 +849,7 @@ fn sync_agents(s: &mut State, tx: &mut Tx) -> bool {
     let chat = if s.only.is_some() {
         s.shards.first().and_then(|sh| sh.chat.clone())
     } else {
-        s.rex.focused().map(|b| s.rex.agent_id(&b)).filter(|b| s.agents.contains_key(b))
+        s.rex.composer_target(&shown).filter(|b| s.agents.contains_key(b))
     };
     if let Some(block) = chat && !tx.focus_within(&format!("viewer:{block}"))
         && !agent::get(&block).is_some_and(|chat| chat.fullscreen())
