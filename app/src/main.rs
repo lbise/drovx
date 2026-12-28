@@ -841,7 +841,7 @@ fn sync_agents(s: &mut State, tx: &mut Tx) -> bool {
         s.rex.focused().map(|b| s.rex.agent_id(&b)).filter(|b| s.agents.contains_key(b))
     };
     if let Some(block) = chat && !agent::get(&block).is_some_and(|chat| chat.fullscreen())
-        && !tx.focus_within("workspaces") && !tx.focus_within("tabs")
+        && !navigation_focused(tx)
         && s.rex.input_focus.is_none() && s.rex.dialog.is_none() && tx.text_selection().is_none() {
         tx.focus_when_shown(agent::composer_key(&block), false);
     }
@@ -876,7 +876,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         };
     }
     let body = rex::client::view(s, cx);
-    // A paste no text field takes goes to the focused pane.
+    // A paste no text field takes goes to the pane only while it owns the keys.
     // The window's focus says whether the tab on screen is seen (agent status: Done until seen).
     let mut window = frame::wrap(body, s, own_frame(), cx);
     if let Some(dialog) = &s.rex.dialog {
@@ -887,8 +887,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         window = window.child(viewer);
     }
     links::window(window, s)
-        .on_paste(|s: &mut State, text: &str, _: &mut Tx| {
-            if s.rex.dialog.is_none() {
+        .on_paste(|s: &mut State, text: &str, tx: &mut Tx| {
+            if s.rex.dialog.is_none() && !navigation_focused(tx) {
                 s.rex.paste(text);
             }
         })
@@ -898,6 +898,10 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             }
             s.rex.window_focus(focused)
         })
+}
+
+fn navigation_focused(tx: &Tx) -> bool {
+    tx.focus_within("workspaces") || tx.focus_within("tabs")
 }
 
 fn focused_chat(s: &State) -> Option<std::sync::Arc<agent::Conversation>> {
@@ -939,8 +943,10 @@ fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         s.leader = false;
         if s.keymap.is_leader(&input) {
-            // The leader twice: the pane gets the leader.
-            s.rex.key(ev, None, tx);
+            // The leader twice sends it through only if the pane owns the keys.
+            if !navigation_focused(tx) {
+                s.rex.key(ev, None, tx);
+            }
         } else if let Some(action) = s.keymap.after_leader(&input) {
             s.rex.key(ev, Some(action), tx);
         }
@@ -975,6 +981,14 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let input = keymap::Input { event: ev, code: tx.physical_key(), base: tx.key_base() };
     match s.keymap.action(&input) {
         Some(action) => s.rex.key(ev, Some(action), tx),
+        // Rune handles button activation and traversal first. Don't split the remaining
+        // keystrokes between the focused button and the terminal behind it.
+        None if navigation_focused(tx) => {
+            if ev.key == rune::Key::Escape {
+                tx.blur();
+            }
+            true
+        }
         None if ev.key == rune::Key::Escape && s.rex.local_active() => {
             s.rex.close_pane(None);
             true

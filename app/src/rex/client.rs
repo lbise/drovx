@@ -852,6 +852,10 @@ impl Client {
     pub fn key(&mut self, ev: &KeyEvent, action: Option<keymap::Action>, tx: &mut Tx) -> bool {
         use keymap::Action as A;
         let Some(action) = action else { return self.type_key(ev, tx) };
+        // As with a tab press, hand keyboard focus back to the destination pane.
+        if matches!(action, A::GoTab(_) | A::NextTab | A::PreviousTab) {
+            tx.blur();
+        }
         match action {
             A::Leader => return false,
             A::Shard(action) => self.shard_action(action),
@@ -1594,21 +1598,30 @@ mod tests {
         if !isolated() { return; }
         let mut rt = window();
         let (keys, received) = flume::unbounded();
+        let (commands, navigation) = flume::unbounded();
         rt.update(|s, _| {
-            s.rex.model.connected = true;
-            s.rex.model.selected = Some("dev".into());
-            s.rex.model.sessions = serde_json::from_value(json!([{"session_id":"dev","label":"Development"}])).unwrap();
-            s.rex.model.views.insert("dev".into(), serde_json::from_value(json!({
+            let host = HostConnection { model: Default::default(), commands, wake: flume::unbounded().1 };
+            let mut m = host.model.lock().unwrap();
+            m.connected = true;
+            m.selected = Some("dev".into());
+            m.sessions = serde_json::from_value(json!([{"session_id":"dev","label":"Development"}])).unwrap();
+            m.views.insert("dev".into(), serde_json::from_value(json!({
                 "revision":1, "windows":[
                     {"window_id":"terminal", "focused_block_id":"shell",
                      "layers":[{"kind":"tiled", "layout":{"block_id":"shell"}, "blocks":[{"block_id":"shell"}]}]},
+                    {"window_id":"second", "focused_block_id":"other",
+                     "layers":[{"kind":"tiled", "layout":{"block_id":"other"}, "blocks":[{"block_id":"other"}]}]},
                     {"window_id":"agent-tab", "layers":[{"kind":"tiled", "blocks":[{"block_id":"pi"}]}]}
                 ]
             })).unwrap());
-            s.rex.model.programs.insert("pi".into(), "pi".into());
-            let mut term = link_term(600., 400.);
-            term.connection.commands = TerminalSender::new(keys, "dev".into(), "shell".into());
-            s.rex.terms.insert("shell".into(), term);
+            m.programs.insert("pi".into(), "pi".into());
+            for id in ["shell", "other"] {
+                let mut terminal = link_term(600., 400.).connection;
+                terminal.commands = TerminalSender::new(keys.clone(), "dev".into(), id.into());
+                m.terminals.insert(id.into(), terminal);
+            }
+            drop(m);
+            s.rex.host = Some(host);
             s.settings.hosts = crate::ssh::hosts(&json!([{"target":"lab"}])).unwrap();
             let mut c = Client::new();
             c.background = true;
@@ -1619,8 +1632,14 @@ mod tests {
             s.rex.invalidate();
         });
         settle(&mut rt);
+        let input = || received.try_iter().filter_map(|cmd| match cmd {
+            HostCommand::Terminal { block, command: Command::Key(k), .. } => Some(json!([block, k["key"]])),
+            HostCommand::Terminal { block, command: Command::Paste(_), .. } => Some(json!([block, "paste"])),
+            _ => None,
+        }).collect::<Vec<_>>();
+        let ctrl = |c| KeyEvent { key: Key::Command(c), mods: Mods { ctrl: true, ..Mods::default() } };
         press(&mut rt, Key::Tab);
-        assert!(received.try_iter().any(|cmd| matches!(cmd, HostCommand::Terminal { command: Command::Key(k), .. } if k["key"] == "tab")));
+        assert_eq!(input(), [json!(["shell", "tab"])]);
         let focused = |rt: &rune::Runtime<State>, key| rt.elements().iter().any(|e| e.focused && e.key.as_deref() == Some(key));
         leader(&mut rt, "f");
         assert!(focused(&rt, "agent::pi"));
@@ -1638,7 +1657,60 @@ mod tests {
         press(&mut rt, Key::Escape);
         assert!(rt.presented("host-error").is_none());
         assert!(focused(&rt, "warning:lab"));
-        assert!(!received.try_iter().any(|cmd| matches!(cmd, HostCommand::Terminal { command: Command::Key(_), .. })));
+        press(&mut rt, Key::Text("x".into()));
+        rt.key(ctrl('c'));
+        rt.key(ctrl(' '));
+        rt.key(ctrl(' '));
+        rt.paste("text");
+        settle(&mut rt);
+        assert!(focused(&rt, "warning:lab"));
+        assert_eq!(input(), Vec::<Value>::new());
+        press(&mut rt, Key::Escape);
+        assert!(!focused(&rt, "warning:lab"));
+        press(&mut rt, Key::Tab);
+        assert_eq!(input(), [json!(["shell", "tab"])]);
+
+        // Switch while the warning owns focus. Only the worker's response changes the model.
+        leader(&mut rt, "f");
+        press(&mut rt, Key::Tab);
+        assert!(focused(&rt, "warning:lab"));
+        rt.key(ctrl('2'));
+        settle(&mut rt);
+        let window = navigation.try_iter().find_map(|cmd| match cmd {
+            HostCommand::Navigate { session, window, .. } if session == "dev" => window,
+            _ => None,
+        }).unwrap();
+        assert_eq!(window, "second");
+        rt.update(|s, _| {
+            let mut m = s.rex.host.as_ref().unwrap().model.lock().unwrap();
+            m.views.get_mut("dev").unwrap().active_window_id = Some(window);
+            drop(m);
+            s.rex.invalidate();
+        });
+        settle(&mut rt);
+        assert!(!focused(&rt, "warning:lab"));
+        for key in [Key::Text("l".into()), Key::Text("s".into()), Key::Enter, Key::Tab] { press(&mut rt, key); }
+        assert_eq!(input(), ["key_l", "key_s", "enter", "tab"].map(|key| json!(["other", key])));
+        assert!(rt.presented("host-error").is_none());
+
+        // Shift+Tab from the first sidebar row reaches the header's last tab.
+        leader(&mut rt, "f");
+        rt.key(KeyEvent { key: Key::Tab, mods: Mods { shift: true, ..Mods::default() } });
+        settle(&mut rt);
+        assert!(focused(&rt, "agent-tab"));
+        press(&mut rt, Key::Text("x".into()));
+        rt.key(ctrl('c'));
+        press(&mut rt, Key::Escape);
+        assert!(!focused(&rt, "agent-tab"));
+        press(&mut rt, Key::Enter);
+        assert_eq!(input(), [json!(["other", "enter"])]);
+        for shortcut in ["p", "n"] {
+            leader(&mut rt, "f");
+            leader(&mut rt, shortcut);
+            assert!(!focused(&rt, "agent::pi"));
+        }
+        leader(&mut rt, "f");
+        press(&mut rt, Key::Tab);
         press(&mut rt, Key::Enter);
         assert!(rt.presented("host-error").is_some());
         rt.update(|s, _| { s.background.remove("lab"); s.settings.hosts.clear(); s.rex.invalidate(); });
