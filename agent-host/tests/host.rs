@@ -211,7 +211,9 @@ impl Client {
                 if let StateAction::Unknown(raw) = &env.action {
                     match raw["type"].as_str().unwrap_or("") {
                         "drovx/agent" => {
-                            chat.meta.get_or_insert_with(Default::default).insert("drovx/agent".into(), json!({ "state": raw["state"], "message": raw["message"] }));
+                            chat.meta
+                                .get_or_insert_with(Default::default)
+                                .insert("drovx/agent".into(), json!({ "state": raw["state"], "message": raw["message"], "login": raw["login"] }));
                         }
                         "drovx/conversation" => {
                             chat.meta.get_or_insert_with(Default::default).insert("drovx/conversation".into(), json!({ "id": raw["id"], "cwd": raw["cwd"] }));
@@ -1614,7 +1616,8 @@ fn a_model_that_cannot_be_set_is_refused_with_why() {
         c.until("refusal", |e| e.rejection_reason.is_some() && e.origin.as_ref().is_some_and(|o| o.client_seq == seq)).rejection_reason.unwrap()
     };
     assert!(refusal(&mut c, 2, json!({ "model": "acme/nope" })).contains("acme/nope is not one of the agent's models"));
-    assert!(refusal(&mut c, 3, json!({ "model": "google/gemini-3-pro" })).contains("No API key for google/gemini-3-pro"), "the agent's own reason");
+    assert!(refusal(&mut c, 3, json!({ "model": "google/gemini-3-pro" })).contains("Log in to Pi"));
+    assert_eq!(agent_report(&c)["login"]["provider"], "google");
     assert!(refusal(&mut c, 4, json!({ "temperature": 1 })).contains("model and thinkingLevel"));
     assert_eq!(selection(c.chat()), ("anthropic/claude-sonnet-4".to_owned(), "high".to_owned()), "unchanged");
 }
@@ -1821,9 +1824,11 @@ fn a_failed_compaction_says_why() {
     let (_h, mut c) = run(json!({ "reply": REPLY, "compactError": "No API key for anthropic" }), "compact-fail");
     c.until("turn end", |e| kind(e) == "chat/turnComplete");
     let refused = converse(&mut c, 2, json!({ "type": "drovx/compactConversation" }));
-    assert_eq!(refused.rejection_reason.as_deref(), Some("No API key for anthropic"));
+    assert!(refused.rejection_reason.as_deref().unwrap().contains("Log in to Pi"));
+    assert_eq!(agent_report(&c)["login"]["provider"], "anthropic");
     let failed = &compactions(c.chat())[0];
-    assert_eq!((failed["state"].as_str(), failed["error"].as_str()), (Some("failed"), Some("No API key for anthropic")));
+    assert_eq!(failed["state"], "failed");
+    assert_eq!(failed["error"], refused.rejection_reason.unwrap());
 }
 
 /// A row of the tree: (text, depth, on the branch the conversation is on, the last there).
@@ -2418,6 +2423,81 @@ fn open_when(h: &Host, client: &str, done: impl Fn(&Value) -> bool) -> Client {
         assert!(Instant::now() < end, "the agent is still {}", agent_report(&c));
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+#[test]
+fn pi_login_recovers_in_place_after_missing_or_expired_auth() {
+    for (name, script, remote) in [
+        ("missing", json!({"promptError":"No API key found for anthropic.\nUse /login. fake-private", "reply": REPLY}), false),
+        ("expired", json!({"error":"OAuth refresh failed for anthropic: invalid_grant: fake-private", "reply": REPLY}), true),
+        ("unconfigured", json!({"loggedOut":true, "reply": REPLY}), true),
+    ] {
+        let dir = temp(name);
+        let h = host_with_pi(&dir, script, Some("1.11.0"));
+        let mut c = open_when(&h, name, |a| a["state"] != "starting");
+        std::fs::create_dir(dir.join("drovx")).unwrap();
+        std::os::unix::fs::symlink(dir.join("agents"), dir.join("drovx/agents")).unwrap();
+        if name != "unconfigured" {
+            c.prompt("first", "keep my message");
+            c.until("turn ended", |e| kind(e) == "chat/error");
+        }
+        c.wait("login", |c| agent_report(c)["login"].is_object());
+        let login = agent_report(&c)["login"].clone();
+        let status = h.statuses().pop().unwrap();
+        assert_eq!((&*status["state"], &*status["kind"]), ("blocked", "auth"));
+        assert!(status["msg"].contains("Log in"));
+        assert!(!h.terminal().contains("fake-private"));
+        let snapshot = open_when(&h, "snapshot", |a| a["state"] == "login");
+        assert_eq!(agent_report(&snapshot)["login"], login);
+        let sign_in = || {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_drovx-agent-host"));
+            command.args(["--login", "block:test-block", login["id"].as_str().unwrap()]);
+            if remote {
+                command.arg("--no-browser");
+            }
+            let mut child = command
+                .env("XDG_STATE_HOME", &dir)
+                .env("HOME", &dir)
+                .env("PATH", "bin")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(b"anthropic\n").unwrap();
+            child.wait_with_output().unwrap()
+        };
+        std::fs::write(dir.join("cancel-login"), "").unwrap();
+        assert!(!sign_in().status.success());
+        std::fs::remove_file(dir.join("cancel-login")).unwrap();
+        let result = sign_in();
+        assert!(result.status.success(), "{result:?}");
+        assert!(String::from_utf8_lossy(&result.stdout).contains("fake-terminal-only"));
+        let argv: Value = serde_json::from_slice(&std::fs::read(dir.join("login.json")).unwrap()).unwrap();
+        assert_eq!(argv, if remote { json!(["auth", "login", "anthropic", "--no-browser"]) } else { json!(["auth", "login", "anthropic"]) });
+        c.wait("ready", |c| agent_report(c)["state"] == "running");
+        assert!(!sign_in().status.success(), "stale login");
+        assert_eq!(h.states().last().unwrap(), "idle");
+        c.prompt("second", "continue");
+        c.until("answer", |e| kind(e) == "chat/turnComplete");
+        let turns = &c.chat().turns;
+        if name != "unconfigured" {
+            assert_eq!(turns.len(), 2);
+            assert_eq!(turns[0].message.text, "keep my message");
+        }
+        assert_eq!(answer(c.chat(), turns.len() - 1), REPLY.concat());
+        assert!(!format!("{:?}", c.seen).contains("fake-private"));
+        assert!(!h.terminal().contains("fake-terminal-only"));
+        assert!(!c.seen.iter().any(|e| kind(e) == "drovx/conversationChanged"));
+    }
+}
+
+#[test]
+fn pi_login_is_not_offered_for_a_transient_refresh_failure() {
+    let (h, mut c) = run(json!({"error":"OAuth refresh failed for anthropic: timeout: fake-private"}), "offline");
+    c.until("turn ended", |e| kind(e) == "chat/error");
+    assert_eq!(agent_report(&c)["state"], "running");
+    assert!(!h.terminal().contains("fake-private"));
 }
 
 #[test]

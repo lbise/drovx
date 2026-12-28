@@ -1323,6 +1323,17 @@ fn a_chat_error_can_be_selected_and_copied_without_the_composer_taking_focus_bac
 }
 
 #[test]
+fn login_opens_a_terminal_beside_the_chat_without_sending_a_prompt() {
+    let offer = idle_action(900, json!({ "type":"drovx/agent", "state":"login", "message":"Log in to Pi", "login":{"id":"offer", "provider":"anthropic"} }));
+    let rec = recording("login", "conversation.jsonl", None, &[offer]);
+    let (stdout, tree) = play("login", &rec, &[(json!({ "type":"click", "key":"pi-login" }), 0.2)]);
+    let _ = std::fs::remove_file(rec);
+    in_order(&tree, &["Needs you", "anthropic: Log in to Pi", "Log in"]);
+    assert!(stdout.contains("chat opens a Pi login beside check"), "{stdout}");
+    assert!(actions(&stdout).is_empty(), "{stdout}");
+}
+
+#[test]
 fn a_chat_error_explains_expired_anthropic_login_and_keeps_the_full_error() {
     let message = "OAuth refresh failed for anthropic: HTTP request failed. status=400; body={\"error\":\"invalid_grant\",\"error_description\":\"Refresh token expired\"}\n    at postJson (anthropic.js:75)";
     let rec = failed_reply("expired", message);

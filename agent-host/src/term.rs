@@ -50,6 +50,7 @@ impl Status {
         let s = |state, msg: &str| Some(Status { state, kind: None, msg: msg.to_owned() });
         match agent.0 {
             "starting" => return None,
+            "login" => return Some(Status { state: "blocked", kind: Some("auth"), msg: agent.1.into() }),
             "exited" | "failed" => return s("error", agent.1),
             _ => {}
         }

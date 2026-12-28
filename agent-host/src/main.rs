@@ -35,6 +35,7 @@
 mod dialogs;
 mod files;
 mod hub;
+mod login;
 mod pi;
 mod sessions;
 mod steps;
@@ -149,6 +150,16 @@ fn prepare(socket: &Path) -> std::io::Result<()> {
 
 fn main() {
     term::take_token();
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() == Some("--login") {
+        let (Some(block), Some(id)) = (args.next(), args.next()) else { std::process::exit(2) };
+        if let Err(why) = login::run(&block, &id, args.next().as_deref() == Some("--no-browser")) {
+            eprintln!("{why}\nPress Enter to close.");
+            let _ = std::io::stdin().read_line(&mut String::new());
+            std::process::exit(1);
+        }
+        return;
+    }
     let args = match parse_args() {
         Ok(a) => a,
         Err(e) => {
@@ -309,6 +320,17 @@ fn handle(h: &mut Host, client: &mut Option<(u64, String)>, tx: &std::sync::mpsc
 fn respond(h: &mut Host, client: &mut Option<(u64, String)>, tx: &std::sync::mpsc::Sender<String>, method: &str, params: &Value) -> Reply {
     match method {
         "ping" => Ok(json!({})),
+        "drovx/login" | "drovx/loggedIn" => {
+            let Some(login) = h.hub.login().filter(|l| l["id"] == params["login"]) else {
+                return Err((-32602, "This login is no longer needed".into()));
+            };
+            if method == "drovx/login" {
+                Ok(json!({ "provider": login["provider"], "cwd": h.hub.chat.meta.as_ref().unwrap()[hub::CONVERSATION]["cwd"] }))
+            } else {
+                h.agent.logged_in(&mut h.hub).map_err(|why| (-32603, why))?;
+                Ok(json!({}))
+            }
+        }
         "initialize" => {
             let offered: Vec<String> = params["protocolVersions"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect()).unwrap_or_default();
             let Some(version) = offered.iter().find(|v| v.starts_with("1.")).cloned() else {

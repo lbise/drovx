@@ -80,6 +80,11 @@ import time
 # `{cwd}` in the script: the folder the agent runs in.
 script = json.loads(open(sys.argv[1]).read().replace("{cwd}", os.getcwd())) if len(sys.argv) > 1 else {}
 args = sys.argv[2:]
+if args[:2] == ["auth", "login"]:
+    with open("login.json", "w") as f:
+        json.dump(args, f)
+    print("fake-terminal-only")
+    sys.exit(1 if os.path.exists("cancel-login") else 0)
 session = args[args.index("--session") + 1] if "--session" in args else None
 # agent_seen treats the file's existence as readiness. Publish only after close.
 with open("agent.json.tmp", "w") as f:
@@ -473,6 +478,15 @@ for line in sys.stdin:
         out({"type": "extension_ui_request", "id": f"ui-{next(dialog_ids)}", "method": "setStatus", "statusKey": "drovx-tree", "statusText": json.dumps(said)})
         reply["data"] = {"disposition": "handled"}
         out(reply)
+    elif kind == "prompt" and command.get("message") == "/drovx-login" and not script.get("noBridge"):
+        ready = os.path.exists("login.json") and not os.path.exists("cancel-login")
+        if ready:
+            script.pop("error", None)
+            script.pop("promptError", None)
+            script.pop("loggedOut", None)
+        out({"type": "extension_ui_request", "method": "setStatus", "statusKey": "drovx-login", "statusText": json.dumps({"ready": ready})})
+        reply["data"] = {"disposition": "handled"}
+        out(reply)
     elif kind == "prompt" and command.get("message", "") == "/drovx-reload" and not script.get("noBridge"):
         time.sleep(script.get("reloadDelay", 0.0))
         if script.get("reloadError"):
@@ -482,6 +496,9 @@ for line in sys.stdin:
                 script["commands"] = script["reloadCommands"]
             out({"type": "extension_ui_request", "id": f"ui-{next(dialog_ids)}", "method": "setStatus", "statusKey": "drovx-reload", "statusText": json.dumps({"reloaded": True})})
         reply["data"] = {"disposition": "handled"}
+        out(reply)
+    elif kind == "prompt" and script.get("promptError"):
+        reply.update(success=False, error=script["promptError"])
         out(reply)
     elif kind == "prompt":
         prompts += 1
@@ -502,7 +519,7 @@ for line in sys.stdin:
         queue_update()
         out(reply)
     elif kind == "get_commands":
-        bridge = [] if script.get("noBridge") else [{"name": "drovx-tree", "description": "drovx: go to a point of the conversation's tree", "source": "extension"},
+        bridge = [] if script.get("noBridge") else [{"name": "drovx-login", "source": "extension"}, {"name": "drovx-tree", "description": "drovx: go to a point of the conversation's tree", "source": "extension"},
                                                    {"name": "drovx-reload", "description": "drovx: reload Pi's resources", "source": "extension"}]
         reply["data"] = {"commands": script.get("commands", DEFAULT_COMMANDS) + bridge}
         out(reply)
@@ -511,7 +528,7 @@ for line in sys.stdin:
         out(reply)
     elif kind == "get_state":
         reply["data"] = {"sessionId": conversation["id"], "isStreaming": False, "messageCount": len(path()),
-                         "model": find_model(current["model"]), "thinkingLevel": current["level"]}
+                         "model": None if script.get("loggedOut") else find_model(current["model"]), "thinkingLevel": current["level"]}
         if session_file():
             reply["data"]["sessionFile"] = session_file()
         out(reply)
@@ -521,7 +538,7 @@ for line in sys.stdin:
             "tokens": script.get("contextTokens"), "contextWindow": model.get("contextWindow") if model else None}}
         out(reply)
     elif kind == "get_available_models":
-        reply["data"] = {"models": models}
+        reply["data"] = {"models": [] if script.get("loggedOut") else models}
         out(reply)
     elif kind == "get_available_thinking_levels":
         reply["data"] = {"levels": find_model(current["model"])["levels"]}

@@ -445,6 +445,7 @@ fn json_of(d: &Data) -> serde_json::Value {
 ///   prompt templates and settings in the same conversation (Pi's /reload); `state()`'s `reload`
 ///   is `"running"`, then `"done"` once it has (until the chat sends something else), or null and
 ///   the host's refusal in `notice`
+/// - `login()` opens Pi's terminal sign-in beside this chat when `agent.login` is set.
 /// - `state()`'s `startAgain`: the agent can start again (it exited or could not start, or its
 ///   host is gone or speaks another protocol); `startAgain()` → null, or why not: the host starts
 ///   its agent again, else a new agent pane takes this one's place, on the same conversation
@@ -605,6 +606,8 @@ fn install_chat(host: &mut Host<'_>, id: &str) -> JsResult<()> {
         let r = crate::agent::get(&w).ok_or_else(|| missing(&w)).and_then(|c| c.go_to(&entry, summarize, &instructions));
         answer(ctx, r)
     });
+    let block = id.to_owned();
+    let login = ctx.new_local_fn("login", move |ctx, _| answer(ctx, crate::agent::get(&block).ok_or_else(|| missing(&block)).and_then(|c| c.login())));
     let start_again = ctx.new_local_fn("startAgain", move |ctx, _| {
         let r = crate::agent::get(&u).ok_or_else(|| missing(&u)).and_then(|c| c.start_again());
         answer(ctx, r)
@@ -655,7 +658,7 @@ fn install_chat(host: &mut Host<'_>, id: &str) -> JsResult<()> {
     let module = ctx.new_object(30);
     for (name, f) in [
         ("subagent", subagent), ("copyAnswer", copy_answer),
-        ("startAgain", start_again), ("trustRule", trust_rule), ("skillsSetup", skills_setup),
+        ("login", login), ("startAgain", start_again), ("trustRule", trust_rule), ("skillsSetup", skills_setup),
         ("pickImages", pick_images), ("removeImage", remove_image), ("copyImage", copy_image), ("reuseImages", reuse_images), ("inspect", inspect),
         ("state", state), ("step", step), ("send", send), ("cancel", cancel),
         ("steer", steer), ("followUp", follow_up), ("complete", complete), ("setDraft", set_draft), ("keys", keys),

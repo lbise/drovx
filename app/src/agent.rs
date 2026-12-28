@@ -82,7 +82,11 @@ const PROTOCOL: u64 = 1;
 fn apply_drovx(chat: &mut ChatState, raw: &Value) {
     match raw["type"].as_str().unwrap_or("") {
         AGENT_META => {
-            chat.meta.get_or_insert_with(Default::default).insert(AGENT_META.into(), json!({ "state": raw["state"], "message": raw["message"] }));
+            let mut agent = json!({ "state": raw["state"], "message": raw["message"] });
+            if let Some(login) = raw.get("login") {
+                agent["login"] = login.clone();
+            }
+            chat.meta.get_or_insert_with(Default::default).insert(AGENT_META.into(), agent);
         }
         CONTEXT => {
             chat.meta.get_or_insert_with(Default::default).insert(CONTEXT.into(), raw["usage"].clone());
@@ -593,9 +597,20 @@ impl View {
         let model = self.current_model().map(|m| json!({ "id": m.id, "name": m.name, "provider": m.vendor }));
         let working = working || self.pending.is_some();
         let failed = matches!(agent["state"].as_str(), Some("exited" | "failed"))
-            || self.chat.as_ref().and_then(|c| c.turns.last()).is_some_and(|t| t.state == ahp_types::state::TurnState::Error);
+            || self.chat.as_ref().and_then(|c| c.turns.last()).is_some_and(|t| {
+                t.state == ahp_types::state::TurnState::Error
+                    && !t.response_parts.iter().any(|p| matches!(p, ResponsePart::Error(e) if e.error.error_type == "auth"))
+            });
         // Messages waiting for the agent keep it working; a finished turn on screen is seen.
-        let agent_status = if !ask.is_null() { "needs" } else if working || !pending.is_empty() { "working" } else if failed { "error" } else { "idle" };
+        let agent_status = if !ask.is_null() || agent["login"].is_object() {
+            "needs"
+        } else if working || !pending.is_empty() {
+            "working"
+        } else if failed {
+            "error"
+        } else {
+            "idle"
+        };
         json!({
             "id": id, "title": title, "cwd": cwd, "connected": self.connected, "ended": self.ended, "status": self.status, "startAgain": self.can_start_again(),
             "loaded": self.chat.is_some(), "agent": agent, "agentStatus": agent_status, "notice": self.notice,
@@ -774,6 +789,19 @@ impl Conversation {
         let _ = std::fs::create_dir_all(path.parent().unwrap_or(Path::new("/")));
         let _ = std::fs::write(&path, json!({ "conversation": now.0, "cwd": now.1 }).to_string());
         *kept = Some(now);
+    }
+
+    /// A login offer comes only from hosts that support the terminal helper.
+    pub fn login(&self) -> Result<(), String> {
+        let v = self.view.lock().unwrap();
+        let login = v.chat.as_ref().and_then(|c| c.meta.as_ref()?.get(AGENT_META)?["login"]["id"].as_str());
+        let Some(id) = login.filter(|_| v.connected) else { return Err("No login requested".into()) };
+        if self.recorded {
+            crate::shard::CHECK_LOG.lock().unwrap().push(format!("chat opens a Pi login beside {}", self.id));
+        } else {
+            crate::request(crate::Request::Rex(crate::rex::client::Action::Login { block: self.id.clone(), id: id.to_owned() }));
+        }
+        Ok(())
     }
 
     /// Starts the agent again: the host starts its agent again when the agent exited or could not
@@ -1968,6 +1996,20 @@ mod tests {
         assert_eq!(v.describe("x")["contextWindow"], 128000);
         act(&mut v, 6, json!({ "type": "drovx/conversationChanged", "reason": "new" }));
         assert!(v.describe("x")["contextWindow"].is_null());
+    }
+
+    #[test]
+    fn a_resolved_login_leaves_the_failed_turn_in_history_not_in_the_header() {
+        let mut v = View::default();
+        v.take(&snapshot(), "me");
+        act(&mut v, 4, started("t1", "go"));
+        act(&mut v, 5, json!({"type":"drovx/agent", "state":"login", "login":{"id":"offer"}}));
+        act(&mut v, 6, json!({"type":"chat/error", "turnId":"t1", "duration":5, "part":{"kind":"error", "error":{"errorType":"auth", "message":"Log in"}}}));
+        assert_eq!(v.describe("x")["agentStatus"], "needs");
+        act(&mut v, 7, json!({"type":"drovx/agent", "state":"running", "message":""}));
+        let description = v.describe("x");
+        assert_eq!(description["agentStatus"], "idle");
+        assert_eq!(description["turns"][0]["user"], "go");
     }
 
     #[test]

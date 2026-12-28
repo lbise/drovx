@@ -804,6 +804,14 @@ function agentLine(st) {
 // (it exited, crashed or could not start, or its host is gone), why, in words Leo can copy, and
 // Start again.
 function agentState(st) {
+  if (st.connected && st.agent?.login) {
+    const provider = st.agent.login.provider;
+    const message = st.agent.message || "Log in to Pi.";
+    return ui.row({ key: "agent", w: "full", gap: 8, align: "center", fill: "warning-bg", radius: 6, pl: 12, pr: 8, py: 8 }, [
+      kit.body(provider ? `${provider}: ${message}` : message, { color: "text", wrap: true, grow: 1, minW: 0 }),
+      kit.button("Log in", () => { refused = chat.login(); }, { key: "pi-login", tone: "primary" }),
+    ]);
+  }
   const line = agentLine(st);
   if (!line) return null;
   if (!st.startAgain && line.tone !== "danger") return ui.row({ key: "agent", w: "full", gap: 6, align: "center" }, [kit.chip(line.text, line.tone)]);

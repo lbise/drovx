@@ -49,7 +49,11 @@ pub fn apply_drovx(chat: &mut ChatState, raw: &Value) {
     match raw["type"].as_str().unwrap_or("") {
         AGENT_META => {
             let meta = chat.meta.get_or_insert_with(Default::default);
-            meta.insert(AGENT_META.into(), json!({ "state": raw["state"], "message": raw["message"] }));
+            let mut agent = json!({ "state": raw["state"], "message": raw["message"] });
+            if let Some(login) = raw.get("login") {
+                agent["login"] = login.clone();
+            }
+            meta.insert(AGENT_META.into(), agent);
         }
         CONTEXT => {
             chat.meta.get_or_insert_with(Default::default).insert(CONTEXT.into(), raw["usage"].clone());
@@ -188,6 +192,31 @@ impl Hub {
         let agent = self.chat.meta.as_ref().and_then(|m| m.get(AGENT_META)).cloned().unwrap_or_default();
         let agent = (agent["state"].as_str().unwrap_or("starting"), agent["message"].as_str().unwrap_or(""));
         crate::term::status(crate::term::Status::of(&self.chat, agent, self.loaded));
+    }
+
+    pub fn login(&self) -> Option<&Value> {
+        self.chat.meta.as_ref()?.get(AGENT_META)?.get("login")
+    }
+
+    pub fn require_login(&mut self, provider: Option<&str>) {
+        let login = json!({ "id": format!("{}-{}", self.instance, self.seq + 1), "provider": provider });
+        let action = json!({ "type": AGENT_META, "state": "login", "message": crate::login::REQUIRED, "login": login });
+        self.emit(&self.chat_uri.clone(), StateAction::Unknown(action), None);
+    }
+
+    pub fn login_refresh_failed(&mut self) {
+        if let Some(login) = self.login() {
+            let message = "Pi couldn't load the login. Check the provider and try again.";
+            let action = json!({ "type": AGENT_META, "state": "login", "message": message, "login": login });
+            self.emit(&self.chat_uri.clone(), StateAction::Unknown(action), None);
+        }
+    }
+
+    pub fn clear_login(&mut self) {
+        if self.login().is_some() {
+            self.loaded = self.chat.turns.len();
+            self.agent("running", "");
+        }
     }
 
     /// The agent's state for drovx (`starting`, `running`, `exited`, `failed`) and a message.

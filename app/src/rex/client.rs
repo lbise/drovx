@@ -90,6 +90,7 @@ enum Launch {
     Tab,
     Split(bool),
     Restart { block: String, conversation: Option<String>, cwd: Option<String> },
+    Login { block: String, id: String },
 }
 
 pub struct Client {
@@ -575,7 +576,24 @@ impl Client {
             Launch::Tab => self.open_terminal("session.new_window", json!({"window_label": DEFAULT_TAB_LABEL, "layout": self.new_agent_layout(program), "focus": true})),
             Launch::Split(right) => self.split_layout(right, self.new_agent_layout(program)),
             Launch::Restart { block, conversation, cwd } => self.restart_agent(program, block, conversation, cwd),
+            Launch::Login { block, id } => {
+                let Some(session) = self.session_of(&block) else { return };
+                let layout = self.login_layout(program, &block, id, self.remote.is_some());
+                let payload = json!({"session_id": session, "anchor_id": block, "direction": "horizontal", "side": "after", "layout": layout, "focus": true});
+                self.send(HostCommand::Request { method: "session.new_split".into(), payload });
+            }
         }
+    }
+
+    fn login_layout(&self, program: String, block: &str, id: String, remote: bool) -> Value {
+        let mut layout = self.new_terminal();
+        let mut command = vec![program, "--login".into(), block.into(), id];
+        if remote {
+            command.push("--no-browser".into());
+        }
+        layout["block"]["options"]["command"] = json!(command);
+        layout["block"]["options"]["exit"] = json!({ "on_completion": true });
+        layout
     }
 
     pub fn new_agent(&mut self) {
@@ -795,6 +813,12 @@ impl Client {
             Action::RenameWorkspace(id) => self.ask_rename_workspace(id),
             Action::CloseWorkspace(id) => self.ask_close_workspace(id),
             Action::CloseTab(id) => self.close_tab(id),
+            Action::Login { block, id } => {
+                let (blocks, _) = self.blocks();
+                if let Some(block) = blocks.into_iter().find(|b| self.agent_id(b) == block) {
+                    self.start_agent(Launch::Login { block, id });
+                }
+            }
             Action::RestartAgent { block, conversation, cwd } => {
                 let (blocks, _) = self.blocks();
                 if let Some(id) = blocks.into_iter().find(|b| self.agent_id(b) == block) {
@@ -925,6 +949,10 @@ pub enum Action {
     CloseTab(String),
     /// The agent pane of `block`, whose host is gone, starts again on `conversation` in `cwd`.
     RestartAgent { block: String, conversation: Option<String>, cwd: Option<String> },
+    Login {
+        block: String,
+        id: String,
+    },
 }
 
 /// Use the process name, not a shell title or Rex's generated "program - directory".
@@ -1426,6 +1454,15 @@ mod tests {
         assert!(local.new_terminal()["block"]["options"].get("env").is_none());
         remote.x11 = None;
         assert!(remote.agent_layout(vec!["host".into()], None)["block"]["options"].get("env").is_none());
+    }
+
+    #[test]
+    fn login_runs_in_an_ordinary_terminal_on_the_selected_server() {
+        let client = Client::new();
+        let layout = |remote| client.login_layout("/bin/host".into(), "block:123", "offer".into(), remote);
+        assert_eq!(layout(false)["block"]["options"]["command"], json!(["/bin/host", "--login", "block:123", "offer"]));
+        assert_eq!(layout(true)["block"]["options"]["command"], json!(["/bin/host", "--login", "block:123", "offer", "--no-browser"]));
+        assert_ne!(layout(true)["block"]["label"], crate::agent::LABEL);
     }
 
     #[test]
