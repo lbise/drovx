@@ -853,7 +853,6 @@ impl State {
             A::RenameTab => c.ask_rename_tab(),
             A::CloseTab => {
                 if !tx.key_repeat() && let Some(id) = c.current_tab() {
-                    self.close_key = Some((tx.physical_key(), ev.key.clone()));
                     c.close_tab(id.to_owned());
                 }
             }

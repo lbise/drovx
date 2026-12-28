@@ -110,6 +110,105 @@ fn workspace_keys_follow_sidebar_order_even_with_duplicate_ids_on_different_host
     assert!(rx.is_empty());
 }
 
+fn attach_terminal(c: &mut Client) {
+    use rex_client::connection::{Connection, TerminalSender};
+    let commands = c.host.as_ref().unwrap().commands.clone();
+    c.terms.insert(
+        "a".into(),
+        Term::new(Connection {
+            model: Default::default(),
+            commands: TerminalSender::new(commands, "dev".into(), "a".into()),
+            wake: flume::unbounded().1,
+        }),
+    );
+}
+
+fn jump_from_settings(rt: &mut Runtime<State>, key: Key) -> flume::Receiver<HostCommand> {
+    let s = &mut rt.state;
+    s.rex.model.sessions.truncate(1);
+    s.settings.hosts = crate::ssh::hosts(&json!([{"target":"lab"}])).unwrap();
+    let mut remote = Client::new();
+    remote.remote = Some(crate::ssh::Tunnel::stub(s.settings.hosts[0].clone()));
+    remote.model = s.rex.model.clone();
+    remote.confirm_close = false;
+    let (commands, rx) = flume::unbounded();
+    remote.host = Some(HostConnection {
+        model: Default::default(),
+        commands,
+        wake: flume::unbounded().1,
+    });
+    attach_terminal(&mut remote);
+    s.background.insert("lab".into(), remote);
+    s.rex.toggle_settings();
+    leader(rt);
+    press(rt, key.clone(), false);
+    assert_eq!(rt.state.rex.target(), "lab");
+    assert_eq!(rt.state.rex.focused().as_deref(), Some("a"));
+    // Drain the initial navigation and terminal sizing before observing the repeats.
+    assert!(
+        rx.drain()
+            .any(|cmd| matches!(cmd, HostCommand::Navigate {session, ..} if session == "dev"))
+    );
+    repeat(rt, key.clone());
+    repeat(rt, key);
+    for cmd in rx.try_iter() {
+        match cmd {
+            HostCommand::Request { method, .. } => panic!("held workspace jump sent {method}"),
+            HostCommand::Terminal {
+                command: Command::Key(payload),
+                ..
+            } => panic!("held workspace jump typed {}", payload["text"]),
+            _ => (),
+        }
+    }
+    rx
+}
+
+#[test]
+fn held_workspace_jump_cannot_close_a_remote_pane() {
+    if !crate::shard_tabs::isolated() {
+        return;
+    }
+    let (mut rt, _local) = fixture();
+    rt.state.keymap = keymap::Keymap::build(&json!({
+        "workspace.go_2":"leader+f8", "pane.close":"f8", "pane.resize_right":"f9"
+    }));
+    let rx = jump_from_settings(&mut rt, Key::Function(8));
+    // An unrelated direct binding still repeats normally.
+    press(&mut rt, Key::Function(9), false);
+    repeat(&mut rt, Key::Function(9));
+    for _ in 0..2 {
+        assert!(
+            matches!(rx.try_recv(), Ok(HostCommand::Request {method, ..}) if method == "session.resize_pane")
+        );
+    }
+    repeat(&mut rt, Key::Function(8));
+    assert!(rx.is_empty());
+    press(&mut rt, Key::Function(8), false);
+    request(
+        &rx,
+        "block.close",
+        json!({"session_id":"dev", "block_id":"a"}),
+    );
+}
+
+#[test]
+fn held_workspace_jump_cannot_type_in_a_remote_terminal() {
+    if !crate::shard_tabs::isolated() {
+        return;
+    }
+    let (mut rt, _local) = fixture();
+    let two = Key::Text("2".into());
+    let rx = jump_from_settings(&mut rt, two.clone());
+    press(&mut rt, two.clone(), false);
+    repeat(&mut rt, two);
+    for _ in 0..2 {
+        assert!(
+            matches!(rx.try_recv(), Ok(HostCommand::Terminal {command: Command::Key(payload), ..}) if payload["text"] == "2")
+        );
+    }
+}
+
 #[test]
 fn disconnected_workspaces_keep_their_numbers_but_never_trap_a_cycle() {
     if !crate::shard_tabs::isolated() {
@@ -286,20 +385,11 @@ fn held_leader_close_cannot_trigger_a_direct_pane_close() {
 
 #[test]
 fn held_leader_close_does_not_type_delete_or_swallow_other_terminal_keys() {
-    use rex_client::connection::{Connection, TerminalSender};
     if !crate::shard_tabs::isolated() {
         return;
     }
     let (mut rt, rx) = fixture();
-    let commands = rt.state.rex.host.as_ref().unwrap().commands.clone();
-    rt.state.rex.terms.insert(
-        "a".into(),
-        Term::new(Connection {
-            model: Default::default(),
-            commands: TerminalSender::new(commands, "dev".into(), "a".into()),
-            wake: flume::unbounded().1,
-        }),
-    );
+    attach_terminal(&mut rt.state.rex);
     rt.state.rex.toggle_settings();
     leader(&mut rt);
     press(&mut rt, Key::Delete, false);

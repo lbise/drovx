@@ -84,8 +84,8 @@ pub struct State {
     toast: Option<(String, f64)>,
     /// The leader was pressed: the next key is a leader sequence's (`keymap.rs`).
     pub leader: bool,
-    /// A tab-close press owns its repeats even after the leader resets and focus moves.
-    close_key: Option<(Option<rune::PhysicalKeyCode>, rune::Key)>,
+    /// A matched leader action or direct tab close owns its repeats even if focus moves.
+    captured_key: Option<(Option<rune::PhysicalKeyCode>, rune::Key)>,
 }
 
 /// An agent pane: its conversation with the agent host, and the chat (a built-in shard).
@@ -378,7 +378,7 @@ fn init() -> State {
         links: Default::default(),
         toast: None,
         leader: false,
-        close_key: None,
+        captured_key: None,
     };
     s.rex.restyle(s.settings.font_size, s.looks.for_dark(s.dark));
     s.rex.confirm_close = s.settings.confirm_close;
@@ -887,14 +887,14 @@ fn focused_chat(s: &State) -> Option<std::sync::Arc<agent::Conversation>> {
 fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let input = keymap::Input { event: ev, code: tx.physical_key(), base: tx.key_base() };
     // Match the physical key across modifier changes, or the logical key for scripted input.
-    if s.close_key.as_ref().is_some_and(|(code, key)| match (*code, input.code) {
+    if s.captured_key.as_ref().is_some_and(|(code, key)| match (*code, input.code) {
         (Some(held), Some(pressed)) => held == pressed,
         _ => key == &ev.key,
     }) {
         if tx.key_repeat() {
             return true;
         }
-        s.close_key = None;
+        s.captured_key = None;
     }
     // Don't run window shortcuts behind Rune's modal.
     if s.rex.dialog.is_some() || focused_chat(s).is_some_and(|chat| chat.fullscreen()) {
@@ -926,6 +926,7 @@ fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             // The leader twice: the pane gets the leader.
             s.key(ev, None, tx);
         } else if let Some(action) = s.keymap.after_leader(&input) {
+            s.captured_key = Some((input.code, ev.key.clone()));
             s.key(ev, Some(action), tx);
         }
         // Escape, and a key with no action, only end the sequence.
@@ -940,6 +941,9 @@ fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if let Some(action @ (GoTab(_) | NextTab | PreviousTab | RenameTab | CloseTab | MoveTabLeft | MoveTabRight
         | GoWorkspace(_) | NextWorkspace | PreviousWorkspace | RenameWorkspace | CloseWorkspace
         | RenamePane | MovePane(_) | ResizePane(_) | Settings | Shard(_) | Usage)) = s.keymap.action(&input) {
+        if action == CloseTab {
+            s.captured_key = Some((input.code, ev.key.clone()));
+        }
         return s.key(ev, Some(action), tx);
     }
     false
