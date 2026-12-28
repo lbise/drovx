@@ -60,7 +60,7 @@ fn tab_only_overrules_both_requested_and_saved_pins() {
     }
 }
 
-fn window() -> Runtime<State> {
+pub(super) fn window() -> Runtime<State> {
     let size = (1280., 700.);
     let spec = AppSpec {
         poll: Some(poll), on_key: Some(on_key),
@@ -71,7 +71,7 @@ fn window() -> Runtime<State> {
     rt
 }
 
-fn settle(rt: &mut Runtime<State>) {
+pub(super) fn settle(rt: &mut Runtime<State>) {
     for _ in 0..12 { rt.frame(0.05); }
 }
 

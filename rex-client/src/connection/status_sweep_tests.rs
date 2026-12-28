@@ -111,6 +111,40 @@ async fn sweep_selected_first_server_order_once_and_selection_only_adds_metadata
 }
 
 #[tokio::test]
+async fn sidebar_reads_inactive_terminal_identity_without_attaching_or_selecting() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let host = HostConnection::spawn(endpoint, None, None, None, false, None);
+    host.model.lock().unwrap().background_programs = true;
+    let mut ws = accept(&listener, "rex.control.v1").await;
+    welcome(&mut ws, 13).await;
+    let request = recv(&mut ws).await;
+    reply(&mut ws, &request, 1, boot_with(&[OTHER])).await;
+    let request = prefetched(&mut ws, OTHER).await;
+    reply(&mut ws, &request, 2, terminal_view(OTHER, &["tui"])).await;
+    let request = status(&mut ws, OTHER, "tui").await;
+    reply(&mut ws, &request, 3, json!({"records":[]})).await;
+    for (name, payload) in [
+        ("title", json!({"title":"Review", "owner":{"pid":5}})),
+        ("process", json!({"foreground":{"pid":5,"name":"pi"}})),
+    ] {
+        let request = next(&mut ws).await;
+        assert_eq!(request["method"], format!("{}.{name}", activity::TERMINAL));
+        assert_eq!(request["payload"]["session_id"], OTHER);
+        assert_eq!(request["payload"]["block_id"], "tui");
+        reply(&mut ws, &request, 4, payload).await;
+    }
+    until(&host, |m| {
+        m.title("tui") == Some("Review") && m.programs.contains_key("tui")
+    })
+    .await;
+    let model = host.model.lock().unwrap();
+    assert_eq!(model.programs["tui"], "pi");
+    assert_eq!(model.selected.as_deref(), Some(SESSION));
+    assert!(model.terminals.is_empty());
+}
+
+#[tokio::test]
 async fn sweep_refusals_are_not_retried_and_slow_status_does_not_block_commands() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());

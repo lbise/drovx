@@ -105,13 +105,14 @@ impl State {
     }
 
     pub fn snapshot(&self) -> String {
-        let mut snapshot = self.rex.snapshot(|id| self.agents.get(id).map(|p| p.conversation.title()));
+        let agent = |id: &str| self.agents.get(id).map(|p| p.conversation.title());
+        let mut snapshot = self.rex.snapshot(agent);
         // Labels come from current settings, not the tunnel's startup configuration.
         let groups: Vec<_> = std::iter::once(("", ""))
             .chain(self.settings.hosts.iter().map(|h| (h.target.as_str(), h.nickname.as_str())))
             .filter_map(|(target, nickname)| {
                 let client = if target == self.rex.target() { &self.rex } else { self.background.get(target)? };
-                let mut group = client.group();
+                let mut group = client.group(&agent);
                 if !nickname.is_empty() {
                     group["nickname"] = nickname.into();
                 }

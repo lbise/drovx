@@ -37,6 +37,8 @@ pub static SNAPSHOT: std::sync::Mutex<String> = std::sync::Mutex::new(String::ne
 
 /// The workspace list's width, in points, when its shard.json has none.
 const SIDEBAR_W: f32 = 220.;
+/// Keep the zoom control reachable even when zoomed in on a narrow window.
+const LOCAL_MIN_W: f32 = 300.;
 /// Space between a pane's edge and its grid.
 const PAD: f32 = 8.;
 
@@ -55,6 +57,7 @@ pub struct DividerDrag {
 
 pub enum Dialog {
     Shards { pins: bool },
+    HostError { target: String, message: String },
     Close {
         question: String,
         consequence: &'static str,
@@ -127,7 +130,8 @@ pub struct Client {
     /// The shard text field that has keyboard focus, if any.
     pub input_focus: Option<String>,
     /// Each tab's agent status, by tab, as of the last poll.
-    statuses: std::collections::HashMap<String, Status>,
+    statuses: HashMap<String, Status>,
+    pane_status: HashMap<String, Status>,
     seen: Seen,
     /// The connection's `activity_epoch` the statuses were last read under.
     activity_epoch: u64,
@@ -179,6 +183,7 @@ impl Client {
             window_focused: false,
             input_focus: None,
             statuses: Default::default(),
+            pane_status: Default::default(),
             seen: Seen::default(),
             activity_epoch: 0,
         }
@@ -227,6 +232,7 @@ impl Client {
     fn attach(&mut self, endpoint: String) {
         let waker = self.waker.as_ref().unwrap();
         let host = HostConnection::spawn(endpoint, None, None, None, !self.background, self.theme.as_ref().map(TerminalTheme::args));
+        host.model.lock().unwrap().background_programs = true;
         let (wake, news, w) = (host.wake.clone(), self.news.clone(), waker.clone());
         std::thread::spawn(move || {
             while wake.recv().is_ok() {
@@ -429,17 +435,20 @@ impl Client {
             self.activity_epoch = m.activity_epoch;
             self.seen.forget();
         }
-        let tabs: Vec<_> = m
-            .views
-            .values()
-            .flat_map(|v| &v.windows)
-            .filter_map(|w| {
-                let records = w.layers.iter().flat_map(|l| &l.blocks).filter_map(|b| m.activity.get(b.block_id.as_deref()?)).flat_map(|r| r.values());
-                Some((w.window_id.clone()?, records.map(|r| r.state).max().unwrap_or_default()))
+        let windows = m.views.values().flat_map(|v| &v.windows);
+        let blocks = windows.clone().flat_map(|w| {
+            w.layers.iter().flat_map(|l| &l.blocks).filter_map(move |b| {
+                let id = b.block_id.as_deref()?;
+                let state = m.activity.get(id)?.values().map(|r| r.state).max()?;
+                Some((id, w.window_id.as_deref()?, state))
             })
-            .collect();
-        let on_screen = m.window().filter(|_| self.window_focused && !self.local_active()).and_then(|w| w.window_id.as_deref());
-        self.statuses = self.seen.update(&tabs, on_screen);
+        });
+        let on_screen = m.window().filter(|_| !self.background && self.window_focused && !self.local_active()).and_then(|w| w.window_id.as_deref());
+        self.pane_status = self.seen.update(blocks, on_screen, m.activity_reading);
+        self.statuses = windows.filter_map(|w| {
+            let panes = w.layers.iter().flat_map(|l| &l.blocks).filter_map(|b| self.pane_status.get(b.block_id.as_deref()?).copied());
+            Some((w.window_id.clone()?, status::rollup(panes)))
+        }).collect();
     }
 
     /// Tab `id`'s agent status (Idle when unknown).
@@ -708,7 +717,7 @@ impl Client {
     fn take_dialog_command(&mut self) -> Option<HostCommand> {
         let dialog = self.dialog.take()?;
         let command = match dialog {
-            Dialog::Shards { .. } => None,
+            Dialog::Shards { .. } | Dialog::HostError { .. } => None,
             Dialog::Close { command, epoch, .. } => epoch.is_none_or(|e| e == self.model.connection_epoch).then_some(command),
             Dialog::Rename { ref session, .. } => {
                 let Ok(label) = workspace_name(&self.name_edit.text) else {
@@ -732,21 +741,42 @@ impl Client {
         }));
     }
 
-    /// This server's sidebar group, with the most urgent agent status of each workspace.
-    pub fn group(&self) -> Value {
+    pub fn connection_error(&self) -> Option<&str> {
+        if let Some(r) = &self.remote && !r.status.is_empty() {
+            return (r.status != crate::ssh::CONNECTING).then_some(&r.status);
+        }
+        (!self.model.connected && self.model.status.starts_with("Disconnected · ")).then_some(&self.model.status)
+    }
+
+    /// The host, workspace and tab scope a block ID; a hosted pane can also report as Pi.
+    pub fn group(&self, agent: &impl Fn(&str) -> Option<String>) -> Value {
         let m = &self.model;
         let workspaces: Vec<Value> = m
             .sessions
             .iter()
             .map(|w| {
-                let tabs = m.views.get(&w.session_id).into_iter().flat_map(|v| &v.windows).filter_map(|t| t.window_id.as_deref());
-                let status = status::rollup(tabs.map(|t| self.status_of(t)));
-                json!({ "id": w.session_id, "label": w.label, "picked": !self.background && m.selected.as_deref() == Some(w.session_id.as_str()), "status": status.name() })
+                let tabs = m.views.get(&w.session_id).into_iter().flat_map(|v| &v.windows);
+                let status = status::rollup(tabs.clone().filter_map(|t| t.window_id.as_deref()).map(|id| self.status_of(id)));
+                let picked = !self.background && m.selected.as_ref() == Some(&w.session_id);
+                let mut agents = Vec::new();
+                for (i, tab) in tabs.enumerate().filter(|_| m.connected) {
+                    let Some(window) = tab.window_id.as_deref() else { continue };
+                    for (j, pane) in tab.layers.iter().flat_map(|l| &l.blocks).enumerate() {
+                        let Some(id) = pane.block_id.as_deref() else { continue };
+                        let title = agent(&self.agent_id(id));
+                        let hosted = title.is_some() || pane.label.as_deref() == Some(crate::agent::LABEL);
+                        let Some(label) = status::agent_label(m, id, hosted, title, i + 1, j + 1) else { continue };
+                        let focused = picked && self.current_tab() == Some(window) && tab.focused_block_id.as_deref() == Some(id);
+                        agents.push(json!({ "id": id, "tab": window, "label": label, "picked": focused,
+                            "status": self.pane_status.get(id).map(|s| s.name()) }));
+                    }
+                }
+                json!({ "id": w.session_id, "label": w.label, "picked": picked, "status": status.name(), "agents": agents })
             })
             .collect();
         let status = self.remote.as_ref().map(|r| r.status.as_str()).filter(|s| !s.is_empty())
             .unwrap_or_else(|| if self.host.is_some() && !m.connected { &m.status } else { &self.notice });
-        json!({ "target": self.target(), "connected": m.connected, "status": status, "workspaces": workspaces })
+        json!({ "target": self.target(), "connected": m.connected, "status": status, "error": self.connection_error(), "workspaces": workspaces })
     }
 
     /// The foreground server's tabs, with agent titles from their conversations.
@@ -777,7 +807,7 @@ impl Client {
         for (id, label, icon, pinnable) in self.local.tabs() {
             tabs.push(json!({ "id": id, "label": label, "icon": icon, "picked": current == Some(id), "status": "idle", "local": true, "pinnable": pinnable }));
         }
-        let mut snapshot = self.group();
+        let mut snapshot = self.group(&agent);
         snapshot["tabs"] = Value::Array(tabs);
         snapshot["sidebar"] = json!(self.local.layout.selected);
         snapshot["sidebarVisible"] = json!(self.local.visible_pin().is_some());
@@ -788,6 +818,13 @@ impl Client {
     pub fn act(&mut self, action: Action) {
         match action {
             Action::ShowWorkspace(id) => self.show(id, None),
+            Action::ShowAgent { session, window, block } => {
+                // The old selection is still in our model until Navigate completes. Address the
+                // pane explicitly on the same worker queue, never via request()'s current session.
+                self.show(session.clone(), Some(window));
+                self.send(HostCommand::Request { method: "session.focus_block".into(), payload: json!({"session_id": session, "block_id": block}) });
+            }
+            Action::HostError { target, message } => self.set_dialog(Some(Dialog::HostError { target, message })),
             Action::ShowTab(id) => self.show_tab(id),
             Action::Shard(action) => self.shard_action(action),
             Action::NewWorkspace => self.new_workspace(),
@@ -913,6 +950,8 @@ impl Client {
 #[derive(Clone, Debug)]
 pub enum Action {
     ShowWorkspace(String),
+    ShowAgent { session: String, window: String, block: String },
+    HostError { target: String, message: String },
     ShowTab(String),
     Shard(keymap::ShardAction),
     NewWorkspace,
@@ -955,8 +994,7 @@ fn body(s: &State, weight: f32) -> TextStyle {
 /// Rust.
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let c = &s.rex;
-    // Keep the zoom control reachable even when zoomed in on a narrow window.
-    let min_width = if c.local_active() { 300. } else { 0. };
+    let min_width = if c.local_active() { LOCAL_MIN_W } else { 0. };
     let mut main = row().key("work-area").grow(1.).min_w(min_width).h_full().min_h(0.).clip_soft(0.);
     if c.local.active_shard().is_none() {
         main = main.child(col().key("panes").grow(1.).min_w(240.).h_full().min_h(0.).child(panes(s, cx)));
@@ -984,7 +1022,17 @@ pub fn dialog(s: &State, dialog: &Dialog) -> El {
             .child(text(label).font(body(s, 600.)).color(t.c(ink)))
             .child(text(key).font(small(s)).color(t.c(hint)))
     };
+    let error_title;
     let (key, role, title, content, accept) = match dialog {
+        Dialog::HostError { target, message } => {
+            error_title = format!("Connection failed: {}", if target.is_empty() { "Local" } else { target });
+            let details = col().key("diagnostic").w_full().min_h(0.).shrink().scroll(Default::default())
+                .child(text(message.clone()).w_full().font(body(s, 400.)).wrap_anywhere().selectable(true));
+            let copy = message.clone();
+            let action = button("Copy", "Enter", "text", "muted").fill(t.c("surface")).hover(t.c("hover")).autofocus()
+                .on_press_tx(move |_: &mut State, tx| crate::copy_text(copy.clone(), None, tx));
+            ("host-error", "dialog", error_title.as_str(), details, action)
+        }
         Dialog::Shards { pins } => return shards::picker(s, *pins),
         Dialog::Close { question, consequence, .. } => (
             "close-dialog", "alertdialog", question.as_str(),
@@ -1011,21 +1059,25 @@ pub fn dialog(s: &State, dialog: &Dialog) -> El {
             ("rename-dialog", "dialog", "Rename workspace", field, rename)
         }
     };
-    let dialog = col()
+    let (panel, cancel, accept) = match dialog {
+        Dialog::HostError { target, .. } => (col().focus_return(format!("warning:{target}")).max_w(560.).shrink().min_h(0.), "Close", accept),
+        _ => (col().max_w(400.), "Cancel", accept.on_press(|s: &mut State| s.rex.accept_dialog())),
+    };
+    let dialog = panel
         .key(key)
         .role(role)
         .label(title.to_owned())
         .modal(false, |s: &mut State| s.rex.set_dialog(None))
-        .w_full().max_w(400.).padding(20.).gap(8.)
+        .w_full().padding(20.).gap(8.)
         .radius(6.).fill(t.c("card")).border(1., t.c("border"))
         .child(text(title.to_owned()).font(body(s, 600.)).color(t.c("text")).w_full().wrap_anywhere().max_lines(3))
         .child(content)
         .child(
             row().w_full().justify_end().gap(8.).mt(12.)
-                .child(button("Cancel", "Esc", "text", "muted").fill(t.c("surface")).hover(t.c("hover")).on_press(|s: &mut State| s.rex.set_dialog(None)))
-                .child(accept.on_press(|s: &mut State| s.rex.accept_dialog())),
+                .child(button(cancel, "Esc", "text", "muted").fill(t.c("surface")).hover(t.c("hover")).on_press(|s: &mut State| s.rex.set_dialog(None)))
+                .child(accept),
         );
-    el().pin(Some(0.), Some(0.), Some(0.), Some(0.)).padding(16.).center()
+    col().pin(Some(0.), Some(0.), Some(0.), Some(0.)).padding(16.).center()
         .fill(rune::Color::BLACK.alpha(0.48)).child(dialog)
 }
 
@@ -1069,12 +1121,16 @@ fn leader_bar(s: &State) -> El {
 /// The width of one action in the leader bar.
 const LEADER_ITEM_W: f32 = 250.;
 
-/// The workspace list: the `workspaces` shard, at its `shard.json` width.
+/// One boundary for both rows, even when the settings tab needs its minimum width.
+pub fn sidebar_width(s: &State, cx: &Cx<State>) -> f32 {
+    let width = s.builtin("workspaces").and_then(|sh| sh.manifest.width).unwrap_or(SIDEBAR_W);
+    width.min((cx.window_size().0 - LOCAL_MIN_W).max(0.))
+}
+
 fn sidebar(s: &State, cx: &mut Cx<State>) -> El {
     let t = s.theme();
     let sh = s.builtin("workspaces");
-    let width = sh.and_then(|sh| sh.manifest.width).unwrap_or(SIDEBAR_W);
-    let bar = col().key("workspaces").w(width).shrink().clip_soft(0.).h_full().min_h(0.).fill(t.c("chrome")).border_sides([0., 1., 0., 0.], t.c("border"));
+    let bar = col().key("workspaces").w(sidebar_width(s, cx)).clip_soft(0.).h_full().min_h(0.).fill(t.c("chrome")).border_sides([0., 1., 0., 0.], t.c("border"));
     match sh {
         Some(sh) if sh.failure().is_none() => bar.child(sh.script.view(cx)),
         other => {
@@ -1468,6 +1524,112 @@ mod tests {
         assert!(workspace_name("two\nlines").is_err());
         assert!(workspace_name(&"é".repeat(128)).is_ok());
         assert!(workspace_name(&"é".repeat(129)).is_err());
+    }
+
+    #[test]
+    fn agent_rows_follow_reports_exits_and_reconnects_in_an_inactive_workspace() {
+        use rex_client::connection::activity::{BlockEvent, parse_process, StatusRecord};
+        let mut c = Client::new();
+        let m = &mut c.model;
+        m.connected = true;
+        m.selected = Some("home".into());
+        m.sessions = serde_json::from_value(json!([{"session_id":"dev","label":"Development"}])).unwrap();
+        m.views.insert("dev".into(), serde_json::from_value(json!({"revision":1, "windows":[
+            {"window_id":"split", "layers":[{"kind":"tiled", "blocks":[
+                {"block_id":"a", "label":crate::agent::LABEL}, {"block_id":"b", "label":crate::agent::LABEL}]}]},
+            {"window_id":"term", "layers":[{"kind":"tiled", "blocks":[{"block_id":"sh"}, {"block_id":"pi"}, {"block_id":"edit"}]}]}
+        ]})).unwrap());
+        let report = |state: &str| BlockEvent::StatusChanged { id: String::new(), record: StatusRecord::parse(&json!({"app":"pi", "title":"Reported", "state":state})) };
+        m.apply_block_event("dev", "a".into(), report("working"));
+        m.apply_block_event("dev", "b".into(), report("blocked"));
+        m.programs.extend([("sh".into(), "zsh".into()), ("edit".into(), "nvim".into())]);
+        m.apply_block_event("dev", "pi".into(), parse_process(&json!({"foreground":{"name":"pi"}})));
+        let workspace = |c: &mut Client| {
+            c.track();
+            c.snapshot(|id| (id == "a").then(|| "Conversation".into()))["workspaces"][0].take()
+        };
+        let ws = workspace(&mut c);
+        assert_eq!(ws["status"], "needs");
+        assert_eq!(ws["agents"], json!([
+            {"id":"a", "tab":"split", "label":"Conversation", "picked":false, "status":"working"},
+            {"id":"b", "tab":"split", "label":"Reported", "picked":false, "status":"needs"},
+            {"id":"pi", "tab":"term", "label":"Pi · 2.2", "picked":false, "status":null}
+        ]));
+        c.model.apply_block_event("dev", "pi".into(), report("error"));
+        c.model.apply_block_event("dev", "a".into(), report("idle"));
+        let ws = workspace(&mut c);
+        assert_eq!(ws["agents"][0]["status"], "done");
+        assert_eq!(ws["agents"][2]["status"], "error");
+        c.model.apply_block_event("dev", "pi".into(), BlockEvent::StatusRemoved { ids: vec![String::new()] });
+        c.model.apply_block_event("dev", "pi".into(), parse_process(&json!({"foreground":{"name":"bash"}})));
+        assert_eq!(workspace(&mut c)["agents"].as_array().unwrap().len(), 2);
+        c.model.connected = false;
+        assert_eq!(workspace(&mut c)["agents"], json!([]));
+        c.model.connected = true;
+        c.model.activity_epoch += 1;
+        c.model.apply_block_event("dev", "b".into(), report("done"));
+        c.model.apply_block_event("dev", "pi".into(), report("working"));
+        let ws = workspace(&mut c);
+        assert_eq!(ws["status"], "working");
+        assert_eq!(ws["agents"][1]["status"], "idle");
+        assert_eq!(ws["agents"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn sidebar_routes_to_the_remote_split_and_clears_a_recovered_warning() {
+        use crate::shard_tabs::{isolated, settle, window};
+        if !isolated() { return; }
+        let mut rt = window();
+        let clip = rune::clipboard::memory();
+        rt.use_clipboard(&clip);
+        let (commands, received) = flume::unbounded();
+        rt.update(|s, _| {
+            s.settings.hosts = crate::ssh::hosts(&json!([{"target":"lab"}])).unwrap();
+            let mut c = Client::new();
+            c.background = true;
+            let mut tunnel = crate::ssh::Tunnel::stub(s.settings.hosts[0].clone());
+            tunnel.status = "ssh: lab timed out\nRetrying…".into();
+            c.remote = Some(tunnel);
+            c.host = Some(HostConnection { model: Default::default(), commands, wake: flume::unbounded().1 });
+            s.background.insert("lab".into(), c);
+        });
+        settle(&mut rt);
+        let rect = |key: &str| rt.presented(key).unwrap().0;
+        assert_eq!(rect("brand")[2], rect("workspaces")[2]);
+        assert_eq!(rect("tabs")[0], rect("work-area")[0]);
+        rt.click("warning:lab");
+        settle(&mut rt);
+        assert!(rt.presented("host-error").is_some());
+        rt.click("Copy");
+        settle(&mut rt);
+        assert_eq!(clip.text().unwrap().as_str(), "ssh: lab timed out\nRetrying…");
+        rt.update(|s, _| {
+            let c = s.background.get_mut("lab").unwrap();
+            c.remote.as_mut().unwrap().status.clear();
+            let mut m = c.host.as_ref().unwrap().model.lock().unwrap();
+            m.connected = true;
+            m.selected = Some("other".into());
+            m.sessions = serde_json::from_value(json!([{"session_id":"dev","label":"Development"}])).unwrap();
+            m.views.insert("dev".into(), serde_json::from_value(json!({"revision":1, "windows":[
+                {"window_id":"split", "focused_block_id":"first", "layers":[{"kind":"tiled", "blocks":[
+                    {"block_id":"first"}, {"block_id":"second"}]}]}
+            ]})).unwrap());
+            m.programs.insert("second".into(), "pi".into());
+            drop(m);
+            c.invalidate();
+        });
+        settle(&mut rt);
+        assert!(rt.presented("host-error").is_none());
+        assert!(rt.presented("warning:lab").is_none());
+        rt.click("agent:lab:second");
+        settle(&mut rt);
+        assert_eq!(rt.state.rex.target(), "lab");
+        assert!(matches!(received.try_recv(), Ok(HostCommand::Visibility(true))));
+        let HostCommand::Navigate { session, window, .. } = received.try_recv().unwrap() else { panic!("missing navigation") };
+        assert_eq!((session.as_str(), window.as_deref()), ("dev", Some("split")));
+        let HostCommand::Request { method, payload } = received.try_recv().unwrap() else { panic!("missing focus") };
+        assert_eq!(method, "session.focus_block");
+        assert_eq!(payload, json!({"session_id":"dev", "block_id":"second"}));
     }
 
     #[test]

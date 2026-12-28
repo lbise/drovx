@@ -438,6 +438,8 @@ pub struct HostModel {
     pub terminals: HashMap<String, Connection>,
     /// Each terminal block's OSC 7501 records, by record id (empty for the root record).
     pub activity: HashMap<String, BTreeMap<String, StatusRecord>>,
+    /// Also read initial process and title for inactive sessions (the workspace sidebar).
+    pub background_programs: bool,
     /// Each terminal block's foreground program, when the server named one.
     pub programs: HashMap<String, String>,
     /// The executable behind each block's foreground program (a script's interpreter), for
@@ -2697,6 +2699,7 @@ async fn run_host(
                 let room = !exclusive && out < status_sweep::IN_FLIGHT;
                 let due = match &next {
                     Some(status_sweep::Work::Status(..)) => room.then(Instant::now),
+                    Some(status_sweep::Work::Metadata(..)) => (out + 2 <= status_sweep::IN_FLIGHT).then(Instant::now),
                     Some(status_sweep::Work::View(_)) => {
                         (room && !prefetch.in_flight()).then(Instant::now)
                     }
@@ -2754,7 +2757,12 @@ async fn run_host(
                         match next {
                             Some(status_sweep::Work::Status(session, block)) => {
                                 state.status_queried.insert(block.clone());
-                                sweep.start(&mut control, session, block).await?;
+                                sweep.start(&mut control, session, block, "program_status").await?;
+                            }
+                            Some(status_sweep::Work::Metadata(session, block)) => {
+                                state.queried.insert(block.clone());
+                                sweep.start(&mut control, session.clone(), block.clone(), "title").await?;
+                                sweep.start(&mut control, session, block, "process").await?;
                             }
                             work => {
                                 let id = match work {
@@ -2795,8 +2803,8 @@ async fn run_host(
                             }
                         }
                     }
-                    (session, block, reply) = sweep.finished(), if !exclusive && sweep.in_flight() > 0 => {
-                        status_sweep::record(shared, &mut state, &session, &block, reply);
+                    (session, block, name, reply) = sweep.finished(), if !exclusive && sweep.in_flight() > 0 => {
+                        batch::record(shared, &mut state, &session, &block, name, reply);
                     }
                     finished = state.ports_reads.finished(), if !exclusive && state.ports_reads.in_flight() > 0 => {
                         ports::record_reply(shared, &mut state, finished);

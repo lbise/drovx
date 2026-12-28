@@ -5,7 +5,64 @@
 
 use std::collections::{HashMap, HashSet};
 
-use rex_client::connection::activity::ProgramState;
+use rex_client::connection::{HostModel, activity::ProgramState};
+
+/// Only a known program identifies a TUI: a terminal title or a progress report alone
+/// could just as easily come from an editor or a build.
+fn program(name: &str) -> Option<&'static str> {
+    match name.to_ascii_lowercase().as_str() {
+        "pi" | "pi-coding-agent" => Some("Pi"),
+        "claude" | "claude-code" => Some("Claude"),
+        "codex" => Some("Codex"),
+        "opencode" => Some("OpenCode"),
+        "gemini" | "gemini-cli" => Some("Gemini"),
+        "copilot" => Some("Copilot"),
+        "aider" => Some("Aider"),
+        _ => None,
+    }
+}
+
+pub fn agent_label(
+    model: &HostModel,
+    block: &str,
+    hosted: bool,
+    title: Option<String>,
+    tab: usize,
+    pane: usize,
+) -> Option<String> {
+    let reports = model
+        .activity
+        .get(block)
+        .into_iter()
+        .flat_map(|r| r.values());
+    let name = if hosted {
+        "Agent"
+    } else {
+        reports
+            .clone()
+            .find_map(|r| program(r.app.as_deref()?))
+            .or_else(|| program(model.programs.get(block)?))
+            .or_else(|| {
+                model
+                    .scripts
+                    .get(block)?
+                    .ends_with("/pi-coding-agent/dist/cli.js")
+                    .then_some("Pi")
+            })?
+    };
+    let label = title
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            reports
+                .filter_map(|r| r.title.as_deref())
+                .find(|s| !s.trim().is_empty())
+        })
+        .or_else(|| model.title(block))
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(name));
+    Some(label.map_or_else(|| format!("{name} · {tab}.{pane}"), str::to_owned))
+}
 
 /// An agent's status, in urgency order: a tab or workspace shows its most urgent one.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -42,8 +99,7 @@ fn finished(before: ProgramState, now: ProgramState) -> bool {
         && matches!(now, ProgramState::Done | ProgramState::Idle)
 }
 
-/// The Done-until-seen rule, per tab: each tab's reported state as last seen, and the tabs whose
-/// turn ended while they were not seen.
+/// Track each block before rolling up: a sibling can still be working when a turn ends.
 #[derive(Default)]
 pub struct Seen {
     last: HashMap<String, ProgramState>,
@@ -51,41 +107,45 @@ pub struct Seen {
 }
 
 impl Seen {
-    /// Takes each tab's reported state now (the most urgent of its panes'), and the tab `seen`
-    /// (on screen while the window has focus), and gives each tab's status. Only a turn seen to
-    /// end is Done: a `done` read back when drovx starts or reconnects reads Idle, as it may
-    /// have been seen long ago.
-    pub fn update(
+    /// A `done` read back at startup or reconnect is not itself a turn ending.
+    pub fn update<'a>(
         &mut self,
-        tabs: &[(String, ProgramState)],
+        blocks: impl IntoIterator<Item = (&'a str, &'a str, ProgramState)>,
         seen: Option<&str>,
+        reading: bool,
     ) -> HashMap<String, Status> {
         let mut out = HashMap::new();
         let mut last = HashMap::new();
-        for (tab, now) in tabs {
-            let ended = self
+        for (block, tab, now) in blocks {
+            if self
                 .last
-                .get(tab)
-                .is_some_and(|before| finished(*before, *now));
-            if ended {
-                self.unseen_done.insert(tab.clone());
-            }
-            if seen == Some(tab.as_str())
-                || matches!(now, ProgramState::Working | ProgramState::Blocked)
+                .get(block)
+                .is_some_and(|before| finished(*before, now))
             {
-                self.unseen_done.remove(tab);
+                self.unseen_done.insert(block.to_owned());
+            }
+            if seen == Some(tab)
+                || matches!(
+                    now,
+                    ProgramState::Working | ProgramState::Blocked | ProgramState::Error
+                )
+            {
+                self.unseen_done.remove(block);
             }
             let status = match now {
                 ProgramState::Blocked => Status::NeedsYou,
                 ProgramState::Error => Status::Error,
                 ProgramState::Working => Status::Working,
-                _ if self.unseen_done.contains(tab) => Status::Done,
+                _ if self.unseen_done.contains(block) => Status::Done,
                 _ => Status::Idle,
             };
-            out.insert(tab.clone(), status);
-            last.insert(tab.clone(), *now);
+            out.insert(block.to_owned(), status);
+            last.insert(block.to_owned(), now);
         }
-        self.unseen_done.retain(|tab| last.contains_key(tab));
+        // Inactive workspaces can still be in flight after reconnecting.
+        if !reading {
+            self.unseen_done.retain(|block| last.contains_key(block));
+        }
         self.last = last;
         out
     }
@@ -102,12 +162,32 @@ mod tests {
     use super::*;
     use ProgramState as P;
 
-    fn tabs(states: &[(&str, ProgramState)]) -> Vec<(String, ProgramState)> {
-        states.iter().map(|(t, s)| ((*t).to_owned(), *s)).collect()
+    fn tabs<'a>(
+        states: &'a [(&'a str, ProgramState)],
+    ) -> impl Iterator<Item = (&'a str, &'a str, ProgramState)> {
+        states.iter().map(|&(t, s)| (t, t, s))
     }
 
     fn status(seen: &mut Seen, tab: &str, now: ProgramState, on_screen: Option<&str>) -> Status {
-        seen.update(&tabs(&[(tab, now)]), on_screen)[tab]
+        seen.update([(tab, tab, now)], on_screen, false)[tab]
+    }
+
+    #[test]
+    fn finishing_beside_a_blocked_agent_is_done_until_that_tab_is_seen() {
+        let mut seen = Seen::default();
+        let split = |state| [("a", "tab", state), ("b", "tab", P::Blocked)];
+        seen.update(split(P::Working), None, false);
+        let got = seen.update(split(P::Done), None, false);
+        assert_eq!(got["a"], Status::Done);
+        assert_eq!(got["b"], Status::NeedsYou);
+        assert_eq!(rollup(got.into_values()), Status::NeedsYou);
+        seen.forget();
+        seen.update([], None, true);
+        assert_eq!(seen.update(split(P::Done), None, false)["a"], Status::Done);
+        assert_eq!(
+            seen.update(split(P::Done), Some("tab"), false)["a"],
+            Status::Idle
+        );
     }
 
     #[test]
@@ -125,13 +205,14 @@ mod tests {
     fn reported_states_read_as_agent_statuses() {
         let mut seen = Seen::default();
         let got = seen.update(
-            &tabs(&[
+            tabs(&[
                 ("a", P::Idle),
                 ("b", P::Working),
                 ("c", P::Blocked),
                 ("d", P::Error),
             ]),
             None,
+            false,
         );
         assert_eq!(got["a"], Status::Idle);
         assert_eq!(got["b"], Status::Working);
@@ -219,11 +300,11 @@ mod tests {
     #[test]
     fn a_reconnect_is_no_turn_ending_and_keeps_unseen_done() {
         let mut seen = Seen::default();
-        seen.update(&tabs(&[("a", P::Working), ("b", P::Working)]), None);
-        seen.update(&tabs(&[("a", P::Working), ("b", P::Done)]), None);
+        seen.update(tabs(&[("a", P::Working), ("b", P::Working)]), None, false);
+        seen.update(tabs(&[("a", P::Working), ("b", P::Done)]), None, false);
         seen.forget();
         // The connection dropped the reports: both read idle, then come back.
-        let got = seen.update(&tabs(&[("a", P::Idle), ("b", P::Idle)]), None);
+        let got = seen.update(tabs(&[("a", P::Idle), ("b", P::Idle)]), None, false);
         assert_eq!(
             got["a"],
             Status::Idle,
@@ -237,11 +318,7 @@ mod tests {
         let mut seen = Seen::default();
         status(&mut seen, "t", P::Working, None);
         status(&mut seen, "t", P::Done, None);
-        seen.update(&[], None);
-        seen.update(&tabs(&[("t", P::Done)]), None);
-        assert_eq!(
-            seen.update(&tabs(&[("t", P::Done)]), None)["t"],
-            Status::Idle
-        );
+        seen.update([], None, false);
+        assert_eq!(status(&mut seen, "t", P::Done, None), Status::Idle);
     }
 }

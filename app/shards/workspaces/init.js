@@ -11,6 +11,26 @@ function withKey(words, action) {
   return a && a.keys.length > 0 ? `${words} (${a.keys[0]})` : words;
 }
 
+const states = {
+  needs: ["Needs you", "danger"], error: ["Error", "danger"], working: ["Working", "warning"],
+  done: ["Done", "success"], idle: ["Idle", "muted"],
+};
+
+function agent(a, workspace, target) {
+  const [word, color] = states[a.status] || ["No status", "muted"];
+  const help = `${a.label} · ${word}`;
+  return ui.row({ key: `agent:${target}:${a.id}`, w: "full", h: kit.CONTROL, pl: kit.PAD * 2, pr: kit.PAD, gap: 8, align: "center",
+    hover: "hover", cursor: "pointer", role: "button", focusable: true, label: help, help,
+    onPress: () => app.showAgent(workspace, a.tab, a.id, target) }, [
+    kit.meta(a.label, { grow: 1, minW: 0, truncate: true, color: a.picked ? "text" : "muted", weight: a.picked ? "semibold" : "regular" }),
+    kit.meta(word, { key: `state:${a.status}`, color, weight: "medium" }),
+  ]);
+}
+
+function rows(list, target = "") {
+  return list.flatMap(w => [row(w, target), ...(w.agents || []).map(a => agent(a, w.id, target))]);
+}
+
 function row(w, target) {
   return kit.item({ key: w.id, picked: w.picked, help: w.label, onPress: () => app.showWorkspace(w.id, target) }, [
     ui.text(w.label, { size: kit.size.md, weight: w.picked ? "semibold" : "regular", color: w.picked ? "text" : "muted", grow: 1, minW: 0, truncate: true }),
@@ -26,15 +46,20 @@ function group(host) {
   const target = host.target;
   const destination = target || "Local";
   const nickname = target && host.nickname;
+  const warning = `Connection to ${destination} failed. Show details`;
   return ui.col({ w: "full", key: "host-" + target, pb: 8 }, [
     ui.row({ w: "full", h: kit.ROW, pl: kit.PAD, pr: kit.PAD - 10, gap: 6, align: "center" }, [
-      kit.icon(target ? "hard-drive" : "desktop", { color: host.connected ? "muted" : "warning" }),
+      kit.icon(target ? "hard-drive" : "desktop", { color: host.connected ? "muted" : "dim" }),
       kit.body(nickname || destination, { weight: "medium", grow: 1, minW: 0, truncate: true, help: destination }),
-      host.connected && kit.iconButton("plus", () => app.newWorkspace(target), { key: "new-" + target, help: "New workspace on " + destination }),
+      host.error ? ui.box({ key: "warning:" + target, w: kit.CONTROL, h: kit.CONTROL, center: true, radius: 6,
+        role: "button", label: warning, focusable: true, help: warning, hover: "warning-bg", cursor: "pointer",
+        onPress: () => app.hostError(target, host.error) }, [kit.icon("warning", { color: "warning", weight: "fill", size: kit.size.lg })])
+        : host.connected ? kit.iconButton("plus", () => app.newWorkspace(target), { key: "new-" + target, help: "New workspace on " + destination })
+        : kit.meta(host.status || "Disconnected", { maxW: 96, truncate: true, help: host.status || "Disconnected" }),
     ]),
     !!nickname && kit.meta(target, { w: "full", px: kit.PAD, pb: 4, truncate: true, help: target }),
-    ...host.workspaces.map(w => row(w, target)),
-    host.status && ui.box({ w: "full", px: kit.PAD, py: 6 }, [kit.meta(host.status, { color: "warning", w: "full", wrap: true, noWrap: false })]),
+    ...rows(host.workspaces, target),
+    !host.error && host.connected && !!host.status && kit.meta(host.status, { w: "full", px: kit.PAD, color: "warning", truncate: true, help: host.status }),
   ]);
 }
 
@@ -85,7 +110,7 @@ module.exports = {
         kit.label("Workspaces", { grow: 1 }),
         !grouped && kit.iconButton("plus", () => app.newWorkspace(), { key: "new", help: withKey("New workspace", "workspace.new") }),
       ]),
-      ui.col({ key: "list", w: "full", grow: 1, minH: 0, scrollY: true }, grouped ? rex.hosts.map(group) : rex.workspaces.map(w => row(w))),
+      ui.col({ key: "list", w: "full", grow: 1, minH: 0, scrollY: true }, grouped ? rex.hosts.map(group) : rows(rex.workspaces, rex.target)),
       !grouped && rex.status && ui.box({ key: "status", w: "full", px: kit.PAD, py: 10 }, [kit.meta(rex.status, { color: "warning", noWrap: false })]),
       usage(),
     ]);

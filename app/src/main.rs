@@ -636,10 +636,18 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             Request::Apply => apply(s, Settings::read(), theme::all(), tx),
             Request::Close => s.rex.close_settings(),
             Request::UsageChanged => refresh(s, &["workspaces", "usage"]),
-            Request::Rex(action) => s.rex.act(action),
+            Request::Rex(action) => {
+                if matches!(action, rex::client::Action::ShowTab(_)) {
+                    tx.blur();
+                }
+                s.rex.act(action);
+            }
             Request::Connection(target, connect) => s.connection(&target, connect),
             Request::Workspace(target, action) => {
                 if s.activate(&target) {
+                    if matches!(action, rex::client::Action::ShowAgent { .. }) {
+                        tx.blur();
+                    }
                     s.rex.act(action);
                 }
             }
@@ -678,6 +686,14 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     let mut rex_changed = s.only.is_none() && s.rex.poll(tx);
     for c in s.background.values_mut() {
         rex_changed |= c.poll(tx);
+    }
+    if let Some(rex::client::Dialog::HostError { target, message }) = &s.rex.dialog && s.only.is_none() {
+        let client = if target == s.rex.target() { Some(&s.rex) } else { s.background.get(target) };
+        if client.and_then(rex::client::Client::connection_error) != Some(message) {
+            s.rex.dialog = None;
+            s.rex.invalidate();
+            changed = true;
+        }
     }
     rex_changed |= sync_agents(s, tx);
     changed |= rex_changed;
@@ -802,8 +818,9 @@ fn sync_agents(s: &mut State, tx: &mut Tx) -> bool {
     }
     // Off screen, a chat keeps its news for when it is shown.
     let (looks, dark, shown) = (s.looks.clone(), s.dark, s.rex.shown());
-    for (_, p) in s.agents.iter_mut().filter(|(b, _)| shown.contains(*b)) {
-        if p.conversation.news.swap(false, std::sync::atomic::Ordering::SeqCst) {
+    for (id, p) in &mut s.agents {
+        changed |= p.conversation.title_changed.swap(false, std::sync::atomic::Ordering::SeqCst);
+        if shown.contains(id) && p.conversation.news.swap(false, std::sync::atomic::Ordering::SeqCst) {
             p.shard.refresh(&looks, dark);
             changed = true;
         }
@@ -816,6 +833,7 @@ fn sync_agents(s: &mut State, tx: &mut Tx) -> bool {
         s.rex.focused().map(|b| s.rex.agent_id(&b)).filter(|b| s.agents.contains_key(b))
     };
     if let Some(block) = chat && !agent::get(&block).is_some_and(|chat| chat.fullscreen())
+        && !tx.focus_within("workspaces") && !tx.focus_within("tabs")
         && s.rex.input_focus.is_none() && s.rex.dialog.is_none() && tx.text_selection().is_none() {
         tx.focus_when_shown(agent::composer_key(&block), false);
     }
@@ -830,7 +848,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let t = s.theme();
     cx.foreground(t.c("text"));
     // Rune draws all help, including chart values, with one look per window.
-    cx.help_look(rune::HelpLook::system(s.dark)
+    cx.press_on_return();
+    cx.help_look(rune::HelpLook::system(s.dark).on_focus(true)
         .fill(t.c("popover")).ink(t.c("text")).ring(1., t.c("border"))
         .font(s.settings.metadata_font()));
     if s.only.is_some() {
@@ -842,6 +861,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             let split = chat.beside(body, s, w, h, cx.env().scale);
             let panel = panel.child(split).children(chat.overlay(s, (w, h), cx.env().scale));
             links::window(panel.preserve_focus_on_press(true).on_background_press_tx(nodes::finish_picker_click), s)
+        } else if let Some(dialog) = &s.rex.dialog {
+            panel.child(body).child(rex::client::dialog(s, dialog))
         } else {
             panel.child(body)
         };

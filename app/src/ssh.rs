@@ -80,6 +80,8 @@ enum Request {
     Skills(crate::skills::Op, rune_psychoscript::Completer),
 }
 
+pub const CONNECTING: &str = "Connecting over SSH…";
+
 pub enum Update {
     Status(String, Option<HashMap<String, String>>),
     Installed(Result<String, String>),
@@ -120,7 +122,7 @@ impl Tunnel {
                 }
             }
         });
-        Ok(Self { host, dir, requests, updates, agents: HashSet::new(), status: "Connecting over SSH…".into() })
+        Ok(Self { host, dir, requests, updates, agents: HashSet::new(), status: CONNECTING.into() })
     }
 
     pub fn endpoint(&self) -> String {

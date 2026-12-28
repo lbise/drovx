@@ -8,6 +8,7 @@ use tokio::sync::oneshot;
 pub(super) enum Work {
     View(String),
     Status(String, String),
+    Metadata(String, String),
 }
 
 /// Scan the current inventory, not a frozen startup queue: new sessions and panes join in
@@ -30,6 +31,18 @@ pub(super) fn next(shared: &Shared, state: &ControlState) -> Option<Work> {
             }
         } else if !state.viewed.contains(id) {
             return Some(Work::View(id.clone()));
+        }
+    }
+    // A hand-started TUI need not publish status. Read its identity and title too,
+    // but never hold up status reads or attach an inactive session to find it.
+    if model.background_programs {
+        for session in &model.sessions {
+            let id = &session.session_id;
+            if let Some(view) = model.views.get(id)
+                && let Some(block) = view_blocks(view).find(|b| !state.queried.contains(b))
+            {
+                return Some(Work::Metadata(id.clone(), block));
+            }
         }
     }
     None
@@ -113,6 +126,7 @@ pub(super) struct Reader {
 }
 
 struct Read {
+    name: &'static str,
     session: String,
     block: String,
     reply: oneshot::Receiver<String>,
@@ -136,15 +150,17 @@ impl Reader {
         control: &mut Client,
         session: String,
         block: String,
+        name: &'static str,
     ) -> rexrs::Result<()> {
         let reply = control
             .transport()
             .detach(
-                &format!("{}.program_status", activity::TERMINAL),
+                &format!("{}.{name}", activity::TERMINAL),
                 json!({"session_id":session,"block_id":block,"args":{}}),
             )
             .await?;
         self.reads.push(Read {
+            name,
             session,
             block,
             reply,
@@ -158,7 +174,9 @@ impl Reader {
     /// The first read to answer or to run out of time. Cancel-safe: a read is taken out
     /// only in the poll that returns it. The control socket keeps receiving in the host
     /// loop meanwhile.
-    pub async fn finished(&mut self) -> (String, String, Option<rexrs::Reply<Value>>) {
+    pub async fn finished(
+        &mut self,
+    ) -> (String, String, &'static str, Option<rexrs::Reply<Value>>) {
         use std::{future::Future, pin::Pin, task::Poll};
         if self.reads.is_empty() {
             return std::future::pending().await;
@@ -184,7 +202,7 @@ impl Reader {
                 seq: v["seq"].as_u64().unwrap_or_default(),
                 value: v["payload"].take(),
             });
-        (read.session, read.block, reply)
+        (read.session, read.block, read.name, reply)
     }
 }
 
@@ -197,13 +215,17 @@ mod tests {
         let (sender, reply) = oneshot::channel();
         let mut reader = Reader {
             reads: vec![Read {
+                name: "program_status",
                 session: "s".into(),
                 block: "b".into(),
                 reply,
                 deadline: Box::pin(tokio::time::sleep_until(tokio::time::Instant::now())),
             }],
         };
-        assert_eq!(reader.finished().await, ("s".into(), "b".into(), None));
+        assert_eq!(
+            reader.finished().await,
+            ("s".into(), "b".into(), "program_status", None)
+        );
         assert_eq!(reader.in_flight(), 0);
         assert!(sender.send("late".into()).is_err());
     }
@@ -221,6 +243,7 @@ mod tests {
             let (sender, reply) = oneshot::channel();
             senders.push(sender);
             reader.reads.push(Read {
+                name: "program_status",
                 session: "s".into(),
                 block: block.into(),
                 reply,
@@ -241,7 +264,7 @@ mod tests {
         // The last one sent answers first, then the first; the middle one never does.
         let c = senders.pop().unwrap();
         c.send(answer("c")).unwrap();
-        let (_, block, reply) = reader.finished().await;
+        let (_, block, _, reply) = reader.finished().await;
         assert_eq!(block, "c");
         assert_eq!(reply.unwrap().value["records"][0]["id"], "c");
         senders.remove(0).send(answer("a")).unwrap();
@@ -249,7 +272,10 @@ mod tests {
         assert_eq!(reader.in_flight(), 1);
         drop(senders);
         // Its sender gone (the connection's transport dropped it): a failed read.
-        assert_eq!(reader.finished().await, ("s".into(), "b".into(), None));
+        assert_eq!(
+            reader.finished().await,
+            ("s".into(), "b".into(), "program_status", None)
+        );
         assert_eq!(reader.in_flight(), 0);
     }
 
@@ -267,18 +293,21 @@ mod tests {
             reads: vec![
                 Read {
                     session: "s1".into(),
+                    name: "program_status",
                     block: "b1".into(),
                     reply: rx_a,
                     deadline: far(),
                 },
                 Read {
                     session: "s1".into(),
+                    name: "program_status",
                     block: "b2".into(),
                     reply: rx_b,
                     deadline: far(),
                 },
                 Read {
                     session: "s2".into(),
+                    name: "program_status",
                     block: "b3".into(),
                     reply: rx_c,
                     deadline: far(),
@@ -299,7 +328,7 @@ mod tests {
                 .to_string(),
         )
         .unwrap();
-        let (session, block, reply) = reader.finished().await;
+        let (session, block, _, reply) = reader.finished().await;
         assert_eq!((session.as_str(), block.as_str()), ("s2", "b3"));
         assert_eq!(reply.unwrap().value["records"][0]["id"], "ok");
         assert_eq!(reader.in_flight(), 0);
