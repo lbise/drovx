@@ -2425,11 +2425,103 @@ fn open_when(h: &Host, client: &str, done: impl Fn(&Value) -> bool) -> Client {
     }
 }
 
+fn sign_in(dir: &Path, login: &Value, remote: bool) -> std::process::Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_drovx-agent-host"));
+    command.args(["--login", "block:test-block", login["id"].as_str().unwrap()]);
+    if remote {
+        command.arg("--no-browser");
+    }
+    let mut child = command
+        .env("XDG_STATE_HOME", dir)
+        .env("HOME", dir)
+        .env("PATH", "bin")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"anthropic\n").unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn pi_login_before_rpc_preserves_the_stopped_state_and_resume_target() {
+    for resume in [false, true] {
+        let dir = temp(if resume { "resume-auth" } else { "startup-auth" });
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        install_pi(&dir, "1.11.0");
+        let script = json!({"exitWithoutLogin":true, "history":[{"role":"user","content":"earlier"},{"role":"assistant","content":[],"stopReason":"stop"}]});
+        std::fs::write(dir.join("script.json"), script.to_string()).unwrap();
+        let args = if resume { vec!["--session".into(), OLDER.into()] } else { vec![] };
+        let h = launch(dir.clone(), true, &args, &[("HOME", dir.to_str().unwrap()), ("PATH", "bin")]);
+        let mut c = open_when(&h, "startup", |a| a["state"] == "exited" || a["login"].is_object());
+        let mut legacy = agent_report(&c);
+        let login = legacy["login"].take();
+        assert_eq!(legacy["state"], "exited", "Start again must still be available on an older client");
+        assert!(legacy["message"].as_str().unwrap().contains("Log in"), "{legacy}");
+        h.wait_states("auth", |s| s.last().is_some_and(|s| s == "blocked"));
+        assert_eq!(h.statuses().last().unwrap()["kind"], "auth");
+        std::fs::create_dir(dir.join("drovx")).unwrap();
+        std::os::unix::fs::symlink(dir.join("agents"), dir.join("drovx/agents")).unwrap();
+        assert!(sign_in(&dir, &login, false).status.success());
+        c.wait("restarted", |c| agent_report(c)["state"] == "running");
+        if resume {
+            c.wait("earlier history", |c| messages(c) == ["earlier"]);
+            assert!(agent_seen(&h)["argv"].as_array().unwrap().ends_with(&[json!("--session"), json!(OLDER)]));
+        }
+        c.prompt("next", "continue");
+        c.until("answer", |e| kind(e) == "chat/turnComplete");
+    }
+}
+
+#[test]
+fn pi_login_offer_survives_an_exit_without_hiding_it_from_older_clients() {
+    let h = host(json!({"loggedOut":true, "crashOn":1}), None, &[]);
+    let mut c = open_when(&h, "stop-during-login", |a| a["login"].is_object());
+    let offer = agent_report(&c)["login"].clone();
+    c.prompt("first", "try again");
+    c.wait("agent exit", |c| agent_report(c)["state"] == "exited");
+    assert_eq!(agent_report(&c)["login"], offer);
+    assert_eq!(h.statuses().last().unwrap()["kind"], "auth");
+}
+
+#[test]
+fn pi_login_after_a_tree_summary_failure_redacts_live_and_replayed_errors() {
+    let error = "Branch summarization failed: OAuth refresh failed for anthropic: invalid_grant: fake-private";
+    let (h, mut c) = run(json!({"treeError":error}), "tree-login");
+    c.until("turn end", |e| kind(e) == "chat/turnComplete");
+    let (_, ids) = tree(&mut c);
+    let mut back = Client::connect(&h.socket, "replay-login");
+    back.open();
+    let refused = converse(&mut c, 2, json!({ "type":"drovx/treeConversation", "entryId":ids["go"], "summarize":true }));
+    assert!(refused.rejection_reason.unwrap().contains("Log in"));
+    assert_eq!(back.reconnect(&h.socket), "replay");
+    assert!(back.seen.iter().any(|e| e.rejection_reason.is_some()));
+    for client in [&c, &back] {
+        assert_eq!(agent_report(client)["login"]["provider"], "anthropic");
+        assert!(!format!("{:?}", client.seen).contains("fake-private"));
+    }
+    assert!(!h.terminal().contains("fake-private"));
+}
+
+#[test]
+fn pi_login_needed_during_post_answer_compaction_survives_settlement() {
+    let (h, mut c) = run(json!({"autoCompactError":"OAuth refresh failed for anthropic: invalid_grant"}), "compact-login");
+    c.until("turn end", |e| kind(e) == "chat/turnComplete");
+    let mut snapshot = Client::connect(&h.socket, "compact-snapshot");
+    snapshot.open();
+    assert_eq!(agent_report(&snapshot)["login"]["provider"], "anthropic");
+    let status = h.statuses().pop().unwrap();
+    assert_eq!((&*status["state"], &*status["kind"]), ("blocked", "auth"));
+}
+
 #[test]
 fn pi_login_recovers_in_place_after_missing_or_expired_auth() {
+    let revoked = r#"OAuth refresh failed for openai-codex: OpenAI Codex token refresh failed (401): {"error":{"code":"refresh_token_invalidated","detail":"fake-private"}}"#;
     for (name, script, remote) in [
         ("missing", json!({"promptError":"No API key found for anthropic.\nUse /login. fake-private", "reply": REPLY}), false),
         ("expired", json!({"error":"OAuth refresh failed for anthropic: invalid_grant: fake-private", "reply": REPLY}), true),
+        ("routed", json!({"physicalProvider":"openai-codex", "reply": REPLY, "error": revoked}), true),
         ("unconfigured", json!({"loggedOut":true, "reply": REPLY}), true),
     ] {
         let dir = temp(name);
@@ -2441,32 +2533,19 @@ fn pi_login_recovers_in_place_after_missing_or_expired_auth() {
             c.prompt("first", "keep my message");
             c.until("turn ended", |e| kind(e) == "chat/error");
         }
-        c.wait("login", |c| agent_report(c)["login"].is_object());
+        if name == "unconfigured" {
+            c.wait("login", |c| agent_report(c)["login"].is_object());
+        }
+        assert!(agent_report(&c)["login"].is_object(), "{name}");
+        assert_eq!(agent_report(&c)["state"], "running");
         let login = agent_report(&c)["login"].clone();
         let status = h.statuses().pop().unwrap();
         assert_eq!((&*status["state"], &*status["kind"]), ("blocked", "auth"));
         assert!(status["msg"].contains("Log in"));
         assert!(!h.terminal().contains("fake-private"));
-        let snapshot = open_when(&h, "snapshot", |a| a["state"] == "login");
+        let snapshot = open_when(&h, "snapshot", |a| a["login"].is_object());
         assert_eq!(agent_report(&snapshot)["login"], login);
-        let sign_in = || {
-            let mut command = Command::new(env!("CARGO_BIN_EXE_drovx-agent-host"));
-            command.args(["--login", "block:test-block", login["id"].as_str().unwrap()]);
-            if remote {
-                command.arg("--no-browser");
-            }
-            let mut child = command
-                .env("XDG_STATE_HOME", &dir)
-                .env("HOME", &dir)
-                .env("PATH", "bin")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap();
-            child.stdin.take().unwrap().write_all(b"anthropic\n").unwrap();
-            child.wait_with_output().unwrap()
-        };
+        let sign_in = || sign_in(&dir, &login, remote);
         std::fs::write(dir.join("cancel-login"), "").unwrap();
         assert!(!sign_in().status.success());
         std::fs::remove_file(dir.join("cancel-login")).unwrap();
@@ -2474,8 +2553,9 @@ fn pi_login_recovers_in_place_after_missing_or_expired_auth() {
         assert!(result.status.success(), "{result:?}");
         assert!(String::from_utf8_lossy(&result.stdout).contains("fake-terminal-only"));
         let argv: Value = serde_json::from_slice(&std::fs::read(dir.join("login.json")).unwrap()).unwrap();
-        assert_eq!(argv, if remote { json!(["auth", "login", "anthropic", "--no-browser"]) } else { json!(["auth", "login", "anthropic"]) });
-        c.wait("ready", |c| agent_report(c)["state"] == "running");
+        let provider = if name == "routed" { "openai-codex" } else { "anthropic" };
+        assert_eq!(argv, if remote { json!(["auth", "login", provider, "--no-browser"]) } else { json!(["auth", "login", provider]) });
+        c.wait("ready", |c| agent_report(c)["login"].is_null());
         assert!(!sign_in().status.success(), "stale login");
         assert_eq!(h.states().last().unwrap(), "idle");
         c.prompt("second", "continue");
@@ -2497,6 +2577,7 @@ fn pi_login_is_not_offered_for_a_transient_refresh_failure() {
     let (h, mut c) = run(json!({"error":"OAuth refresh failed for anthropic: timeout: fake-private"}), "offline");
     c.until("turn ended", |e| kind(e) == "chat/error");
     assert_eq!(agent_report(&c)["state"], "running");
+    assert!(agent_report(&c)["login"].is_null());
     assert!(!h.terminal().contains("fake-private"));
 }
 

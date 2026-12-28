@@ -2003,7 +2003,7 @@ mod tests {
         let mut v = View::default();
         v.take(&snapshot(), "me");
         act(&mut v, 4, started("t1", "go"));
-        act(&mut v, 5, json!({"type":"drovx/agent", "state":"login", "login":{"id":"offer"}}));
+        act(&mut v, 5, json!({"type":"drovx/agent", "state":"running", "login":{"id":"offer"}}));
         act(&mut v, 6, json!({"type":"chat/error", "turnId":"t1", "duration":5, "part":{"kind":"error", "error":{"errorType":"auth", "message":"Log in"}}}));
         assert_eq!(v.describe("x")["agentStatus"], "needs");
         act(&mut v, 7, json!({"type":"drovx/agent", "state":"running", "message":""}));

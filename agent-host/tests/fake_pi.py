@@ -86,6 +86,9 @@ if args[:2] == ["auth", "login"]:
     print("fake-terminal-only")
     sys.exit(1 if os.path.exists("cancel-login") else 0)
 session = args[args.index("--session") + 1] if "--session" in args else None
+if script.get("exitWithoutLogin") and not os.path.exists("login.json"):
+    prefix = "Could not restore model anthropic/sonnet. " if session else ""
+    sys.exit(prefix + "No models available. Use /login to log into a provider via OAuth or API key. See:\n  docs/providers.md\n  docs/models.md")
 # agent_seen treats the file's existence as readiness. Publish only after close.
 with open("agent.json.tmp", "w") as f:
     json.dump({"argv": sys.argv[1:], "token": os.environ.get("OSC7577_TOKEN"), "pin": os.environ.get("DROVX_DEFAULT_MODEL")}, f)
@@ -252,6 +255,8 @@ def message(spec, last):
         # What the message used, as Pi reports it (with its cost), and who answered.
         final["usage"] = spec["usage"]
         final["provider"], final["model"] = script.get("model", "anthropic/claude-sonnet-4").split("/", 1)
+    if "physicalProvider" in script:
+        final["provider"] = script["physicalProvider"]
     out({"type": "message_end", "message": final})
     return final, aborted
 
@@ -406,6 +411,9 @@ def run(text):
         remember(final)
     running.clear()
     out({"type": "agent_end", "messages": [final], "willRetry": False})
+    if error := script.get("autoCompactError"):
+        out({"type": "compaction_start", "reason": "threshold"})
+        out({"type": "compaction_end", "reason": "threshold", "aborted": False, "willRetry": False, "errorMessage": error})
     out({"type": "agent_settled", "aborted": aborted})
     for tasks in script.get("tasks", []):
         out({"type": "extension_ui_request", "method": "setStatus", "statusKey": "drovx-tasks",
@@ -478,8 +486,10 @@ for line in sys.stdin:
         out({"type": "extension_ui_request", "id": f"ui-{next(dialog_ids)}", "method": "setStatus", "statusKey": "drovx-tree", "statusText": json.dumps(said)})
         reply["data"] = {"disposition": "handled"}
         out(reply)
-    elif kind == "prompt" and command.get("message") == "/drovx-login" and not script.get("noBridge"):
+    elif kind == "prompt" and command.get("message", "").startswith("/drovx-login") and not script.get("noBridge"):
         ready = os.path.exists("login.json") and not os.path.exists("cancel-login")
+        if "physicalProvider" in script:
+            ready = ready and command["message"] == "/drovx-login " + json.dumps(script["physicalProvider"])
         if ready:
             script.pop("error", None)
             script.pop("promptError", None)

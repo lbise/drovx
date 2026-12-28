@@ -337,7 +337,8 @@ struct Run {
     parts: HashMap<u64, Block>,
     /// The run's tool calls, by ID.
     calls: HashMap<String, Call>,
-    error: Option<String>,
+    /// The failed request may have used a different provider than the selected (virtual) model.
+    error: Option<(String, Option<String>)>,
     /// drovx cancelled it: the cancel was already published; ignore the rest of the run.
     cancelled: bool,
     /// The agent took the turn's own message (its user message started): it now takes pending
@@ -760,8 +761,10 @@ pub fn start(shared: &Shared, launch: Launch, new_pane: bool) {
         for line in BufReader::new(stderr).lines().map_while(Result::ok) {
             let line = login::message(&line);
             log(&format!("agent: {line}"));
-            if !line.trim().is_empty() {
-                *said.lock().unwrap() = line.trim().to_owned();
+            // The logged-out startup diagnostic ends with two documentation paths.
+            let mut last = said.lock().unwrap();
+            if !line.trim().is_empty() && *last != login::REQUIRED {
+                *last = line.trim().to_owned();
             }
         }
     });
@@ -785,7 +788,7 @@ pub fn start(shared: &Shared, launch: Launch, new_pane: bool) {
         // An auth failure before history loads doesn't invalidate --session.
         if last == login::REQUIRED || hub.login().is_some() {
             agent.down = Some(login::REQUIRED.into());
-            hub.require_login(agent.provider.as_deref());
+            hub.exited_login(agent.provider.as_deref());
             return agent.fail(hub, login::REQUIRED);
         }
         // Otherwise a failed resume points at a missing session. Don't retry it forever.
@@ -1045,9 +1048,12 @@ impl Agent {
                 return self.op(OpKind::Tree, json!({ "type": "prompt", "message": prompt }), op.action, op.origin);
             }
             OpKind::LoginFrom => {
-                if v["data"]["commands"].as_array().into_iter().flatten().any(|c| c["name"] == LOGIN_COMMAND) {
+                if let Some(login) = hub.login()
+                    && v["data"]["commands"].as_array().into_iter().flatten().any(|c| c["name"] == LOGIN_COMMAND)
+                {
                     self.said = None;
-                    return self.op(OpKind::Login, json!({ "type":"prompt", "message":format!("/{LOGIN_COMMAND}") }), op.action, None);
+                    let prompt = format!("/{LOGIN_COMMAND} {}", login["provider"]);
+                    return self.op(OpKind::Login, json!({ "type":"prompt", "message":prompt }), op.action, None);
                 }
                 hub.login_refresh_failed();
                 return self.flush(hub);
@@ -1076,7 +1082,7 @@ impl Agent {
             OpKind::Reload => {
                 let said = self.said.take().unwrap_or_else(|| json!({ "error": "The agent did not say it reloaded" }));
                 if said["reloaded"] != true {
-                    let why = said["error"].as_str().unwrap_or("The agent did not say it reloaded");
+                    let why = self.failure(hub, said["error"].as_str().unwrap_or("The agent did not say it reloaded"));
                     log(&format!("error: reload failed: {why}"));
                     hub.reject(&chat, op.action, op.origin, &format!("The agent could not reload: {why}"));
                     return self.flush(hub);
@@ -1093,6 +1099,7 @@ impl Agent {
                 let said = self.said.take().unwrap_or_else(|| json!({ "error": "The agent did not say where it went" }));
                 let why = said["error"].as_str().or(said["cancelled"].as_bool().filter(|c| *c).map(|_| "An extension of the agent cancelled it"));
                 if let Some(why) = why {
+                    let why = self.failure(hub, why);
                     log(&format!("error: tree jump refused: {why}"));
                     hub.reject(&chat, op.action, op.origin, why);
                     return self.flush(hub);
@@ -1696,9 +1703,15 @@ impl Agent {
                 if let Some(run) = &mut self.run {
                     let m = &v["message"];
                     if m["stopReason"] == "error" {
-                        run.error = Some(login::message(m["errorMessage"].as_str().unwrap_or("the model failed")).to_owned());
+                        let why = login::message(m["errorMessage"].as_str().unwrap_or("the model failed"));
+                        let provider = m["provider"].as_str().or(self.provider.as_deref());
+                        run.error = Some((why.to_owned(), provider.map(str::to_owned)));
                     } else {
                         run.error = None;
+                        // A post-answer compaction can need login before agent_settled.
+                        if !run.cancelled && m["stopReason"] != "aborted" {
+                            hub.clear_login();
+                        }
                     }
                     // What the turn used so far, after each of its messages.
                     if !run.cancelled && run.usage.add(m) {
@@ -1715,12 +1728,13 @@ impl Agent {
                     if v["aborted"] == true {
                         log("aborted");
                         hub.emit(&chat, act(json!({ "type": "chat/turnCancelled", "turnId": run.turn, "duration": duration })), None);
-                    } else if let Some(why) = run.error {
-                        let why = self.failure(hub, &why);
+                    } else if let Some((why, provider)) = run.error {
+                        if why == login::REQUIRED {
+                            hub.require_login(provider.as_deref());
+                        }
                         log(&format!("error: {why}"));
-                        hub.emit(&chat, error_action(&run.turn, duration, why), None);
+                        hub.emit(&chat, error_action(&run.turn, duration, &why), None);
                     } else {
-                        hub.clear_login();
                         log(&format!("done in {:.1} s", duration as f64 / 1000.));
                         hub.emit(&chat, act(json!({ "type": "chat/turnComplete", "turnId": run.turn, "duration": duration })), None);
                     }

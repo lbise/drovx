@@ -17,10 +17,12 @@ pub fn message(why: &str) -> &str {
         || s.starts_with("not logged in")
         || s.starts_with("login required")
         || s.starts_with("provider is not configured:")
-        || (s.starts_with("no model") && s.contains("/login"))
+        || (s.contains("no model") && s.contains("/login"))
         || s.starts_with("401 ")
         || s.starts_with("http 401")
         || s.contains("status=401")
+        || s.contains("token refresh failed (401)")
+        || s.contains("refresh_token_invalidated")
         || s.contains("unauthorized") && s.contains("token refresh")
         || s.contains("invalid_grant")
         || s.contains("expired_token")
@@ -98,6 +100,8 @@ fn pi_login_errors_do_not_expose_provider_bodies() {
         "OAuth refresh failed for anthropic: status=400; body=Refresh token expired",
         "Meta session expired (status 401). Run `/login meta` to sign in again.",
         "401 Unauthorized",
+        "OAuth refresh failed for openai-codex: OpenAI Codex token refresh failed (401): rejected",
+        "OAuth refresh failed for openai-codex: refresh_token_invalidated",
     ] {
         assert_eq!(message(&format!("{why} private")), REQUIRED);
     }

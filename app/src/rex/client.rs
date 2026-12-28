@@ -93,6 +93,16 @@ enum Launch {
     Login { block: String, id: String },
 }
 
+impl Launch {
+    fn local_program(&self) -> String {
+        // Another build can replace the shared installation after this app starts.
+        match self {
+            Self::Login { .. } => crate::install::carried().display().to_string(),
+            _ => crate::install::host_program(),
+        }
+    }
+}
+
 pub struct Client {
     pub remote: Option<crate::ssh::Tunnel>,
     x11: Option<HashMap<String, String>>,
@@ -567,7 +577,8 @@ impl Client {
                 self.invalidate();
             }
         } else {
-            self.launch(launch, crate::install::host_program());
+            let program = launch.local_program();
+            self.launch(launch, program);
         }
     }
 
@@ -1459,10 +1470,12 @@ mod tests {
     #[test]
     fn login_runs_in_an_ordinary_terminal_on_the_selected_server() {
         let client = Client::new();
-        let layout = |remote| client.login_layout("/bin/host".into(), "block:123", "offer".into(), remote);
-        assert_eq!(layout(false)["block"]["options"]["command"], json!(["/bin/host", "--login", "block:123", "offer"]));
-        assert_eq!(layout(true)["block"]["options"]["command"], json!(["/bin/host", "--login", "block:123", "offer", "--no-browser"]));
-        assert_ne!(layout(true)["block"]["label"], crate::agent::LABEL);
+        let launch = Launch::Login { block: "block:123".into(), id: "offer".into() };
+        let local = client.login_layout(launch.local_program(), "block:123", "offer".into(), false);
+        assert_eq!(local["block"]["options"]["command"], json!([crate::install::carried(), "--login", "block:123", "offer"]));
+        let remote = client.login_layout("/bin/host".into(), "block:123", "offer".into(), true);
+        assert_eq!(remote["block"]["options"]["command"], json!(["/bin/host", "--login", "block:123", "offer", "--no-browser"]));
+        assert_ne!(remote["block"]["label"], crate::agent::LABEL);
     }
 
     #[test]
