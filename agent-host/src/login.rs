@@ -9,13 +9,17 @@ use serde_json::{Value, json};
 
 pub const REQUIRED: &str = "Log in to Pi to continue.";
 
-/// Pi reports bare HTTP errors, `label (status): body` and `status=N; ...`.
+/// Pi can pass through an SDK's JSON error or report an HTTP status as text.
 fn unauthorized(s: &str) -> bool {
-    let s = s.strip_prefix("oauth refresh failed for ").and_then(|rest| rest.split_once(": ")).map_or(s, |(_, cause)| cause);
+    if s.trim_start().starts_with('{')
+        && let Ok(body) = serde_json::from_str::<Value>(s)
+    {
+        return body["error"]["code"] == 401;
+    }
     s.match_indices("401").any(|(at, _)| {
         let (before, after) = (&s[..at], &s[at + 3..]);
         (before.ends_with('(') && after.starts_with(')'))
-            || (before.is_empty() || before.ends_with("http ") || before.ends_with("status=") || before.ends_with("status "))
+            || (before.is_empty() || before.ends_with("http ") || before.ends_with("status=") || before.ends_with("status ") || before.ends_with("token request failed: "))
                 && (after.is_empty() || after.starts_with([':', ';', ')', ' ', '\n']))
     })
 }
@@ -32,8 +36,6 @@ fn provider<'a>(detail: &'a str, fallback: Option<&'a str>) -> Option<&'a str> {
     let id = if let Some(route) = line.strip_prefix("Virtual model ") {
         let target = route.strip_suffix(", which has no credentials.")?.split_once(" routed to ")?.1;
         model_provider(target)?
-    } else if let Some(error) = line.strip_prefix("OAuth refresh failed for ") {
-        error.split_once(':')?.0
     } else if let Some(error) = line.strip_prefix("Authentication failed for \"") {
         error.split_once('"')?.0
     } else if let Some(id) = line.strip_prefix("No API key found for ").or_else(|| line.strip_prefix("No API key provided for provider ")) {
@@ -61,7 +63,12 @@ pub fn diagnostic<'a>(why: &'a str, mut fallback: Option<&str>) -> (&'a str, Opt
             _ => break,
         }
     }
-    let s = detail.to_ascii_lowercase();
+    // ModelsError joins the provider and cause with ": ". A colon alone can be part
+    // of the ID. Validate the entire ID, and never infer one from the response body.
+    let refresh = detail.strip_prefix("OAuth refresh failed for ");
+    let (id, cause) = refresh.and_then(|header| header.split_once(": ")).unzip();
+    let fallback = if refresh.is_some() { id } else { fallback };
+    let s = cause.unwrap_or(detail).to_ascii_lowercase();
     if s.starts_with("no api key")
         || s.starts_with("authentication failed")
         || s.starts_with("not logged in")
@@ -85,7 +92,7 @@ pub fn diagnostic<'a>(why: &'a str, mut fallback: Option<&str>) -> (&'a str, Opt
         || s.contains("/login") && s.contains("sign in again")
     {
         (REQUIRED, provider(detail, fallback).map(str::to_owned))
-    } else if s.contains("oauth refresh failed") || s.contains("token refresh failed") {
+    } else if refresh.is_some() || s.contains("oauth refresh failed") || s.contains("token refresh failed") {
         ("Pi could not refresh the login. Check the connection and try again.", None)
     } else {
         (why, None)
@@ -152,6 +159,8 @@ pub fn run(block: &str, id: &str, remote: bool) -> Result<(), String> {
 fn pi_login_asks_rather_than_guessing_a_provider() {
     for why in [
         "Virtual model router/auto routed to a/b/model, which has no credentials.",
+        "OAuth refresh failed for radius:work: Radius OAuth token request failed: invalid_grant",
+        "OAuth refresh failed for radius:work --help: invalid_grant",
         "OAuth refresh failed for --help: invalid_grant",
         "OAuth refresh failed for a;echo: invalid_grant",
         "No API key found for the selected model.",
@@ -159,6 +168,12 @@ fn pi_login_asks_rather_than_guessing_a_provider() {
     ] {
         assert_eq!(diagnostic(why, Some("router")), (REQUIRED, None));
     }
+}
+
+#[test]
+fn pi_login_uses_the_token_request_status_without_a_response_body() {
+    let error = "OAuth refresh failed for radius: Radius OAuth token request failed: 401";
+    assert_eq!(diagnostic(error, Some("router")), (REQUIRED, Some("radius".into())));
 }
 
 #[test]

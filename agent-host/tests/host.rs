@@ -2425,7 +2425,7 @@ fn open_when(h: &Host, client: &str, done: impl Fn(&Value) -> bool) -> Client {
     }
 }
 
-fn sign_in(dir: &Path, login: &Value, remote: bool) -> std::process::Output {
+fn sign_in(dir: &Path, login: &Value, remote: bool, prompted_provider: &str) -> std::process::Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_drovx-agent-host"));
     command.args(["--login", "block:test-block", login["id"].as_str().unwrap()]);
     if remote {
@@ -2440,7 +2440,7 @@ fn sign_in(dir: &Path, login: &Value, remote: bool) -> std::process::Output {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child.stdin.take().unwrap().write_all(b"anthropic\n").unwrap();
+    writeln!(child.stdin.take().unwrap(), "{prompted_provider}").unwrap();
     child.wait_with_output().unwrap()
 }
 
@@ -2463,7 +2463,7 @@ fn pi_login_before_rpc_preserves_the_stopped_state_and_resume_target() {
         assert_eq!(h.statuses().last().unwrap()["kind"], "auth");
         std::fs::create_dir(dir.join("drovx")).unwrap();
         std::os::unix::fs::symlink(dir.join("agents"), dir.join("drovx/agents")).unwrap();
-        assert!(sign_in(&dir, &login, false).status.success());
+        assert!(sign_in(&dir, &login, false, "anthropic").status.success());
         c.wait("restarted", |c| agent_report(c)["state"] == "running");
         if resume {
             c.wait("earlier history", |c| messages(c) == ["earlier"]);
@@ -2488,6 +2488,7 @@ fn pi_login_offer_survives_an_exit_without_hiding_it_from_older_clients() {
 #[test]
 fn pi_login_after_a_tree_summary_failure_redacts_live_and_replayed_errors() {
     for (error, provider) in [
+        (r#"Branch summarization failed: {"error":{"message":"fake-private","code":401,"status":"Unauthorized"}}"#, None),
         ("Branch summarization failed: OpenAI API error (401): fake-private", None),
         ("Branch summarization failed: OAuth refresh failed for anthropic: invalid_grant: fake-private", Some("anthropic")),
     ] {
@@ -2530,13 +2531,15 @@ fn pi_login_needed_during_post_answer_compaction_survives_settlement() {
 
 #[test]
 fn pi_login_redacts_provider_and_refresh_401s_before_logging_and_replay() {
-    for error in [
-        "OAuth refresh failed for openai: OpenAI OAuth token request failed (401): Unauthorized: fake-private",
-        "OpenAI API error (401): fake-private",
-        "401: fake-private",
-        "401 Unauthorized: fake-private",
+    for (provider, error) in [
+        ("google", r#"{"error":{"message":"fake-private","code":401,"status":"Unauthorized"}}"#),
+        ("radius", "OAuth refresh failed for radius: Radius OAuth token request failed: 401"),
+        ("openai", "OAuth refresh failed for openai: OpenAI OAuth token request failed (401): Unauthorized: fake-private"),
+        ("openai", "OpenAI API error (401): fake-private"),
+        ("openai", "401: fake-private"),
+        ("openai", "401 Unauthorized: fake-private"),
     ] {
-        let h = host(json!({"physicalProvider":"openai", "error":error}), None, &[]);
+        let h = host(json!({"physicalProvider":provider, "error":error}), None, &[]);
         let mut c = Client::connect(&h.socket, "direct");
         c.open();
         let mut back = Client::connect(&h.socket, "replay");
@@ -2545,7 +2548,8 @@ fn pi_login_redacts_provider_and_refresh_401s_before_logging_and_replay() {
         c.until("error", |e| kind(e) == "chat/error");
         assert_eq!(back.reconnect(&h.socket), "replay");
         for client in [&c, &back] {
-            assert_eq!(agent_report(client)["login"]["provider"], "openai");
+            assert_eq!(agent_report(client)["login"]["provider"], provider);
+            assert!(!format!("{:?}", client.chat()).contains("fake-private"));
             assert!(!format!("{:?}", client.seen).contains("fake-private"));
         }
         assert!(!h.terminal().contains("fake-private"));
@@ -2559,11 +2563,16 @@ fn pi_login_recovers_in_place_after_missing_or_expired_auth() {
         "models":[{"provider":"router","id":"auto","levels":["off"]}], "physicalProvider":"router", "loginProvider":"anthropic", "reply":REPLY,
         "error":"Virtual model router/auto routed to anthropic/claude-sonnet-4-5, which has no credentials."
     });
+    let gateway = json!({
+        "models":[{"provider":"radius:work","id":"chat","levels":["off"]}], "physicalProvider":"radius:work", "loginProvider":null, "reply":REPLY,
+        "error":"OAuth refresh failed for radius:work: Radius OAuth token request failed: invalid_grant"
+    });
     for (name, script, remote) in [
         ("missing", json!({"promptError":"No API key found for anthropic.\nUse /login. fake-private", "reply": REPLY}), false),
         ("expired", json!({"error":"OAuth refresh failed for anthropic: invalid_grant: fake-private", "reply": REPLY}), true),
         ("routed", json!({"physicalProvider":"openai-codex", "reply": REPLY, "error": revoked}), true),
         ("before-dispatch", before_dispatch, true),
+        ("gateway", gateway, true),
         ("ambiguous", json!({"error":"Virtual model router/auto routed to --api-key/model, which has no credentials.", "reply":REPLY}), false),
         ("unconfigured", json!({"loggedOut":true, "reply": REPLY}), true),
     ] {
@@ -2584,7 +2593,7 @@ fn pi_login_recovers_in_place_after_missing_or_expired_auth() {
         let login = agent_report(&c)["login"].clone();
         if name == "before-dispatch" {
             assert_eq!(login["provider"], "anthropic");
-        } else if name == "ambiguous" {
+        } else if matches!(name, "ambiguous" | "gateway") {
             assert!(login["provider"].is_null(), "ask for the provider instead of guessing or taking a flag");
         }
         let status = h.statuses().pop().unwrap();
@@ -2593,7 +2602,8 @@ fn pi_login_recovers_in_place_after_missing_or_expired_auth() {
         assert!(!h.terminal().contains("fake-private"));
         let snapshot = open_when(&h, "snapshot", |a| a["login"].is_object());
         assert_eq!(agent_report(&snapshot)["login"], login);
-        let sign_in = || sign_in(&dir, &login, remote);
+        let prompted_provider = if name == "gateway" { "radius:work" } else { "anthropic" };
+        let sign_in = || sign_in(&dir, &login, remote, prompted_provider);
         std::fs::write(dir.join("cancel-login"), "").unwrap();
         assert!(!sign_in().status.success());
         std::fs::remove_file(dir.join("cancel-login")).unwrap();
@@ -2601,7 +2611,7 @@ fn pi_login_recovers_in_place_after_missing_or_expired_auth() {
         assert!(result.status.success(), "{result:?}");
         assert!(String::from_utf8_lossy(&result.stdout).contains("fake-terminal-only"));
         let argv: Value = serde_json::from_slice(&std::fs::read(dir.join("login.json")).unwrap()).unwrap();
-        let provider = if name == "routed" { "openai-codex" } else { "anthropic" };
+        let provider = if name == "routed" { "openai-codex" } else { prompted_provider };
         assert_eq!(argv, if remote { json!(["auth", "login", provider, "--no-browser"]) } else { json!(["auth", "login", provider]) });
         c.wait("ready", |c| agent_report(c)["login"].is_null());
         assert!(!sign_in().status.success(), "stale login");
@@ -2622,11 +2632,17 @@ fn pi_login_recovers_in_place_after_missing_or_expired_auth() {
 
 #[test]
 fn pi_login_is_not_offered_for_a_transient_refresh_failure() {
-    let (h, mut c) = run(json!({"error":"OAuth refresh failed for anthropic: timeout: fake-private"}), "offline");
-    c.until("turn ended", |e| kind(e) == "chat/error");
-    assert_eq!(agent_report(&c)["state"], "running");
-    assert!(agent_report(&c)["login"].is_null());
-    assert!(!h.terminal().contains("fake-private"));
+    for error in [
+        "OAuth refresh failed for anthropic: timeout: fake-private",
+        "OAuth refresh failed for radius: Radius OAuth token request failed: 4010",
+        r#"{"error":{"code":4010,"message":"timeout after 401 ms"}}"#,
+    ] {
+        let (h, mut c) = run(json!({"error":error}), "offline");
+        c.until("turn ended", |e| kind(e) == "chat/error");
+        assert_eq!(agent_report(&c)["state"], "running");
+        assert!(agent_report(&c)["login"].is_null());
+        assert!(!h.terminal().contains("fake-private"));
+    }
 }
 
 #[test]
