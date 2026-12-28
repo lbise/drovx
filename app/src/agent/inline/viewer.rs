@@ -1,15 +1,41 @@
 //! One original per conversation. Zoom is in physical pixels per source pixel;
 //! only the final placement converts to Rune's layout points.
-use super::{Conversation, Inline, Picture, images};
+use super::{Conversation, Inline, Load, Picture, Transfers, images};
 use crate::State;
 use rune::{Cursor, El, ImageFilter, Phase, TextStyle, col, el, row, text};
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Weak, atomic::Ordering};
+
+#[derive(Clone)]
+struct Siblings {
+    directory: Arc<Path>,
+    names: Arc<[String]>,
+    index: usize,
+}
+
+impl Siblings {
+    fn new(path: &str, result: serde_json::Value) -> Option<Self> {
+        let path = Path::new(path);
+        let names: Vec<String> = serde_json::from_value(result).ok()?;
+        if names.len() > 4096 || names.iter().any(|name| {
+            let file = Path::new(name);
+            file.file_name() != Some(name.as_ref()) || name.contains('\0')
+                || !file.extension().is_some_and(|ext| images::EXTENSIONS.iter().any(|e| ext.eq_ignore_ascii_case(e)))
+        }) { return None; }
+        let selected = path.file_name()?.to_str()?;
+        let index = names.binary_search_by(|name| name.as_str().cmp(selected)).ok()?;
+        let directory = Arc::from(path.parent()?);
+        Some(Self { directory, names: names.into(), index })
+    }
+}
 
 #[derive(Clone, Default)]
 pub(super) struct Viewer {
-    request: u64,
-    id: String,
-    source: Arc<str>,
+    pub(super) request: u64,
+    pub(super) id: String,
+    pub(super) source: Arc<str>,
+    pub(super) transfers: Arc<Transfers>,
+    siblings: Option<Siblings>,
     picture: Option<Picture>,
     full: bool,
     zoom: Option<f32>,
@@ -30,15 +56,13 @@ impl Inline {
         self.viewer.as_ref().filter(|v| v.id == id).map(|v| v.source.clone())
     }
 
-    pub(super) fn select(&mut self, id: &str, source: Arc<str>, reading_y: Option<f32>) -> u64 {
-        let request = images::revision();
-        self.viewer = Some(Viewer {
-            request, id: id.into(), source,
+    pub(super) fn select(&mut self, id: &str, source: Arc<str>, reading_y: Option<f32>) -> &Viewer {
+        self.viewer.insert(Viewer {
+            request: images::revision(), id: id.into(), source,
             full: self.viewer.as_ref().is_some_and(|v| v.full),
             reading_y: self.viewer.as_ref().map_or(reading_y, |v| v.reading_y),
             ..Viewer::default()
-        });
-        request
+        })
     }
 
     pub(super) fn complete(&mut self, request: u64, picture: Picture) {
@@ -57,6 +81,7 @@ impl Inline {
         *self = Self::default();
         if let Some(mut v) = viewer {
             v.request = images::revision();
+            v.transfers = Arc::default();
             v.picture = Some(Err(super::OFFLINE));
             self.viewer = Some(v);
         }
@@ -64,10 +89,34 @@ impl Inline {
 }
 
 impl Conversation {
+    // Do not hold up a readable preview waiting for directory permissions or a slow listing.
+    pub(super) fn list_images(self: &Arc<Self>, socket: PathBuf, instance: String, path: String, request: u64, transfers: Weak<Transfers>) {
+        let chat = Arc::downgrade(self);
+        crate::host::PENDING.fetch_add(1, Ordering::SeqCst);
+        rune_psychoscript::spawn_blocking(move || {
+            if transfers.strong_count() > 0
+                && let Ok(result) = super::image_request(&socket, &instance, &path, "drovx/listImages", Some(&transfers))
+                && let Some(siblings) = Siblings::new(&path, result)
+                && let Some(chat) = chat.upgrade()
+            {
+                chat.adjust(request, |v| v.siblings = Some(siblings));
+                chat.changed(&crate::wake);
+            }
+            crate::host::PENDING.fetch_sub(1, Ordering::SeqCst);
+        });
+    }
+
     fn adjust(&self, request: u64, change: impl FnOnce(&mut Viewer)) {
         if let Some(v) = &mut self.view.lock().unwrap().inline.viewer && v.request == request {
             change(v);
         }
+    }
+
+    fn focus_viewer(&self, s: &State, tx: &mut rune::Tx) {
+        if let Some(pane) = s.agents.get(&self.id) {
+            crate::rex::client::focus_agent(s, &pane.block, tx);
+        }
+        tx.focus(format!("viewer:{}", self.id), false);
     }
 
     pub fn fullscreen(&self) -> bool {
@@ -96,6 +145,23 @@ impl Conversation {
 }
 
 impl Viewer {
+    pub(super) fn step(&mut self, delta: isize) -> Option<&Self> {
+        let siblings = self.siblings.as_mut()?;
+        let index = siblings.index.checked_add_signed(delta)?;
+        let name = siblings.names.get(index)?;
+        let path = siblings.directory.join(name);
+        // A colon in a bare filename must never turn a sibling into a URI.
+        let path = if siblings.directory.as_os_str().is_empty() && name.contains(':') { Path::new(".").join(path) } else { path };
+        self.source = Arc::from(path.to_str()?);
+        siblings.index = index;
+        self.request = images::revision();
+        self.transfers = Arc::default();
+        self.picture = None;
+        self.pan = [0.; 2];
+        self.zoom = None;
+        Some(self)
+    }
+
     fn panel(&self, chat: &Arc<Conversation>, s: &State, w: f32, h: f32, scale: f32) -> El {
         let theme = s.theme();
         let size = s.settings.font_size;
@@ -117,13 +183,35 @@ impl Viewer {
         let toggle = chat.clone();
         let close = chat.clone();
         let expand = if self.full { ("Back to chat (Esc)", "arrows-in") } else { ("Fullscreen", "arrows-out") };
-        let name = super::name(&self.source);
-        let title = toolbar()
-            .child(text(name.to_owned()).font(font).color(theme.c("text")).grow(1.).min_w(0.).truncate_middle().help(name.to_owned()))
+        let path = super::name(&self.source);
+        let name = self.siblings.as_ref().map_or(path, |files| &files.names[files.index]);
+        let mut title = toolbar()
+            .child(text(name.to_owned()).font(font).color(theme.c("text")).grow(1.).min_w(0.).truncate_middle().help(path.to_owned()));
+        let mut extra = None;
+        if let Some(files) = &self.siblings {
+            let count = files.names.len();
+            let position = text(format!("{} / {count}", files.index + 1)).font(font).color(theme.c("muted"));
+            let step = |key, label, icon, delta, enabled: bool| {
+                let b = button(key, label, Some(icon));
+                if !enabled { return b.disabled(true).opacity(0.4).cursor(Cursor::Default); }
+                let chat = chat.clone();
+                b.on_press_tx(move |s: &mut State, tx| {
+                    chat.focus_viewer(s, tx);
+                    chat.load_image(Load::Step(delta));
+                })
+            };
+            let nav = if count == 1 { position } else {
+                row().items_center().gap(4.)
+                    .child(step("previous", "Previous image (Left)", "caret-left", -1, files.index > 0))
+                    .child(position)
+                    .child(step("next", "Next image (Right)", "caret-right", 1, files.index + 1 < count))
+            };
+            if w < size * 23. && count > 1 { extra = Some(toolbar().center().child(nav)); }
+            else { title = title.child(nav); }
+        }
+        let title = title
             .child(button("fullscreen", expand.0, Some(expand.1)).on_press_tx(move |s: &mut State, tx| {
-                if let Some(pane) = s.agents.get(&toggle.id) {
-                    crate::rex::client::focus_agent(s, &pane.block, tx);
-                }
+                toggle.focus_viewer(s, tx);
                 toggle.adjust(request, |v| v.full = !v.full);
             }))
             .child(button("close", "Close image", Some("x")).on_press_tx_any(move |tx| {
@@ -134,8 +222,18 @@ impl Viewer {
                     else { tx.scroll_to_bottom_instant(key); }
                 }
             }));
+        let focus = chat.clone();
+        let keys = chat.clone();
+        let bars = if extra.is_some() { 3. } else { 2. };
         let panel = col().key(format!("viewer:{}", chat.id)).size(w, h).clip_soft(0.).fill(theme.c("canvas"))
-            .preserve_focus_on_press(true).child(title);
+            .focusable(true).focus_ring(1., -1., theme.c("accent"))
+            .on_press_tx(move |s: &mut State, tx| focus.focus_viewer(s, tx))
+            .on_key(move |s: &mut State, ev, _| {
+                if ev.mods != rune::Mods::default() || !crate::focused_chat(s).is_some_and(|c| Arc::ptr_eq(&c, &keys)) { return false; }
+                let delta = match ev.key { rune::Key::Left => -1, rune::Key::Right => 1, _ => return false };
+                keys.load_image(Load::Step(delta));
+                true
+            }).child(title).children(extra);
         let Some(Ok(image)) = &self.picture else {
             let mut status = col().grow(1.).min_h(0.).w_full().padding(12.).center().gap(8.);
             let reason = self.picture.as_ref().and_then(|p| p.as_ref().err());
@@ -143,13 +241,16 @@ impl Viewer {
                 .color(theme.c("muted")).w_full().wrap());
             if reason.is_some() {
                 let (chat, id) = (chat.clone(), self.id.clone());
-                status = status.child(button("retry", "Retry", None).fill(theme.c("surface")).on_press_tx_any(move |_| chat.inspect(&id, None)));
+                let listed = self.siblings.is_some();
+                status = status.child(button("retry", "Retry", None).fill(theme.c("surface")).on_press_tx_any(move |_| {
+                    if listed { chat.load_image(Load::Step(0)); } else { chat.inspect(&id, None); }
+                }));
             }
             return panel.child(status);
         };
         let [iw, ih] = image.size().unwrap();
         let (iw, ih) = (iw as f32, ih as f32);
-        let vh = (h - 2. * bar).max(1.);
+        let vh = (h - bars * bar).max(1.);
         let fit = (w / iw).min(vh / ih) * scale;
         let zoom = self.zoom.unwrap_or(fit);
         let (pw, ph) = (iw * zoom / scale, ih * zoom / scale);
@@ -159,8 +260,11 @@ impl Viewer {
         let (x, y) = ((w - pw) / 2. + pan[0], (vh - ph) / 2. + pan[1]);
         let drag = chat.clone();
         let stage = el().key(format!("viewer:{}:stage", chat.id)).size(w, vh).clip_soft(0.)
-            .cursor(Cursor::Grab).on_drag_any(move |d, _| {
-                if d.phase == Phase::Down { d.set_data_xy(pan); }
+            .cursor(Cursor::Grab).on_drag(move |s: &mut State, d, tx| {
+                if d.phase == Phase::Down {
+                    drag.focus_viewer(s, tx);
+                    d.set_data_xy(pan);
+                }
                 let [x, y] = d.data_xy();
                 drag.adjust(request, |v| v.pan = clamp([x + d.dx, y + d.dy]));
             });
@@ -189,5 +293,25 @@ impl Viewer {
             .child(control("out", "Zoom out", Some("minus"), step(0.8), false))
             .child(control("in", "Zoom in", Some("plus"), step(1.25), false));
         panel.child(stage.child(pixels)).child(tools)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn viewer_siblings_cannot_redirect_the_selected_directory() {
+        for invalid in ["../other.png", "nested/file.png", "/abs.png", "file:///a.jpg", "junk.txt", "bad\0.png"] {
+            assert!(Siblings::new("renders/a.png", json!(["a.png", invalid])).is_none());
+        }
+        assert!(Siblings::new("missing.png", json!(["a.png"])).is_none());
+        let mut viewer = Viewer {
+            siblings: Siblings::new("a.png", json!(["a.png", "data:side.png"])),
+            ..Viewer::default()
+        };
+        let next = viewer.step(1).unwrap();
+        assert_eq!(super::super::path(&next.source).as_deref(), Some("./data:side.png"));
     }
 }

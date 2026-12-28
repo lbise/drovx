@@ -279,9 +279,23 @@ impl Client {
         while let Some(update) = self.remote.as_ref().and_then(|r| r.updates.try_recv().ok()) {
             changed = true;
             match update {
+                crate::ssh::Update::HostKey(result) => {
+                    self.x11 = None;
+                    let remote = self.remote.as_mut().unwrap();
+                    remote.blocked = true;
+                    remote.status = match result {
+                        Ok(prompt) => {
+                            remote.prompt = Some(prompt);
+                            "Unknown SSH host key. Verify it in Settings → Hosts.".into()
+                        }
+                        Err(e) => e,
+                    };
+                }
                 crate::ssh::Update::Status(status, x11) => {
                     self.x11 = x11;
                     let remote = self.remote.as_mut().unwrap();
+                    remote.blocked = false;
+                    remote.prompt = None;
                     remote.status = status;
                     if remote.status.is_empty() && self.host.is_none() {
                         let endpoint = remote.endpoint();
@@ -745,7 +759,7 @@ impl Client {
 
     pub fn connection_error(&self) -> Option<&str> {
         if let Some(r) = &self.remote && !r.status.is_empty() {
-            return (r.status != crate::ssh::CONNECTING).then_some(&r.status);
+            return (!matches!(r.status.as_str(), crate::ssh::CONNECTING | crate::ssh::CHECKING_HOST_KEY)).then_some(&r.status);
         }
         (!self.model.connected && self.model.status.starts_with("Disconnected · ")).then_some(&self.model.status)
     }
@@ -785,7 +799,14 @@ impl Client {
             .collect();
         let status = self.remote.as_ref().map(|r| r.status.as_str()).filter(|s| !s.is_empty())
             .unwrap_or_else(|| if self.host.is_some() && !m.connected { &m.status } else { &self.notice });
-        json!({ "target": self.target(), "connected": m.connected, "status": status, "error": self.connection_error(), "workspaces": workspaces })
+        let mut group = json!({ "target": self.target(), "connected": m.connected, "status": status, "error": self.connection_error(), "workspaces": workspaces });
+        if let Some(remote) = &self.remote
+            && remote.blocked
+        {
+            group["blocked"] = true.into();
+            group["hostKey"] = json!(remote.prompt);
+        }
+        group
     }
 
     /// The foreground server's tabs, with agent titles from their conversations.
@@ -1798,9 +1819,12 @@ mod tests {
             s.settings.hosts = crate::ssh::hosts(&json!([{"target":"lab"}])).unwrap();
             let mut c = Client::new();
             c.background = true;
-            let mut tunnel = crate::ssh::Tunnel::stub(s.settings.hosts[0].clone());
-            tunnel.status = "ssh: lab timed out\nRetrying…".into();
-            c.remote = Some(tunnel);
+            c.remote = Some(crate::ssh::Tunnel::stub(s.settings.hosts[0].clone()));
+            for status in [crate::ssh::CONNECTING, crate::ssh::CHECKING_HOST_KEY] {
+                c.remote.as_mut().unwrap().status = status.into();
+                assert!(c.connection_error().is_none());
+            }
+            c.remote.as_mut().unwrap().status = "ssh: lab timed out\nRetrying…".into();
             c.host = Some(HostConnection { model: Default::default(), commands, wake: flume::unbounded().1 });
             s.background.insert("lab".into(), c);
         });

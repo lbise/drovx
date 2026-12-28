@@ -3,6 +3,47 @@ use std::io;
 #[cfg(unix)]
 use std::{ffi::CStr, os::fd::RawFd};
 
+/// Check effective access without opening the file or creating a probe. The
+/// append still has to validate the open file, since permissions can change.
+pub(crate) fn check_ssh_key_access(file: &std::path::Path, make_parent: bool) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::{ffi::CString, os::unix::ffi::OsStrExt};
+        let (path, mode) = match file.symlink_metadata() {
+            Ok(meta) if meta.is_file() => (file, libc::R_OK | libc::W_OK),
+            Ok(_) => return Err(io::Error::other("not a regular file")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let parent = file
+                    .parent()
+                    .ok_or_else(|| io::Error::other("missing parent"))?;
+                // The default .ssh directory may itself need to be created.
+                let dir = if make_parent
+                    && matches!(parent.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound)
+                {
+                    parent
+                        .parent()
+                        .ok_or_else(|| io::Error::other("missing home"))?
+                } else {
+                    parent
+                };
+                (dir, libc::W_OK | libc::X_OK)
+            }
+            Err(e) => return Err(e),
+        };
+        let path = CString::new(path.as_os_str().as_bytes())?;
+        // SAFETY: `path` stays NUL-terminated and alive for this call.
+        if unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), mode, libc::AT_EACCESS) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (file, make_parent);
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+}
+
 /// Append one known_hosts record, without rewriting or following a symlink.
 pub fn append_ssh_key(path: &std::path::Path, record: &str, make_parent: bool) -> io::Result<()> {
     #[cfg(unix)]

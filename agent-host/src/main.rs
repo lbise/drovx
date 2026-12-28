@@ -212,16 +212,19 @@ fn serve(shared: Shared, stream: UnixStream, cwd: PathBuf) {
         // Bulk replies use their own short-lived connections. Even a stalled
         // SSH reader cannot hold up the action stream. Pin to the run which
         // advertised the capability, not a new host at the same socket.
-        if method == "drovx/readImage" && client.is_none() {
+        if matches!(method, "drovx/readImage" | "drovx/listImages") && client.is_none() {
             let current = params["instance"] == shared.lock().unwrap().hub.instance;
-            let data = params["path"].as_str().filter(|p| current && p.len() <= 4096)
-                .ok_or("stale").and_then(|p| read_image(&cwd.join(p)));
+            let path = params["path"].as_str().filter(|p| current && p.len() <= 4096).map(|p| cwd.join(p));
             if let Some(id) = id {
-                // Older clients expect null for every failure.
-                let value = match data {
-                    Ok(data) => Value::String(data),
-                    Err(reason) if params["explain"] == true => json!({"reason": reason}),
-                    Err(_) => Value::Null,
+                let value = if method == "drovx/listImages" {
+                    json!(path.as_deref().and_then(image_siblings))
+                } else {
+                    // Older clients expect null for every failure.
+                    match path.as_deref().ok_or("stale").and_then(read_image) {
+                        Ok(data) => Value::String(data),
+                        Err(reason) if params["explain"] == true => json!({"reason": reason}),
+                        Err(_) => Value::Null,
+                    }
                 };
                 let _ = tx.send(result(&id, value));
             }
@@ -252,6 +255,24 @@ fn serve(shared: Shared, stream: UnixStream, cwd: PathBuf) {
         shared.lock().unwrap().hub.drop_client(id);
         log(&format!("{} left", name(&who)));
     }
+}
+
+// Names only, never image contents. Don't report a partial directory as the whole sequence.
+fn image_siblings(path: &Path) -> Option<Vec<String>> {
+    let mut names = Vec::new();
+    let mut remaining = 128 * 1024usize;
+    for (i, entry) in std::fs::read_dir(path.parent()?).ok()?.enumerate() {
+        if i >= 4096 { return None; }
+        let entry = entry.ok()?;
+        let Ok(name) = entry.file_name().into_string() else { continue };
+        let Some(ext) = Path::new(&name).extension() else { continue };
+        if ["png", "jpg", "jpeg", "webp", "gif"].iter().any(|e| ext.eq_ignore_ascii_case(e)) && entry.file_type().ok()?.is_file() {
+            remaining = remaining.checked_sub(name.len())?;
+            names.push(name);
+        }
+    }
+    names.sort_unstable();
+    Some(names)
 }
 
 fn read_image(path: &Path) -> Result<String, &'static str> {
@@ -321,7 +342,7 @@ fn respond(h: &mut Host, client: &mut Option<(u64, String)>, tx: &std::sync::mps
                 "protocolVersion": version,
                 "serverSeq": h.hub.seq(),
                 "serverInfo": { "name": "drovx-agent-host", "version": env!("CARGO_PKG_VERSION") },
-                "_meta": { "drovx/chat": h.hub.chat_uri, "drovx/instance": h.hub.instance, "drovx/protocol": PROTOCOL, "drovx/images": true, "drovx/readImage": true },
+                "_meta": { "drovx/chat": h.hub.chat_uri, "drovx/instance": h.hub.instance, "drovx/protocol": PROTOCOL, "drovx/images": true, "drovx/readImage": true, "drovx/listImages": true },
                 "snapshots": snapshots,
                 "completionTriggerCharacters": ["/", "@"],
             });
@@ -339,7 +360,7 @@ fn respond(h: &mut Host, client: &mut Option<(u64, String)>, tx: &std::sync::mps
             // A client of an earlier run of the host (the pane's program came back after a Rex
             // restart) gets a fresh snapshot: that run's sequence numbers mean nothing here.
             let same_run = params["_meta"]["drovx/instance"].as_str().is_none_or(|i| i == h.hub.instance);
-            let meta = json!({ "drovx/instance": h.hub.instance, "drovx/protocol": PROTOCOL, "drovx/images": true, "drovx/readImage": true });
+            let meta = json!({ "drovx/instance": h.hub.instance, "drovx/protocol": PROTOCOL, "drovx/images": true, "drovx/readImage": true, "drovx/listImages": true });
             let value = match h.hub.replay(last, &subs).filter(|_| same_run) {
                 Some(actions) => json!({ "type": "replay", "actions": actions, "missing": missing, "_meta": meta }),
                 None => {

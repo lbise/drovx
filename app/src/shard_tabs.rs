@@ -332,6 +332,216 @@ fn live_host_nicknames_leave_workspace_routes_and_agent_panes_on_their_targets()
 }
 
 #[test]
+fn ssh_host_key_confirmation_is_bound_to_the_displayed_offer() {
+    use std::{
+        fs,
+        time::{Duration, Instant},
+    };
+    const KEY: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f";
+    const FP: &str = "SHA256:ZkAslGjFiUHdGf/WUL8rQvkib4PTvQatUV0OUQSncCA";
+    let Some(dir) = std::env::var_os("DROVX_TEST_HOST_KEY") else {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        fs::create_dir(dir.join("config")).unwrap();
+        fs::write(
+            dir.join("config/settings.json"),
+            r#"{"hosts":[{"target":"lab","port":"2222","socket":"/rex"}]}"#,
+        )
+        .unwrap();
+        // Only these stand-ins on PATH. ssh-keygen fingerprints a synthetic public key.
+        std::os::unix::fs::symlink("/usr/bin/ssh-keygen", dir.join("ssh-keygen")).unwrap();
+        install::tests::write_program(
+            &dir.join("ssh-keyscan"),
+            "#!/bin/sh\n[ -f \"$DROVX_TEST_HOST_KEY/empty\" ] || echo ignored \"$KEY\"\n",
+        );
+        install::tests::write_program(
+            &dir.join("ssh"),
+            r#"#!/bin/sh
+            cd "$DROVX_TEST_HOST_KEY" || exit 1
+            case " $* " in *LogVerbose*)
+                if [ -f legacy ]; then echo 'Bad configuration option: logverbose' >&2; exit 255; fi;;
+            esac
+            case " $* " in
+                *" -G "*)
+                    # Match sessiontype exec, then Match command for the actual master.
+                    file=wrong
+                    case " $* " in
+                        *" -- lab true "*) file=known;;
+                        *" -- lab exec sh -c 'read line' "*) file=known; [ ! -f mismatch ] || file=other;;
+                    esac
+                    if [ -f check_ip ]; then echo 'checkhostip yes'; else echo 'checkhostip no'; fi
+                    printf 'hostname box\nport 2222\nuserknownhostsfile %s/%s\n' "$PWD" "$file"; exit 0;;
+                *" -O forward "*) : > forwarded; exit 0;;
+                *" -F /dev/null "*) printf /remote/agents; exit 0;;
+            esac
+            case " $* " in *BatchMode=yes*StrictHostKeyChecking=yes*UpdateHostKeys=no*) ;; *) exit 99;; esac
+            case " $* " in *" -p 2222 "*) ;; *) exit 98;; esac
+            if [ -f changed ]; then
+                echo 'WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!' >&2
+                echo 'SHA256:replacement.' >&2
+                exit 255
+            fi
+            if [ ! -f known ]; then
+                if [ -f switch_key ] && [ "$2" = -M ]; then FP=SHA256:first; fi
+                [ -f legacy ] || echo "debug1: sshconnect.c:verify_host_key():1 (pid=$$): Server host key: ssh-ed25519 $FP" >&2
+                echo 'No ED25519 host key is known for [box]:2222 and you have requested strict checking.' >&2
+                echo 'Host key verification failed.' >&2
+                exit 255
+            fi
+            if [ "$2" = -M ]; then : > "$4"; read line; fi
+            exit 0"#,
+        );
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env_clear()
+            .env("PATH", dir)
+            .env("HOME", dir)
+            .env("DROVX_HOME", dir)
+            .env("DROVX_TEST_HOST_KEY", dir)
+            .env("KEY", KEY)
+            .env("FP", FP)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    };
+    let dir = std::path::Path::new(&dir);
+    let known = dir.join("known");
+    let mut rt = window();
+    rt.update(|s, _| {
+        s.waker = Some(Arc::new(|| {}));
+        s.rex.toggle_settings();
+    });
+    settle(&mut rt);
+    let click = |rt: &mut Runtime<State>, key| {
+        rt.click(key);
+        settle(rt);
+    };
+    let wait = |rt: &mut Runtime<State>, ready: &dyn Fn(&Runtime<State>) -> bool| {
+        let end = Instant::now() + Duration::from_secs(5);
+        while !ready(rt) {
+            assert!(Instant::now() < end, "{}", rt.state.snapshot());
+            std::thread::sleep(Duration::from_millis(10));
+            settle(rt);
+        }
+    };
+    click(&mut rt, "section-hosts");
+    let prompt = |rt: &Runtime<State>| rt.find("accept-key-lab").is_some();
+    let manual = |rt: &Runtime<State>| {
+        let tunnel = rt.state.background["lab"].remote.as_ref().unwrap();
+        tunnel.blocked && tunnel.status.contains("terminal") && !prompt(rt)
+    };
+    fs::write(dir.join("wrong"), "conflicting entry").unwrap();
+    // Strict SSH can report only an unknown name before checking the IP pin.
+    for marker in ["legacy", "empty", "mismatch", "check_ip"] {
+        fs::write(dir.join(marker), "").unwrap();
+        click(&mut rt, "connect-lab");
+        wait(&mut rt, &manual);
+        let status = &rt.state.background["lab"].remote.as_ref().unwrap().status;
+        if marker == "empty" {
+            assert!(status.contains(FP) && status.contains("scan") && !status.contains("Settings"));
+        } else if marker == "check_ip" {
+            assert!(status.contains(FP) && status.contains("CheckHostIP"));
+        }
+        click(&mut rt, "connect-lab");
+        fs::remove_file(dir.join(marker)).unwrap();
+        assert!(!known.exists());
+    }
+    fs::write(dir.join("switch_key"), "").unwrap();
+    fs::write(dir.join("empty"), "").unwrap();
+    for empty in [true, false] {
+        if !empty {
+            fs::remove_file(dir.join("empty")).unwrap();
+        }
+        click(&mut rt, "connect-lab");
+        wait(&mut rt, &manual);
+        let status = &rt.state.background["lab"].remote.as_ref().unwrap().status;
+        assert!(status.contains("First attempt: SHA256:first"), "{status}");
+        assert!(status.contains(&format!("Latest attempt: {FP}")));
+        assert!(status.contains("Possible attack") && status.contains("independently"));
+        assert!(!status.contains("replace"));
+        click(&mut rt, "connect-lab");
+        assert!(!known.exists());
+    }
+    fs::remove_file(dir.join("switch_key")).unwrap();
+    for marker in ["mismatch", "check_ip"] {
+        click(&mut rt, "connect-lab");
+        wait(&mut rt, &prompt);
+        fs::write(dir.join(marker), "").unwrap();
+        click(&mut rt, "accept-key-lab");
+        wait(&mut rt, &manual);
+        assert!(!known.exists() && !dir.join("other").exists());
+        click(&mut rt, "connect-lab");
+        fs::remove_file(dir.join(marker)).unwrap();
+    }
+    click(&mut rt, "connect-lab");
+    wait(&mut rt, &prompt);
+    assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some(FP)));
+    // Inspecting a sidebar warning must not confirm or dismiss the Settings offer.
+    click(&mut rt, "warning:lab");
+    assert!(matches!(
+        &rt.state.rex.dialog,
+        Some(rex::client::Dialog::HostError { target, message }) if target == "lab" && message.contains("Settings")
+    ));
+    press(&mut rt, Key::Escape);
+    assert!(prompt(&rt) && !known.exists());
+    let stale = rt.state.background["lab"]
+        .remote
+        .as_ref()
+        .unwrap()
+        .prompt
+        .as_ref()
+        .unwrap()
+        .id
+        .clone();
+    click(&mut rt, "cancel-key-lab");
+    assert!(!rt.state.background.contains_key("lab") && !known.exists());
+    click(&mut rt, "connect-lab");
+    wait(&mut rt, &prompt);
+    request(Request::AcceptHostKey("lab".into(), stale));
+    settle(&mut rt);
+    assert!(prompt(&rt) && !known.exists());
+    click(&mut rt, "accept-key-lab");
+    wait(&mut rt, &|_| dir.join("forwarded").exists());
+    let record = format!("[box]:2222 {KEY}\n");
+    assert_eq!(fs::read_to_string(&known).unwrap(), record);
+    assert_eq!(
+        fs::read_to_string(dir.join("wrong")).unwrap(),
+        "conflicting entry"
+    );
+    click(&mut rt, "connect-lab");
+    fs::remove_file(dir.join("forwarded")).unwrap();
+    fs::write(dir.join("legacy"), "").unwrap();
+    click(&mut rt, "connect-lab");
+    wait(&mut rt, &|_| dir.join("forwarded").exists());
+    click(&mut rt, "connect-lab");
+    fs::remove_file(dir.join("legacy")).unwrap();
+    fs::write(dir.join("changed"), "").unwrap();
+    click(&mut rt, "connect-lab");
+    wait(&mut rt, &|rt| {
+        rt.elements().iter().any(|e| {
+            e.text.as_ref().is_some_and(|s| {
+                s.contains("Possible attack")
+                    && s.contains("SHA256:replacement")
+                    && s.contains("known_hosts")
+            })
+        })
+    });
+    assert!(!prompt(&rt));
+    click(&mut rt, "warning:lab");
+    assert!(matches!(
+        &rt.state.rex.dialog,
+        Some(rex::client::Dialog::HostError { message, .. }) if message.contains("SHA256:replacement") && message.contains("Possible attack")
+    ));
+    assert_eq!(fs::read_to_string(known).unwrap(), record);
+}
+
+#[test]
 fn automatic_discovery_does_not_overwrite_a_broken_settings_edit() {
     if !isolated() { return; }
     install("build", json!({}));

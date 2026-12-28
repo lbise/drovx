@@ -287,6 +287,7 @@ pub enum Request {
     /// Something of the Rex client's: show or make a workspace or tab.
     Rex(rex::client::Action),
     Connection(String, bool),
+    AcceptHostKey(String, String),
     Workspace(String, rex::client::Action),
     /// Put this text on the clipboard.
     Copy(String, rune_psychoscript::Completer),
@@ -646,6 +647,16 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                 s.rex.act(action);
             }
             Request::Connection(target, connect) => s.connection(&target, connect),
+            Request::AcceptHostKey(target, id) => {
+                let client = if s.rex.target() == target {
+                    Some(&mut s.rex)
+                } else {
+                    s.background.get_mut(&target)
+                };
+                if let Some(remote) = client.and_then(|c| c.remote.as_mut()) {
+                    remote.accept(&id);
+                }
+            }
             Request::Workspace(target, action) => {
                 if s.activate(&target) {
                     if matches!(action, rex::client::Action::ShowAgent { .. }) {
@@ -840,7 +851,8 @@ fn sync_agents(s: &mut State, tx: &mut Tx) -> bool {
     } else {
         s.rex.focused().map(|b| s.rex.agent_id(&b)).filter(|b| s.agents.contains_key(b))
     };
-    if let Some(block) = chat && !agent::get(&block).is_some_and(|chat| chat.fullscreen())
+    if let Some(block) = chat && !tx.focus_within(&format!("viewer:{block}"))
+        && !agent::get(&block).is_some_and(|chat| chat.fullscreen())
         && !navigation_focused(tx)
         && s.rex.input_focus.is_none() && s.rex.dialog.is_none() && tx.text_selection().is_none() {
         tx.focus_when_shown(agent::composer_key(&block), false);
