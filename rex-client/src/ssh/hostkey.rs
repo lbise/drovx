@@ -3,13 +3,14 @@
 use super::{KeyProblem, LOGIN_LOG, Target, auth_hint, key_problem, last_line};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     path::{Path, PathBuf},
     process::{Output, Stdio},
     time::Duration,
 };
 
-const MANUAL: &str = "Connect once with ssh in a terminal to check and trust this host's key.";
+pub const MANUAL: &str =
+    "Verify the host key independently, then connect once with ssh in a terminal.";
 
 #[derive(Clone, Debug)]
 pub struct Offer {
@@ -18,7 +19,8 @@ pub struct Offer {
     pub fingerprint: String,
     pub file: PathBuf,
     target: Target,
-    endpoint: (String, u16),
+    master: Vec<OsString>,
+    config: Config,
     record: String,
     make_parent: bool,
 }
@@ -56,6 +58,7 @@ async fn output(
     .with_context(|| format!("Couldn't run {}", program.to_string_lossy()))
 }
 
+#[derive(Clone, Debug, PartialEq)]
 struct Config {
     host: String,
     port: u16,
@@ -63,6 +66,7 @@ struct Config {
     hash: bool,
     files: String,
     proxied: bool,
+    trust_options: Vec<String>,
 }
 
 impl Config {
@@ -78,16 +82,33 @@ impl Config {
 
     fn file(&self, home: &Path) -> Result<(PathBuf, bool)> {
         ensure!(!self.proxied, "{MANUAL}");
-        let mut entries = self.files.split_whitespace();
-        let first = entries.next().context(MANUAL)?;
-        let absolute = |token: &str| token.starts_with('/') || token.starts_with("~/");
-        ensure!(absolute(first) && entries.all(absolute), "{MANUAL}");
+        // ssh -G drops quotes. Only the standard pair is recognizable as a list;
+        // e.g. `/known /extra` may be one path, not two absolute paths.
+        let first = match self.files.split_once(' ') {
+            Some((first, second)) => {
+                ensure!(
+                    (first == "~/.ssh/known_hosts"
+                        || first == home.join(".ssh/known_hosts").as_os_str())
+                        && second == format!("{first}2"),
+                    "{MANUAL}"
+                );
+                first
+            }
+            None => &self.files,
+        };
+        ensure!(
+            !first.contains(char::is_whitespace) && !first.contains(char::is_control),
+            "{MANUAL}"
+        );
         let file = match first.strip_prefix("~/") {
             Some(relative) => {
-                ensure!(home.is_absolute(), "{MANUAL}");
+                ensure!(home.is_absolute() && !relative.starts_with('/'), "{MANUAL}");
                 home.join(relative)
             }
-            None => PathBuf::from(first),
+            None => {
+                ensure!(first.starts_with('/'), "{MANUAL}");
+                PathBuf::from(first)
+            }
         };
         let parent = file.parent().context(MANUAL)?;
         let make_parent = home.is_absolute() && parent == home.join(".ssh");
@@ -97,9 +118,18 @@ impl Config {
 }
 
 async fn config(target: &Target, ssh: &OsStr, agent: Option<&Path>) -> Result<Config> {
-    crate::platform::local::require_ssh()?;
     let mut args = target.config_options();
-    args.extend(["-G".into(), "--".into(), target.destination()]);
+    args.extend(["--".into(), target.destination()]);
+    config_for(&args, ssh, agent).await
+}
+
+async fn config_for(
+    args: &[impl AsRef<OsStr>],
+    ssh: &OsStr,
+    agent: Option<&Path>,
+) -> Result<Config> {
+    crate::platform::local::require_ssh()?;
+    let args = std::iter::once(OsStr::new("-G")).chain(args.iter().map(AsRef::as_ref));
     let result = output(ssh, args, agent).await?;
     ensure!(
         result.status.success(),
@@ -107,10 +137,10 @@ async fn config(target: &Target, ssh: &OsStr, agent: Option<&Path>) -> Result<Co
     );
     let text = std::str::from_utf8(&result.stdout)?;
     let get = |name: &str| {
-        text.lines()
+        text.split('\n')
             .find_map(|line| {
                 let (key, value) = line.split_once(' ')?;
-                (key == name).then_some(value.trim())
+                (key == name).then_some(value)
             })
             .filter(|v| !v.is_empty() && *v != "none")
     };
@@ -129,6 +159,25 @@ async fn config(target: &Target, ssh: &OsStr, agent: Option<&Path>) -> Result<Co
         hash: get("hashknownhosts") == Some("yes"),
         files: get("userknownhostsfile").unwrap_or_default().into(),
         proxied: get("proxyjump").is_some() || get("proxycommand").is_some(),
+        trust_options: text
+            .split('\n')
+            .filter(|line| {
+                matches!(
+                    line.split_once(' '),
+                    Some((
+                        "user"
+                            | "globalknownhostsfile"
+                            | "knownhostscommand"
+                            | "revokedhostkeys"
+                            | "checkhostip"
+                            | "verifyhostkeydns"
+                            | "hostkeyalgorithms",
+                        _
+                    ))
+                )
+            })
+            .map(str::to_owned)
+            .collect(),
     })
 }
 
@@ -164,18 +213,21 @@ pub fn changed_warning(stderr: &str) -> String {
                 .find(|word| word.starts_with("SHA256:"))
         })
         .unwrap_or("Fingerprint unavailable.");
-    format!(
-        "SSH host key changed or revoked. Possible attack! {fingerprint} Verify the key with the server administrator. Only after confirming a rotation, replace the old entry in known_hosts by hand and reconnect."
-    )
+    let advice = if stderr.contains(" revoked by file ")
+        || stderr.contains("REVOKED HOST KEY DETECTED")
+    {
+        "The key is revoked. Ask the server administrator to verify the revocation and install a valid key. Do not remove the revocation."
+    } else if stderr.contains("differs from the key for the IP address")
+        || stderr.contains("POSSIBLE DNS SPOOFING DETECTED")
+    {
+        "Verify the hostname, IP address and key with the server administrator before correcting the conflicting known_hosts entry by hand."
+    } else {
+        "Verify the key with the server administrator. Only after confirming a rotation, replace the old entry in known_hosts by hand and reconnect."
+    };
+    format!("SSH host key changed or revoked. Possible attack! {fingerprint} {advice}")
 }
 
-/// None means trusted. Only an explicit unknown-key refusal with a fingerprint
-/// may produce an offer or allow an append. Never run Rex during these checks.
-async fn check(
-    target: &Target,
-    ssh: &OsStr,
-    agent: Option<&Path>,
-) -> Result<Option<(String, String)>> {
+fn check_args(target: &Target) -> Vec<String> {
     let mut args = target.options();
     args.extend([
         "-oClearAllForwardings=yes".into(),
@@ -188,7 +240,33 @@ async fn check(
         target.destination(),
         "true".into(),
     ]);
-    let result = output(ssh, args, agent).await?;
+    args
+}
+
+// Match sessiontype/command can change the trust store. Resolve both exact
+// invocations again on approval; never infer the store from a shell login.
+async fn trust_config(
+    target: &Target,
+    master: &[OsString],
+    ssh: &OsStr,
+    agent: Option<&Path>,
+) -> Result<Config> {
+    let config = config_for(master, ssh, agent).await?;
+    ensure!(
+        config == config_for(&check_args(target), ssh, agent).await?,
+        "SSH checks and the connection use different settings. {MANUAL}"
+    );
+    Ok(config)
+}
+
+/// None means trusted. Only an explicit unknown-key refusal with a fingerprint
+/// may produce an offer or allow an append. Never run Rex during these checks.
+async fn check(
+    target: &Target,
+    ssh: &OsStr,
+    agent: Option<&Path>,
+) -> Result<Option<(String, String)>> {
+    let result = output(ssh, check_args(target), agent).await?;
     if result.status.success() {
         return Ok(None);
     }
@@ -211,9 +289,10 @@ async fn check(
     }
 }
 
-pub async fn scan(target: &Target, agent: Option<&Path>) -> Result<Offer> {
+pub async fn scan(target: &Target, master: Vec<OsString>, agent: Option<&Path>) -> Result<Offer> {
     scan_with(
         target,
+        master,
         &system_tools(),
         &crate::platform::dirs::home(),
         agent,
@@ -223,11 +302,12 @@ pub async fn scan(target: &Target, agent: Option<&Path>) -> Result<Offer> {
 
 async fn scan_with(
     target: &Target,
+    master: Vec<OsString>,
     tools: &Tools<'_>,
     home: &Path,
     agent: Option<&Path>,
 ) -> Result<Offer> {
-    let config = config(target, tools.ssh, agent).await?;
+    let config = trust_config(target, &master, tools.ssh, agent).await?;
     let (file, make_parent) = config.file(home)?;
     // A fresh strict lookup, not a scan or the saved status, grants the offer.
     let (negotiated, expected) = check(target, tools.ssh, agent)
@@ -324,7 +404,8 @@ async fn scan_with(
         fingerprint,
         file,
         target: target.clone(),
-        endpoint: (config.host, config.port),
+        master,
+        config,
         record,
         make_parent,
     })
@@ -346,14 +427,11 @@ async fn trust_with(
     home: &Path,
     agent: Option<&Path>,
 ) -> Result<()> {
-    let config = config(&offer.target, tools.ssh, agent).await?;
+    let config = trust_config(&offer.target, &offer.master, tools.ssh, agent).await?;
     let (file, _) = config.file(home)?;
     ensure!(
-        file == offer.file
-            && config.name() == offer.name
-            && (config.host, config.port) == offer.endpoint
-            && config.hash == offer.record.starts_with("|1|"),
-        "The SSH configuration changed. Disconnect and check again."
+        file == offer.file && config == offer.config && config.name() == offer.name,
+        "The SSH configuration changed. Disconnect and check again. {MANUAL}"
     );
     let (_, fingerprint) = check(&offer.target, tools.ssh, agent)
         .await?
@@ -468,7 +546,14 @@ esac"#,
 
         async fn offer(&self) -> Result<Offer> {
             let target = Target::parse("ssh://tester@alias").unwrap().unwrap();
-            scan_with(&target, &self.tools(), self.dir.path(), None).await
+            scan_with(
+                &target,
+                vec!["tester@alias".into(), "command".into()],
+                &self.tools(),
+                self.dir.path(),
+                None,
+            )
+            .await
         }
 
         async fn trust(&self, offer: &Offer) -> Result<()> {
@@ -601,17 +686,24 @@ esac"#,
     async fn refuses_ambiguous_missing_parent_and_proxy_before_scan() {
         let f = Fixture::new();
         let work = f.dir.path().display();
-        // Both the quoted path and three separate tokens produce this same `ssh -G` line.
+        // A quoted filename and separate filenames can produce the same unquoted `ssh -G` line.
+        let known = f.dir.path().join("known");
+        fs::write(&known, "old key").unwrap();
+        f.config(known.to_str().unwrap(), "");
+        let offer = f.offer().await.unwrap();
+        fs::remove_file(f.dir.path().join("scanned")).unwrap();
         for files in [
+            format!("{work}/known "),
+            format!("{work}/known /extra"),
             format!("{work}/known primary {work}/extra"),
+            format!("{work}/known {work}/primary {work}/extra"),
             format!("{work}/absent/known"),
         ] {
             f.config(&files, "");
             assert_eq!(f.offer().await.unwrap_err().to_string(), MANUAL);
+            assert!(f.trust(&offer).await.is_err());
+            assert_eq!(fs::read_to_string(&known).unwrap(), "old key");
         }
-        f.config(&format!("{work}/known {work}/primary {work}/extra"), "");
-        assert_eq!(f.offer().await.unwrap().file, f.dir.path().join("known"));
-        fs::remove_file(f.dir.path().join("scanned")).unwrap();
         for config in ["proxyjump bastion\n", "proxycommand ssh bastion\n"] {
             f.config(&format!("{work}/known"), config);
             super::config(
@@ -665,9 +757,15 @@ esac"#,
         };
         let agent = f.dir.path().join("agent.sock");
         let target = Target::parse("ssh://tester@alias").unwrap().unwrap();
-        let offer = scan_with(&target, &tools, f.dir.path(), Some(&agent))
-            .await
-            .unwrap();
+        let offer = scan_with(
+            &target,
+            vec!["tester@alias".into(), "command".into()],
+            &tools,
+            f.dir.path(),
+            Some(&agent),
+        )
+        .await
+        .unwrap();
         trust_with(&offer, &tools, f.dir.path(), Some(&agent))
             .await
             .unwrap();

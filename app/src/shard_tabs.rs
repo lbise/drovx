@@ -350,14 +350,24 @@ fn ssh_host_key_confirmation_is_bound_to_the_displayed_offer() {
         std::os::unix::fs::symlink("/usr/bin/ssh-keygen", dir.join("ssh-keygen")).unwrap();
         install::tests::write_program(
             &dir.join("ssh-keyscan"),
-            "#!/bin/sh\necho ignored \"$KEY\"\n",
+            "#!/bin/sh\n[ -f \"$DROVX_TEST_HOST_KEY/empty\" ] || echo ignored \"$KEY\"\n",
         );
         install::tests::write_program(
             &dir.join("ssh"),
             r#"#!/bin/sh
             cd "$DROVX_TEST_HOST_KEY" || exit 1
+            case " $* " in *LogVerbose*)
+                if [ -f legacy ]; then echo 'Bad configuration option: logverbose' >&2; exit 255; fi;;
+            esac
             case " $* " in
-                *" -G "*) printf 'hostname box\nport 2222\nuserknownhostsfile %s/known\n' "$PWD"; exit 0;;
+                *" -G "*)
+                    # Match sessiontype exec, then Match command for the actual master.
+                    file=wrong
+                    case " $* " in
+                        *" -- lab true "*) file=known;;
+                        *" -- lab exec sh -c 'read line' "*) file=known; [ ! -f mismatch ] || file=other;;
+                    esac
+                    printf 'hostname box\nport 2222\nuserknownhostsfile %s/%s\n' "$PWD" "$file"; exit 0;;
                 *" -O forward "*) : > forwarded; exit 0;;
                 *" -F /dev/null "*) printf /remote/agents; exit 0;;
             esac
@@ -369,7 +379,7 @@ fn ssh_host_key_confirmation_is_bound_to_the_displayed_offer() {
                 exit 255
             fi
             if [ ! -f known ]; then
-                echo "debug1: sshconnect.c:verify_host_key():1 (pid=$$): Server host key: ssh-ed25519 $FP" >&2
+                [ -f legacy ] || echo "debug1: sshconnect.c:verify_host_key():1 (pid=$$): Server host key: ssh-ed25519 $FP" >&2
                 echo 'No ED25519 host key is known for [box]:2222 and you have requested strict checking.' >&2
                 echo 'Host key verification failed.' >&2
                 exit 255
@@ -417,6 +427,31 @@ fn ssh_host_key_confirmation_is_bound_to_the_displayed_offer() {
     };
     click(&mut rt, "section-hosts");
     let prompt = |rt: &Runtime<State>| rt.find("accept-key-lab").is_some();
+    let manual = |rt: &Runtime<State>| {
+        let tunnel = rt.state.background["lab"].remote.as_ref().unwrap();
+        tunnel.blocked && tunnel.status.contains("terminal") && !prompt(rt)
+    };
+    fs::write(dir.join("wrong"), "conflicting entry").unwrap();
+    for marker in ["legacy", "empty", "mismatch"] {
+        fs::write(dir.join(marker), "").unwrap();
+        click(&mut rt, "connect-lab");
+        wait(&mut rt, &manual);
+        if marker == "empty" {
+            let status = &rt.state.background["lab"].remote.as_ref().unwrap().status;
+            assert!(status.contains(FP) && status.contains("scan") && !status.contains("Settings"));
+        }
+        click(&mut rt, "connect-lab");
+        fs::remove_file(dir.join(marker)).unwrap();
+        assert!(!known.exists());
+    }
+    click(&mut rt, "connect-lab");
+    wait(&mut rt, &prompt);
+    fs::write(dir.join("mismatch"), "").unwrap();
+    click(&mut rt, "accept-key-lab");
+    wait(&mut rt, &manual);
+    assert!(!known.exists() && !dir.join("other").exists());
+    click(&mut rt, "connect-lab");
+    fs::remove_file(dir.join("mismatch")).unwrap();
     click(&mut rt, "connect-lab");
     wait(&mut rt, &prompt);
     assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some(FP)));
@@ -440,7 +475,17 @@ fn ssh_host_key_confirmation_is_bound_to_the_displayed_offer() {
     wait(&mut rt, &|_| dir.join("forwarded").exists());
     let record = format!("[box]:2222 {KEY}\n");
     assert_eq!(fs::read_to_string(&known).unwrap(), record);
+    assert_eq!(
+        fs::read_to_string(dir.join("wrong")).unwrap(),
+        "conflicting entry"
+    );
     click(&mut rt, "connect-lab");
+    fs::remove_file(dir.join("forwarded")).unwrap();
+    fs::write(dir.join("legacy"), "").unwrap();
+    click(&mut rt, "connect-lab");
+    wait(&mut rt, &|_| dir.join("forwarded").exists());
+    click(&mut rt, "connect-lab");
+    fs::remove_file(dir.join("legacy")).unwrap();
     fs::write(dir.join("changed"), "").unwrap();
     click(&mut rt, "connect-lab");
     wait(&mut rt, &|rt| {

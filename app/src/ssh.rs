@@ -127,8 +127,8 @@ impl Tunnel {
                         send(Update::Status(format!("{e} Retrying…"), None));
                         true
                     }
-                    Err(Failure::Key(log)) => {
-                        match host_key::scan(&config, &log) {
+                    Err(Failure::Key(log, master)) => {
+                        match host_key::scan(&config, &log, master) {
                             Ok(key) => {
                                 send(Update::HostKey(Ok(Prompt::new(&key))));
                                 offer = Some(key);
@@ -225,7 +225,7 @@ fn socket_dir() -> Result<tempfile::TempDir, String> {
 pub fn with_machine<T>(host: &Host, run: impl FnOnce(&dyn Machine) -> Result<T, String>) -> Result<T, String> {
     let tmp = socket_dir()?;
     let remote = Remote(tmp.path());
-    let _master = remote.master(host, None).map_err(host_key::message)?;
+    let _master = remote.master(host, None).map_err(Failure::into_message)?;
     run(&remote)
 }
 
@@ -533,7 +533,7 @@ impl Remote<'_> {
         Ok(())
     }
 
-    fn master(&self, host: &Host, report: Option<UnixStream>) -> Result<Master, String> {
+    fn master(&self, host: &Host, report: Option<UnixStream>) -> Result<Master, Failure> {
         let control = self.0.join("control");
         let _ = std::fs::remove_file(&control);
         let mut cmd = Command::new("ssh");
@@ -559,18 +559,36 @@ impl Remote<'_> {
         const CONFIRM: &str =
             ",clientloop.c:client_status_confirm():*,clientloop.c:client_request_x11():*";
         let command = x11_command(host);
-        let report = report.filter(|_| {
+        // Older OpenSSH clients reject LogVerbose. Probe without reading configuration
+        // or contacting the host; missing diagnostics disable offers, not strict SSH.
+        let diagnostics = Command::new("ssh")
+            .args([
+                "-G",
+                "-F",
+                "/dev/null",
+                rex_client::ssh::LOGIN_LOG,
+                "--",
+                "drovx",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        let report = report.filter(|_| diagnostics).filter(|_| {
             // Match exec can block even in config-only mode. Bound the whole process group.
             Command::new("timeout").args(["-k", "1", "3", "ssh", "-G"]).args(cmd.get_args()).args(port).args(["--", &host.target, &command])
                 .stderr(Stdio::null()).output()
                 .is_ok_and(|out| out.status.success() && out.stdout.split(|b| *b == b'\n').any(|line| line == b"forwardx11 yes"))
         });
-        // Request key and authentication diagnostics, not the environment.
-        let mut verbose = String::from(rex_client::ssh::LOGIN_LOG);
-        if report.is_some() {
-            verbose.push_str(CONFIRM);
+        if diagnostics {
+            let mut verbose = String::from(rex_client::ssh::LOGIN_LOG);
+            if report.is_some() {
+                verbose.push_str(CONFIRM);
+            }
+            cmd.arg(verbose);
         }
-        cmd.arg(verbose).args(port).args(["--", &host.target]);
+        cmd.args(port).args(["--", &host.target]);
         // EOF when drovx exits also ends the master, even on a process::exit.
         let log = self.0.join("ssh.log");
         let err = std::fs::File::create(&log).map_err(|e| e.to_string())?;
@@ -586,7 +604,10 @@ impl Remote<'_> {
         while !control.exists() {
             if master.0.try_wait().map_err(|e| e.to_string())?.is_some() {
                 let bytes = std::fs::read(log).unwrap_or_default();
-                return Err(String::from_utf8_lossy(&bytes).trim().to_owned());
+                return Err(Failure::login(
+                    String::from_utf8_lossy(&bytes).trim().to_owned(),
+                    &cmd,
+                ));
             }
             if start.elapsed() > Duration::from_secs(15) {
                 return Err("SSH timed out.".into());
@@ -599,7 +620,7 @@ impl Remote<'_> {
     fn session(&self, host: &Host, rx: &Receiver<Request>, agents: &mut HashSet<String>, send: &impl Fn(Update)) -> Result<(), Failure> {
         let (reader, writer) = std::env::var_os("DISPLAY").filter(|v| !v.is_empty())
             .and_then(|_| UnixStream::pair().ok()).unzip();
-        let mut master = self.master(host, writer).map_err(Failure::login)?;
+        let mut master = self.master(host, writer)?;
         let x11 = reader.as_ref().and_then(|s| x11_env(s, &mut master.0, &self.0.join("ssh.log")));
         let heartbeat = reader.filter(|_| x11.is_some()).map(|mut stream| {
             // Don't depend on the SSH worker finishing a host install. Dropping
