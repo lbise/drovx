@@ -119,17 +119,8 @@ impl Config {
         };
         let parent = file.parent().context(MANUAL)?;
         let make_parent = home.is_absolute() && parent == home.join(".ssh");
-        ensure!(parent.is_dir() || make_parent, "{FILE_HELP} {MANUAL}");
-        // Check before offering as well as on approval. The append itself still
-        // opens without following links and checks the open file's type.
-        match std::fs::symlink_metadata(&file) {
-            Ok(meta) => ensure!(
-                meta.is_file() && !meta.permissions().readonly(),
-                "{FILE_HELP} {MANUAL}"
-            ),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e).with_context(|| format!("{FILE_HELP} {MANUAL}")),
-        }
+        crate::platform::fs::check_ssh_key_access(&file, make_parent)
+            .with_context(|| format!("{FILE_HELP} {MANUAL}"))?;
         Ok((file, make_parent))
     }
 }
@@ -222,6 +213,13 @@ pub fn presented(stderr: &str) -> Option<(&str, &str)> {
             .starts_with("SHA256:")
             .then_some((algorithm, fingerprint))
     })
+}
+
+/// Two unknown handshakes disagreed; there need not be a saved key to replace.
+pub fn handshake_changed(first: &str, latest: &str) -> String {
+    format!(
+        "SSH host key changed between attempts. Possible attack!\nFirst attempt: {first}\nLatest attempt: {latest}\nVerify the destination and key independently with the server administrator before retrying in a terminal."
+    )
 }
 
 pub fn changed_warning(stderr: &str) -> String {
@@ -458,7 +456,8 @@ async fn trust_with(
         .context("OpenSSH already trusts this host's key.")?;
     ensure!(
         fingerprint == offer.fingerprint,
-        "The SSH host key changed since confirmation. Possible attack! {fingerprint} Verify the new key with the server administrator before reconnecting."
+        "{}",
+        handshake_changed(&offer.fingerprint, &fingerprint)
     );
     crate::platform::fs::append_ssh_key(&offer.file, &offer.record, offer.make_parent)
         .with_context(|| {
@@ -674,6 +673,7 @@ esac"#,
         assert!(f.offer().await.unwrap_err().to_string().contains("differs"));
         let error = f.trust(&offer).await.unwrap_err().to_string();
         assert!(error.contains("Possible attack") && error.contains("SHA256:different"));
+        assert!(error.contains("SHA256:fixture") && error.contains("independently"));
         assert!(!known.exists());
     }
 
@@ -713,6 +713,47 @@ esac"#,
         fs::create_dir(&known).unwrap();
         let reason = f.offer().await.unwrap_err().to_string();
         assert!(reason.contains("UserKnownHostsFile") && reason.contains("terminal"));
+    }
+
+    #[tokio::test]
+    async fn only_offer_when_this_process_can_update_the_store() {
+        // Root can bypass the permission checks this fixture exercises.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let f = Fixture::new();
+        let store = f.dir.path().join("store");
+        fs::create_dir(&store).unwrap();
+        let known = store.join("known");
+        f.config(known.to_str().unwrap(), "");
+        let offer = f.offer().await.unwrap();
+        assert!(!known.exists());
+        fs::write(&known, "old entry").unwrap();
+        // Group bits allow both operations; the owner's bits deny one.
+        for mode in [0o460, 0o260] {
+            fs::set_permissions(&known, fs::Permissions::from_mode(mode)).unwrap();
+            assert!(
+                f.offer()
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("UserKnownHostsFile")
+            );
+            assert!(f.trust(&offer).await.is_err());
+        }
+        fs::set_permissions(&known, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(fs::read_to_string(&known).unwrap(), "old entry");
+        fs::remove_file(&known).unwrap();
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o570)).unwrap();
+        assert!(
+            f.offer()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("UserKnownHostsFile")
+        );
+        assert!(f.trust(&offer).await.is_err());
+        assert!(!known.exists());
     }
 
     #[tokio::test]

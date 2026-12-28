@@ -105,14 +105,30 @@ fn auth_problem(stderr: &str) -> bool {
 /// Request only the negotiated key and public-key authentication diagnostics.
 pub const LOGIN_LOG: &str = "-oLogVerbose=sshconnect.c:verify_host_key():*,sshconnect2.c:userauth_pubkey():*,sshconnect2.c:get_agent_identities():*,sshconnect2.c:input_userauth_pk_ok():*";
 
-pub fn auth_hint(log: &str) -> Option<&'static str> {
+pub fn auth_hint(log: &str) -> Option<String> {
+    // The final methods still required by the server outweigh earlier key attempts.
+    let remaining = log.lines().rev().find_map(|line| {
+        let (_, methods) = line.rsplit_once("Permission denied (")?;
+        Some(methods.split_once(')')?.0)
+    });
+    if let Some(methods) = remaining
+        && methods
+            .split(',')
+            .all(|m| matches!(m, "password" | "keyboard-interactive"))
+    {
+        return Some(format!(
+            "SSH requires an interactive step ({methods}). SSH prompts are disabled in drovx."
+        ));
+    }
     if log
         .lines()
         .any(|line| line.contains("signing failed") && line.contains("agent refused operation"))
     {
-        return Some("SSH agent refused to sign. Unlock the key or confirm access in the agent.");
+        return Some(
+            "SSH agent refused to sign. Unlock the key or confirm access in the agent.".into(),
+        );
     }
-    if !auth_problem(log) && !log.contains("Permission denied (") {
+    if !auth_problem(log) && remaining.is_none() {
         return None;
     }
     // Offering a public key doesn't mean that its private half could sign.
@@ -135,7 +151,7 @@ pub fn auth_hint(log: &str) -> Option<&'static str> {
         "SSH authentication refused. Check the username and authorized public key on the server."
     } else {
         "SSH authentication refused. Check the username, private key and SSH agent. Password prompts are disabled."
-    })
+    }.into())
 }
 
 /// Facts from the last line of the read-only remote lookup. Legacy replies carry

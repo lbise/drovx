@@ -75,7 +75,7 @@ pub(super) fn message(log: String) -> String {
         return "SSH could not verify the host key. Check the certificate and known_hosts in a terminal.".into();
     }
     if let Some(hint) = auth_hint(&log) {
-        return hint.into();
+        return hint;
     }
     if log.contains("No route to host") || log.contains("Network is unreachable") {
         return "No route to the SSH host. Check your network or VPN.".into();
@@ -121,7 +121,7 @@ pub(super) fn scan(
             reason
         })?;
     if fp != offer.fingerprint {
-        return Err(hostkey::changed_warning(log));
+        return Err(hostkey::handshake_changed(fp, &offer.fingerprint));
     }
     Ok(offer)
 }
@@ -179,6 +179,26 @@ fn ssh_discovery_noise_is_not_a_signing_or_identity_failure() {
             "debug1: Offering public key: ED25519\n{noise}\nuser@box: Permission denied (publickey)."
         );
         assert!(message(log).contains("authorized public key"), "{noise}");
+    }
+}
+
+#[test]
+fn ssh_interactive_second_factor_is_not_a_missing_key() {
+    for methods in [
+        "password",
+        "keyboard-interactive",
+        "password,keyboard-interactive",
+    ] {
+        let log = format!(
+            "debug1: agent contains no identities\ndebug1: Offering public key: ED25519\ndebug1: Server accepts key: ED25519\nAuthenticated using publickey with partial success.\nuser@box: Permission denied ({methods})."
+        );
+        let reason = message(log);
+        assert!(
+            reason.contains(methods)
+                && reason.contains("interactive step")
+                && reason.contains("prompts are disabled"),
+            "{reason}"
+        );
     }
 }
 

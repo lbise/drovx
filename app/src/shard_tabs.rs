@@ -380,6 +380,7 @@ fn ssh_host_key_confirmation_is_bound_to_the_displayed_offer() {
                 exit 255
             fi
             if [ ! -f known ]; then
+                if [ -f switch_key ] && [ "$2" = -M ]; then FP=SHA256:first; fi
                 [ -f legacy ] || echo "debug1: sshconnect.c:verify_host_key():1 (pid=$$): Server host key: ssh-ed25519 $FP" >&2
                 echo 'No ED25519 host key is known for [box]:2222 and you have requested strict checking.' >&2
                 echo 'Host key verification failed.' >&2
@@ -434,7 +435,7 @@ fn ssh_host_key_confirmation_is_bound_to_the_displayed_offer() {
     };
     fs::write(dir.join("wrong"), "conflicting entry").unwrap();
     // Strict SSH can report only an unknown name before checking the IP pin.
-    for marker in ["legacy", "empty", "mismatch", "check_ip"] {
+    for marker in ["legacy", "empty", "mismatch", "check_ip", "switch_key"] {
         fs::write(dir.join(marker), "").unwrap();
         click(&mut rt, "connect-lab");
         wait(&mut rt, &manual);
@@ -443,6 +444,11 @@ fn ssh_host_key_confirmation_is_bound_to_the_displayed_offer() {
             assert!(status.contains(FP) && status.contains("scan") && !status.contains("Settings"));
         } else if marker == "check_ip" {
             assert!(status.contains(FP) && status.contains("CheckHostIP"));
+        } else if marker == "switch_key" {
+            assert!(status.contains("First attempt: SHA256:first"));
+            assert!(status.contains(&format!("Latest attempt: {FP}")));
+            assert!(status.contains("Possible attack") && status.contains("independently"));
+            assert!(!status.contains("replace"));
         }
         click(&mut rt, "connect-lab");
         fs::remove_file(dir.join(marker)).unwrap();
