@@ -364,6 +364,7 @@ impl View {
             let replay = r["type"] == "replay" && !self.instance.is_empty() && r["_meta"]["drovx/instance"] == self.instance;
             self.inline.reconnect(replay);
             self.inline.supported = r["_meta"]["drovx/readImage"] == true;
+            self.inline.can_list = r["_meta"]["drovx/listImages"] == true;
         }
         let run = r["_meta"]["drovx/instance"].as_str();
         let new_run = run.is_some_and(|run| run != self.instance);
@@ -864,6 +865,7 @@ impl Conversation {
 
     pub fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
+        self.view.lock().unwrap().inline.reset();
         *self.out.lock().unwrap() = None;
         CONVERSATIONS.lock().unwrap().remove(&self.id);
     }
@@ -1707,9 +1709,7 @@ mod tests {
         writeln!(reply(path), "{}", json!({"id":1,"result":remote})).unwrap();
         let size = || chat.view.lock().unwrap().inline.viewed_size();
         wait("viewer reads remote, not desktop", || size() == Some([32, 32]));
-        chat.news.store(false, Ordering::SeqCst);
-        writeln!(slow, "{}", json!({"id":1,"result":encode(desktop.get_ref())})).unwrap();
-        wait("first selection completed", || chat.news.load(Ordering::SeqCst));
+        assert!(writeln!(slow, "{}", json!({"id":1,"result":encode(desktop.get_ref())})).is_err(), "previous selection cancelled");
         assert_eq!(size(), Some([32, 32]));
         chat.inspect(id(0), None);
         let mut late = reply("renders/front.png");
@@ -1722,16 +1722,12 @@ mod tests {
         let mut before_drop = reply("renders/front.png");
         chat.view.lock().unwrap().inline.disconnect();
         take(json!({"result":{"type":"replay","actions":[],"_meta":{"drovx/instance":"a","drovx/readImage":true}}}));
-        chat.news.store(false, Ordering::SeqCst);
-        writeln!(before_drop, "{}", json!({"id":1,"result":remote})).unwrap();
-        wait("disconnected read completed", || chat.news.load(Ordering::SeqCst));
+        assert!(writeln!(before_drop, "{}", json!({"id":1,"result":remote})).is_err(), "disconnected read cancelled");
         assert_eq!(size(), None);
         chat.inspect(id(0), None);
         let mut late = reply("renders/front.png");
         take(action(7, json!({"type":"drovx/conversationChanged"}), None));
-        chat.news.store(false, Ordering::SeqCst);
-        writeln!(late, "{}", json!({"id":1,"result":remote})).unwrap();
-        wait("old history completed", || chat.news.load(Ordering::SeqCst));
+        assert!(writeln!(late, "{}", json!({"id":1,"result":remote})).is_err(), "old history cancelled");
         assert_eq!(size(), None);
         chat.inspect(id(0), None);
         assert!(requests.try_recv().is_err(), "a previous history cannot start another read");
