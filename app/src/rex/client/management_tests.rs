@@ -103,6 +103,42 @@ fn workspace_keys_follow_sidebar_order_even_with_duplicate_ids_on_different_host
 }
 
 #[test]
+fn disconnected_workspaces_keep_their_numbers_but_never_trap_a_cycle() {
+    if !crate::shard_tabs::isolated() {
+        return;
+    }
+    let (mut rt, rx) = fixture();
+    let s = &mut rt.state;
+    s.rex.model.sessions.truncate(1);
+    s.settings.hosts = crate::ssh::hosts(&json!([{"target":"lab"},{"target":"other"}])).unwrap();
+    for h in &s.settings.hosts {
+        let mut remote = Client::new();
+        remote.remote = Some(crate::ssh::Tunnel::stub(h.clone()));
+        remote.model.connected = h.target == "other";
+        remote.model.sessions = serde_json::from_value(json!([
+            {"session_id":"a","label":"A"}, {"session_id":"b","label":"B"}
+        ]))
+        .unwrap();
+        remote.model.selected = Some("a".into());
+        s.background.insert(h.target.clone(), remote);
+    }
+    leader(&mut rt);
+    press(&mut rt, Key::Text("3".into()), false);
+    assert_eq!(rt.state.rex.target(), "");
+    assert!(rx.is_empty());
+    leader(&mut rt);
+    press(&mut rt, Key::Text("4".into()), false);
+    assert_eq!(rt.state.rex.target(), "other");
+    leader(&mut rt);
+    press(&mut rt, Key::PageUp, false);
+    assert_eq!(rt.state.rex.target(), "");
+    assert!(rt.state.activate("lab"));
+    leader(&mut rt);
+    press(&mut rt, Key::PageDown, false);
+    assert_eq!(rt.state.rex.target(), "other");
+}
+
+#[test]
 fn tab_and_pane_keys_send_rex_layout_requests_but_never_target_hidden_panes() {
     if !crate::shard_tabs::isolated() {
         return;
@@ -193,6 +229,18 @@ fn close_shortcuts_share_the_mouse_confirmations_and_rebinding() {
     press(&mut rt, Key::Escape, false);
     assert!(rt.state.rex.dialog.is_none() && rx.is_empty());
     rt.state.rex.confirm_close = false;
+    rt.state.rex.toggle_settings();
+    press(&mut rt, Key::Function(8), false);
+    assert!(!rt.state.rex.local_active());
+    rt.repeat_key(KeyEvent {
+        key: Key::Function(8),
+        mods: Mods::default(),
+    });
+    rt.frame(0.05);
+    assert!(
+        rx.is_empty(),
+        "holding close must not close the newly exposed Rex tab"
+    );
     press(&mut rt, Key::Function(8), false);
     request(
         &rx,
@@ -230,7 +278,7 @@ fn rename_keeps_the_target_and_agent_marker_and_rejects_stale_requests() {
     let c = &mut rt.state.rex;
     assert_eq!(c.name_edit.text, "Editor");
     c.model.views.get_mut("dev").unwrap().windows[1].focused_block_id = Some("b".into());
-    c.name_edit.text = "drovx agent: fake".into();
+    c.name_edit.text = "drovx agent".into();
     c.accept_dialog();
     assert!(rx.is_empty());
     c.name_edit.text = "  Build  ".into();
@@ -241,23 +289,107 @@ fn rename_keeps_the_target_and_agent_marker_and_rejects_stale_requests() {
         json!({"session_id":"dev", "block_id":"a", "label":"Build"}),
     );
     c.ask_rename_pane();
-    c.name_edit.text = "Review".into();
+    c.name_edit.text = "shell".into();
     c.accept_dialog();
-    request(
-        &rx,
-        "session.set_block_label",
-        json!({"session_id":"dev", "block_id":"b", "label":"drovx agent: Review"}),
-    );
-    c.model.views.get_mut("dev").unwrap().windows[1].layers[0].blocks[1].label =
-        Some("drovx agent: Review".into());
+    assert!(rx.is_empty(), "an agent display name is not a Rex label");
     let tab = &c.snapshot(|_| None)["tabs"][1];
-    assert_eq!(tab["label"], "Review");
+    assert_eq!(tab["label"], "shell");
     assert_eq!(tab["icon"], "robot");
     c.model.views.get_mut("dev").unwrap().windows[1].label = Some("Window notes".into());
     assert_eq!(c.snapshot(|_| None)["tabs"][1]["label"], "Window notes");
     c.ask_rename_pane();
-    assert_eq!(c.name_edit.text, "Review");
+    assert_eq!(c.name_edit.text, "shell");
+    c.name_edit.text = "stale".into();
     c.model.connection_epoch += 1;
     c.accept_dialog();
+    c.ask_rename_pane();
+    assert_eq!(c.name_edit.text, "shell");
     assert!(rx.is_empty());
+}
+
+#[test]
+fn names_that_rex_would_hide_are_rejected_before_saving() {
+    if !crate::shard_tabs::isolated() {
+        return;
+    }
+    let (mut rt, rx) = fixture();
+    let c = &mut rt.state.rex;
+    let window = &mut c.model.views.get_mut("dev").unwrap().windows[1];
+    window.window_id = Some("window:12345678".into());
+    window.label = Some("Project".into());
+    window.focused_block_id = Some("block:12345678".into());
+    window.layers[0].blocks[0].block_id = window.focused_block_id.clone();
+    c.model.views.get_mut("dev").unwrap().active_window_id = Some("window:12345678".into());
+    c.ask_rename_tab();
+    for name in ["Shell", "Window 12345678"] {
+        c.name_edit.text = name.into();
+        c.accept_dialog();
+        assert!(c.dialog.is_some() && rx.is_empty(), "{name}");
+    }
+    c.ask_rename_pane();
+    for name in ["shell", "Block 12345678"] {
+        c.name_edit.text = name.into();
+        c.accept_dialog();
+        assert!(c.dialog.is_some() && rx.is_empty(), "{name}");
+    }
+}
+
+#[test]
+fn only_exact_agent_markers_get_remote_sockets_after_a_rename() {
+    if !crate::shard_tabs::isolated() {
+        return;
+    }
+    let (mut rt, rx) = fixture();
+    let host = crate::ssh::hosts(&json!([{"target":"lab"}]))
+        .unwrap()
+        .remove(0);
+    rt.update(|s, tx| {
+        let c = &mut s.rex;
+        c.remote = Some(crate::ssh::Tunnel::stub(host.clone()));
+        let window = &mut c.model.views.get_mut("dev").unwrap().windows[1];
+        window.layers[0].blocks[0].label = Some("drovx agent: Review".into());
+        *c.host.as_ref().unwrap().model.lock().unwrap() = c.model.clone();
+        c.poll(tx);
+        let remote = c.remote.as_ref().unwrap();
+        assert!(remote.socket("a").is_none());
+        assert!(remote.socket("b").is_some());
+        let tab = &c.snapshot(|_| None)["tabs"][1];
+        assert_eq!(tab["label"], "drovx agent: Review");
+        assert_eq!(tab["icon"], "terminal");
+    });
+    let c = &mut rt.state.rex;
+    c.model.views.get_mut("dev").unwrap().windows[1].focused_block_id = Some("b".into());
+    c.ask_rename_pane();
+    c.name_edit.text = "Review".into();
+    c.accept_dialog();
+    assert!(
+        !rx.try_iter()
+            .any(|cmd| matches!(cmd, HostCommand::Request { .. }))
+    );
+    assert_eq!(
+        c.model.window().unwrap().layers[0].blocks[1]
+            .label
+            .as_deref(),
+        Some("drovx agent")
+    );
+    assert_eq!(c.snapshot(|_| None)["tabs"][1]["label"], "Review");
+    let id = c.agent_id("b");
+    assert_eq!(crate::agent::pane_name(&id).as_deref(), Some("Review"));
+    assert_eq!(
+        crate::agent::pane_name("b"),
+        None,
+        "local block has the same ID"
+    );
+    // A fresh client on the same host restores the local name, not a modified marker.
+    let mut reopened = Client::new();
+    reopened.remote = Some(crate::ssh::Tunnel::stub(host));
+    reopened.host = c.host.take();
+    *reopened.host.as_ref().unwrap().model.lock().unwrap() = c.model.clone();
+    rt.update(|_, tx| {
+        reopened.poll(tx);
+    });
+    assert!(reopened.remote.as_ref().unwrap().socket("b").is_some());
+    assert_eq!(reopened.snapshot(|_| None)["tabs"][1]["label"], "Review");
+    crate::agent::forget(&id);
+    assert!(crate::agent::pane_name(&id).is_none());
 }

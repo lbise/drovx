@@ -738,11 +738,35 @@ fn read_whereabouts(id: &str) -> Option<(Option<String>, String)> {
     Some((w["conversation"].as_str().map(str::to_owned), w["cwd"].as_str()?.to_owned()))
 }
 
-/// Forgets what drovx keeps of the agent pane `id` (its pane is gone): its draft, and the
-/// conversation it was on.
+/// A local display name, independent of the exact Rex marker shared with other clients.
+fn name_path(id: &str) -> std::io::Result<PathBuf> {
+    if id.contains('/') {
+        return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+    }
+    Ok(whereabouts_path(id).with_extension("name"))
+}
+
+pub fn pane_name(id: &str) -> Option<String> {
+    std::fs::read_to_string(name_path(id).ok()?).ok()
+}
+
+pub fn save_pane_name(id: &str, name: &str) -> std::io::Result<()> {
+    let path = name_path(id)?;
+    let dir = path.parent().unwrap();
+    std::fs::create_dir_all(dir)?;
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    file.write_all(name.as_bytes())?;
+    file.persist(path)?;
+    Ok(())
+}
+
+/// Forgets the draft, conversation and local display name when the pane is gone.
 pub fn forget(id: &str) {
     let _ = std::fs::remove_file(draft_path(id));
     let _ = std::fs::remove_file(whereabouts_path(id));
+    if let Ok(path) = name_path(id) {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 impl Conversation {

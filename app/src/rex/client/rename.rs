@@ -6,6 +6,7 @@ pub struct Rename {
     session: String,
     epoch: u64,
     target: Target,
+    pub(super) save_failed: bool,
 }
 
 enum Target {
@@ -14,12 +15,15 @@ enum Target {
     Pane { block: String, agent: bool },
 }
 
-/// Remote socket forwarding depends on the agent marker surviving a rename.
-pub(super) fn agent_name(label: &str) -> Option<&str> {
-    match label.strip_prefix(LABEL)? {
-        "" => Some(""),
-        rest => rest.strip_prefix(": "),
-    }
+/// The snapshot and the dialog must agree about which Rex labels won't be shown.
+pub(super) fn default_tab_name(label: &str, id: &str) -> bool {
+    label.is_empty()
+        || label == super::DEFAULT_TAB_LABEL
+        || super::generated_label(label, "Window ", Some(id))
+}
+
+pub(super) fn default_pane_name(label: &str, id: Option<&str>) -> bool {
+    label.is_empty() || label == "shell" || super::generated_label(label, "Block ", id)
 }
 
 impl Client {
@@ -34,6 +38,7 @@ impl Client {
             session,
             epoch: self.model.connection_epoch,
             target,
+            save_failed: false,
         })));
     }
 
@@ -73,15 +78,16 @@ impl Client {
         else {
             return;
         };
-        let label = pane.label.as_deref().unwrap_or_default();
-        let name = agent_name(label);
+        let agent = pane.label.as_deref() == Some(LABEL);
+        let name = if agent {
+            self.agent_names.get(&block).and_then(Option::as_deref)
+        } else {
+            pane.label.as_deref()
+        };
         self.rename(
             session,
-            Target::Pane {
-                block,
-                agent: name.is_some(),
-            },
-            name.unwrap_or(label).to_owned(),
+            Target::Pane { block, agent },
+            name.unwrap_or_default().to_owned(),
         );
     }
 }
@@ -99,10 +105,13 @@ impl Rename {
         match &self.target {
             Target::Workspace => model.sessions.iter().any(|s| s.session_id == self.session),
             Target::Tab(id) => tabs.any(|w| w.window_id.as_ref() == Some(id)),
-            Target::Pane { block, .. } => tabs
+            Target::Pane { block, agent } => tabs
                 .flat_map(|w| &w.layers)
                 .flat_map(|l| &l.blocks)
-                .any(|b| b.block_id.as_ref() == Some(block)),
+                .any(|b| {
+                    b.block_id.as_ref() == Some(block)
+                        && (b.label.as_deref() == Some(LABEL)) == *agent
+                }),
         }
     }
 
@@ -126,24 +135,31 @@ impl Rename {
         if name.chars().any(char::is_control) {
             return Err("Remove control characters from the name.");
         }
-        let label = match self.target {
-            Target::Pane { agent: true, .. } => format!("{LABEL}: {name}"),
-            Target::Pane { agent: false, .. } if agent_name(name).is_some() => {
-                return Err("That name is reserved for agent panes.");
-            }
-            _ => name.to_owned(),
-        };
-        if label.chars().count() > 128 {
-            return Err(if matches!(self.target, Target::Pane { agent: true, .. }) {
-                "Use 115 characters or fewer for an agent pane."
-            } else {
-                "Use 128 characters or fewer."
-            });
+        if name.chars().count() > 128 {
+            return Err("Use 128 characters or fewer.");
         }
-        Ok(label)
+        match &self.target {
+            Target::Tab(id) if default_tab_name(name, id) => {
+                Err("That's the default tab label. Choose another name.")
+            }
+            Target::Pane { agent: false, .. } if name == LABEL => {
+                Err("That name is reserved for agent panes.")
+            }
+            Target::Pane {
+                block,
+                agent: false,
+            } if default_pane_name(name, Some(block)) => {
+                Err("That's the default pane label. Choose another name.")
+            }
+            _ => Ok(name.to_owned()),
+        }
     }
 
-    pub(super) fn command(&self, label: String) -> HostCommand {
+    pub(super) fn apply(
+        &self,
+        client: &mut Client,
+        label: String,
+    ) -> std::io::Result<Option<HostCommand>> {
         let mut payload = json!({"session_id": self.session, "label": label});
         let method = match &self.target {
             Target::Workspace => "session.set_label",
@@ -151,14 +167,22 @@ impl Rename {
                 payload["window_id"] = json!(id);
                 "session.set_window_label"
             }
-            Target::Pane { block, .. } => {
+            Target::Pane { block, agent: true } => {
+                crate::agent::save_pane_name(&client.agent_id(block), &label)?;
+                client.agent_names.insert(block.clone(), Some(label));
+                return Ok(None);
+            }
+            Target::Pane {
+                block,
+                agent: false,
+            } => {
                 payload["block_id"] = json!(block);
                 "session.set_block_label"
             }
         };
-        HostCommand::Request {
+        Ok(Some(HostCommand::Request {
             method: method.into(),
             payload,
-        }
+        }))
     }
 }

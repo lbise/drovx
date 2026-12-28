@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 mod management_tests;
 mod rename;
 mod shards;
-use rename::{Rename, agent_name};
+use rename::Rename;
 pub use shards::Arrangement;
 use shards::LocalTabs;
 
@@ -108,6 +108,8 @@ pub struct Client {
     pub dialog: Option<Dialog>,
     // Rune can write back to the field after the key that closed the dialog.
     name_edit: TextEdit,
+    /// This host's agent block IDs. Cache missing names too, so terminal updates never reread them.
+    agent_names: HashMap<String, Option<String>>,
     /// Closing a pane asks first (the settings' `confirm_close`).
     pub confirm_close: bool,
     navigation: u64,
@@ -163,6 +165,7 @@ impl Client {
             drag: None,
             dialog: None,
             name_edit: TextEdit::default(),
+            agent_names: HashMap::new(),
             confirm_close: true,
             navigation: 0,
             local: LocalTabs::default(),
@@ -322,11 +325,20 @@ impl Client {
             t.cache_images(self.images.as_ref());
             t.resize_if_owner(cell);
         }
-        // Remote panes advertise themselves by label. Preserve forwards during a reconnect.
-        if let Some(remote) = &mut self.remote && model.connected {
+        // Only the exact marker requests a socket. Preserve forwards during a reconnect.
+        if model.connected {
             let blocks = model.views.values().flat_map(|v| &v.windows).flat_map(|w| &w.layers).flat_map(|l| &l.blocks);
-            let agents = blocks.filter(|b| b.label.as_deref().and_then(agent_name).is_some()).filter_map(|b| b.block_id.clone());
-            remote.forward(agents.collect());
+            let agents: HashSet<_> = blocks.filter(|b| b.label.as_deref() == Some(crate::agent::LABEL)).filter_map(|b| b.block_id.clone()).collect();
+            self.agent_names.retain(|block, _| agents.contains(block));
+            for block in &agents {
+                if !self.agent_names.contains_key(block) {
+                    let name = crate::agent::pane_name(&self.agent_id(block));
+                    self.agent_names.insert(block.clone(), name);
+                }
+            }
+            if let Some(remote) = &mut self.remote {
+                remote.forward(agents);
+            }
         }
         if let Some(Dialog::Rename(rename)) = &self.dialog && !rename.valid(&model)
         {
@@ -702,12 +714,19 @@ impl Client {
         let command = match dialog {
             Dialog::Shards { .. } => None,
             Dialog::Close { command, epoch, .. } => epoch.is_none_or(|e| e == self.model.connection_epoch).then_some(command),
-            Dialog::Rename(ref rename) if rename.valid(&self.model) => {
+            Dialog::Rename(mut rename) if rename.valid(&self.model) => {
                 let Ok(label) = rename.name(&self.name_edit.text) else {
-                    self.dialog = Some(dialog);
+                    self.dialog = Some(Dialog::Rename(rename));
                     return None;
                 };
-                Some(rename.command(label))
+                match rename.apply(self, label) {
+                    Ok(command) => command,
+                    Err(_) => {
+                        rename.save_failed = true;
+                        self.set_dialog(Some(Dialog::Rename(rename)));
+                        return None;
+                    }
+                }
             }
             Dialog::Rename(_) => None,
         };
@@ -758,16 +777,19 @@ impl Client {
                 let block = pane.and_then(|b| b.block_id.as_deref());
                 let title = block.and_then(|b| agent(&self.agent_id(b)));
                 let pane_label = pane.and_then(|b| b.label.as_deref());
-                let agent = pane_label.and_then(agent_name);
-                let (name, icon) = if title.is_some() || agent.is_some() {
+                let marked = pane_label == Some(crate::agent::LABEL);
+                let (name, icon) = if title.is_some() || marked {
                     ("Agent", "robot")
                 } else {
                     terminal_label(block.and_then(|b| m.programs.get(b)).map(String::as_str))
                 };
                 // Explicit tab name first, then the focused pane's name, then its program.
-                let pane_name = agent.or(pane_label).filter(|l| !l.is_empty() && *l != "shell" && !generated_label(l, "Block ", block));
-                let label = w.label.as_deref().filter(|l| !l.is_empty() && *l != DEFAULT_TAB_LABEL && !generated_label(l, "Window ", Some(&id)))
-                    .or(pane_name).unwrap_or(name);
+                let pane_name = if marked {
+                    block.and_then(|b| self.agent_names.get(b)?.as_deref())
+                } else {
+                    pane_label.filter(|l| !rename::default_pane_name(l, block))
+                };
+                let label = w.label.as_deref().filter(|l| !rename::default_tab_name(l, &id)).or(pane_name).unwrap_or(name);
                 Some(json!({ "id": id, "label": label, "icon": icon, "title": title, "picked": current == Some(id.as_str()), "status": self.status_of(&id).name() }))
             })
             .collect();
@@ -830,7 +852,8 @@ impl State {
             A::NewTab => c.new_tab(),
             A::RenameTab => c.ask_rename_tab(),
             A::CloseTab => {
-                if let Some(id) = c.current_tab() {
+                // Holding a direct binding must not close the tab just exposed by the first press.
+                if !tx.key_repeat() && let Some(id) = c.current_tab() {
                     c.close_tab(id.to_owned());
                 }
             }
@@ -1037,7 +1060,8 @@ pub fn dialog(s: &State, dialog: &Dialog) -> El {
                     .border(1., t.c(if edit.focused { "accent" } else { "border" })).child(input),
             );
             let name = target.name(&edit.text);
-            if let Err(message) = name {
+            let error = name.as_ref().err().copied().or_else(|| target.save_failed.then_some("Could not save the pane name locally. Try again."));
+            if let Some(message) = error {
                 field = field.child(text(message).font(small(s)).color(t.c("danger")).w_full().wrap());
             }
             let rename = button("Rename", "Enter", "accent-text", "accent-text").fill(t.c("accent"))
@@ -1324,7 +1348,7 @@ fn pane(s: &State, p: &Placement, aw: f32, ah: f32, outlined: bool) -> El {
     }
     // An agent pane whose host never served its socket and has exited: it could not start, and
     // its terminal shows what it said.
-    let labelled = c.model.window().into_iter().flat_map(|w| &w.layers).flat_map(|l| &l.blocks).any(|b| b.block_id.as_deref() == Some(p.block.as_str()) && b.label.as_deref().and_then(agent_name).is_some());
+    let labelled = c.model.window().into_iter().flat_map(|w| &w.layers).flat_map(|l| &l.blocks).any(|b| b.block_id.as_deref() == Some(p.block.as_str()) && b.label.as_deref() == Some(crate::agent::LABEL));
     if labelled && term.status().status.starts_with("Process exited") {
         let words = "The agent host did not start: what it said is above. Close this pane, and start a new agent once it is fixed.";
         card = card.child(

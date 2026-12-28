@@ -117,19 +117,22 @@ impl State {
     pub fn navigate_workspace(&mut self, action: crate::keymap::Action) {
         use crate::keymap::Action::*;
         let workspaces: Vec<_> = self.sidebar_hosts().flat_map(|(client, _)| {
-            client.model.sessions.iter().map(move |s| (client.target(), s.session_id.as_str()))
+            client.model.sessions.iter().map(move |s| (client, s.session_id.as_str()))
         }).collect();
-        if workspaces.is_empty() { return; }
-        let current = workspaces.iter().position(|&(host, id)| host == self.rex.target() && self.rex.model.selected.as_deref() == Some(id));
-        let count = workspaces.len();
-        let index = match action {
-            NextWorkspace => current.map_or(0, |i| (i + 1) % count),
-            PreviousWorkspace => current.map_or(count - 1, |i| (i + count - 1) % count),
-            GoWorkspace(n @ 1..=9) => usize::from(n) - 1,
+        // Cached sessions keep their sidebar positions, but Rex rejects navigation while reconnecting.
+        let destination = match action {
+            GoWorkspace(n @ 1..=9) => workspaces.get(usize::from(n) - 1).filter(|(c, _)| c.model.connected),
+            NextWorkspace | PreviousWorkspace => {
+                let current = workspaces.iter().position(|&(c, id)| c.target() == self.rex.target() && self.rex.model.selected.as_deref() == Some(id));
+                let next = action == NextWorkspace;
+                let (before, after) = workspaces.split_at(current.map_or(0, |i| i + usize::from(next)));
+                let mut cycle = after.iter().chain(before).filter(|(c, _)| c.model.connected);
+                if next { cycle.next() } else { cycle.next_back() }
+            }
             _ => return,
         };
-        let Some(&(target, session)) = workspaces.get(index) else { return };
-        let (target, session) = (target.to_owned(), session.to_owned());
+        let Some(&(client, session)) = destination else { return };
+        let (target, session) = (client.target().to_owned(), session.to_owned());
         if self.activate(&target) {
             self.rex.show(session, None);
         }
