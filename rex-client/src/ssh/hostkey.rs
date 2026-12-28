@@ -11,6 +11,7 @@ use std::{
 
 pub const MANUAL: &str =
     "Verify the host key independently, then connect once with ssh in a terminal.";
+const FILE_HELP: &str = "Set UserKnownHostsFile to a writable regular file, not a symlink.";
 
 #[derive(Clone, Debug)]
 pub struct Offer {
@@ -66,6 +67,7 @@ struct Config {
     hash: bool,
     files: String,
     proxied: bool,
+    check_host_ip: bool,
     trust_options: Vec<String>,
 }
 
@@ -82,6 +84,11 @@ impl Config {
 
     fn file(&self, home: &Path) -> Result<(PathBuf, bool)> {
         ensure!(!self.proxied, "{MANUAL}");
+        // A strict unknown-name refusal can precede a conflicting IP check.
+        ensure!(
+            !self.check_host_ip,
+            "CheckHostIP requires verifying the hostname and IP address together. {MANUAL}"
+        );
         // ssh -G drops quotes. Only the standard pair is recognizable as a list;
         // e.g. `/known /extra` may be one path, not two absolute paths.
         let first = match self.files.split_once(' ') {
@@ -106,13 +113,23 @@ impl Config {
                 home.join(relative)
             }
             None => {
-                ensure!(first.starts_with('/'), "{MANUAL}");
+                ensure!(first.starts_with('/'), "{FILE_HELP} {MANUAL}");
                 PathBuf::from(first)
             }
         };
         let parent = file.parent().context(MANUAL)?;
         let make_parent = home.is_absolute() && parent == home.join(".ssh");
-        ensure!(parent.is_dir() || make_parent, "{MANUAL}");
+        ensure!(parent.is_dir() || make_parent, "{FILE_HELP} {MANUAL}");
+        // Check before offering as well as on approval. The append itself still
+        // opens without following links and checks the open file's type.
+        match std::fs::symlink_metadata(&file) {
+            Ok(meta) => ensure!(
+                meta.is_file() && !meta.permissions().readonly(),
+                "{FILE_HELP} {MANUAL}"
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("{FILE_HELP} {MANUAL}")),
+        }
         Ok((file, make_parent))
     }
 }
@@ -142,7 +159,7 @@ async fn config_for(
                 let (key, value) = line.split_once(' ')?;
                 (key == name).then_some(value)
             })
-            .filter(|v| !v.is_empty() && *v != "none")
+            .filter(|v| !v.is_empty())
     };
     ensure!(
         !matches!(get("stricthostkeychecking"), Some("no" | "false" | "off")),
@@ -158,7 +175,11 @@ async fn config_for(
         alias: get("hostkeyalias").map(str::to_owned),
         hash: get("hashknownhosts") == Some("yes"),
         files: get("userknownhostsfile").unwrap_or_default().into(),
-        proxied: get("proxyjump").is_some() || get("proxycommand").is_some(),
+        // `none` disables a proxy, but is a literal HostKeyAlias.
+        proxied: ["proxyjump", "proxycommand"]
+            .iter()
+            .any(|key| get(key).is_some_and(|value| value != "none")),
+        check_host_ip: !matches!(get("checkhostip"), Some("no" | "false" | "off")),
         trust_options: text
             .split('\n')
             .filter(|line| {
@@ -169,7 +190,6 @@ async fn config_for(
                             | "globalknownhostsfile"
                             | "knownhostscommand"
                             | "revokedhostkeys"
-                            | "checkhostip"
                             | "verifyhostkeydns"
                             | "hostkeyalgorithms",
                         _
@@ -441,7 +461,12 @@ async fn trust_with(
         "The SSH host key changed since confirmation. Possible attack! {fingerprint} Verify the new key with the server administrator before reconnecting."
     );
     crate::platform::fs::append_ssh_key(&offer.file, &offer.record, offer.make_parent)
-        .with_context(|| format!("Couldn't append the key to {}", offer.file.display()))?;
+        .with_context(|| {
+            format!(
+                "Couldn't append the key to {}. {FILE_HELP} {MANUAL}",
+                offer.file.display()
+            )
+        })?;
     if check(&offer.target, tools.ssh, agent)
         .await
         .with_context(|| {
@@ -502,7 +527,9 @@ if [ -f recognized ] && grep -qs 'ssh-ed25519 cGlu' .ssh/known_hosts known; then
   echo 'none tester'; exit 0
 fi
 echo "debug1: sshconnect.c:verify_host_key():1 (pid=$$): Server host key: ssh-ed25519 SHA256:$(cat fingerprint 2>/dev/null || echo fixture)" >&2
-echo 'No ED25519 host key is known for fixture and you have requested strict checking.' >&2
+name=fixture
+grep -qx 'hostkeyalias none' config && name=none
+echo "No ED25519 host key is known for $name and you have requested strict checking." >&2
 echo 'Host key verification failed.' >&2
 exit 255"#,
             );
@@ -540,7 +567,7 @@ esac"#,
 
         fn config(&self, files: &str, extra: &str) {
             fs::write(self.dir.path().join("config"), format!(
-                "hostname parsed.example\nport 2201\nstricthostkeychecking ask\nuserknownhostsfile {files}\n{extra}"
+                "hostname parsed.example\nport 2201\nstricthostkeychecking ask\ncheckhostip no\nuserknownhostsfile {files}\n{extra}"
             )).unwrap();
         }
 
@@ -619,6 +646,25 @@ esac"#,
     }
 
     #[tokio::test]
+    async fn host_key_alias_none_is_a_literal_name() {
+        let f = Fixture::new();
+        let known = f.dir.path().join("known");
+        f.config(
+            known.to_str().unwrap(),
+            "hostkeyalias none\nproxycommand none\n",
+        );
+        fs::write(&known, "[parsed.example]:2201 old entry\n").unwrap();
+        fs::write(f.dir.path().join("recognized"), "").unwrap();
+        let offer = f.offer().await.unwrap();
+        assert_eq!(offer.name, "none");
+        f.trust(&offer).await.unwrap();
+        assert_eq!(
+            fs::read_to_string(known).unwrap(),
+            "[parsed.example]:2201 old entry\nnone ssh-ed25519 cGlu\n"
+        );
+    }
+
+    #[tokio::test]
     async fn rejects_a_different_scan_or_a_new_unknown_key_at_confirmation() {
         let f = Fixture::new();
         let known = f.dir.path().join("known");
@@ -652,8 +698,21 @@ esac"#,
         let other = f.dir.path().join("other");
         fs::write(&other, "untouched").unwrap();
         std::os::unix::fs::symlink(&other, &known).unwrap();
-        assert!(f.trust(&offer).await.is_err());
+        for error in [
+            f.offer().await.unwrap_err(),
+            f.trust(&offer).await.unwrap_err(),
+        ] {
+            let reason = format!("{error:#}");
+            assert!(
+                reason.contains("UserKnownHostsFile") && reason.contains("terminal"),
+                "{reason}"
+            );
+        }
         assert_eq!(fs::read_to_string(other).unwrap(), "untouched");
+        fs::remove_file(&known).unwrap();
+        fs::create_dir(&known).unwrap();
+        let reason = f.offer().await.unwrap_err().to_string();
+        assert!(reason.contains("UserKnownHostsFile") && reason.contains("terminal"));
     }
 
     #[tokio::test]
@@ -700,7 +759,7 @@ esac"#,
             format!("{work}/absent/known"),
         ] {
             f.config(&files, "");
-            assert_eq!(f.offer().await.unwrap_err().to_string(), MANUAL);
+            assert!(f.offer().await.unwrap_err().to_string().contains(MANUAL));
             assert!(f.trust(&offer).await.is_err());
             assert_eq!(fs::read_to_string(&known).unwrap(), "old key");
         }

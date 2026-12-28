@@ -168,6 +168,21 @@ fn ssh_security_refusals_pause_without_offering_a_key() {
 }
 
 #[test]
+fn ssh_discovery_noise_is_not_a_signing_or_identity_failure() {
+    let binding = "debug1: get_agent_identities: ssh_agent_bind_hostkey: agent refused operation";
+    assert_eq!(auth_hint(binding), None);
+    for noise in [
+        binding,
+        "debug3: sshconnect2.c:load_identity_file():1 (pid=1): no such identity: id_rsa: No such file or directory",
+    ] {
+        let log = format!(
+            "debug1: Offering public key: ED25519\n{noise}\nuser@box: Permission denied (publickey)."
+        );
+        assert!(message(log).contains("authorized public key"), "{noise}");
+    }
+}
+
+#[test]
 fn ssh_failures_distinguish_missing_credentials_from_a_refusal_or_network_failure() {
     for (detail, expected) in [
         (
@@ -208,6 +223,10 @@ fn ssh_failures_distinguish_missing_credentials_from_a_refusal_or_network_failur
         ),
         (
             "debug1: Offering public key: ED25519\nLoad key /id: bad permissions",
+            "IdentityFile",
+        ),
+        (
+            "debug1: Offering public key: ED25519\nno such identity: configured: No such file or directory",
             "IdentityFile",
         ),
         ("", "authentication refused"),
