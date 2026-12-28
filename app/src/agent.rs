@@ -1457,6 +1457,43 @@ mod tests {
     }
 
     #[test]
+    fn large_tool_snapshot_survives_decode_and_the_next_action() {
+        use ahp_types::state::{ToolCallState, ToolResultContent};
+
+        const SIZE: usize = 8 * 1024 * 1024;
+        let lines = {
+            let mut msg = snapshot();
+            let snap = &mut msg["result"]["snapshot"];
+            snap["state"] = json!(working().chat);
+            let parts = &mut snap["state"]["activeTurn"]["responseParts"];
+            parts[1]["toolCall"]["content"][0]["text"] = Value::String("x".repeat(SIZE));
+            parts[2]["toolCall"]["content"][0]["data"] = Value::String("YWJj".repeat(SIZE / 4));
+            snap["fromSeq"] = json!(40);
+            let complete = action(41, json!({"type":"chat/turnComplete","turnId":"t1","duration":5}), None);
+            format!("{msg}\n{complete}")
+        };
+        let conv = Conversation::recorded("test-large-tool-snapshot", &lines).unwrap();
+        {
+            let v = conv.view.lock().unwrap();
+            assert_eq!(v.seq, 41);
+            let chat = v.chat.as_ref().unwrap();
+            assert!(chat.active_turn.is_none());
+            let parts = &chat.turns[0].response_parts;
+            let output = |i: usize| {
+                let ResponsePart::ToolCall(part) = &parts[i] else { panic!("missing tool call") };
+                let ToolCallState::Completed(call) = &part.tool_call else { panic!("missing result") };
+                &call.content.as_ref().unwrap()[0]
+            };
+            let ToolResultContent::Text(text) = output(1) else { panic!("missing text") };
+            let ToolResultContent::EmbeddedResource(image) = output(2) else { panic!("missing image") };
+            assert_eq!((text.text.len(), image.data.len()), (SIZE, SIZE));
+            assert!(text.text.bytes().all(|b| b == b'x'));
+            assert!(image.data.as_bytes().chunks(4).all(|chunk| chunk == b"YWJj"));
+        }
+        conv.close();
+    }
+
+    #[test]
     fn the_work_line_counts_the_steps_by_kind_and_names_the_one_running() {
         let mut v = working();
         let d = v.describe("x");
