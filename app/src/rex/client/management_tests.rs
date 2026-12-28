@@ -1,5 +1,6 @@
 use super::*;
-use rune::{Key, Runtime};
+use keys::Action::{Press, Release, Repeat};
+use rune::{Key, PhysicalKeyCode as Code, Runtime};
 
 fn fixture() -> (Runtime<State>, flume::Receiver<HostCommand>) {
     let size = (1000., 600.);
@@ -54,6 +55,26 @@ fn repeat(rt: &mut Runtime<State>, key: Key) {
         key,
         mods: Mods::default(),
     });
+    rt.frame(0.05);
+}
+
+fn physical(rt: &mut Runtime<State>, code: Code, key: Key, action: keys::Action, shift: bool) {
+    let mods = Mods {
+        shift,
+        ..Default::default()
+    };
+    rt.physical_key_input(
+        rune::PhysicalInput::Key {
+            key: code,
+            mods,
+            pressed: !matches!(action, Release),
+            repeat: matches!(action, Repeat),
+            text: None,
+            consumed_mods: Default::default(),
+        },
+        KeyEvent { key, mods },
+        None,
+    );
     rt.frame(0.05);
 }
 
@@ -189,6 +210,57 @@ fn held_workspace_jump_cannot_close_a_remote_pane() {
         &rx,
         "block.close",
         json!({"session_id":"dev", "block_id":"a"}),
+    );
+}
+
+#[test]
+fn capture_survives_an_overlapping_local_close_on_ssh() {
+    if !crate::shard_tabs::isolated() {
+        return;
+    }
+    let (mut rt, _local) = fixture();
+    let rx = jump_from_settings(&mut rt, Key::Text("2".into()));
+    rt.state.keymap = keymap::Keymap::build(&json!({
+        "app.settings":"leader+f8", "pane.close":"f8", "tab.close":"[NumLock]"
+    }));
+    leader(&mut rt);
+    physical(&mut rt, Code::F8, Key::Function(8), Press, false);
+    assert!(rt.state.rex.settings_active());
+    physical(&mut rt, Code::NumLock, Key::NumLock, Press, false);
+    physical(&mut rt, Code::NumLock, Key::NumLock, Release, false);
+    assert!(!rt.state.rex.local_active());
+    assert!(rx.is_empty());
+    physical(&mut rt, Code::F8, Key::Function(8), Repeat, false);
+    assert!(rx.is_empty(), "held F8 reached the exposed SSH pane");
+    physical(&mut rt, Code::F8, Key::Function(8), Release, false);
+    physical(&mut rt, Code::F8, Key::Function(8), Press, false);
+    request(
+        &rx,
+        "block.close",
+        json!({"session_id":"dev", "block_id":"a"}),
+    );
+}
+
+#[test]
+fn capture_never_starts_on_a_shifted_resize_repeat() {
+    if !crate::shard_tabs::isolated() {
+        return;
+    }
+    let (mut rt, rx) = fixture();
+    rt.state.rex.confirm_close = false;
+    rt.state.keymap = keymap::Keymap::build(&json!({
+        "pane.resize_right":"f9", "tab.close":"shift+f9"
+    }));
+    physical(&mut rt, Code::F9, Key::Function(9), Press, false);
+    assert!(
+        matches!(rx.try_recv(), Ok(HostCommand::Request {method, ..}) if method == "session.resize_pane")
+    );
+    physical(&mut rt, Code::F9, Key::Function(9), Repeat, true);
+    assert!(rx.is_empty(), "shifted repeat closed a tab");
+    physical(&mut rt, Code::F9, Key::Function(9), Repeat, false);
+    assert!(
+        matches!(rx.try_recv(), Ok(HostCommand::Request {method, ..}) if method == "session.resize_pane"),
+        "resize stopped after releasing Shift"
     );
 }
 

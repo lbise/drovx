@@ -84,8 +84,8 @@ pub struct State {
     toast: Option<(String, f64)>,
     /// The leader was pressed: the next key is a leader sequence's (`keymap.rs`).
     pub leader: bool,
-    /// A matched leader action or direct tab close owns its repeats even if focus moves.
-    captured_key: Option<(Option<rune::PhysicalKeyCode>, rune::Key)>,
+    /// A second shortcut need not stop the first key repeating, even across focus changes.
+    captured_keys: Vec<(Option<rune::PhysicalKeyCode>, rune::Key)>,
 }
 
 /// An agent pane: its conversation with the agent host, and the chat (a built-in shard).
@@ -379,7 +379,7 @@ fn init() -> State {
         links: Default::default(),
         toast: None,
         leader: false,
-        captured_key: None,
+        captured_keys: Vec::new(),
     };
     s.rex.restyle(s.settings.font_size, s.looks.for_dark(s.dark));
     s.rex.confirm_close = s.settings.confirm_close;
@@ -899,14 +899,14 @@ fn focused_chat(s: &State) -> Option<std::sync::Arc<agent::Conversation>> {
 fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let input = keymap::Input { event: ev, code: tx.physical_key(), base: tx.key_base() };
     // Match the physical key across modifier changes, or the logical key for scripted input.
-    if s.captured_key.as_ref().is_some_and(|(code, key)| match (*code, input.code) {
+    if let Some(i) = s.captured_keys.iter().position(|(code, key)| match (*code, input.code) {
         (Some(held), Some(pressed)) => held == pressed,
         _ => key == &ev.key,
     }) {
         if tx.key_repeat() {
             return true;
         }
-        s.captured_key = None;
+        s.captured_keys.swap_remove(i);
     }
     // Don't run window shortcuts behind Rune's modal.
     if s.rex.dialog.is_some() || focused_chat(s).is_some_and(|chat| chat.fullscreen()) {
@@ -928,6 +928,12 @@ fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.only.is_some() {
         return false;
     }
+    // A modifier change can make a repeat match a shortcut that wasn't pressed.
+    let mut capture_press = || {
+        if !tx.key_repeat() {
+            s.captured_keys.push((input.code, ev.key.clone()));
+        }
+    };
     let modifier = matches!(ev.key, rune::Key::Modifier { .. });
     if s.leader {
         if modifier {
@@ -938,7 +944,7 @@ fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             // The leader twice: the pane gets the leader.
             s.key(ev, None, tx);
         } else if let Some(action) = s.keymap.after_leader(&input) {
-            s.captured_key = Some((input.code, ev.key.clone()));
+            capture_press();
             s.key(ev, Some(action), tx);
         }
         // Escape, and a key with no action, only end the sequence.
@@ -954,7 +960,7 @@ fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         | GoWorkspace(_) | NextWorkspace | PreviousWorkspace | RenameWorkspace | CloseWorkspace
         | RenamePane | MovePane(_) | ResizePane(_) | Settings | Shard(_) | Usage)) = s.keymap.action(&input) {
         if action == CloseTab {
-            s.captured_key = Some((input.code, ev.key.clone()));
+            capture_press();
         }
         return s.key(ev, Some(action), tx);
     }
