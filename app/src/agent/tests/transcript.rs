@@ -52,7 +52,7 @@ fn read(rt: &mut Runtime<State>, id: &str, distance: f32) -> f32 {
 }
 
 fn receive(c: &Conversation, msg: Value) {
-    c.view.lock().unwrap().take(&msg, &c.client_id);
+    c.view.lock().unwrap().take(msg, &c.client_id);
     c.news.store(true, Ordering::SeqCst);
 }
 
@@ -209,12 +209,12 @@ fn metadata_and_branch_identity_do_not_depend_on_seeing_paired_actions() {
     let mut v = View::default();
     let mut initial = snapshot();
     initial["result"]["snapshot"]["state"]["_meta"]["drovx/conversation"] = json!({"id":"a","cwd":"/project"});
-    v.take(&initial, "me");
+    v.take(initial.clone(), "me");
     act(&mut v, 4, started("live", "new prompt"));
     initial["result"]["snapshot"]["state"] = json!(v.chat);
     // A late subscriber has only the old resumable ID during the first answer.
     let mut late = View::default();
-    late.take(&initial, "me");
+    late.take(initial, "me");
     let place = late.transcript;
     act(&mut late, 5, json!({"type":"drovx/conversation","id":"b","cwd":"/project"}));
     assert_eq!(late.transcript, place);
@@ -235,7 +235,7 @@ fn metadata_and_branch_identity_do_not_depend_on_seeing_paired_actions() {
     let mut parent = snapshot();
     parent["result"]["snapshot"]["state"] = json!(v.chat);
     parent["result"]["snapshot"]["state"]["activeTurn"]["message"]["text"] = json!("parent");
-    v.take(&parent, "me");
+    v.take(parent, "me");
     assert_ne!(v.transcript, fork);
 }
 
@@ -278,7 +278,7 @@ fn a_missed_first_append_preserves_only_the_same_fork() {
 fn an_unsaved_history_can_be_saved_offline_or_restart_on_its_parent() {
     for reason in ["new", "fork"] {
         let mut v = View::default();
-        v.take(&snapshot(), "me");
+        v.take(snapshot(), "me");
         act(&mut v, 4, json!({"type":"drovx/conversation","id":"parent","cwd":"/project"}));
         let change = |v: &mut View| {
             act(v, 5, json!({"type":"drovx/conversationChanged","reason":reason}));
@@ -292,7 +292,7 @@ fn an_unsaved_history_can_be_saved_offline_or_restart_on_its_parent() {
         if reason == "fork" {
             let mut legacy = snapshot();
             legacy["result"]["snapshot"]["state"] = json!(v.chat);
-            v.take(&legacy, "me");
+            v.take(legacy, "me");
             assert_ne!(v.transcript, unsaved, "a legacy snapshot with just past-0 could be a different fork");
             change(&mut v);
         }
@@ -309,7 +309,7 @@ fn an_unsaved_history_can_be_saved_offline_or_restart_on_its_parent() {
         saved["state"] = json!(host.chat);
         // The first save was outside the replay buffer; only a snapshot arrives.
         saved["state"]["_meta"]["drovx/conversation"]["id"] = json!("child");
-        v.take(&json!({"result":{"type":"snapshot","snapshots":[saved]}}), "me");
+        v.take(json!({"result":{"type":"snapshot","snapshots":[saved]}}), "me");
         assert_eq!(v.transcript, reading, "same live turn after first save");
         act(&mut v, 10, json!({"type":"drovx/conversationChanged","reason":"restart"}));
         assert_eq!(v.transcript, reading, "restart reloads the now saved child");
@@ -319,7 +319,7 @@ fn an_unsaved_history_can_be_saved_offline_or_restart_on_its_parent() {
         let reading = v.transcript;
         saved["state"]["_meta"]["drovx/conversation"]["id"] = json!("next-child");
         saved["state"]["_meta"]["drovx/history"] = json!({"generation":5,"unbound":false});
-        v.take(&json!({"result":{"type":"snapshot","snapshots":[saved]}}), "me");
+        v.take(json!({"result":{"type":"snapshot","snapshots":[saved]}}), "me");
         assert_eq!(v.transcript, reading);
         act(&mut v, 12, json!({"type":"drovx/conversationChanged","reason":"restart"}));
         assert_eq!(v.transcript, reading);
