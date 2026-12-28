@@ -649,17 +649,19 @@ impl Client {
     }
 
     /// Shows tab `n` (from 1), if there is one.
-    fn go_tab(&mut self, n: u8) {
+    fn go_tab(&mut self, n: u8, tx: &mut Tx) {
         if let Some(id) = self.tab_ids().into_iter().nth(usize::from(n).saturating_sub(1)) {
+            tx.blur();
             self.show_tab(id);
         }
     }
 
-    fn step_tab(&mut self, forward: bool) {
+    fn step_tab(&mut self, forward: bool, tx: &mut Tx) {
         let ids = self.tab_ids();
         let Some(current) = self.current_tab() else { return };
         let Some(i) = ids.iter().position(|id| id == current) else { return };
         let next = if forward { (i + 1) % ids.len() } else { (i + ids.len() - 1) % ids.len() };
+        tx.blur();
         self.show_tab(ids[next].clone());
     }
 
@@ -852,10 +854,6 @@ impl Client {
     pub fn key(&mut self, ev: &KeyEvent, action: Option<keymap::Action>, tx: &mut Tx) -> bool {
         use keymap::Action as A;
         let Some(action) = action else { return self.type_key(ev, tx) };
-        // As with a tab press, hand keyboard focus back to the destination pane.
-        if matches!(action, A::GoTab(_) | A::NextTab | A::PreviousTab) {
-            tx.blur();
-        }
         match action {
             A::Leader => return false,
             A::Shard(action) => self.shard_action(action),
@@ -865,7 +863,7 @@ impl Client {
             A::NewAgent => self.new_agent(),
             A::SplitAgentRight => self.split(true, true),
             A::SplitAgentDown => self.split(false, true),
-            A::GoTab(n) => self.go_tab(n),
+            A::GoTab(n) => self.go_tab(n, tx),
             // The composer's (`Keymap::action` never gives them): the key is the pane's.
             A::ChatSend | A::ChatFollowUp | A::ChatStop | A::ChatRecall | A::ChatModel | A::ChatCycleModel | A::ChatThinking | A::ChatConversations | A::ChatSubagents | A::ChatPrevious | A::ChatNext | A::ChatLatest => return self.type_key(ev, tx),
             A::FocusWorkspaces => tx.focus("workspaces", true),
@@ -888,14 +886,19 @@ impl Client {
             A::FocusRight => self.focus("right"),
             A::FocusUp => self.focus("up"),
             A::FocusDown => self.focus("down"),
-            A::NextTab => self.step_tab(true),
-            A::PreviousTab => self.step_tab(false),
+            A::NextTab => self.step_tab(true, tx),
+            A::PreviousTab => self.step_tab(false, tx),
             A::Copy => {
                 if let Some(text) = self.focused().and_then(|b| self.terms.get(&b)).and_then(Term::copy_text) {
                     tx.copy(text);
                 }
             }
-            A::Paste => tx.request_paste(),
+            A::Paste => {
+                // Escape can move focus to the shell before the clipboard replies.
+                if !crate::navigation_focused(tx) {
+                    tx.request_paste();
+                }
+            }
             A::PageUp | A::PageDown => {
                 let cell = self.metrics.cell;
                 if let Some(t) = self.focused().and_then(|b| self.terms.get_mut(&b)) {
@@ -1638,6 +1641,10 @@ mod tests {
             _ => None,
         }).collect::<Vec<_>>();
         let ctrl = |c| KeyEvent { key: Key::Command(c), mods: Mods { ctrl: true, ..Mods::default() } };
+        let paste = || KeyEvent { key: Key::Command('v'), mods: Mods { ctrl: true, shift: true, ..Mods::default() } };
+        let clipboard = rune::clipboard::memory();
+        clipboard.set_text("test paste");
+        rt.use_clipboard(&clipboard);
         press(&mut rt, Key::Tab);
         assert_eq!(input(), [json!(["shell", "tab"])]);
         let focused = |rt: &rune::Runtime<State>, key| rt.elements().iter().any(|e| e.focused && e.key.as_deref() == Some(key));
@@ -1665,15 +1672,23 @@ mod tests {
         settle(&mut rt);
         assert!(focused(&rt, "warning:lab"));
         assert_eq!(input(), Vec::<Value>::new());
+        // Queue Escape before Rune delivers any clipboard reply to the next frame.
+        rt.key(paste());
         press(&mut rt, Key::Escape);
         assert!(!focused(&rt, "warning:lab"));
+        assert!(input().is_empty(), "a paste started on the warning reached the shell");
+        rt.key(paste());
         press(&mut rt, Key::Tab);
-        assert_eq!(input(), [json!(["shell", "tab"])]);
+        assert_eq!(input(), [json!(["shell", "tab"]), json!(["shell", "paste"])]);
 
         // Switch while the warning owns focus. Only the worker's response changes the model.
         leader(&mut rt, "f");
         press(&mut rt, Key::Tab);
         assert!(focused(&rt, "warning:lab"));
+        rt.key(ctrl('9'));
+        press(&mut rt, Key::Text("x".into()));
+        assert!(focused(&rt, "warning:lab"), "a missing tab must not take focus");
+        assert!(input().is_empty());
         rt.key(ctrl('2'));
         settle(&mut rt);
         let window = navigation.try_iter().find_map(|cmd| match cmd {
@@ -1700,10 +1715,15 @@ mod tests {
         assert!(focused(&rt, "agent-tab"));
         press(&mut rt, Key::Text("x".into()));
         rt.key(ctrl('c'));
+        rt.update(|s, _| s.keymap = keymap::Keymap::build(&json!({"pane.paste":"leader+y"})));
+        rt.key(ctrl(' '));
+        rt.key(KeyEvent { key: Key::Text("y".into()), mods: Mods::default() });
         press(&mut rt, Key::Escape);
         assert!(!focused(&rt, "agent-tab"));
         press(&mut rt, Key::Enter);
         assert_eq!(input(), [json!(["other", "enter"])]);
+        leader(&mut rt, "y");
+        assert_eq!(input(), [json!(["other", "paste"])]);
         for shortcut in ["p", "n"] {
             leader(&mut rt, "f");
             leader(&mut rt, shortcut);
@@ -2194,11 +2214,12 @@ mod tests {
         assert_eq!(snapshot["tabs"][1]["picked"], true);
         assert_eq!(snapshot["tabs"][1]["icon"], "gear-six");
 
-        c.go_tab(1);
+        let mut tx = Tx::default();
+        c.go_tab(1, &mut tx);
         assert_eq!(c.focused().as_deref(), Some("shell"));
-        c.step_tab(true);
+        c.step_tab(true, &mut tx);
         assert!(c.settings_active());
-        c.step_tab(false);
+        c.step_tab(false, &mut tx);
         assert!(!c.settings_active());
         c.show_tab(USAGE_ID.into());
         assert_eq!(c.tab_ids(), ["one", SETTINGS_ID, USAGE_ID]);
