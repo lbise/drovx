@@ -692,6 +692,8 @@ pub struct Conversation {
     pub view: Mutex<View>,
     /// Lines to the host, while connected; `None` for a recording (sends are logged instead).
     out: Mutex<Option<Sender<String>>>,
+    #[cfg(test)]
+    idle_capacity: Option<Sender<usize>>,
     socket: Option<PathBuf>,
     recorded: bool,
     client_seq: AtomicI64,
@@ -753,6 +755,8 @@ impl Conversation {
             client_id: if recorded { format!("drovx-recording-{id}") } else { format!("drovx-{}-{}", std::process::id(), id.trim_start_matches("block:")) },
             view: Mutex::new(View { status: "Connecting to the agent host…".into(), draft: std::fs::read_to_string(draft_path(id)).unwrap_or_default(), ..View::default() }),
             out: Mutex::new(None),
+            #[cfg(test)]
+            idle_capacity: None,
             socket: None,
             recorded,
             client_seq: AtomicI64::new(0),
@@ -1320,7 +1324,17 @@ impl Conversation {
                 drop(v);
                 self.changed(wake);
             }
-            buf.clear();
+            // Keep room for streaming actions, not a whole snapshot per idle pane.
+            // 64 KiB bounds retained capacity only; read_until can grow past it.
+            if buf.capacity() > 64 * 1024 {
+                buf = Vec::new();
+            } else {
+                buf.clear();
+            }
+            #[cfg(test)]
+            if let Some(tx) = &self.idle_capacity {
+                tx.send(buf.capacity()).unwrap();
+            }
         }
         *self.out.lock().unwrap() = None;
     }
@@ -1349,6 +1363,41 @@ mod tests {
 
     fn started(turn: &str, text: &str) -> Value {
         json!({ "type": "chat/turnStarted", "turnId": turn, "startedAt": "2026-01-01T00:00:00Z", "message": { "text": text, "origin": { "kind": "user" } } })
+    }
+
+    #[test]
+    fn idle_session_reuses_small_buffers_but_releases_large_lines() {
+        let (tx, rx) = channel();
+        let conv = Conversation { idle_capacity: Some(tx), ..Conversation::new("test-receive", false) };
+        std::thread::scope(|scope| {
+            let (client, mut host) = UnixStream::pair().unwrap();
+            host.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+            scope.spawn(|| conv.session(client, &|| {}));
+            let mut send = |line: &str| {
+                writeln!(host, "{line}").unwrap();
+                let capacity = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert!(capacity <= 64 * 1024, "retained {capacity} bytes");
+                capacity
+            };
+
+            let title = "x".repeat(1024 * 1024);
+            let mut large = snapshot();
+            large["result"]["snapshot"]["state"]["title"] = json!(title);
+            send(&large.to_string());
+            assert!(conv.view.lock().unwrap().chat.as_ref().unwrap().title == title);
+
+            let small = send(&action(4, started("t1", "hello"), None).to_string());
+            let complete = action(5, json!({ "type": "chat/turnComplete", "turnId": "t1", "duration": 5 }), None);
+            assert!(small > 0);
+            assert_eq!(send(&complete.to_string()), small, "reuse the streaming buffer");
+            send(&title); // Oversized invalid JSON must also release the buffer.
+            send(&action(6, started("t2", "again"), None).to_string());
+            let v = conv.view.lock().unwrap();
+            assert_eq!(v.seq, 6);
+            let chat = v.chat.as_ref().unwrap();
+            assert_eq!(chat.turns[0].message.text, "hello");
+            assert_eq!(chat.active_turn.as_ref().unwrap().message.text, "again");
+        });
     }
 
     #[test]
