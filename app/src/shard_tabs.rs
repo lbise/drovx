@@ -367,6 +367,7 @@ fn ssh_host_key_confirmation_is_bound_to_the_displayed_offer() {
                         *" -- lab true "*) file=known;;
                         *" -- lab exec sh -c 'read line' "*) file=known; [ ! -f mismatch ] || file=other;;
                     esac
+                    if [ -f check_ip ]; then echo 'checkhostip yes'; else echo 'checkhostip no'; fi
                     printf 'hostname box\nport 2222\nuserknownhostsfile %s/%s\n' "$PWD" "$file"; exit 0;;
                 *" -O forward "*) : > forwarded; exit 0;;
                 *" -F /dev/null "*) printf /remote/agents; exit 0;;
@@ -432,26 +433,31 @@ fn ssh_host_key_confirmation_is_bound_to_the_displayed_offer() {
         tunnel.blocked && tunnel.status.contains("terminal") && !prompt(rt)
     };
     fs::write(dir.join("wrong"), "conflicting entry").unwrap();
-    for marker in ["legacy", "empty", "mismatch"] {
+    // Strict SSH can report only an unknown name before checking the IP pin.
+    for marker in ["legacy", "empty", "mismatch", "check_ip"] {
         fs::write(dir.join(marker), "").unwrap();
         click(&mut rt, "connect-lab");
         wait(&mut rt, &manual);
+        let status = &rt.state.background["lab"].remote.as_ref().unwrap().status;
         if marker == "empty" {
-            let status = &rt.state.background["lab"].remote.as_ref().unwrap().status;
             assert!(status.contains(FP) && status.contains("scan") && !status.contains("Settings"));
+        } else if marker == "check_ip" {
+            assert!(status.contains(FP) && status.contains("CheckHostIP"));
         }
         click(&mut rt, "connect-lab");
         fs::remove_file(dir.join(marker)).unwrap();
         assert!(!known.exists());
     }
-    click(&mut rt, "connect-lab");
-    wait(&mut rt, &prompt);
-    fs::write(dir.join("mismatch"), "").unwrap();
-    click(&mut rt, "accept-key-lab");
-    wait(&mut rt, &manual);
-    assert!(!known.exists() && !dir.join("other").exists());
-    click(&mut rt, "connect-lab");
-    fs::remove_file(dir.join("mismatch")).unwrap();
+    for marker in ["mismatch", "check_ip"] {
+        click(&mut rt, "connect-lab");
+        wait(&mut rt, &prompt);
+        fs::write(dir.join(marker), "").unwrap();
+        click(&mut rt, "accept-key-lab");
+        wait(&mut rt, &manual);
+        assert!(!known.exists() && !dir.join("other").exists());
+        click(&mut rt, "connect-lab");
+        fs::remove_file(dir.join(marker)).unwrap();
+    }
     click(&mut rt, "connect-lab");
     wait(&mut rt, &prompt);
     assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some(FP)));

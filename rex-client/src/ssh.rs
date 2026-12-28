@@ -103,10 +103,13 @@ fn auth_problem(stderr: &str) -> bool {
 }
 
 /// Request only the negotiated key and public-key authentication diagnostics.
-pub const LOGIN_LOG: &str = "-oLogVerbose=sshconnect.c:verify_host_key():*,sshconnect2.c:userauth_pubkey():*,sshconnect2.c:get_agent_identities():*,sshconnect2.c:input_userauth_pk_ok():*,sshconnect2.c:load_identity_file():*";
+pub const LOGIN_LOG: &str = "-oLogVerbose=sshconnect.c:verify_host_key():*,sshconnect2.c:userauth_pubkey():*,sshconnect2.c:get_agent_identities():*,sshconnect2.c:input_userauth_pk_ok():*";
 
 pub fn auth_hint(log: &str) -> Option<&'static str> {
-    if log.contains("agent refused operation") {
+    if log
+        .lines()
+        .any(|line| line.contains("signing failed") && line.contains("agent refused operation"))
+    {
         return Some("SSH agent refused to sign. Unlock the key or confirm access in the agent.");
     }
     if !auth_problem(log) && !log.contains("Permission denied (") {
@@ -121,7 +124,9 @@ pub fn auth_hint(log: &str) -> Option<&'static str> {
     {
         "SSH agent unavailable. Start it and check SSH_AUTH_SOCK or IdentityAgent."
     } else if log.contains("Server accepts key:")
-        || log.contains("no such identity:")
+        || log
+            .lines()
+            .any(|line| !line.starts_with("debug3:") && line.contains("no such identity:"))
         || log.contains("Load key ")
         || (!offered && log.contains("Trying private key:"))
     {
