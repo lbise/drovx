@@ -49,6 +49,14 @@ fn press(rt: &mut Runtime<State>, key: Key, shift: bool) {
     rt.frame(0.05);
 }
 
+fn repeat(rt: &mut Runtime<State>, key: Key) {
+    rt.repeat_key(KeyEvent {
+        key,
+        mods: Mods::default(),
+    });
+    rt.frame(0.05);
+}
+
 fn leader(rt: &mut Runtime<State>) {
     rt.key(KeyEvent {
         key: Key::Command(' '),
@@ -232,11 +240,7 @@ fn close_shortcuts_share_the_mouse_confirmations_and_rebinding() {
     rt.state.rex.toggle_settings();
     press(&mut rt, Key::Function(8), false);
     assert!(!rt.state.rex.local_active());
-    rt.repeat_key(KeyEvent {
-        key: Key::Function(8),
-        mods: Mods::default(),
-    });
-    rt.frame(0.05);
+    repeat(&mut rt, Key::Function(8));
     assert!(
         rx.is_empty(),
         "holding close must not close the newly exposed Rex tab"
@@ -252,6 +256,103 @@ fn close_shortcuts_share_the_mouse_confirmations_and_rebinding() {
     assert!(rt.state.rex.dialog.is_some() && rx.is_empty());
     press(&mut rt, Key::Enter, false);
     request(&rx, "session.destroy", json!({"session_id":"dev"}));
+}
+
+#[test]
+fn held_leader_close_cannot_trigger_a_direct_pane_close() {
+    if !crate::shard_tabs::isolated() {
+        return;
+    }
+    let (mut rt, rx) = fixture();
+    rt.state.keymap = keymap::Keymap::build(&json!({"tab.close":"leader+f8", "pane.close":"f8"}));
+    rt.state.rex.confirm_close = false;
+    rt.state.rex.toggle_settings();
+    leader(&mut rt);
+    press(&mut rt, Key::Function(8), false);
+    assert!(!rt.state.rex.local_active());
+    repeat(&mut rt, Key::Function(8));
+    repeat(&mut rt, Key::Function(8));
+    assert!(
+        rx.is_empty(),
+        "a repeat must not invoke the direct F8 action"
+    );
+    press(&mut rt, Key::Function(8), false);
+    request(
+        &rx,
+        "block.close",
+        json!({"session_id":"dev", "block_id":"a"}),
+    );
+}
+
+#[test]
+fn held_leader_close_does_not_type_delete_or_swallow_other_terminal_keys() {
+    use rex_client::connection::{Connection, TerminalSender};
+    if !crate::shard_tabs::isolated() {
+        return;
+    }
+    let (mut rt, rx) = fixture();
+    let commands = rt.state.rex.host.as_ref().unwrap().commands.clone();
+    rt.state.rex.terms.insert(
+        "a".into(),
+        Term::new(Connection {
+            model: Default::default(),
+            commands: TerminalSender::new(commands, "dev".into(), "a".into()),
+            wake: flume::unbounded().1,
+        }),
+    );
+    rt.state.rex.toggle_settings();
+    leader(&mut rt);
+    press(&mut rt, Key::Delete, false);
+    assert!(!rt.state.rex.local_active());
+    repeat(&mut rt, Key::Delete);
+    let keys = || {
+        rx.try_iter()
+            .filter_map(|cmd| match cmd {
+                HostCommand::Terminal {
+                    command: Command::Key(payload),
+                    ..
+                } => Some(payload["key"].clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        keys().is_empty(),
+        "the exposed terminal received a held Delete"
+    );
+    repeat(&mut rt, Key::Left);
+    assert_eq!(keys(), ["arrow_left"]);
+    press(&mut rt, Key::Delete, false);
+    repeat(&mut rt, Key::Delete);
+    assert_eq!(keys(), ["delete", "delete"]);
+
+    // Releasing Shift while the close key is held changes its text, not its identity.
+    rt.state.keymap = keymap::Keymap::build(&json!({"tab.close":"leader+shift+d"}));
+    rt.state.rex.toggle_settings();
+    leader(&mut rt);
+    for (text, shift) in [("D", true), ("d", false)] {
+        let mods = Mods {
+            shift,
+            ..Default::default()
+        };
+        rt.physical_key_input(
+            rune::PhysicalInput::Key {
+                key: rune::PhysicalKeyCode::KeyD,
+                mods,
+                pressed: true,
+                repeat: !shift,
+                text: None,
+                consumed_mods: Default::default(),
+            },
+            KeyEvent {
+                key: Key::Text(text.into()),
+                mods,
+            },
+            Some('d'),
+        );
+        rt.frame(0.05);
+    }
+    assert!(!rt.state.rex.local_active() && keys().is_empty());
 }
 
 #[test]

@@ -84,6 +84,8 @@ pub struct State {
     toast: Option<(String, f64)>,
     /// The leader was pressed: the next key is a leader sequence's (`keymap.rs`).
     pub leader: bool,
+    /// A tab-close press owns its repeats even after the leader resets and focus moves.
+    close_key: Option<(Option<rune::PhysicalKeyCode>, rune::Key)>,
 }
 
 /// An agent pane: its conversation with the agent host, and the chat (a built-in shard).
@@ -376,6 +378,7 @@ fn init() -> State {
         links: Default::default(),
         toast: None,
         leader: false,
+        close_key: None,
     };
     s.rex.restyle(s.settings.font_size, s.looks.for_dark(s.dark));
     s.rex.confirm_close = s.settings.confirm_close;
@@ -883,6 +886,16 @@ fn focused_chat(s: &State) -> Option<std::sync::Arc<agent::Conversation>> {
 /// key the settings tab is recording, and the leader and the key after it.
 fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let input = keymap::Input { event: ev, code: tx.physical_key(), base: tx.key_base() };
+    // Match the physical key across modifier changes, or the logical key for scripted input.
+    if s.close_key.as_ref().is_some_and(|(code, key)| match (*code, input.code) {
+        (Some(held), Some(pressed)) => held == pressed,
+        _ => key == &ev.key,
+    }) {
+        if tx.key_repeat() {
+            return true;
+        }
+        s.close_key = None;
+    }
     // Don't run window shortcuts behind Rune's modal.
     if s.rex.dialog.is_some() || focused_chat(s).is_some_and(|chat| chat.fullscreen()) {
         return false;
