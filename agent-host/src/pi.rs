@@ -755,16 +755,16 @@ pub fn start(shared: &Shared, launch: Launch, new_pane: bool) {
     });
     let stderr = child.stderr.take().expect("piped");
     // The agent's last word on stderr: why it exited, often ("No session found matching …").
-    let last = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let last = std::sync::Arc::new(std::sync::Mutex::new((String::new(), None)));
     let said = last.clone();
     std::thread::spawn(move || {
         for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            let line = login::message(&line);
+            let (line, provider) = login::diagnostic(&line, None);
             log(&format!("agent: {line}"));
             // The logged-out startup diagnostic ends with two documentation paths.
             let mut last = said.lock().unwrap();
-            if !line.trim().is_empty() && *last != login::REQUIRED {
-                *last = line.trim().to_owned();
+            if !line.trim().is_empty() && last.0 != login::REQUIRED {
+                *last = (line.trim().to_owned(), provider);
             }
         }
     });
@@ -773,7 +773,7 @@ pub fn start(shared: &Shared, launch: Launch, new_pane: bool) {
         let status = child.wait();
         // Its last lines may still be on their way.
         std::thread::sleep(std::time::Duration::from_millis(100));
-        let last = last.lock().unwrap().clone();
+        let (last, provider) = last.lock().unwrap().clone();
         let why = match status {
             Ok(s) if s.success() => "the agent exited".to_owned(),
             Ok(s) if last.is_empty() => format!("the agent exited ({s})"),
@@ -788,7 +788,7 @@ pub fn start(shared: &Shared, launch: Launch, new_pane: bool) {
         // An auth failure before history loads doesn't invalidate --session.
         if last == login::REQUIRED || hub.login().is_some() {
             agent.down = Some(login::REQUIRED.into());
-            hub.exited_login(agent.provider.as_deref());
+            hub.exited_login(provider.as_deref());
             return agent.fail(hub, login::REQUIRED);
         }
         // Otherwise a failed resume points at a missing session. Don't retry it forever.
@@ -1004,7 +1004,7 @@ impl Agent {
                 hub.login_refresh_failed();
                 return self.flush(hub);
             }
-            let why = self.failure(hub, v["error"].as_str().unwrap_or("An extension of the agent cancelled it"));
+            let why = login::failure(hub, v["error"].as_str().unwrap_or("An extension of the agent cancelled it"), None);
             log(&format!("error: {} refused: {why}", v["command"].as_str().unwrap_or("command")));
             hub.reject(&chat, op.action, op.origin, why);
             return self.flush(hub);
@@ -1082,7 +1082,7 @@ impl Agent {
             OpKind::Reload => {
                 let said = self.said.take().unwrap_or_else(|| json!({ "error": "The agent did not say it reloaded" }));
                 if said["reloaded"] != true {
-                    let why = self.failure(hub, said["error"].as_str().unwrap_or("The agent did not say it reloaded"));
+                    let why = login::failure(hub, said["error"].as_str().unwrap_or("The agent did not say it reloaded"), None);
                     log(&format!("error: reload failed: {why}"));
                     hub.reject(&chat, op.action, op.origin, &format!("The agent could not reload: {why}"));
                     return self.flush(hub);
@@ -1099,7 +1099,7 @@ impl Agent {
                 let said = self.said.take().unwrap_or_else(|| json!({ "error": "The agent did not say where it went" }));
                 let why = said["error"].as_str().or(said["cancelled"].as_bool().filter(|c| *c).map(|_| "An extension of the agent cancelled it"));
                 if let Some(why) = why {
-                    let why = self.failure(hub, why);
+                    let why = login::failure(hub, why, None);
                     log(&format!("error: tree jump refused: {why}"));
                     hub.reject(&chat, op.action, op.origin, why);
                     return self.flush(hub);
@@ -1184,14 +1184,6 @@ impl Agent {
         }
         self.send(json!({ "type": "abort" }));
         Some(duration)
-    }
-
-    fn failure<'a>(&self, hub: &mut crate::hub::Hub, why: &'a str) -> &'a str {
-        let why = login::message(why);
-        if why == login::REQUIRED {
-            hub.require_login(self.provider.as_deref());
-        }
-        why
     }
 
     /// The agent died: end its turn with `why`; its pending messages go.
@@ -1331,7 +1323,7 @@ impl Agent {
     /// extension's command, an input handler), it goes; queued, Pi delivers it later.
     fn sent(&mut self, hub: &mut crate::hub::Hub, i: usize, v: &Value) {
         if v["success"] == false {
-            let why = self.failure(hub, v["error"].as_str().unwrap_or(""));
+            let why = login::failure(hub, v["error"].as_str().unwrap_or(""), self.provider.as_deref());
             log(&format!("error: pending message refused: {why}"));
             self.unqueue(hub, i);
         } else {
@@ -1435,12 +1427,9 @@ impl Agent {
         let (_, action, origin) = self.setting.remove(i);
         let chat = hub.chat_uri.clone();
         if v["success"] == false {
-            let why = login::message(v["error"].as_str().unwrap_or("the agent did not switch models"));
-            if why == login::REQUIRED {
-                let id = json!(action)["config"][MODEL].clone();
-                let model = self.models.iter().find(|m| model_id(m).as_deref() == id.as_str());
-                hub.require_login(model.and_then(|m| m["provider"].as_str()));
-            }
+            let id = json!(action)["config"][MODEL].clone();
+            let model = self.models.iter().find(|m| model_id(m).as_deref() == id.as_str());
+            let why = login::failure(hub, v["error"].as_str().unwrap_or("the agent did not switch models"), model.and_then(|m| m["provider"].as_str()));
             log(&format!("error: model refused: {why}"));
             hub.reject(&chat, action, origin, why);
             return;
@@ -1491,11 +1480,11 @@ impl Agent {
                 }
             }
             "response" if v["success"] == false => {
-                let why = login::message(v["error"].as_str().unwrap_or("the agent refused the command"));
+                let why = v["error"].as_str().unwrap_or("the agent refused the command");
                 let ours = self.run.as_ref().is_some_and(|r| v["id"].as_str() == Some(r.turn.as_str()));
+                let why = if ours { login::failure(hub, why, self.provider.as_deref()) } else { login::diagnostic(why, None).0 };
                 log(&format!("error: {} failed: {why}", v["command"].as_str().unwrap_or("command")));
                 if ours {
-                    let why = self.failure(hub, why);
                     self.fail(hub, why);
                 }
             }
@@ -1574,10 +1563,7 @@ impl Agent {
                     log("compaction stopped");
                 } else {
                     c["state"] = "failed".into();
-                    let why = login::message(v["errorMessage"].as_str().unwrap_or("the compaction failed"));
-                    if why == login::REQUIRED {
-                        hub.require_login(self.provider.as_deref());
-                    }
+                    let why = login::failure(hub, v["errorMessage"].as_str().unwrap_or("the compaction failed"), None);
                     c["error"] = why.into();
                     log(&format!("error: compaction failed: {}", c["error"].as_str().unwrap_or("")));
                 }
@@ -1703,9 +1689,9 @@ impl Agent {
                 if let Some(run) = &mut self.run {
                     let m = &v["message"];
                     if m["stopReason"] == "error" {
-                        let why = login::message(m["errorMessage"].as_str().unwrap_or("the model failed"));
-                        let provider = m["provider"].as_str().or(self.provider.as_deref());
-                        run.error = Some((why.to_owned(), provider.map(str::to_owned)));
+                        let fallback = m["provider"].as_str().or(self.provider.as_deref());
+                        let (why, provider) = login::diagnostic(m["errorMessage"].as_str().unwrap_or("the model failed"), fallback);
+                        run.error = Some((why.to_owned(), provider));
                     } else {
                         run.error = None;
                         // A post-answer compaction can need login before agent_settled.
@@ -1909,7 +1895,7 @@ fn start_call(hub: &mut crate::hub::Hub, run: &mut Run, id: &str, name: &str) {
 }
 
 fn error_action(turn: &str, duration: i64, why: &str) -> StateAction {
-    let why = login::message(why);
+    let (why, _) = login::diagnostic(why, None);
     let kind = if why == login::REQUIRED { "auth" } else { "agent" };
     act(json!({ "type": "chat/error", "turnId": turn, "duration": duration, "part": { "kind": "error", "error": { "errorType": kind, "message": why } } }))
 }

@@ -7,21 +7,69 @@ use std::process::Command;
 
 use serde_json::{Value, json};
 
-pub const REQUIRED: &str = "Log in to Pi, then resend your message.";
+pub const REQUIRED: &str = "Log in to Pi to continue.";
 
-/// Pi's prompt preflight and provider errors. A failed refresh can also just be offline.
-pub fn message(why: &str) -> &str {
-    let s = why.to_ascii_lowercase();
+/// Pi reports bare HTTP errors, `label (status): body` and `status=N; ...`.
+fn unauthorized(s: &str) -> bool {
+    let s = s.strip_prefix("oauth refresh failed for ").and_then(|rest| rest.split_once(": ")).map_or(s, |(_, cause)| cause);
+    s.match_indices("401").any(|(at, _)| {
+        let (before, after) = (&s[..at], &s[at + 3..]);
+        (before.ends_with('(') && after.starts_with(')'))
+            || (before.is_empty() || before.ends_with("http ") || before.ends_with("status=") || before.ends_with("status "))
+                && (after.is_empty() || after.starts_with([':', ';', ')', ' ', '\n']))
+    })
+}
+
+/// Either ID could contain a slash, so don't guess if there's more than one.
+fn model_provider(target: &str) -> Option<&str> {
+    let (id, model) = target.split_once('/')?;
+    (!model.is_empty() && !model.contains('/')).then_some(id)
+}
+
+/// Only use IDs in Pi's diagnostic header. Display labels and response bodies aren't IDs.
+fn provider<'a>(detail: &'a str, fallback: Option<&'a str>) -> Option<&'a str> {
+    let line = detail.lines().next()?;
+    let id = if let Some(route) = line.strip_prefix("Virtual model ") {
+        let target = route.strip_suffix(", which has no credentials.")?.split_once(" routed to ")?.1;
+        model_provider(target)?
+    } else if let Some(error) = line.strip_prefix("OAuth refresh failed for ") {
+        error.split_once(':')?.0
+    } else if let Some(error) = line.strip_prefix("Authentication failed for \"") {
+        error.split_once('"')?.0
+    } else if let Some(id) = line.strip_prefix("No API key found for ").or_else(|| line.strip_prefix("No API key provided for provider ")) {
+        id.trim_end_matches('.').trim_matches('"')
+    } else if let Some(id) = line.strip_prefix("No API key for provider: ").or_else(|| line.strip_prefix("Provider is not configured: ")) {
+        id
+    } else if let Some(id) = line.strip_prefix("No API key for ") {
+        if id.contains('/') { model_provider(id)? } else { id }
+    } else {
+        fallback?
+    };
+    (id.starts_with(|c: char| c.is_ascii_alphanumeric()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))).then_some(id)
+}
+
+/// Keep the provider with the safe message: a virtual model can fail before dispatch,
+/// and Pi can route a summary independently of the selected model.
+pub fn diagnostic<'a>(why: &'a str, mut fallback: Option<&str>) -> (&'a str, Option<String>) {
+    let mut detail = why;
+    while let Some((label, inner)) = detail.split_once(" failed: ") {
+        match label {
+            "Branch summarization" | "Summarization" | "Turn prefix summarization" | "Compaction" | "Auto-compaction" | "Context overflow recovery" => {
+                detail = inner;
+                fallback = None;
+            }
+            _ => break,
+        }
+    }
+    let s = detail.to_ascii_lowercase();
     if s.starts_with("no api key")
         || s.starts_with("authentication failed")
         || s.starts_with("not logged in")
         || s.starts_with("login required")
         || s.starts_with("provider is not configured:")
         || (s.contains("no model") && s.contains("/login"))
-        || s.starts_with("401 ")
-        || s.starts_with("http 401")
-        || s.contains("status=401")
-        || s.contains("token refresh failed (401)")
+        || s.starts_with("virtual model ") && s.contains(", which has no credentials.")
+        || unauthorized(&s)
         || s.contains("refresh_token_invalidated")
         || s.contains("unauthorized") && s.contains("token refresh")
         || s.contains("invalid_grant")
@@ -36,12 +84,20 @@ pub fn message(why: &str) -> &str {
         || s.contains("login expired")
         || s.contains("/login") && s.contains("sign in again")
     {
-        REQUIRED
+        (REQUIRED, provider(detail, fallback).map(str::to_owned))
     } else if s.contains("oauth refresh failed") || s.contains("token refresh failed") {
-        "Pi could not refresh the login. Check the connection and try again."
+        ("Pi could not refresh the login. Check the connection and try again.", None)
     } else {
-        why
+        (why, None)
     }
+}
+
+pub fn failure<'a>(hub: &mut crate::hub::Hub, why: &'a str, fallback: Option<&str>) -> &'a str {
+    let (message, provider) = diagnostic(why, fallback);
+    if message == REQUIRED {
+        hub.require_login(provider.as_deref());
+    }
+    message
 }
 
 fn request(stream: &mut BufReader<UnixStream>, method: &str, id: &str) -> Result<Value, String> {
@@ -93,6 +149,19 @@ pub fn run(block: &str, id: &str, remote: bool) -> Result<(), String> {
 }
 
 #[test]
+fn pi_login_asks_rather_than_guessing_a_provider() {
+    for why in [
+        "Virtual model router/auto routed to a/b/model, which has no credentials.",
+        "OAuth refresh failed for --help: invalid_grant",
+        "OAuth refresh failed for a;echo: invalid_grant",
+        "No API key found for the selected model.",
+        "Auto-compaction failed: Summarization failed: OpenAI API error (401): OAuth refresh failed for fake-private: invalid_grant",
+    ] {
+        assert_eq!(diagnostic(why, Some("router")), (REQUIRED, None));
+    }
+}
+
+#[test]
 fn pi_login_errors_do_not_expose_provider_bodies() {
     for why in [
         "No model selected.\n\nUse /login to log into a provider",
@@ -100,12 +169,16 @@ fn pi_login_errors_do_not_expose_provider_bodies() {
         "OAuth refresh failed for anthropic: status=400; body=Refresh token expired",
         "Meta session expired (status 401). Run `/login meta` to sign in again.",
         "401 Unauthorized",
+        "Compaction failed: Summarization failed: 401: Unauthorized",
+        "Context overflow recovery failed: Turn prefix summarization failed: 401 Unauthorized",
+        "OAuth refresh failed for anthropic: HTTP request failed. status=401; body=rejected",
+        "OAuth refresh failed for anthropic: 401: Unauthorized",
         "OAuth refresh failed for openai-codex: OpenAI Codex token refresh failed (401): rejected",
         "OAuth refresh failed for openai-codex: refresh_token_invalidated",
     ] {
-        assert_eq!(message(&format!("{why} private")), REQUIRED);
+        assert_eq!(diagnostic(&format!("{why} private"), None).0, REQUIRED);
     }
-    for why in ["429 Too many requests", "No models match pattern", "500: backend unavailable"] {
-        assert_eq!(message(why), why);
+    for why in ["429 Too many requests", "No models match pattern", "500: backend unavailable", "HTTP 4010", "status=4012", "request (1401): failed", "timeout after 401 ms"] {
+        assert_eq!(diagnostic(why, None).0, why);
     }
 }

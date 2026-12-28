@@ -489,7 +489,8 @@ for line in sys.stdin:
     elif kind == "prompt" and command.get("message", "").startswith("/drovx-login") and not script.get("noBridge"):
         ready = os.path.exists("login.json") and not os.path.exists("cancel-login")
         if "physicalProvider" in script:
-            ready = ready and command["message"] == "/drovx-login " + json.dumps(script["physicalProvider"])
+            provider = script.get("loginProvider", script["physicalProvider"])
+            ready = ready and command["message"] == "/drovx-login " + json.dumps(provider)
         if ready:
             script.pop("error", None)
             script.pop("promptError", None)
