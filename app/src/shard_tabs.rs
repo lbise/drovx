@@ -61,7 +61,10 @@ fn tab_only_overrules_both_requested_and_saved_pins() {
 }
 
 pub(super) fn window() -> Runtime<State> {
-    let size = (1280., 700.);
+    window_at((1280., 700.))
+}
+
+pub(super) fn window_at(size: (f32, f32)) -> Runtime<State> {
     let spec = AppSpec {
         poll: Some(poll), on_key: Some(on_key),
         ..AppSpec::new("Test", size, init, view)
@@ -75,12 +78,12 @@ pub(super) fn settle(rt: &mut Runtime<State>) {
     for _ in 0..12 { rt.frame(0.05); }
 }
 
-fn press(rt: &mut Runtime<State>, key: Key) {
+pub(super) fn press(rt: &mut Runtime<State>, key: Key) {
     rt.key(KeyEvent { key, mods: Mods::default() });
     settle(rt);
 }
 
-fn leader(rt: &mut Runtime<State>, key: &str) {
+pub(super) fn leader(rt: &mut Runtime<State>, key: &str) {
     rt.key(KeyEvent { key: Key::Command(' '), mods: Mods { ctrl: true, ..Mods::default() } });
     press(rt, Key::Text(key.into()));
 }

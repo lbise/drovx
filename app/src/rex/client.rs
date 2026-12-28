@@ -759,6 +759,7 @@ impl Client {
                 let status = status::rollup(tabs.clone().filter_map(|t| t.window_id.as_deref()).map(|id| self.status_of(id)));
                 let picked = !self.background && m.selected.as_ref() == Some(&w.session_id);
                 let mut agents = Vec::new();
+                let mut labels = HashMap::new();
                 for (i, tab) in tabs.enumerate().filter(|_| m.connected) {
                     let Some(window) = tab.window_id.as_deref() else { continue };
                     for (j, pane) in tab.layers.iter().flat_map(|l| &l.blocks).enumerate() {
@@ -767,10 +768,16 @@ impl Client {
                         let hosted = title.is_some() || pane.label.as_deref() == Some(crate::agent::LABEL);
                         let Some(label) = status::agent_label(m, id, hosted, title, i + 1, j + 1) else { continue };
                         let focused = picked && self.current_tab() == Some(window) && tab.focused_block_id.as_deref() == Some(id);
-                        agents.push(json!({ "id": id, "tab": window, "label": label, "picked": focused,
-                            "status": self.pane_status.get(id).map(|s| s.name()) }));
+                        *labels.entry(label.clone()).or_insert(0) += 1;
+                        agents.push((i + 1, j + 1, id, window, label, focused));
                     }
                 }
+                let agents: Vec<_> = agents.into_iter().map(|(tab, pane, id, window, label, focused)| {
+                    // Keep the distinguishing part visible even if the shared title is truncated.
+                    let label = if labels[&label] > 1 { format!("{tab}.{pane} · {label}") } else { label };
+                    json!({ "id": id, "tab": window, "label": label, "picked": focused,
+                        "status": self.pane_status.get(id).map(|s| s.name()) })
+                }).collect();
                 json!({ "id": w.session_id, "label": w.label, "picked": picked, "status": status.name(), "agents": agents })
             })
             .collect();
@@ -857,6 +864,7 @@ impl Client {
             A::GoTab(n) => self.go_tab(n),
             // The composer's (`Keymap::action` never gives them): the key is the pane's.
             A::ChatSend | A::ChatFollowUp | A::ChatStop | A::ChatRecall | A::ChatModel | A::ChatCycleModel | A::ChatThinking | A::ChatConversations | A::ChatSubagents | A::ChatPrevious | A::ChatNext | A::ChatLatest => return self.type_key(ev, tx),
+            A::FocusWorkspaces => tx.focus("workspaces", true),
             A::NewWorkspace => self.new_workspace(),
             A::RenameWorkspace => {
                 if let Some(id) = self.model.selected.clone() {
@@ -1555,6 +1563,9 @@ mod tests {
             {"id":"b", "tab":"split", "label":"Reported", "picked":false, "status":"needs"},
             {"id":"pi", "tab":"term", "label":"Pi · 2.2", "picked":false, "status":null}
         ]));
+        let same = c.group(&|_| Some("drovx".into()));
+        assert_eq!(same["workspaces"][0]["agents"][0]["label"], "1.1 · drovx");
+        assert_eq!(same["workspaces"][0]["agents"][1]["label"], "1.2 · drovx");
         c.model.apply_block_event("dev", "pi".into(), report("error"));
         c.model.apply_block_event("dev", "a".into(), report("idle"));
         let ws = workspace(&mut c);
@@ -1573,6 +1584,114 @@ mod tests {
         assert_eq!(ws["status"], "working");
         assert_eq!(ws["agents"][1]["status"], "idle");
         assert_eq!(ws["agents"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn sidebar_keyboard_from_a_shell_pages_the_whole_error_and_returns_focus() {
+        use crate::shard_tabs::{isolated, leader, press, settle, window};
+        use rex_client::connection::TerminalSender;
+        use rune::Key;
+        if !isolated() { return; }
+        let mut rt = window();
+        let (keys, received) = flume::unbounded();
+        rt.update(|s, _| {
+            s.rex.model.connected = true;
+            s.rex.model.selected = Some("dev".into());
+            s.rex.model.sessions = serde_json::from_value(json!([{"session_id":"dev","label":"Development"}])).unwrap();
+            s.rex.model.views.insert("dev".into(), serde_json::from_value(json!({
+                "revision":1, "windows":[
+                    {"window_id":"terminal", "focused_block_id":"shell",
+                     "layers":[{"kind":"tiled", "layout":{"block_id":"shell"}, "blocks":[{"block_id":"shell"}]}]},
+                    {"window_id":"agent-tab", "layers":[{"kind":"tiled", "blocks":[{"block_id":"pi"}]}]}
+                ]
+            })).unwrap());
+            s.rex.model.programs.insert("pi".into(), "pi".into());
+            let mut term = link_term(600., 400.);
+            term.connection.commands = TerminalSender::new(keys, "dev".into(), "shell".into());
+            s.rex.terms.insert("shell".into(), term);
+            s.settings.hosts = crate::ssh::hosts(&json!([{"target":"lab"}])).unwrap();
+            let mut c = Client::new();
+            c.background = true;
+            let mut tunnel = crate::ssh::Tunnel::stub(s.settings.hosts[0].clone());
+            tunnel.status = "connection timed out\n".repeat(120) + "Last line";
+            c.remote = Some(tunnel);
+            s.background.insert("lab".into(), c);
+            s.rex.invalidate();
+        });
+        settle(&mut rt);
+        press(&mut rt, Key::Tab);
+        assert!(received.try_iter().any(|cmd| matches!(cmd, HostCommand::Terminal { command: Command::Key(k), .. } if k["key"] == "tab")));
+        let focused = |rt: &rune::Runtime<State>, key| rt.elements().iter().any(|e| e.focused && e.key.as_deref() == Some(key));
+        leader(&mut rt, "f");
+        assert!(focused(&rt, "agent::pi"));
+        press(&mut rt, Key::Tab);
+        assert!(focused(&rt, "warning:lab"));
+        press(&mut rt, Key::Enter);
+        assert_eq!(rt.scroll_at_bottom("diagnostic"), Some(false));
+        for _ in 0..10 {
+            press(&mut rt, Key::PageDown);
+            if rt.scroll_at_bottom("diagnostic") == Some(true) { break; }
+        }
+        assert_eq!(rt.scroll_at_bottom("diagnostic"), Some(true));
+        press(&mut rt, Key::PageUp);
+        assert_eq!(rt.scroll_at_bottom("diagnostic"), Some(false));
+        press(&mut rt, Key::Escape);
+        assert!(rt.presented("host-error").is_none());
+        assert!(focused(&rt, "warning:lab"));
+        assert!(!received.try_iter().any(|cmd| matches!(cmd, HostCommand::Terminal { command: Command::Key(_), .. })));
+        press(&mut rt, Key::Enter);
+        assert!(rt.presented("host-error").is_some());
+        rt.update(|s, _| { s.background.remove("lab"); s.settings.hosts.clear(); s.rex.invalidate(); });
+        settle(&mut rt);
+        assert!(rt.presented("host-error").is_none());
+    }
+
+    #[test]
+    fn sidebar_status_changes_keep_scrolled_tabs_still_until_navigation() {
+        use crate::shard_tabs::{isolated, settle, window_at};
+        use rex_client::connection::activity::{BlockEvent, StatusRecord};
+        if !isolated() { return; }
+        let mut rt = window_at((760., 550.));
+        let report = |state: &str| BlockEvent::StatusChanged { id: String::new(), record: StatusRecord::parse(&json!({"app":"pi", "title":"drovx", "state":state})) };
+        rt.update(|s, _| {
+            let m = &mut s.rex.model;
+            m.connected = true;
+            m.selected = Some("dev".into());
+            m.sessions = serde_json::from_value(json!([{"session_id":"dev","label":"Development"}])).unwrap();
+            m.views.insert("dev".into(), serde_json::from_value(json!({"revision":1, "active_window_id":"one", "windows":[
+                {"window_id":"one"}, {"window_id":"two"}, {"window_id":"three"}, {"window_id":"four"},
+                {"window_id":"five", "layers":[{"kind":"tiled", "blocks":[
+                    {"block_id":"a", "label":crate::agent::LABEL}, {"block_id":"b", "label":crate::agent::LABEL}]}]}
+            ]})).unwrap());
+            m.apply_block_event("dev", "a".into(), report("working"));
+            m.apply_block_event("dev", "b".into(), report("blocked"));
+            s.rex.track();
+            s.rex.invalidate();
+        });
+        settle(&mut rt);
+        let first = rt.presented("one").unwrap().0;
+        rt.update(|_, tx| tx.scroll_into_view_in("tabs", "five"));
+        settle(&mut rt);
+        let close = |rt: &rune::Runtime<State>| rt.elements().iter().filter(|e| e.key.as_deref() == Some("close") && e.rect[1] < 34.)
+            .map(|e| e.rect).max_by(|a, b| a[0].total_cmp(&b[0])).unwrap();
+        let before = close(&rt);
+        assert!(rt.presented("one").unwrap().0[0] < first[0]);
+        rt.update(|s, _| {
+            s.rex.model.apply_block_event("dev", "a".into(), report("blocked"));
+            s.rex.track();
+            s.rex.invalidate();
+        });
+        settle(&mut rt);
+        assert_eq!(close(&rt), before);
+        for name in ["5.1 · drovx · Needs you", "5.2 · drovx · Needs you"] {
+            assert!(rt.elements().iter().any(|e| e.label.as_deref() == Some(name)), "{name}");
+        }
+        rt.update(|s, _| {
+            s.rex.model.views.get_mut("dev").unwrap().active_window_id = Some("two".into());
+            s.rex.invalidate();
+        });
+        settle(&mut rt);
+        assert!(rt.presented("two").unwrap().0[0] >= first[0]);
     }
 
     #[test]
@@ -1598,6 +1717,13 @@ mod tests {
         assert_eq!(rect("brand")[2], rect("workspaces")[2]);
         assert_eq!(rect("tabs")[0], rect("work-area")[0]);
         rt.click("warning:lab");
+        settle(&mut rt);
+        assert!(rt.presented("host-error").is_some());
+        rt.update(|s, _| {
+            let c = s.background.get_mut("lab").unwrap();
+            c.remote.as_mut().unwrap().status = "SSH disconnected. Retrying…".into();
+            c.invalidate();
+        });
         settle(&mut rt);
         assert!(rt.presented("host-error").is_some());
         rt.click("Copy");

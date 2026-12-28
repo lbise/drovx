@@ -953,8 +953,9 @@ struct ControlState {
     view_seq: HashMap<String, u64>,
     /// Sessions attached on this control connection (via `session.bootstrap` or `session.attach`).
     attached: HashSet<String>,
-    /// Blocks whose title and initial process metadata were asked for.
+    /// First foreground metadata lookup. A best-effort sweep must not suppress it.
     queried: HashSet<String>,
+    background_queried: HashSet<String>,
     status_queried: HashSet<String>,
     status_failed: HashSet<String>,
     /// The order of what each block reports besides its layout, by block.
@@ -1049,6 +1050,7 @@ impl ControlState {
 
     fn forget_block(&mut self, block: &str) {
         self.queried.remove(block);
+        self.background_queried.remove(block);
         self.status_queried.remove(block);
         self.status_failed.remove(block);
         self.report_seqs.remove(block);
@@ -2207,6 +2209,7 @@ async fn handle_event(
                     });
                     for block in &forget {
                         state.queried.remove(block);
+                        state.background_queried.remove(block);
                         state.status_queried.remove(block);
                         state.status_failed.remove(block);
                         sweep.cancel_block(block);
@@ -2760,7 +2763,7 @@ async fn run_host(
                                 sweep.start(&mut control, session, block, "program_status").await?;
                             }
                             Some(status_sweep::Work::Metadata(session, block)) => {
-                                state.queried.insert(block.clone());
+                                state.background_queried.insert(block.clone());
                                 sweep.start(&mut control, session.clone(), block.clone(), "title").await?;
                                 sweep.start(&mut control, session, block, "process").await?;
                             }

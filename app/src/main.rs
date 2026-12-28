@@ -61,6 +61,8 @@ pub struct State {
     pub builtins: Vec<Shard>,
     /// The Rex client's state as the `workspaces` and `tabs` shards last read it.
     rex_seen: String,
+    /// Reveal a tab on navigation, not on a status refresh while the strip is scrolled away.
+    revealed_tab: Option<(String, Option<String>, String)>,
     /// `@drovx/kit`'s source, as the shards' VMs loaded it.
     kit: std::rc::Rc<str>,
     /// The Rex client: workspaces and their panes (not connected in `drovx check`).
@@ -363,6 +365,7 @@ fn init() -> State {
         want_dark: Cell::new(dark),
         builtins: Vec::new(),
         rex_seen: String::new(),
+        revealed_tab: None,
         kit: read_kit().into(),
         rex: rex::client::Client::new(),
         background: BTreeMap::new(),
@@ -687,9 +690,10 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     for c in s.background.values_mut() {
         rex_changed |= c.poll(tx);
     }
-    if let Some(rex::client::Dialog::HostError { target, message }) = &s.rex.dialog && s.only.is_none() {
+    if let Some(rex::client::Dialog::HostError { target, .. }) = &s.rex.dialog && s.only.is_none() {
         let client = if target == s.rex.target() { Some(&s.rex) } else { s.background.get(target) };
-        if client.and_then(rex::client::Client::connection_error) != Some(message) {
+        // Keep the text being read or selected intact across failed retries.
+        if client.and_then(rex::client::Client::connection_error).is_none() {
             s.rex.dialog = None;
             s.rex.invalidate();
             changed = true;
@@ -704,8 +708,12 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             *rex::client::SNAPSHOT.lock().unwrap() = now.clone();
             s.rex_seen = now;
             refresh(s, &["workspaces", "tabs", "settings"]);
-            if let Some(id) = s.rex.current_tab() {
-                tx.scroll_into_view_in("tabs", id);
+            let tab = s.rex.current_tab().map(|id| (s.rex.target().to_owned(), s.rex.model.selected.clone(), id.to_owned()));
+            if tab != s.revealed_tab {
+                if let Some((_, _, id)) = &tab {
+                    tx.scroll_into_view_in("tabs", id);
+                }
+                s.revealed_tab = tab;
             }
         }
     }
@@ -944,8 +952,8 @@ fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     // Tab and workspace shortcuts work from the chat composer too.
-    use keymap::Action::{GoTab, NextTab, PreviousTab, RenameWorkspace, Settings, Shard, Usage};
-    if let Some(action @ (GoTab(_) | NextTab | PreviousTab | RenameWorkspace | Settings | Shard(_) | Usage)) = s.keymap.action(&input) {
+    use keymap::Action::{FocusWorkspaces, GoTab, NextTab, PreviousTab, RenameWorkspace, Settings, Shard, Usage};
+    if let Some(action @ (FocusWorkspaces | GoTab(_) | NextTab | PreviousTab | RenameWorkspace | Settings | Shard(_) | Usage)) = s.keymap.action(&input) {
         return s.rex.key(ev, Some(action), tx);
     }
     false
@@ -954,7 +962,14 @@ fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 /// Keys nothing in the window took: the keymap's direct actions; Escape closes a local tab; the
 /// rest goes to the focused pane.
 fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if s.rex.dialog.is_some() {
+    if let Some(dialog) = &s.rex.dialog {
+        if matches!(dialog, rex::client::Dialog::HostError { .. }) {
+            match ev.key {
+                rune::Key::PageDown => tx.scroll_page("diagnostic", 1),
+                rune::Key::PageUp => tx.scroll_page("diagnostic", -1),
+                _ => {}
+            }
+        }
         return true;
     }
     let input = keymap::Input { event: ev, code: tx.physical_key(), base: tx.key_base() };

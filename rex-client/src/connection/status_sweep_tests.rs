@@ -145,6 +145,55 @@ async fn sidebar_reads_inactive_terminal_identity_without_attaching_or_selecting
 }
 
 #[tokio::test]
+async fn sidebar_failed_background_metadata_is_retried_only_on_selection() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let host = HostConnection::spawn(endpoint, None, None, None, false, None);
+    host.model.lock().unwrap().background_programs = true;
+    let mut ws = accept(&listener, "rex.control.v1").await;
+    welcome(&mut ws, 13).await;
+    let request = recv(&mut ws).await;
+    reply(&mut ws, &request, 1, boot_with(&[OTHER])).await;
+    let view = terminal_view(OTHER, &["tui"]);
+    let request = prefetched(&mut ws, OTHER).await;
+    reply(&mut ws, &request, 2, view.clone()).await;
+    let request = status(&mut ws, OTHER, "tui").await;
+    reply(&mut ws, &request, 3, json!({"records":[]})).await;
+    for name in ["title", "process"] {
+        let request = next(&mut ws).await;
+        assert_eq!(request["method"], format!("{}.{name}", activity::TERMINAL));
+        send(&mut ws, json!({"type":"response","id":request["id"],"error":{"code":"timeout","message":"slow","status":408}})).await;
+    }
+    until(&host, |m| !m.activity_reading).await;
+    host.commands
+        .send(HostCommand::Select(OTHER.into()))
+        .unwrap();
+    let attach = next(&mut ws).await;
+    assert_eq!(attach["method"], "session.attach", "no sweep retry");
+    reply(
+        &mut ws,
+        &attach,
+        4,
+        json!({"client_id":"client:test", "view":view}),
+    )
+    .await;
+    for (name, payload) in [
+        ("title", json!({"title":"Review", "owner":{"pid":5}})),
+        ("process", json!({"foreground":{"pid":5,"name":"pi"}})),
+    ] {
+        let request = next(&mut ws).await;
+        assert_eq!(request["method"], format!("{}.{name}", activity::TERMINAL));
+        reply(&mut ws, &request, 5, payload).await;
+    }
+    until(&host, |m| {
+        m.title("tui") == Some("Review") && m.programs.contains_key("tui")
+    })
+    .await;
+    drop(host);
+    assert!(matches!(ws.next().await, Some(Ok(Message::Close(_)))));
+}
+
+#[tokio::test]
 async fn sweep_refusals_are_not_retried_and_slow_status_does_not_block_commands() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());

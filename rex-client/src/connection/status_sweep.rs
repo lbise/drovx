@@ -39,7 +39,8 @@ pub(super) fn next(shared: &Shared, state: &ControlState) -> Option<Work> {
         for session in &model.sessions {
             let id = &session.session_id;
             if let Some(view) = model.views.get(id)
-                && let Some(block) = view_blocks(view).find(|b| !state.queried.contains(b))
+                && let Some(block) = view_blocks(view)
+                    .find(|b| !state.queried.contains(b) && !state.background_queried.contains(b))
             {
                 return Some(Work::Metadata(id.clone(), block));
             }
