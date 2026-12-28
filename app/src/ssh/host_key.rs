@@ -107,8 +107,8 @@ pub(super) fn scan(
     let target = Target::parse(&format!("ssh://{}", host.address()))
         .map_err(|e| e.to_string())?
         .ok_or("Invalid SSH target")?;
-    let offer = runtime()?
-        .block_on(hostkey::scan(&target, master, None))
+    runtime()?
+        .block_on(hostkey::scan(&target, master, fp, None))
         .map_err(|e| {
             if e.downcast_ref::<KeyProblem>() == Some(&KeyProblem::Changed) {
                 return e.to_string();
@@ -119,11 +119,7 @@ pub(super) fn scan(
                 reason.push_str(hostkey::MANUAL);
             }
             reason
-        })?;
-    if fp != offer.fingerprint {
-        return Err(hostkey::handshake_changed(fp, &offer.fingerprint));
-    }
-    Ok(offer)
+        })
 }
 
 pub(super) fn trust(key: &hostkey::Offer) -> Result<(), String> {

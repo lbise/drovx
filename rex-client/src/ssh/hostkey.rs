@@ -216,7 +216,7 @@ pub fn presented(stderr: &str) -> Option<(&str, &str)> {
 }
 
 /// Two unknown handshakes disagreed; there need not be a saved key to replace.
-pub fn handshake_changed(first: &str, latest: &str) -> String {
+fn handshake_changed(first: &str, latest: &str) -> String {
     format!(
         "SSH host key changed between attempts. Possible attack!\nFirst attempt: {first}\nLatest attempt: {latest}\nVerify the destination and key independently with the server administrator before retrying in a terminal."
     )
@@ -307,10 +307,16 @@ async fn check(
     }
 }
 
-pub async fn scan(target: &Target, master: Vec<OsString>, agent: Option<&Path>) -> Result<Offer> {
+pub async fn scan(
+    target: &Target,
+    master: Vec<OsString>,
+    first: &str,
+    agent: Option<&Path>,
+) -> Result<Offer> {
     scan_with(
         target,
         master,
+        first,
         &system_tools(),
         &crate::platform::dirs::home(),
         agent,
@@ -321,6 +327,7 @@ pub async fn scan(target: &Target, master: Vec<OsString>, agent: Option<&Path>) 
 async fn scan_with(
     target: &Target,
     master: Vec<OsString>,
+    first: &str,
     tools: &Tools<'_>,
     home: &Path,
     agent: Option<&Path>,
@@ -331,6 +338,11 @@ async fn scan_with(
     let (negotiated, expected) = check(target, tools.ssh, agent)
         .await?
         .context("OpenSSH already trusts this host's key.")?;
+    if first != expected {
+        return Err(
+            anyhow::Error::new(KeyProblem::Changed).context(handshake_changed(first, &expected))
+        );
+    }
     let name = config.name();
     ensure!(
         name.bytes()
@@ -571,10 +583,15 @@ esac"#,
         }
 
         async fn offer(&self) -> Result<Offer> {
+            self.offer_for("SHA256:fixture").await
+        }
+
+        async fn offer_for(&self, first: &str) -> Result<Offer> {
             let target = Target::parse("ssh://tester@alias").unwrap().unwrap();
             scan_with(
                 &target,
                 vec!["tester@alias".into(), "command".into()],
+                first,
                 &self.tools(),
                 self.dir.path(),
                 None,
@@ -664,13 +681,37 @@ esac"#,
     }
 
     #[tokio::test]
+    async fn different_handshakes_stop_before_a_scan_can_return_the_first_key() {
+        let f = Fixture::new();
+        let known = f.dir.path().join("known");
+        f.config(known.to_str().unwrap(), "");
+        fs::write(f.dir.path().join("fingerprint"), "different").unwrap();
+        let error = f.offer().await.unwrap_err();
+        let reason = error.to_string();
+        assert!(reason.contains("First attempt: SHA256:fixture"), "{reason}");
+        assert!(reason.contains("Latest attempt: SHA256:different"));
+        assert!(reason.contains("Possible attack") && reason.contains("independently"));
+        assert_eq!(
+            error.downcast_ref::<KeyProblem>(),
+            Some(&KeyProblem::Changed)
+        );
+        assert!(!f.dir.path().join("scanned").exists() && !known.exists());
+    }
+
+    #[tokio::test]
     async fn rejects_a_different_scan_or_a_new_unknown_key_at_confirmation() {
         let f = Fixture::new();
         let known = f.dir.path().join("known");
         f.config(known.to_str().unwrap(), "");
         let offer = f.offer().await.unwrap();
         fs::write(f.dir.path().join("fingerprint"), "different").unwrap();
-        assert!(f.offer().await.unwrap_err().to_string().contains("differs"));
+        assert!(
+            f.offer_for("SHA256:different")
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("differs")
+        );
         let error = f.trust(&offer).await.unwrap_err().to_string();
         assert!(error.contains("Possible attack") && error.contains("SHA256:different"));
         assert!(error.contains("SHA256:fixture") && error.contains("independently"));
@@ -860,6 +901,7 @@ esac"#,
         let offer = scan_with(
             &target,
             vec!["tester@alias".into(), "command".into()],
+            "SHA256:fixture",
             &tools,
             f.dir.path(),
             Some(&agent),

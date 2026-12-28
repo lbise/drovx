@@ -435,7 +435,7 @@ fn ssh_host_key_confirmation_is_bound_to_the_displayed_offer() {
     };
     fs::write(dir.join("wrong"), "conflicting entry").unwrap();
     // Strict SSH can report only an unknown name before checking the IP pin.
-    for marker in ["legacy", "empty", "mismatch", "check_ip", "switch_key"] {
+    for marker in ["legacy", "empty", "mismatch", "check_ip"] {
         fs::write(dir.join(marker), "").unwrap();
         click(&mut rt, "connect-lab");
         wait(&mut rt, &manual);
@@ -444,16 +444,28 @@ fn ssh_host_key_confirmation_is_bound_to_the_displayed_offer() {
             assert!(status.contains(FP) && status.contains("scan") && !status.contains("Settings"));
         } else if marker == "check_ip" {
             assert!(status.contains(FP) && status.contains("CheckHostIP"));
-        } else if marker == "switch_key" {
-            assert!(status.contains("First attempt: SHA256:first"));
-            assert!(status.contains(&format!("Latest attempt: {FP}")));
-            assert!(status.contains("Possible attack") && status.contains("independently"));
-            assert!(!status.contains("replace"));
         }
         click(&mut rt, "connect-lab");
         fs::remove_file(dir.join(marker)).unwrap();
         assert!(!known.exists());
     }
+    fs::write(dir.join("switch_key"), "").unwrap();
+    fs::write(dir.join("empty"), "").unwrap();
+    for empty in [true, false] {
+        if !empty {
+            fs::remove_file(dir.join("empty")).unwrap();
+        }
+        click(&mut rt, "connect-lab");
+        wait(&mut rt, &manual);
+        let status = &rt.state.background["lab"].remote.as_ref().unwrap().status;
+        assert!(status.contains("First attempt: SHA256:first"), "{status}");
+        assert!(status.contains(&format!("Latest attempt: {FP}")));
+        assert!(status.contains("Possible attack") && status.contains("independently"));
+        assert!(!status.contains("replace"));
+        click(&mut rt, "connect-lab");
+        assert!(!known.exists());
+    }
+    fs::remove_file(dir.join("switch_key")).unwrap();
     for marker in ["mismatch", "check_ip"] {
         click(&mut rt, "connect-lab");
         wait(&mut rt, &prompt);
