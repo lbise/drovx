@@ -928,43 +928,46 @@ fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.only.is_some() {
         return false;
     }
-    // A modifier change can make a repeat match a shortcut that wasn't pressed.
-    let mut capture_press = || {
-        if !tx.key_repeat() {
-            s.captured_keys.push((input.code, ev.key.clone()));
+    use keymap::Action::*;
+    let action = if s.leader {
+        // A held key can't supply the second press, even if its modifiers change.
+        if tx.key_repeat() {
+            return true;
         }
-    };
-    let modifier = matches!(ev.key, rune::Key::Modifier { .. });
-    if s.leader {
-        if modifier {
+        if matches!(ev.key, rune::Key::Modifier { .. }) {
             return false;
         }
         s.leader = false;
         if s.keymap.is_leader(&input) {
             // The leader twice: the pane gets the leader.
             s.key(ev, None, tx);
-        } else if let Some(action) = s.keymap.after_leader(&input) {
-            capture_press();
-            s.key(ev, Some(action), tx);
+            return true;
         }
         // Escape, and a key with no action, only end the sequence.
-        return true;
-    }
-    if s.keymap.is_leader(&input) {
-        s.leader = true;
-        return true;
-    }
-    // Rebound management shortcuts work from the chat composer too.
-    use keymap::Action::*;
-    if let Some(action @ (GoTab(_) | NextTab | PreviousTab | RenameTab | CloseTab | MoveTabLeft | MoveTabRight
-        | GoWorkspace(_) | NextWorkspace | PreviousWorkspace | RenameWorkspace | CloseWorkspace
-        | RenamePane | MovePane(_) | ResizePane(_) | Settings | Shard(_) | Usage)) = s.keymap.action(&input) {
-        if action == CloseTab {
-            capture_press();
+        let Some(action) = s.keymap.after_leader(&input) else { return true };
+        action
+    } else if s.keymap.is_leader(&input) {
+        Leader
+    } else {
+        // Rebound management shortcuts work from the chat composer too.
+        match s.keymap.action(&input) {
+            Some(action @ (CloseTab | GoWorkspace(_) | NextWorkspace | PreviousWorkspace)) => action,
+            Some(action @ (GoTab(_) | NextTab | PreviousTab | RenameTab | MoveTabLeft | MoveTabRight
+                | RenameWorkspace | CloseWorkspace | RenamePane | MovePane(_) | ResizePane(_)
+                | Settings | Shard(_) | Usage)) => return s.key(ev, Some(action), tx),
+            _ => return false,
         }
-        return s.key(ev, Some(action), tx);
+    };
+    // Capture one-shot presses before dispatch: focus or even the host can change.
+    if !tx.key_repeat() {
+        s.captured_keys.push((input.code, ev.key.clone()));
+        if action == Leader {
+            s.leader = true;
+        } else {
+            s.key(ev, Some(action), tx);
+        }
     }
-    false
+    true
 }
 
 /// Keys nothing in the window took: the keymap's direct actions; Escape closes a local tab; the

@@ -144,7 +144,7 @@ fn attach_terminal(c: &mut Client) {
     );
 }
 
-fn jump_from_settings(rt: &mut Runtime<State>, key: Key) -> flume::Receiver<HostCommand> {
+fn settings_with_remote(rt: &mut Runtime<State>) -> flume::Receiver<HostCommand> {
     let s = &mut rt.state;
     s.rex.model.sessions.truncate(1);
     s.settings.hosts = crate::ssh::hosts(&json!([{"target":"lab"}])).unwrap();
@@ -161,6 +161,11 @@ fn jump_from_settings(rt: &mut Runtime<State>, key: Key) -> flume::Receiver<Host
     attach_terminal(&mut remote);
     s.background.insert("lab".into(), remote);
     s.rex.toggle_settings();
+    rx
+}
+
+fn jump_from_settings(rt: &mut Runtime<State>, key: Key) -> flume::Receiver<HostCommand> {
+    let rx = settings_with_remote(rt);
     leader(rt);
     press(rt, key.clone(), false);
     assert_eq!(rt.state.rex.target(), "lab");
@@ -211,6 +216,93 @@ fn held_workspace_jump_cannot_close_a_remote_pane() {
         "block.close",
         json!({"session_id":"dev", "block_id":"a"}),
     );
+}
+
+#[test]
+fn shifted_leader_needs_a_fresh_second_press_to_jump_to_ssh() {
+    if !crate::shard_tabs::isolated() {
+        return;
+    }
+    let (mut rt, _local) = fixture();
+    let rx = settings_with_remote(&mut rt);
+    rt.state.keymap = keymap::Keymap::build(&json!({
+        "leader":"shift+f8", "workspace.go_2":"leader+f8", "pane.close":"f8"
+    }));
+    physical(&mut rt, Code::F8, Key::Function(8), Press, true);
+    assert!(rt.state.leader);
+    physical(&mut rt, Code::F8, Key::Function(8), Repeat, false);
+    physical(&mut rt, Code::F8, Key::Function(8), Repeat, false);
+    // Another already-held key must not end the sequence either.
+    physical(&mut rt, Code::F9, Key::Function(9), Repeat, false);
+    assert!(
+        rt.state.leader && rt.state.rex.settings_active() && rx.is_empty(),
+        "repeat completed the workspace jump"
+    );
+    physical(&mut rt, Code::F8, Key::Function(8), Release, false);
+    physical(&mut rt, Code::F8, Key::Function(8), Press, false);
+    assert_eq!(rt.state.rex.target(), "lab");
+    assert!(!rt.state.leader);
+    assert!(
+        rx.drain()
+            .any(|cmd| matches!(cmd, HostCommand::Navigate { .. }))
+    );
+    physical(&mut rt, Code::F8, Key::Function(8), Repeat, false);
+    assert!(rx.is_empty());
+}
+
+fn direct_jump_then_fresh_f8(rt: &mut Runtime<State>) -> flume::Receiver<HostCommand> {
+    let rx = settings_with_remote(rt);
+    // A repeat that first matches the shortcut after Shift is pressed cannot navigate.
+    physical(rt, Code::F8, Key::Function(8), Repeat, true);
+    assert!(rt.state.rex.settings_active() && rx.is_empty());
+    physical(rt, Code::F8, Key::Function(8), Release, true);
+    physical(rt, Code::F8, Key::Function(8), Press, true);
+    assert_eq!(rt.state.rex.target(), "lab");
+    assert!(
+        rx.drain()
+            .any(|cmd| matches!(cmd, HostCommand::Navigate { .. }))
+    );
+    physical(rt, Code::F8, Key::Function(8), Repeat, false);
+    assert!(
+        rx.is_empty(),
+        "releasing Shift sent a command to the remote host"
+    );
+    physical(rt, Code::F8, Key::Function(8), Release, false);
+    physical(rt, Code::F8, Key::Function(8), Press, false);
+    rx
+}
+
+#[test]
+fn shifted_direct_jump_cannot_close_a_remote_pane_on_shift_release() {
+    if !crate::shard_tabs::isolated() {
+        return;
+    }
+    let (mut rt, _local) = fixture();
+    rt.state.keymap = keymap::Keymap::build(&json!({
+        "workspace.go_2":"shift+f8", "pane.close":"f8"
+    }));
+    let rx = direct_jump_then_fresh_f8(&mut rt);
+    request(
+        &rx,
+        "block.close",
+        json!({"session_id":"dev", "block_id":"a"}),
+    );
+}
+
+#[test]
+fn shifted_direct_cycle_cannot_type_in_a_remote_terminal_on_shift_release() {
+    if !crate::shard_tabs::isolated() {
+        return;
+    }
+    let (mut rt, _local) = fixture();
+    rt.state.keymap = keymap::Keymap::build(&json!({"workspace.next":"shift+f8"}));
+    let rx = direct_jump_then_fresh_f8(&mut rt);
+    physical(&mut rt, Code::F8, Key::Function(8), Repeat, false);
+    for _ in 0..2 {
+        assert!(
+            matches!(rx.try_recv(), Ok(HostCommand::Terminal {command: Command::Key(payload), ..}) if payload["key"] == "f8")
+        );
+    }
 }
 
 #[test]
