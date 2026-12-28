@@ -327,7 +327,8 @@ fn respond(h: &mut Host, client: &mut Option<(u64, String)>, tx: &std::sync::mps
             if method == "drovx/login" {
                 Ok(json!({ "provider": login["provider"], "cwd": h.hub.chat.meta.as_ref().unwrap()[hub::CONVERSATION]["cwd"] }))
             } else {
-                h.agent.logged_in(&mut h.hub).map_err(|why| (-32603, why))?;
+                let provider = login["provider"].as_str().or_else(|| params["provider"].as_str()).map(str::to_owned);
+                h.agent.logged_in(&mut h.hub, provider).map_err(|why| (-32603, why))?;
                 Ok(json!({}))
             }
         }

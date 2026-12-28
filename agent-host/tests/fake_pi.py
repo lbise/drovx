@@ -255,8 +255,9 @@ def message(spec, last):
         # What the message used, as Pi reports it (with its cost), and who answered.
         final["usage"] = spec["usage"]
         final["provider"], final["model"] = script.get("model", "anthropic/claude-sonnet-4").split("/", 1)
-    if "physicalProvider" in script:
-        final["provider"] = script["physicalProvider"]
+    if "messageProvider" in script:
+        final["provider"] = script["messageProvider"]
+        final["api"] = script.get("messageApi", "fake-api")
     out({"type": "message_end", "message": final})
     return final, aborted
 
@@ -488,9 +489,9 @@ for line in sys.stdin:
         out(reply)
     elif kind == "prompt" and command.get("message", "").startswith("/drovx-login") and not script.get("noBridge"):
         ready = os.path.exists("login.json") and not os.path.exists("cancel-login")
-        if "physicalProvider" in script:
-            provider = script.get("loginProvider", script["physicalProvider"])
-            ready = ready and command["message"] == "/drovx-login " + json.dumps(provider)
+        if ready:
+            with open("login.json") as f:
+                ready = json.loads(command["message"].split(" ", 1)[1]) == json.load(f)[2]
         if ready:
             script.pop("error", None)
             script.pop("promptError", None)

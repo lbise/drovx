@@ -207,8 +207,8 @@ impl Hub {
     }
 
     /// Preserve an in-flight helper's offer and the lifecycle that older clients understand.
-    pub fn exited_login(&mut self, provider: Option<&str>) {
-        let login = self.login().cloned().unwrap_or_else(|| self.offer(provider));
+    pub fn exited_login(&mut self) {
+        let login = self.login().cloned().unwrap_or_else(|| self.offer(None));
         self.report_agent("exited", crate::login::REQUIRED, Some(login));
     }
 
