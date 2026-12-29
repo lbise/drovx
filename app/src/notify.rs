@@ -43,6 +43,8 @@ pub struct Reported {
     last: Option<(u64, ProgramState, u64)>,
     // History revision and active AHP turn during the preceding Rex Working/Blocked state.
     turn: Option<(u64, String)>,
+    // One open AHP request can match several Rex reports, including across a reconnect.
+    question: Option<(u64, String, String)>,
 }
 
 enum Body {
@@ -68,7 +70,8 @@ pub fn poll(s: &mut State, shown: &HashSet<String>) {
         let record = m.activity.get(&p.block).and_then(|records| records.values().max_by_key(|r| r.state));
         // A status read can precede its live confirmation by a frame.
         let Some(r) = record.filter(|r| r.live) else {
-            p.reported = Reported::default();
+            p.reported.last = None;
+            p.reported.turn = None;
             continue;
         };
         let stamp = (m.activity_epoch, r.state, r.transition);
@@ -87,21 +90,25 @@ pub fn poll(s: &mut State, shown: &HashSet<String>) {
         };
         // Consume visible or disabled transitions. Defer unseen news until the host and
         // workspace are ready, even when the next poll only changes the layout.
-        if !enabled || (s.rex.window_focused && !covered && shown.contains(id)) {
+        let workspace = if !enabled || (s.rex.window_focused && !covered && shown.contains(id)) {
             p.reported.last = Some(stamp);
-            continue;
+            None
+        } else {
+            if !m.connected {
+                continue;
+            }
+            let Some(session) = client.session_of(&p.block) else { continue };
+            let Some(workspace) = m.sessions.iter().find(|w| w.session_id == session) else { continue };
+            Some(workspace)
+        };
+        if r.state == ProgramState::Blocked && r.kind == Some(BlockedKind::Question) {
+            let Some(key) = p.conversation.live_question(r.msg.as_deref().unwrap_or_default()) else { continue };
+            if p.reported.question.as_ref() == Some(&key) {
+                continue;
+            }
+            p.reported.question = Some(key);
         }
-        if !m.connected {
-            continue;
-        }
-        if r.state == ProgramState::Blocked
-            && r.kind == Some(BlockedKind::Question)
-            && p.conversation.live_question().as_deref().map(str::trim) != Some(r.msg.as_deref().unwrap_or_default())
-        {
-            continue;
-        }
-        let Some(session) = client.session_of(&p.block) else { continue };
-        let Some(workspace) = m.sessions.iter().find(|w| w.session_id == session) else { continue };
+        let Some(workspace) = workspace else { continue };
         p.reported.last = Some(stamp);
         let (kind, body) = match r.state {
             ProgramState::Blocked => ("Needs you", Body::Text(question(r).to_owned())),

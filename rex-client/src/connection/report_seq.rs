@@ -99,16 +99,9 @@ impl ReportSeqs {
             if self.records.get(&id).is_some_and(|live| live.seq > seq) {
                 continue;
             }
-            if let Some(held) = known.get(&id)
-                && held.live
-            {
-                record.live = true;
-                record.transition = held
-                    .transition
-                    .wrapping_add(u64::from(held.state != record.state));
-                if held.state == record.state {
-                    record.age = held.age;
-                } else {
+            if let Some(held) = known.get(&id) {
+                record.observe_read(held);
+                if held.live && held.state != record.state {
                     // This read already announced the change. Its reports cannot repeat it.
                     self.records.insert(id.clone(), Live { seq, away: false });
                 }
@@ -259,6 +252,26 @@ mod tests {
     }
 
     #[test]
+    fn a_read_overtaking_two_turns_does_not_prove_an_adjacent_completion() {
+        use ProgramState::{Done, Working};
+        let mut seqs = ReportSeqs::default();
+        assert!(seqs.report(&mut changed("pi", Working), 5));
+        let mut records = BTreeMap::from([("pi".into(), record(Working, true))]);
+        let working = records["pi"].transition;
+        seqs.status(8, &mut records, vec![("pi".into(), record(Done, false))]);
+        let done = records["pi"].transition;
+        assert_ne!(done, working);
+        assert_ne!(done, working + 1, "the read may have skipped a turn");
+        for (seq, state) in [(6, Done), (7, Working), (8, Done)] {
+            let mut change = changed("pi", state);
+            assert!(!seqs.report(&mut change, seq));
+            seqs.confirm(Some(&mut records), &change, seq);
+            assert_eq!(records["pi"].state, Done);
+            assert_eq!(records["pi"].transition, done, "no duplicate after {seq}");
+        }
+    }
+
+    #[test]
     fn a_read_or_a_late_report_keeps_the_news_of_what_it_confirms() {
         let mut seqs = ReportSeqs::default();
         let mut records = BTreeMap::new();
@@ -278,7 +291,7 @@ mod tests {
         let done = vec![(String::new(), record(ProgramState::Done, false))];
         seqs.status(5, &mut records, done);
         let expected = StatusRecord {
-            transition: 1,
+            transition: 2,
             ..record(ProgramState::Done, true)
         };
         seqs.confirm(Some(&mut records), &changed("", ProgramState::Working), 4);

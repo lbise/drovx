@@ -168,12 +168,27 @@ async fn exercise() {
     report(&mut rt, Blocked, true, "<a href='file:///private'>secret</a>");
     assert_eq!(next().2, "The agent has a question for you.");
     let turn = agent.working_turn().unwrap();
+    let editing = agent.view.lock().unwrap().chat.clone();
     agent.view.lock().unwrap().take(&serde_json::from_str(work.next().unwrap()).unwrap(), "me");
     report(&mut rt, Done, true, "private");
     let (_, summary, body) = next();
     assert_eq!(summary, "Done · Firmware");
     assert!(body.contains("edited 1 file") && body.contains("command"), "{body}");
     assert!(!body.contains("private"));
+    // Replay with a Done read that overtook Done A / Working B / Done B. Chat
+    // has completed A and has neither B nor a queued message to warn us about B.
+    let completed = std::mem::replace(&mut agent.view.lock().unwrap().chat, editing);
+    report(&mut rt, Working, true, "");
+    agent.view.lock().unwrap().chat = completed;
+    {
+        let mut m = model.lock().unwrap();
+        let r = m.activity.get_mut("agent").unwrap().get_mut("pi").unwrap();
+        let mut read = StatusRecord { state: Done, ..Default::default() };
+        read.observe_read(r);
+        *r = read;
+    }
+    refresh(&mut rt);
+    assert_eq!(next().2, "The agent finished its reply.");
     // A whole turn can fit between UI polls. The second Done isn't a repeat.
     model.lock().unwrap().apply_block_event(
         "s",
@@ -217,15 +232,37 @@ async fn exercise() {
     other(&mut rt, "s", Blocked, "Historical question?");
     turn_id("t1");
     refresh(&mut rt); // Chat reached the live question while Rex still has the historical title.
+    let title = "Which database should the cache use?";
     other(&mut rt, "s", Working, "");
-    other(&mut rt, "s", Blocked, "Which database should the cache use?");
-    assert_eq!(next(), (0, "Needs you · Firmware".into(), "Which database should the cache use?".into()));
+    // Another saved request has the same first line as the live request.
+    turn_id("past-1");
+    other(&mut rt, "s", Blocked, title);
+    turn_id("t1");
+    refresh(&mut rt);
+    other(&mut rt, "s", Working, "");
+    other(&mut rt, "s", Blocked, title);
+    assert_eq!(next(), (0, "Needs you · Firmware".into(), title.into()));
     // A later turn must not supply work to a notification still waiting on the desktop.
     agent.view.lock().unwrap().take(&serde_json::from_str(work.next().unwrap()).unwrap(), "me");
     assert!(agent.completed_work(turn).is_none());
     rt.window_focus(false);
     report(&mut rt, Error, true, "timeout");
-    assert_eq!(next().0, 73);
+    assert_eq!(next().0, 73, "no duplicate for the same open question");
+    // A different request in the same turn may repeat the exact title.
+    other(&mut rt, "s", Working, "");
+    {
+        let mut view = chat.view.lock().unwrap();
+        let turn = view.chat.as_mut().unwrap().active_turn.as_mut().unwrap();
+        for part in &mut turn.response_parts {
+            if let ahp_types::state::ResponsePart::InputRequest(r) = part
+                && r.response.is_none()
+            {
+                r.request.id = "another-request".into();
+            }
+        }
+    }
+    other(&mut rt, "s", Blocked, title);
+    assert_eq!(next(), (74, "Needs you · Firmware".into(), title.into()));
     // Two outstanding IDs in different workspaces: click the first, not the most recent.
     {
         let mut m = model.lock().unwrap();

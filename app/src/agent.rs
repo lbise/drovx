@@ -884,7 +884,7 @@ impl Conversation {
 
     /// Mirror the older host's `Status::of` and `format_status`: Rex can still have a
     /// saved question when chat has already advanced to a different, live request.
-    pub fn live_question(&self) -> Option<String> {
+    pub fn live_question(&self, reported: &str) -> Option<(u64, String, String)> {
         use ahp_types::state::ChatInputQuestion as Q;
         let v = self.view.try_lock().ok()?;
         let chat = v.chat.as_ref()?;
@@ -905,7 +905,8 @@ impl Conversation {
             Q::Unknown(q) => q["title"].as_str(),
         });
         let msg = title.or(request.message.as_deref()).unwrap_or(&chat.title);
-        Some(msg.lines().next().unwrap_or_default().chars().filter(|c| !c.is_control()).take(500).collect())
+        let line: String = msg.lines().next().unwrap_or_default().chars().filter(|c| !c.is_control()).take(500).collect();
+        (line.trim() == reported).then(|| (v.images.history, turn.id.clone(), request.id.clone()))
     }
 
     pub fn answer_markdown(&self, turn: &str, history: &str) -> Option<String> {
