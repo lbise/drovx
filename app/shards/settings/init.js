@@ -158,7 +158,7 @@ function hostsPage({ hosts, hostError: invalid, path }) {
         field("port", "Port", "Use SSH config"),
         field("socket", "Rex socket", "Detect automatically"),
         kit.field("Connect on startup", kit.segmented(["Yes", "No"], h.startup ? "Yes" : "No", v => { h.startup = v === "Yes"; }), { px: 0 }),
-        note("Use an SSH key or agent. Sign in once in a terminal to verify the host key. Rex must be installed on the host."),
+        note("Use an SSH key or agent. On first connection, verify the host fingerprint here. Rex must be installed on the host."),
         !!hostError && note(hostError, "danger"),
         ui.row({ w: "full", justify: "end", gap: 8 }, [
           kit.button("Cancel", cancel), kit.button("Save", submit, { key: "save-host", tone: "primary" }),
@@ -171,18 +171,28 @@ function hostsPage({ hosts, hostError: invalid, path }) {
     const address = target + (h.port ? ":" + h.port : "");
     const c = live.find(x => x.target === target);
     const remove = removing === target;
+    const key = c && c.hostKey;
     return ui.col({ key: target, w: "full", gap: 6, py: 8, px: kit.PAD }, [
       ui.row({ w: "full", align: "center", gap: 6 }, [
         kit.icon("hard-drive", { color: c && c.connected ? "success" : "muted" }),
         kit.body(h.nickname || address, { grow: 1, minW: 0, truncate: true, weight: "medium", help: address }),
-        !remove && kit.button(c ? "Disconnect" : "Connect", () => app.connection(target, !c), { key: "connect-" + target }),
+        !remove && !key && kit.button(c ? "Disconnect" : "Connect", () => app.connection(target, !c), { key: "connect-" + target }),
         !remove && kit.iconButton("pencil-simple", () => { cancel(); editing = { ...h, original: h }; }, { key: "edit-" + target, help: "Edit host" }),
         !remove && kit.iconButton("trash", () => { removing = target; }, { key: "remove-" + target, help: "Remove host" }),
       ]),
       !!h.nickname && kit.meta(address, { w: "full", truncate: true, help: address }),
       remove ? note("Disconnect and remove this host? Remote workspaces and agents will keep running.") :
-        note((!c ? "Disconnected" : c.connected ? "Connected" : "Connecting…") + (h.startup ? " · Connects on startup" : " · Manual connection")),
-      !remove && c && c.status && note(c.status, "warning"),
+        note((!c ? "Disconnected" : c.blocked ? "Connection paused" : c.connected ? "Connected" : "Connecting…") + (h.startup ? " · Connects on startup" : " · Manual connection")),
+      !remove && c && !key && c.status && note(c.status, c.blocked ? "danger" : "warning"),
+      !remove && key && ui.col({ key: "host-key-" + key.id, w: "full", gap: 6 }, [
+        kit.body(`Unknown ${key.algorithm} host key for ${key.name}`, { w: "full", color: "warning", weight: "medium" }),
+        kit.meta(key.fingerprint, { w: "full", color: "text", mono: true, selectable: true, noWrap: false, wrap: true }),
+        note(`Check this fingerprint with the server administrator. Accept saves this key to ${key.file} and connects.`),
+        ui.row({ gap: 8 }, [
+          kit.button("Cancel", () => app.connection(target, false), { key: "cancel-key-" + target }),
+          kit.button("Accept", () => app.acceptHostKey(target, key.id), { key: "accept-key-" + target, tone: "primary" }),
+        ]),
+      ]),
       remove && ui.row({ gap: 8 }, [
         kit.button("Cancel", cancel), kit.button("Remove", () => save(hosts.filter(x => x.target !== target)), { key: "confirm-remove", tone: "danger" }),
       ]),

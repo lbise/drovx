@@ -8,6 +8,10 @@ pub(super) fn chat(source: &str, test: impl FnOnce(&mut Runtime<State>, &rune::c
 }
 
 fn exchange(user: &str, source: &str, test: impl FnOnce(&mut Runtime<State>, &rune::clipboard::MemoryClipboard, &Conversation)) {
+    exchange_at(user, source, None, test);
+}
+
+fn exchange_at(user: &str, source: &str, socket: Option<PathBuf>, test: impl FnOnce(&mut Runtime<State>, &rune::clipboard::MemoryClipboard, &Conversation)) {
     // Isolate the app's process-wide recording, settings, and request queue.
     if std::env::var_os("DROVX_CLIPBOARD_TEST").is_none() {
         let home = tempfile::tempdir().unwrap();
@@ -24,7 +28,16 @@ fn exchange(user: &str, source: &str, test: impl FnOnce(&mut Runtime<State>, &ru
         action(5, json!({ "type": "chat/responsePart", "turnId": "t1",
             "part": { "kind": "markdown", "id": "p", "content": source } }), None),
     ].map(|v| v.to_string()).join("\n");
-    let conv = Conversation::recorded("check", &lines).unwrap();
+    let mut conv = Conversation::recorded("check", &lines).unwrap();
+    if let Some(socket) = socket {
+        let mut chats = CONVERSATIONS.lock().unwrap();
+        chats.remove("check");
+        Arc::get_mut(&mut conv).unwrap().socket = Some(socket);
+        conv.view.lock().unwrap().take(json!({"result":{"type":"replay", "actions":[], "_meta":{
+            "drovx/instance":"remote", "drovx/readImage":true, "drovx/listImages":true
+        }}}), "me");
+        chats.insert("check".into(), conv.clone());
+    }
     *crate::ONLY.lock().unwrap() = Some("chat".into());
     let size = (780., 900.);
     let spec = AppSpec {
@@ -400,6 +413,7 @@ fn inspect_beside_chat_and_return_without_losing_the_draft_or_focus() {
         rt.pointer_down(pic[0] + 8., pic[1] + 8.);
         rt.pointer_up(pic[0] + 8., pic[1] + 8.);
         wait("inspector", || { settle(rt); rt.find("viewer:check:actual").is_some() });
+        assert!(rt.find("viewer:check:next").is_none());
         rt.click("viewer:check:actual");
         settle(rt);
         assert_eq!(rect(rt, "viewer:check:pixels")[2..], [32., 32.]);
@@ -422,6 +436,125 @@ fn inspect_beside_chat_and_return_without_losing_the_draft_or_focus() {
         let path = conv.describe()["turns"][0]["parts"][0]["pictures"][1]["id"].as_str().unwrap().to_owned();
         rt.click(&path);
         wait("disconnected file", || { settle(rt); rt.find("viewer:check:retry").is_some() });
+    });
+}
+
+#[test]
+fn viewer_steps_only_on_the_host_and_only_with_focus() {
+    use base64::Engine;
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("agent.sock");
+    let requests = fake_host(&socket);
+    let file = dir.path().join("front.png");
+    std::fs::write(&file, b"not the host image").unwrap();
+    std::fs::write(dir.path().join("desktop.png"), []).unwrap();
+    exchange_at("hi", &format!("`{}`", file.display()), Some(socket), |rt, _, conv| {
+        let id = conv.describe()["turns"][0]["parts"][0]["pictures"][0]["id"].as_str().unwrap().to_string();
+        let remote = base64::engine::general_purpose::STANDARD.encode(include_bytes!("../../../../rex-client/resources/icons/32x32/apps/dev.shuv.rex-rune.png"));
+        let request = |name: &str| {
+            let (msg, stream) = requests.recv_timeout(Duration::from_secs(3)).unwrap_or_else(|_| panic!("no request for {name}"));
+            assert_eq!(msg["params"]["path"], json!(dir.path().join(name)));
+            assert_eq!(msg["params"]["instance"], "remote");
+            (msg["method"].as_str().unwrap().to_owned(), stream)
+        };
+        let reply = |mut stream: std::os::unix::net::UnixStream, result: Value| writeln!(stream, "{}", json!({"id":1, "result":result})).unwrap();
+        let read = |name| {
+            let (method, stream) = request(name);
+            assert_eq!(method, "drovx/readImage");
+            stream
+        };
+        let key = |rt: &mut Runtime<State>, key| { rt.key(KeyEvent { key, mods: Mods::default() }); settle(rt); };
+        let shows = |rt: &Runtime<State>, text| rt.elements().iter().any(|e| e.text.as_deref() == Some(text));
+        let open = |rt: &mut Runtime<State>, files: Value| {
+            rt.click(&id);
+            settle(rt);
+            for _ in 0..2 {
+                let (method, stream) = request("front.png");
+                match method.as_str() {
+                    "drovx/listImages" => reply(stream, files.clone()),
+                    "drovx/readImage" => reply(stream, json!(remote)),
+                    _ => panic!("unexpected {method}"),
+                }
+            }
+            wait("preview", || { settle(rt); rt.find("viewer:check:stage").is_some() });
+        };
+        open(rt, json!(["back.jpg", "front.png", "side.webp"]));
+        wait("position", || { settle(rt); shows(rt, "2 / 3") });
+        rt.click("composer:check");
+        settle(rt);
+        key(rt, Key::Left);
+        assert!(shows(rt, "2 / 3"));
+        rt.click("viewer:check:stage");
+        settle(rt);
+        // Rex can move to a terminal before Rune releases the viewer's focus.
+        rt.state.rex.model.views.get_mut("session").unwrap().windows[0].focused_block_id = Some("shell".into());
+        key(rt, Key::Left);
+        assert!(shows(rt, "2 / 3"));
+        rt.state.rex.model.views.get_mut("session").unwrap().windows[0].focused_block_id = Some("check".into());
+        rt.click("viewer:check:stage");
+        settle(rt);
+        key(rt, Key::Left);
+        assert!(shows(rt, "1 / 3") && shows(rt, "back.jpg"));
+        reply(read("back.jpg"), json!({"reason":"missing"}));
+        wait("missing", || { settle(rt); rt.find("viewer:check:retry").is_some() });
+        key(rt, Key::Left);
+        rt.click("viewer:check:previous");
+        settle(rt);
+        assert!(shows(rt, "1 / 3"));
+        rt.click("viewer:check:retry");
+        settle(rt);
+        reply(read("back.jpg"), json!({"reason":"format"}));
+        wait("damaged", || { settle(rt); rt.find("viewer:check:retry").is_some() });
+        rt.click("viewer:check:next");
+        settle(rt);
+        let mut slow = read("front.png");
+        key(rt, Key::Right);
+        reply(read("side.webp"), json!(remote));
+        wait("last selection", || { settle(rt); rt.find("viewer:check:stage").is_some() });
+        assert!(writeln!(slow, "late").is_err());
+        assert!(shows(rt, "3 / 3") && shows(rt, "side.webp"));
+        rt.set_viewport((320., 780.), 1.);
+        settle(rt);
+        assert!(rt.find("viewer:check:previous").is_some() && shows(rt, "3 / 3"));
+        rt.click("viewer:check:previous");
+        settle(rt);
+        assert!(shows(rt, "2 / 3"));
+        let mut pending = read("front.png");
+        key(rt, Key::Right);
+        reply(read("side.webp"), json!(remote));
+        wait("narrow viewer", || { settle(rt); rt.find("viewer:check:stage").is_some() });
+        assert!(writeln!(pending, "late").is_err());
+        rt.set_viewport((780., 900.), 1.);
+        settle(rt);
+        rt.click("viewer:check:stage");
+        settle(rt);
+        key(rt, Key::Right);
+        assert!(requests.try_recv().is_err());
+        rt.click("viewer:check:fullscreen");
+        settle(rt);
+        key(rt, Key::Left);
+        assert!(shows(rt, "2 / 3"));
+        let mut pending = read("front.png");
+        rt.click("viewer:check:close");
+        settle(rt);
+        assert!(writeln!(pending, "late").is_err());
+        open(rt, json!(["front.png"]));
+        wait("single image", || { settle(rt); shows(rt, "1 / 1") });
+        assert!(rt.find("viewer:check:next").is_none());
+        rt.click("viewer:check:close");
+        settle(rt);
+        open(rt, Value::Null);
+        assert!(rt.find("viewer:check:next").is_none() && !shows(rt, "1 / 1"));
+        rt.click("viewer:check:close");
+        settle(rt);
+        rt.click(&id);
+        settle(rt);
+        let mut pending = [request("front.png"), request("front.png")];
+        rt.click("viewer:check:close");
+        settle(rt);
+        for (method, stream) in &mut pending {
+            assert!(writeln!(stream, "late").is_err(), "{method} still open");
+        }
     });
 }
 
