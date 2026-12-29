@@ -54,6 +54,7 @@ pub struct DividerDrag {
 }
 
 pub enum Dialog {
+    StartPanel,
     Panel { label: String, builder: crate::agent::Builder },
     Shards { pins: bool },
     Close {
@@ -736,7 +737,7 @@ impl Client {
     fn take_dialog_command(&mut self) -> Option<HostCommand> {
         let dialog = self.dialog.take()?;
         let command = match dialog {
-            Dialog::Shards { .. } | Dialog::Panel { .. } => None,
+            Dialog::Shards { .. } | Dialog::StartPanel | Dialog::Panel { .. } => None,
             Dialog::Close { command, epoch, .. } => epoch.is_none_or(|e| e == self.model.connection_epoch).then_some(command),
             Dialog::Rename { ref session, .. } => {
                 let Ok(label) = workspace_name(&self.name_edit.text) else {
@@ -1023,7 +1024,7 @@ pub fn dialog(s: &State, dialog: &Dialog) -> El {
     };
     let (key, role, title, content, accept) = match dialog {
         Dialog::Shards { pins } => return shards::picker(s, *pins),
-        Dialog::Panel { .. } => return shards::starting(s),
+        Dialog::StartPanel | Dialog::Panel { .. } => return shards::starting(s),
         Dialog::Close { question, consequence, .. } => (
             "close-dialog", "alertdialog", question.as_str(),
             text(*consequence).font(body(s, 400.)).color(t.c("muted")).w_full().wrap(),

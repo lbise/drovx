@@ -104,6 +104,7 @@ impl LocalTabs {
 
 impl State {
     pub fn new_panel(&mut self) -> Result<(), String> {
+        self.rex.set_dialog(None);
         // Shards are local even when the foreground workspace is on an SSH host.
         let local = if self.rex.remote.is_none() {
             &self.rex
@@ -151,9 +152,10 @@ impl State {
         {
             return Err("Could not start the panel agent. Try again.".into());
         }
+        let draft = std::mem::take(&mut self.rex.panel_draft);
         self.activate("");
         self.rex.show_rex();
-        self.rex.panel_draft = Default::default();
+        self.rex.panel_draft = draft;
         self.rex.set_dialog(Some(Dialog::Panel { label, builder }));
         Ok(())
     }
@@ -323,7 +325,11 @@ impl Client {
         }
         let l = &mut self.local;
         match action {
-            ShardAction::New => crate::request(crate::Request::NewPanel),
+            ShardAction::New => {
+                // Rune routes the next key in this batch before the next poll can start Rex.
+                self.panel_draft = Default::default();
+                self.dialog = Some(Dialog::StartPanel);
+            }
             ShardAction::Pick | ShardAction::Switch => {
                 self.dialog = Some(Dialog::Shards { pins: action == ShardAction::Switch });
             }

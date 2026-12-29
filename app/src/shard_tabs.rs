@@ -70,9 +70,23 @@ fn press(rt: &mut Runtime<State>, key: Key) {
     settle(rt);
 }
 
+fn queue_leader(rt: &mut Runtime<State>, key: &str) {
+    rt.key(KeyEvent {
+        key: Key::Command(' '),
+        mods: Mods {
+            ctrl: true,
+            ..Mods::default()
+        },
+    });
+    rt.key(KeyEvent {
+        key: Key::Text(key.into()),
+        mods: Mods::default(),
+    });
+}
+
 fn leader(rt: &mut Runtime<State>, key: &str) {
-    rt.key(KeyEvent { key: Key::Command(' '), mods: Mods { ctrl: true, ..Mods::default() } });
-    press(rt, Key::Text(key.into()));
+    queue_leader(rt, key);
+    settle(rt);
 }
 
 // A parent-created marker and a previously nonexistent home, never an inherited boolean.
@@ -160,13 +174,73 @@ fn window_fixture(variants: &[bool]) -> bool {
 }
 
 #[test]
-fn new_panel_from_empty_and_existing_workspaces() {
-    use rex_client::connection::HostCommand;
-    use std::fs;
-    if !window_fixture(&[false, true]) {
+fn new_panel_keeps_same_frame_input_out_of_the_ssh_shell() {
+    use rex_client::connection::{Command, Connection, HostCommand, TerminalSender};
+    if !isolated() {
         return;
     }
+    let mut rt = window();
+    rt.use_clipboard(&rune::clipboard::memory());
+    rt.window_focus(true);
+    rt.state.rex.model.connected = true;
+    let _local = rt.state.rex.capture_commands();
+    let (send, recv) = flume::unbounded();
+    rt.update(|s, _| {
+        let mut remote = rex::client::Client::new();
+        remote.remote = Some(ssh::Tunnel::stub(ssh::hosts(&json!([{"target":"lab"}])).unwrap().remove(0)));
+        remote.model.selected = Some("dev".into());
+        remote.model.views.insert("dev".into(), serde_json::from_value(json!({"revision":1,"windows":[{
+            "window_id":"old", "focused_block_id":"shell", "layers":[{"kind":"tiled", "layout":{"block_id":"shell"}, "blocks":[{"block_id":"shell"}]}]
+        }]})).unwrap());
+        remote.terms.insert("shell".into(), rex::term::Term::new(Connection {
+            model: Default::default(), commands: TerminalSender::new(send, "dev".into(), "shell".into()),
+            wake: flume::unbounded().1,
+        }));
+        s.background.insert("lab".into(), remote);
+        assert!(s.activate("lab"));
+    });
+    settle(&mut rt);
+    assert_eq!(rt.state.rex.focused().as_deref(), Some("shell"));
+    queue_leader(&mut rt, "m");
+    rt.key(KeyEvent {
+        key: Key::Text("b".into()),
+        mods: Mods::default(),
+    });
+    rt.paste("uild");
+    settle(&mut rt);
+    assert!(!recv.try_iter().any(|cmd| matches!(
+        cmd,
+        HostCommand::Terminal {
+            command: Command::Key(_) | Command::Paste(_),
+            ..
+        }
+    )));
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.focused && e.key.as_deref() == Some("panel-draft"))
+    );
+    assert_eq!(rt.state.rex.take_builder().1, "build");
+}
+
+#[test]
+fn new_panel_from_empty_and_existing_workspaces() {
+    if window_fixture(&[false, true]) {
+        panel_session(false);
+    }
+}
+
+#[test]
+fn new_panel_switch_before_first_turn() {
+    if window_fixture(&[true]) {
+        panel_session(true);
+    }
+}
+
+fn panel_session(switch: bool) {
+    use rex_client::connection::HostCommand;
     use serde_json::Value;
+    use std::fs;
     use std::io::{BufRead, BufReader, Write};
     use std::time::{Duration, Instant};
     let wait = |rt: &mut Runtime<State>, ready: &dyn Fn(&Runtime<State>) -> bool| {
@@ -220,14 +294,28 @@ fn new_panel_from_empty_and_existing_workspaces() {
         rt.click("filter");
         settle(&mut rt);
         assert_eq!(rt.state.rex.input_focus.as_deref(), Some("filter"));
-        leader(&mut rt, "m");
+        if switch {
+            rt.click("shard.new");
+        } else {
+            queue_leader(&mut rt, "m");
+            rt.key(KeyEvent {
+                key: Key::Text("b".into()),
+                mods: Mods::default(),
+            });
+        }
     } else {
         rt.click("shard.new");
-        settle(&mut rt);
     }
+    settle(&mut rt);
     assert_eq!(rt.state.rex.target(), "");
     assert!(rt.find("panel-draft").is_some());
-    rt.paste("build");
+    rt.paste(if switch {
+        "ordinary question"
+    } else if custom {
+        "uild"
+    } else {
+        "build"
+    });
     settle(&mut rt);
     let layout = match rx
         .try_iter()
@@ -293,12 +381,38 @@ fn new_panel_from_empty_and_existing_workspaces() {
     };
     let init = next();
     assert_eq!(init["method"], "initialize");
+    let draft = if switch { "ordinary question" } else { "build" };
     press(&mut rt, Key::Enter);
-    assert_eq!(chat.describe()["draft"], "build");
+    assert_eq!(chat.describe()["draft"], draft);
+    if !custom {
+        let replace = |rt: &mut Runtime<State>, text: &str| {
+            rt.key(KeyEvent {
+                key: Key::Command('a'),
+                mods: Mods {
+                    ctrl: true,
+                    ..Mods::default()
+                },
+            });
+            rt.paste(text);
+            settle(rt);
+            assert_eq!(chat.describe()["draft"], text);
+        };
+        replace(&mut rt, "/reload");
+        // Slash completion has a direct RPC reply, independent of action subscriptions.
+        assert_eq!(next()["method"], "completions");
+        press(&mut rt, Key::Enter);
+        assert!(chat.describe()["reload"].is_null());
+        assert_eq!(chat.describe()["draft"], "/reload");
+        replace(&mut rt, draft);
+    }
     writeln!(stream, "{}", json!({"id":1,"result":{"_meta":{"drovx/chat":"ahp-chat:/panel", "drovx/instance":"local"}}})).unwrap();
     assert_eq!(next()["method"], "subscribe");
+    if !custom {
+        assert!(chat.new_conversation().is_err());
+        assert!(chat.reload().is_err());
+    }
     press(&mut rt, Key::Enter);
-    assert_eq!(chat.describe()["draft"], "build");
+    assert_eq!(chat.describe()["draft"], draft);
     writeln!(stream, "{lines}").unwrap();
     wait(&mut rt, &|rt| {
         rt.elements()
@@ -311,6 +425,78 @@ fn new_panel_from_empty_and_existing_workspaces() {
             "origin":{"clientId":init["params"]["clientId"], "clientSeq":1}
         }})
     };
+    if custom {
+        chat.resume("saved").unwrap();
+        let resume = next()["params"].clone();
+        assert_eq!(resume["action"]["type"], "drovx/resumeConversation");
+        press(&mut rt, Key::Enter);
+        assert_eq!(chat.describe()["draft"], draft);
+        assert!(chat.describe()["turns"].as_array().unwrap().is_empty());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        let mut refusal = echo(4, resume["action"].clone());
+        refusal["params"]["origin"]["clientSeq"] = resume["clientSeq"].clone();
+        refusal["params"]["rejectionReason"] = json!("Not available");
+        writeln!(stream, "{refusal}").unwrap();
+        wait(&mut rt, &|_| chat.describe()["notice"] == "Not available");
+        assert_eq!(chat.describe()["newPanel"], true);
+        assert_eq!(chat.describe()["draft"], draft);
+    }
+    if switch {
+        let mods = Mods {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        };
+        rt.key_with(
+            KeyEvent {
+                key: Key::Command('m'),
+                mods,
+            },
+            rune::PhysicalKeyCode::KeyM,
+            Some('m'),
+        );
+        settle(&mut rt);
+        assert!(rt.find("menu:new").is_some());
+        press(&mut rt, Key::Enter);
+        let new = next()["params"].clone();
+        assert_eq!(new["action"]["type"], "drovx/newConversation");
+        press(&mut rt, Key::Enter);
+        assert_eq!(chat.describe()["draft"], draft);
+        // An accepted command is echoed before the history is replaced.
+        let mut accepted = echo(5, new["action"].clone());
+        accepted["params"]["origin"]["clientSeq"] = new["clientSeq"].clone();
+        writeln!(stream, "{accepted}").unwrap();
+        writeln!(
+            stream,
+            "{}",
+            echo(
+                6,
+                json!({"type":"drovx/agent", "state":"running", "message":"marker"})
+            )
+        )
+        .unwrap();
+        wait(&mut rt, &|_| {
+            chat.describe()["agent"]["message"] == "marker"
+        });
+        press(&mut rt, Key::Enter);
+        assert_eq!(chat.describe()["draft"], draft);
+        writeln!(
+            stream,
+            "{}",
+            echo(
+                7,
+                json!({"type":"drovx/conversationChanged", "reason":"new"})
+            )
+        )
+        .unwrap();
+        wait(&mut rt, &|_| chat.describe()["newPanel"] == false);
+        assert_eq!(chat.describe()["draft"], draft);
+        press(&mut rt, Key::Enter);
+        assert_eq!(next()["params"]["action"]["message"]["text"], draft);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        chat.close();
+        return;
+    }
     if !custom {
         press(&mut rt, Key::Enter);
         assert!(!skill.exists());

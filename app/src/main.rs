@@ -284,7 +284,6 @@ pub enum Request {
     UsageChanged,
     /// Something of the Rex client's: show or make a workspace or tab.
     Rex(rex::client::Action),
-    NewPanel,
     PreviewPanel {
         block: String,
         name: String,
@@ -643,11 +642,6 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             Request::Close => s.rex.close_settings(),
             Request::UsageChanged => refresh(s, &["workspaces", "usage"]),
             Request::Rex(action) => s.rex.act(action),
-            Request::NewPanel => {
-                if let Err(why) = s.new_panel() {
-                    toast(s, why, 5., tx);
-                }
-            }
             Request::PreviewPanel { block, name } => s.rex.preview_panel(block, name),
             Request::Connection(target, connect) => s.connection(&target, connect),
             Request::AcceptHostKey(target, id) => {
@@ -687,6 +681,12 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             }
             Request::ScrollToBottom(key) => tx.scroll_to_bottom(key),
             Request::ScrollCenter(key) => tx.scroll_center(key),
+        }
+        changed = true;
+    }
+    if matches!(s.rex.dialog, Some(rex::client::Dialog::StartPanel)) {
+        if let Err(why) = s.new_panel() {
+            toast(s, why, 5., tx);
         }
         changed = true;
     }

@@ -192,6 +192,8 @@ fn panel_skill() -> Option<SkillStamp> {
 pub struct Builder {
     loaded: Option<SkillStamp>,
     reloading: Option<SkillStamp>,
+    /// Client sequence awaiting a refusal or a replacement history, not just the command echo.
+    switching: Option<i64>,
 }
 
 impl Builder {
@@ -199,6 +201,7 @@ impl Builder {
         Self {
             loaded: panel_skill(),
             reloading: None,
+            switching: None,
         }
     }
 }
@@ -330,6 +333,16 @@ pub enum Next {
 }
 
 impl View {
+    fn ready(&self) -> Result<(), String> {
+        if !self.connected || self.chat_uri.is_empty() || self.chat.is_none() {
+            return Err("Wait for the chat to connect, then send again.".into());
+        }
+        if self.builder.as_ref().is_some_and(|b| b.switching.is_some()) {
+            return Err("Wait for the conversation to change, then try again.".into());
+        }
+        Ok(())
+    }
+
     /// Clears the line over the composer (what the host last refused, or that the agent reloaded):
     /// the chat sent something new.
     fn quiet(&mut self) {
@@ -501,6 +514,11 @@ impl View {
         }
         if let Some(why) = &env.rejection_reason {
             if mine {
+                if let Some(builder) = &mut self.builder
+                    && builder.switching == env.origin.as_ref().map(|o| o.client_seq)
+                {
+                    builder.switching = None;
+                }
                 self.notice = Some(if reload && why == OLD_HOST { OLD_HOST_RELOAD.into() } else { why.clone() });
                 let message = match &env.action {
                     StateAction::ChatTurnStarted(a) => Some(&a.message),
@@ -961,9 +979,7 @@ impl Conversation {
         if v.pending.is_some() || v.chat.as_ref().is_some_and(|c| c.active_turn.is_some()) {
             return Err("The agent is working; wait for it to finish".into());
         }
-        if !v.connected || v.chat_uri.is_empty() || v.chat.is_none() {
-            return Err("Wait for the chat to connect, then send again.".into());
-        }
+        v.ready()?;
         let mut message = v.message(text)?;
         let mut preview = None;
         if let Some(builder) = &v.builder {
@@ -1159,6 +1175,7 @@ impl Conversation {
     }
 
     fn converse_locked(&self, v: &mut View, action: Value) -> Result<(), String> {
+        v.ready()?;
         let queued = v.chat.as_ref().is_some_and(|c| c.queued_messages.as_ref().is_some_and(|q| !q.is_empty()) || c.steering_message.is_some());
         if v.pending.is_some() || v.chat.as_ref().is_some_and(|c| c.active_turn.is_some()) || queued {
             return Err(WORKING.into());
@@ -1170,6 +1187,15 @@ impl Conversation {
             return Err(RELOADING.into());
         }
         let reload = action["type"] == RELOAD;
+        let switch = matches!(
+            action["type"].as_str(),
+            Some(
+                "drovx/newConversation"
+                    | "drovx/resumeConversation"
+                    | "drovx/forkConversation"
+                    | "drovx/treeConversation"
+            )
+        );
         let skill = (reload && v.builder.is_some()).then(panel_skill).flatten();
         let n = self.client_seq.fetch_add(1, Ordering::SeqCst) + 1;
         self.dispatch(&v.chat_uri, n, action)?;
@@ -1180,6 +1206,8 @@ impl Conversation {
             if let Some(builder) = &mut v.builder {
                 builder.reloading = skill;
             }
+        } else if switch && let Some(builder) = &mut v.builder {
+            builder.switching = Some(n);
         }
         Ok(())
     }
@@ -1353,6 +1381,10 @@ impl Conversation {
                     // The host may have gone back meanwhile: the replay or snapshot shows it.
                     v.moving = None;
                     v.reload = None;
+                    // A missed switch may leave even an empty history in another conversation.
+                    if v.builder.as_ref().is_some_and(|b| b.switching.is_some()) {
+                        v.builder = None;
+                    }
                     // So is an answer in flight: the question shows again until the host says.
                     v.answered = None;
                     drop(v);

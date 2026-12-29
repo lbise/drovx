@@ -594,18 +594,18 @@ const BUILTINS = {
 function builtin(text) {
   const m = /^\/(\S+)(?:\s+([\s\S]*))?$/.exec(text.trim());
   const run = m && Object.prototype.hasOwnProperty.call(BUILTINS, m[1]) && BUILTINS[m[1]];
-  return run ? () => run((m[2] || "").trim()) : null;
+  return run ? () => {
+    refused = null;
+    run((m[2] || "").trim());
+    if (!refused) setDraft("");
+  } : null;
 }
 
 // Sends `text`: `how` is send (a new turn), steer or followUp. A built-in runs instead.
 function send(st, text, how) {
   if (!text.trim() && !st.images.length) return;
   const run = builtin(text);
-  if (run) {
-    setDraft("");
-    run();
-    return;
-  }
+  if (run) return run();
   const why = how === "steer" ? chat.steer(text) : how === "followUp" ? chat.followUp(text) : chat.send(text);
   if (why === null) {
     lastSent = text.trim();
@@ -657,11 +657,7 @@ function pick(it) {
   }
   if (it.source === "drovx") {
     const run = builtin(it.label || "");
-    if (run) {
-      setDraft("");
-      run();
-      return;
-    }
+    if (run) return run();
   }
   // The host completed "/" but the entire typed name is the replacement range.
   setDraft(it.insert);
