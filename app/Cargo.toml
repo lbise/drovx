@@ -14,8 +14,10 @@ url = "2"
 ureq = { version = "3.5", default-features = false, features = ["rustls"] }
 # Rex's protocol, connection and terminal library, copied from rex-rune without its UI.
 rex-client = { path = "../rex-client" }
-# Run rex-client's async host-key checks on the SSH worker.
-tokio = { version = "1", features = ["rt"] }
+# SSH host-key checks and the freedesktop notification worker.
+tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }
+zbus = { version = "5", default-features = false, features = ["async-io"] }
+futures-util = "0.3"
 # Its terminal state (patched to rex-rune's copy in the workspace).
 ghostty-vt = { version = "=0.8.0", features = ["png"] }
 rune.workspace = true

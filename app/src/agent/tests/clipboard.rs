@@ -51,16 +51,25 @@ fn exchange_at(user: &str, source: &str, socket: Option<PathBuf>, test: impl FnO
                 "windows": [{"window_id": "one", "focused_block_id": "check",
                     "layers": [{"kind": "tiled", "layout": {"block_id": "check"}, "blocks": [{"block_id": "check"}]}]}]
             })).unwrap());
-            s.agents.insert("check".into(), crate::AgentPane {
-                target: String::new(), block: "check".into(),
-                conversation: get("check").unwrap(), shard: s.shards.pop().unwrap(),
-            });
+            s.agents.insert(
+                "check".into(),
+                crate::AgentPane {
+                    target: String::new(),
+                    block: "check".into(),
+                    reported: Default::default(),
+                    conversation: get("check").unwrap(),
+                    shard: s.shards.pop().unwrap(),
+                },
+            );
         }),
         poll: Some(crate::poll), on_key: Some(crate::on_key),
         ..AppSpec::new("Test", size, crate::init, crate::view)
     };
-    let mut rt = rune::App::new(spec).on_key_capture(crate::on_key_capture)
-        .on_modifiers(crate::links::modifiers).headless_runtime(size, rune::Env::new(true, 1.));
+    let mut rt = rune::App::new(spec)
+        .on_focus(crate::window_focus)
+        .on_key_capture(crate::on_key_capture)
+        .on_modifiers(crate::links::modifiers)
+        .headless_runtime(size, rune::Env::new(true, 1.));
     let clip = rune::clipboard::memory();
     rt.use_clipboard(&clip);
     rt.window_focus(true);

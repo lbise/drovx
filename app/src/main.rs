@@ -18,6 +18,7 @@ mod install;
 mod keymap;
 mod links;
 mod nodes;
+mod notify;
 mod rex;
 mod settings;
 mod shard;
@@ -74,6 +75,7 @@ pub struct State {
     pub inputs: std::collections::HashMap<String, rune::TextEdit>,
     /// Agent panes, by block: each one's conversation and the chat shard showing it.
     pub agents: BTreeMap<String, AgentPane>,
+    notifications: Option<notify::Desktop>,
     /// When the dead sockets of gone panes were last removed (`agent::sweep`).
     pub agents_swept: std::time::Instant,
     /// An outside press whose chat is waiting for a click or cancellation (nodes.rs).
@@ -91,6 +93,7 @@ pub struct AgentPane {
     target: String,
     block: String,
     pub conversation: Arc<agent::Conversation>,
+    reported: notify::Reported,
     pub shard: Shard,
 }
 
@@ -371,6 +374,7 @@ fn init() -> State {
         symbols_loaded: false,
         inputs: Default::default(),
         agents: BTreeMap::new(),
+        notifications: None,
         agents_swept: std::time::Instant::now(),
         picker_dismissal: None,
         picker_released: false,
@@ -808,11 +812,12 @@ fn sync_agents(s: &mut State, tx: &mut Tx) -> bool {
         let dir = shard::dir(&s.root, shard::CHAT);
         let sh = Shard::open_for(shard::CHAT, Some(&id), &dir, &s.log_dir, &s.looks, &s.settings, s.dark, &s.kit);
         sh.script.set_waker(s.waker.clone().expect("checked above"));
-        s.agents.insert(id, AgentPane { target, block, conversation, shard: sh });
+        s.agents.insert(id, AgentPane { target, block, conversation, shard: sh, reported: Default::default() });
         changed = true;
     }
     // Off screen, a chat keeps its news for when it is shown.
     let (looks, dark, shown) = (s.looks.clone(), s.dark, s.rex.shown());
+    notify::poll(s, &shown);
     for (_, p) in s.agents.iter_mut().filter(|(b, _)| shown.contains(*b)) {
         if p.conversation.news.swap(false, std::sync::atomic::Ordering::SeqCst) {
             p.shard.refresh(&looks, dark);
@@ -860,7 +865,6 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     let body = rex::client::view(s, cx);
     // A paste no text field takes goes to the focused pane.
-    // The window's focus says whether the tab on screen is seen (agent status: Done until seen).
     let mut window = frame::wrap(body, s, own_frame(), cx);
     if let Some(dialog) = &s.rex.dialog {
         window = window.child(rex::client::dialog(s, dialog));
@@ -879,8 +883,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             if !focused && s.picker_dismissal.is_some() {
                 s.picker_released = true;
             }
-            s.rex.window_focus(focused)
         })
+}
+
+// A view's on_window_focus is queued after poll. Take native focus before consuming a
+// simultaneous status change, including when the window is covered.
+fn window_focus(s: &mut State, focused: bool, _: &mut Tx) {
+    s.rex.window_focus(focused);
 }
 
 fn focused_chat(s: &State) -> Option<std::sync::Arc<agent::Conversation>> {
@@ -1297,7 +1306,8 @@ fn main() {
         None => args.into_iter().skip(1).collect(),
     };
     // The window only: a check keeps the CPU's pixels, the same on every machine.
-    let dzn = check.is_none() && rune_args.is_empty() && choose_wsl_gpu();
+    let desktop = check.is_none() && rune_args.is_empty();
+    let dzn = desktop && choose_wsl_gpu();
     // Fonts are the settings' when installed, else the bundled Inter and the system monospace;
     // a change applies at once (`apply`).
     let settings = Settings::read();
@@ -1309,6 +1319,7 @@ fn main() {
     // unless it is borderless, so there drovx draws its own frame (frame.rs). (Through X11 the
     // normal frame works, but WSLg hides the mouse pointer over the window.)
     let app = rune::App::new(spec)
+        .on_focus(window_focus)
         .on_key_capture(on_key_capture)
         .on_modifiers(links::modifiers)
         // Resolve clicks before later motion or modifier changes in the same display frame.
@@ -1320,6 +1331,10 @@ fn main() {
         // and hand over to the GPU on the first frame that needs it, and that path never redraws
         // only what changed. Opening on the GPU, a keystroke repaints a cell, not the window.
         .cpu_first(if wsl() { rune::CpuFirst::Off } else { rune::CpuFirst::default() });
+    // Neither a shard check nor a second, offscreen window (`snap`) is a notifier.
+    if desktop {
+        notify::install(app.handle());
+    }
     if dzn {
         if let Err(e) = app.try_run() {
             restart_on_cpu(&e);

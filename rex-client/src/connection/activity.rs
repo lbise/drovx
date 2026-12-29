@@ -77,6 +77,9 @@ pub struct StatusRecord {
     /// Reported while this client was listening, not read back by a query: only live
     /// changes are news worth a notification.
     pub live: bool,
+    /// State generation. A single step is reserved for an observed live change;
+    /// a gap means intermediate states may have been missed.
+    pub transition: u64,
     /// Presentation-only age; never used by notification or completion policy.
     pub age: Option<time::Age>,
 }
@@ -109,9 +112,24 @@ impl StatusRecord {
                 .filter(|p| *p <= 100)
                 .map(|p| p as u8),
             live: false,
+            transition: 0,
             age: value["updated_at"]
                 .as_str()
                 .and_then(|s| time::Age::read_back(s, now, wall)),
+        }
+    }
+
+    /// A read preserves live news, but cannot prove how many turns it overtook.
+    pub fn observe_read(&mut self, held: &Self) {
+        if !held.live {
+            return;
+        }
+        self.live = true;
+        if self.state == held.state {
+            self.transition = held.transition;
+            self.age = held.age;
+        } else {
+            self.transition = held.transition.wrapping_add(2);
         }
     }
 
@@ -125,6 +143,9 @@ impl StatusRecord {
     /// report.
     pub fn observe_at(&mut self, previous: Option<&Self>, read: bool, now: Instant) {
         if self.live {
+            if let Some(p) = previous {
+                self.transition = p.transition.wrapping_add(u64::from(p.state != self.state));
+            }
             self.age = match previous {
                 Some(p) if p.state != self.state => Some(time::Age::live(now)),
                 Some(p) => p.age.or(self.age),

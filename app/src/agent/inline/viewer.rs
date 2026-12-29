@@ -123,6 +123,12 @@ impl Conversation {
         self.view.lock().unwrap().inline.viewer.as_ref().is_some_and(|v| v.full)
     }
 
+    pub fn exit_fullscreen(&self) {
+        if let Some(viewer) = &mut self.view.lock().unwrap().inline.viewer {
+            viewer.full = false;
+        }
+    }
+
     // Keep the same chat subtree mounted, even under the fullscreen overlay.
     pub fn beside(self: &Arc<Self>, chat: El, s: &State, w: f32, h: f32, scale: f32) -> El {
         let viewer = self.view.lock().unwrap().inline.viewer.clone();

@@ -7,13 +7,13 @@
 //! - `open(url)`: opens an http(s) URL in the browser (Windows' browser under WSL).
 //!
 //! `@drovx/app`, for built-in shards only (the Settings tab): the app's own settings.
-//! - `settings()` → `{ mode, themeDark, themeLight, fontSize, zoom, uiFont, monoFont, confirmClose, modelCycle: [id], treeSummary, fontsFound: { ui, mono }, path }`
+//! - `settings()` → `{ mode, themeDark, themeLight, fontSize, zoom, uiFont, monoFont, confirmClose, notifications: { needs, error, done }, modelCycle: [id], treeSummary, fontsFound: { ui, mono }, path }`
 //!   (`treeSummary`: what `/tree` does with the branch it leaves: `ask`, `none`, `summarize` or
 //!   `instructions` (summarize, asking what to keep))
 //! - `themes()` → `[{ name, dark, colors: { canvas, border, accent, success, warning, danger, info } }]`
 //!   (colours as `#rrggbb`, to preview a theme other than the current one)
 //! - `fonts()` → `{ interface: [family], code: [family] }`: the installed families
-//! - `set({ mode?, themeDark?, themeLight?, fontSize?, zoom?, uiFont?, monoFont?, confirmClose?, modelCycle?, treeSummary? })`: saves the
+//! - `set({ mode?, themeDark?, themeLight?, fontSize?, zoom?, uiFont?, monoFont?, confirmClose?, notifications?, modelCycle?, treeSummary? })`: saves the
 //!   settings and applies them
 //! - `ui.fontText(text, { family, size, color, weight })`: text in a named family (a font sample)
 //! - `keys()` → `{ actions: [{ name, label, group, keys: ["Ctrl+Shift+T", "Leader X"], defaults, custom, problem }],
@@ -153,6 +153,7 @@ fn install_app(host: &mut Host<'_>) -> JsResult<()> {
         json(ctx, serde_json::json!({
             "mode": s.mode, "themeDark": s.theme_dark, "themeLight": s.theme_light, "fontSize": s.font_size, "zoom": s.zoom,
             "uiFont": s.ui_font, "monoFont": s.mono_font, "confirmClose": s.confirm_close, "fontsFound": { "ui": ui, "mono": mono },
+            "notifications": s.notifications,
             "hosts": s.hosts, "hostError": s.invalid_hosts.map(|(why, _)| why),
             "modelCycle": s.model_cycle, "defaultModel": s.default_model, "treeSummary": s.tree_summary, "path": Settings::path().display().to_string(),
         }))
@@ -186,6 +187,9 @@ fn install_app(host: &mut Host<'_>) -> JsResult<()> {
                 ("monoFont", Data::String(f)) if !f.trim().is_empty() => s.mono_font = f,
                 ("confirmClose", Data::Bool(b)) => s.confirm_close = b,
                 ("treeSummary", Data::String(t)) if crate::theme::TREE_SUMMARY.contains(&t.as_str()) => s.tree_summary = t,
+                ("notifications", value) => {
+                    s.notifications = serde_json::from_value(json_of(&value)).map_err(|_| ctx.error("notifications takes booleans for needs, error and done"))?;
+                }
                 ("hosts", value) => {
                     if let Some((why, _)) = s.invalid_hosts {
                         return Err(ctx.error(why));

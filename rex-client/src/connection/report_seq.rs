@@ -13,8 +13,15 @@ pub(super) struct ReportSeqs {
     process: u64,
     /// The newest status read taken.
     status: u64,
-    /// Each status record's newest live change or removal, while newer than `status`.
-    records: HashMap<String, u64>,
+    /// Live reports stay ordered even when a read overtakes them.
+    records: HashMap<String, Live>,
+}
+
+#[derive(Debug, Default)]
+struct Live {
+    seq: u64,
+    /// A deferred report left the state held by the read. Wait for its return.
+    away: bool,
 }
 
 /// Rex's rule for a live report: only a newer seq replaces what was applied.
@@ -53,7 +60,15 @@ impl ReportSeqs {
     }
 
     fn record(&mut self, id: &str, seq: u64) -> bool {
-        seq > self.status && report(self.records.entry(id.to_owned()).or_default(), seq)
+        if seq <= self.status {
+            return false;
+        }
+        let live = self.records.entry(id.to_owned()).or_default();
+        if !report(&mut live.seq, seq) {
+            return false;
+        }
+        live.away = false;
+        true
     }
 
     /// Whether a title read at `seq` is at least as new as the title applied.
@@ -79,37 +94,56 @@ impl ReportSeqs {
         if !read(&mut self.status, seq) {
             return;
         }
-        self.records.retain(|_, last| *last > seq);
         let mut known = std::mem::take(records);
         for (id, mut record) in reply {
-            if self.records.contains_key(&id) {
+            if self.records.get(&id).is_some_and(|live| live.seq > seq) {
                 continue;
             }
-            if let Some(held) = known.get(&id)
-                && held.live
-            {
-                record.live = true;
-                if held.state == record.state {
-                    record.age = held.age;
+            if let Some(held) = known.get(&id) {
+                record.observe_read(held);
+                if held.live && held.state != record.state {
+                    // This read already announced the change. Its reports cannot repeat it.
+                    self.records.insert(id.clone(), Live { seq, away: false });
                 }
             }
             records.insert(id, record);
         }
-        for id in self.records.keys() {
+        self.records.retain(|id, live| {
+            if live.seq <= seq {
+                return records.contains_key(id);
+            }
             if let Some(record) = known.remove(id) {
                 records.insert(id.clone(), record);
             }
-        }
+            true // Keep newer removals too.
+        });
     }
-}
 
-/// A live report that a read took in first: the record the read holds is still the
-/// report's news when it says the same.
-pub(super) fn confirm(records: Option<&mut BTreeMap<String, StatusRecord>>, change: &BlockEvent) {
-    if let (Some(records), BlockEvent::StatusChanged { id, record }) = (records, change)
-        && let Some(held) = records.get_mut(id)
-        && held.state == record.state
-    {
+    /// A read owns the displayed state, but deferred live reports can still prove
+    /// that we left and returned to it (e.g. Done → Working → Done).
+    pub fn confirm(
+        &mut self,
+        records: Option<&mut BTreeMap<String, StatusRecord>>,
+        change: &BlockEvent,
+        seq: u64,
+    ) {
+        let (Some(records), BlockEvent::StatusChanged { id, record }) = (records, change) else {
+            return;
+        };
+        let Some(held) = records.get_mut(id) else {
+            return;
+        };
+        let live = self.records.entry(id.clone()).or_default();
+        if !report(&mut live.seq, seq) {
+            return;
+        }
+        if held.state != record.state {
+            live.away = held.live;
+            return;
+        }
+        if std::mem::take(&mut live.away) {
+            held.transition = held.transition.wrapping_add(2);
+        }
         held.live = true;
     }
 }
@@ -197,6 +231,47 @@ mod tests {
     }
 
     #[test]
+    fn a_read_crossing_a_quick_turn_keeps_one_new_completion() {
+        use ProgramState::{Done, Working};
+        let mut seqs = ReportSeqs::default();
+        assert!(seqs.report(&mut changed("pi", Done), 5));
+        let mut records = BTreeMap::from([("pi".into(), record(Done, true))]);
+        let done = || vec![("pi".into(), record(Done, false))];
+        seqs.status(7, &mut records, done());
+        assert_eq!(records["pi"].transition, 0, "read alone repeats Done");
+        for (seq, state, expected) in [(6, Working, 0), (7, Done, 2), (6, Working, 2), (7, Done, 2)]
+        {
+            let mut change = changed("pi", state);
+            assert!(!seqs.report(&mut change, seq));
+            seqs.confirm(Some(&mut records), &change, seq);
+            assert_eq!(records["pi"].state, Done, "never roll back the read");
+            assert_eq!(records["pi"].transition, expected, "after {seq}");
+        }
+        seqs.status(8, &mut records, done());
+        assert_eq!(records["pi"].transition, 2);
+    }
+
+    #[test]
+    fn a_read_overtaking_two_turns_does_not_prove_an_adjacent_completion() {
+        use ProgramState::{Done, Working};
+        let mut seqs = ReportSeqs::default();
+        assert!(seqs.report(&mut changed("pi", Working), 5));
+        let mut records = BTreeMap::from([("pi".into(), record(Working, true))]);
+        let working = records["pi"].transition;
+        seqs.status(8, &mut records, vec![("pi".into(), record(Done, false))]);
+        let done = records["pi"].transition;
+        assert_ne!(done, working);
+        assert_ne!(done, working + 1, "the read may have skipped a turn");
+        for (seq, state) in [(6, Done), (7, Working), (8, Done)] {
+            let mut change = changed("pi", state);
+            assert!(!seqs.report(&mut change, seq));
+            seqs.confirm(Some(&mut records), &change, seq);
+            assert_eq!(records["pi"].state, Done);
+            assert_eq!(records["pi"].transition, done, "no duplicate after {seq}");
+        }
+    }
+
+    #[test]
     fn a_read_or_a_late_report_keeps_the_news_of_what_it_confirms() {
         let mut seqs = ReportSeqs::default();
         let mut records = BTreeMap::new();
@@ -205,9 +280,9 @@ mod tests {
         seqs.status(3, &mut records, blocked());
         assert!(!records[""].live);
         // ...until the report it already holds arrives.
-        confirm(Some(&mut records), &changed("", ProgramState::Working));
+        seqs.confirm(Some(&mut records), &changed("", ProgramState::Working), 2);
         assert!(!records[""].live, "a report of another state");
-        confirm(Some(&mut records), &changed("", ProgramState::Blocked));
+        seqs.confirm(Some(&mut records), &changed("", ProgramState::Blocked), 3);
         assert!(records[""].live);
         // A later read keeps the news when it agrees, and when it shows a change made
         // since: that change's own report is still on its way.
@@ -215,6 +290,19 @@ mod tests {
         assert!(records[""].live);
         let done = vec![(String::new(), record(ProgramState::Done, false))];
         seqs.status(5, &mut records, done);
-        assert_eq!(records[""], record(ProgramState::Done, true));
+        let expected = StatusRecord {
+            transition: 2,
+            ..record(ProgramState::Done, true)
+        };
+        seqs.confirm(Some(&mut records), &changed("", ProgramState::Working), 4);
+        seqs.confirm(Some(&mut records), &changed("", ProgramState::Done), 5);
+        assert_eq!(records[""], expected);
+        // A confirming read must not turn the same completion into another notification.
+        seqs.status(
+            6,
+            &mut records,
+            vec![(String::new(), record(ProgramState::Done, false))],
+        );
+        assert_eq!(records[""], expected);
     }
 }

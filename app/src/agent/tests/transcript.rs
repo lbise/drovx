@@ -18,7 +18,8 @@ fn another(s: &mut State, id: &str, turns: u64) {
     }
     let dir = crate::shard::dir(&s.root, "chat");
     let shard = crate::shard::Shard::open_for("chat", Some(id), &dir, &s.log_dir, &s.looks, &s.settings, s.dark, &s.kit);
-    s.agents.insert(id.into(), crate::AgentPane { target: String::new(), block: id.into(), conversation, shard });
+    s.agents
+        .insert(id.into(), crate::AgentPane { target: String::new(), block: id.into(), conversation, shard, reported: Default::default() });
     s.rex.model.views.insert(id.into(), serde_json::from_value(json!({
         "revision":1, "windows":[{"window_id":id,"focused_block_id":id,
             "layers":[{"kind":"tiled","layout":{"block_id":id},"blocks":[{"block_id":id}]}]}]

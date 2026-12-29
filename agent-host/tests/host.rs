@@ -2363,6 +2363,12 @@ fn a_resumed_conversation_shows_its_answered_and_dismissed_asks() {
     assert_eq!(answers[q1]["value"]["value"].as_array().unwrap().len(), 2);
     assert_eq!(answers[q1]["value"]["freeformValues"], json!(["and fast"]));
     assert_eq!(parts[1]["response"], "decline");
+    // The capture thread must have read past both reconstructed input requests.
+    while !h.terminal().contains("loaded 1 earlier turns") {
+        assert!(Instant::now() < end, "the host did not finish reporting history");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!h.states().iter().any(|state| state == "blocked"), "{:?}", h.states());
     drop(c);
     drop(h);
     let _ = std::fs::remove_dir_all(&dir);
