@@ -210,8 +210,8 @@ impl Client {
     /// Local tabs and window focus follow the window; all Rex state stays with its server.
     pub fn switch_to(&mut self, mut next: Client) -> Client {
         self.drag = None;
-        self.dialog = None;
-        self.awaiting_pane = false;
+        // The sidebar diagnostic belongs to the window, not the server that opened it.
+        next.dialog = self.dialog.take().filter(|d| matches!(d, Dialog::HostError { .. } | Dialog::ReturningToWarning));
         self.background = true;
         next.background = false;
         next.area = self.area;
@@ -569,7 +569,8 @@ impl Client {
 
     fn navigate(&mut self, session: String, window: Option<String>, block: Option<String>) {
         self.show_rex();
-        self.awaiting_pane = block.is_some();
+        // A later visit queues behind a pane request; it doesn't cancel that request.
+        self.awaiting_pane |= block.is_some();
         self.navigation += 1;
         self.send(HostCommand::Navigate { id: self.navigation, deadline: Instant::now() + Duration::from_secs(5), session, window, block });
     }
@@ -1748,6 +1749,59 @@ mod tests {
         rt.state.rex.news.store(true, Ordering::SeqCst);
         settle(&mut rt);
         assert_eq!(clip.text().unwrap().as_str(), "fresh");
+    }
+
+    #[test]
+    fn sidebar_foreground_removal_keeps_copy_enter_out_of_local_shell() {
+        use crate::shard_tabs::{isolated, leader, press, settle};
+        use rune::Key;
+        if !isolated() { return; }
+        for (recovered, reload) in [(false, false), (false, true), (true, true)] {
+            let (mut rt, received, _) = sidebar_shell();
+            let clip = rune::clipboard::memory();
+            rt.use_clipboard(&clip);
+            rt.window_focus(true);
+            settle(&mut rt);
+            let model = rt.state.rex.host.as_ref().unwrap().model.clone();
+            let accepts = || clipboard::accepts(&model.lock().unwrap(), "dev", "shell");
+            assert!(accepts());
+            rt.update(|s, _| assert!(s.activate("lab")));
+            settle(&mut rt);
+            leader(&mut rt, "f");
+            press(&mut rt, Key::Tab);
+            press(&mut rt, Key::Enter);
+            assert!(rt.elements().iter().any(|e| e.focused && e.key.as_deref() == Some("Copy")));
+            assert!(!accepts());
+            rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+            if recovered {
+                rt.state.rex.remote.as_mut().unwrap().status.clear();
+                rt.state.rex.model.connected = true;
+                rt.state.rex.invalidate();
+            }
+            if reload {
+                // The same poll reloads the isolated settings, which omit lab.
+                rt.state.seen = 1;
+                rt.state.found.lock().unwrap().1 = 2;
+            } else {
+                rt.state.connection("lab", false);
+            }
+            settle(&mut rt);
+            assert_eq!(rt.state.rex.target(), "");
+            assert!(rt.presented("host-error").is_none() && rt.presented("warning:lab").is_none());
+            let enters = || received.try_iter().filter(|cmd| matches!(cmd,
+                HostCommand::Terminal { block, command: Command::Key(k), .. } if block == "shell" && k["key"] == "enter"
+            )).count();
+            assert_eq!(enters(), 0, "Copy Enter reached local shell: recovered={recovered}, reload={reload}");
+            assert!(accepts());
+            press(&mut rt, Key::Enter);
+            assert_eq!(enters(), 1);
+            model.lock().unwrap().clipboard = Some(clipboard::ClipboardCopy {
+                session: "dev".into(), block: "shell".into(), text: "fresh".into(),
+            });
+            rt.state.rex.news.store(true, Ordering::SeqCst);
+            settle(&mut rt);
+            assert_eq!(clip.text().unwrap().as_str(), "fresh");
+        }
     }
 
     #[test]

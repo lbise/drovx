@@ -615,6 +615,38 @@ fn sidebar_settings_does_not_cancel_a_pending_split_visit() {
 }
 
 #[test]
+fn sidebar_return_by_tab_number_waits_for_both_visits() {
+    if !isolated() { return; }
+    let (mut rt, a, b) = sidebar_split();
+    // Start with A focused in an already visible split.
+    rt.update(|s, _| { s.rex.model.navigation_result = Some((1, false)); s.rex.invalidate(); });
+    settle(&mut rt);
+    assert_eq!(rt.state.rex.input_focus.as_ref(), Some(&a));
+    rt.click("agent:lab:b");
+    settle(&mut rt);
+    for key in [',', '2'] {
+        rt.key(KeyEvent { key: Key::Command(key), mods: Mods { ctrl: true, ..Mods::default() } });
+        settle(&mut rt);
+        assert_eq!(rt.state.rex.settings_active(), key == ',');
+    }
+    let mut between = None;
+    for id in [2, 3] {
+        rt.update(|s, _| {
+            s.rex.model.views.get_mut("dev").unwrap().windows[1].focused_block_id = Some("b".into());
+            s.rex.model.navigation_result = Some((id, true));
+            s.rex.invalidate();
+        });
+        settle(&mut rt);
+        if id == 2 { between = rt.state.rex.input_focus.clone(); }
+    }
+    assert_eq!(rt.state.rex.focused().as_deref(), Some("b"));
+    press(&mut rt, Key::Text("private".into()));
+    assert_eq!(crate::nodes::edit(&mut rt.state, &a).text, "");
+    assert_eq!(crate::nodes::edit(&mut rt.state, &b).text, "private");
+    assert_eq!(between, None);
+}
+
+#[test]
 fn sidebar_hands_typing_to_the_selected_chat_after_separate_tab_and_pane_updates() {
     if !isolated() { return; }
     let (mut rt, a, b) = sidebar_split();
