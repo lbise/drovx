@@ -100,13 +100,23 @@ impl State {
                 self.connect_host(h.clone());
             }
         }
+        // A nickname edit changes the sidebar without any news from Rex.
+        self.rex.invalidate();
     }
 
     pub fn snapshot(&self) -> String {
         let mut snapshot = self.rex.snapshot(|id| self.agents.get(id).map(|p| p.conversation.title()));
-        let groups: Vec<_> = std::iter::once("")
-            .chain(self.settings.hosts.iter().map(|h| h.target.as_str()))
-            .filter_map(|target| if target == self.rex.target() { Some(self.rex.group()) } else { self.background.get(target).map(Client::group) })
+        // Labels come from current settings, not the tunnel's startup configuration.
+        let groups: Vec<_> = std::iter::once(("", ""))
+            .chain(self.settings.hosts.iter().map(|h| (h.target.as_str(), h.nickname.as_str())))
+            .filter_map(|(target, nickname)| {
+                let client = if target == self.rex.target() { &self.rex } else { self.background.get(target)? };
+                let mut group = client.group();
+                if !nickname.is_empty() {
+                    group["nickname"] = nickname.into();
+                }
+                Some(group)
+            })
             .collect();
         snapshot["hosts"] = groups.into();
         snapshot.to_string()

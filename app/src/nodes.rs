@@ -1,4 +1,4 @@
-//! `@rune/ui` nodes drovx adds for every shard: `ui.markdown`, `ui.input` and `ui.image`.
+//! `@rune/ui` nodes drovx adds for every shard: `ui.markdown`, `ui.input`, `ui.image` and [`ui.chart`](chart).
 //!
 //! - `ui.markdown(source, { streaming, selectable, onCopyCode, copiedCode })`: Markdown as rune-kit draws it (headings,
 //!   lists, tables, code with highlighting, ```diff fences, ```mermaid diagrams), in the theme's
@@ -26,6 +26,8 @@
 //! A field's text, caret and selection live in the app's state (`State::inputs`, what Rune edits);
 //! the node draws from a copy kept beside it ([`EDITS`]), refreshed after each edit. A `value` the
 //! shard changes (cleared after a send) replaces the field's text at its next edit or focus.
+
+pub mod chart;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -58,6 +60,100 @@ pub fn edit<'a>(s: &'a mut State, key: &str) -> &'a mut TextEdit {
 fn mirror(s: &mut State, key: &str) {
     let e = edit(s, key).clone();
     EDITS.with(|m| m.borrow_mut().insert(key.to_owned(), e));
+}
+
+/// Rune drops unmounted scroll viewports. Keep just the last drawn geometry per chat,
+/// not the elements, markdown or a hidden renderer. Mount runs before the next draw.
+pub fn transcript() -> HostNode {
+    use rune::Live;
+    use std::rc::Rc;
+
+    struct Layout {
+        viewport: Live<[f32; 4]>,
+        rows: Vec<(String, Live<[f32; 4]>)>,
+    }
+
+    struct Place {
+        history: f64,
+        revision: f64,
+        latest: f64,
+        jumping: bool,
+        offset: f32,
+        layout: Rc<Layout>,
+    }
+
+    let saved = Rc::new(RefCell::new(None::<Place>));
+    let attempt = Rc::new(std::cell::Cell::new(0_u64));
+    HostNode::new("transcript", move |a| {
+        let history = a.number("history").ok_or("missing history")?;
+        let revision = a.number("revision").ok_or("missing revision")?;
+        let (replay, working) = (a.string("replay").map(str::to_owned), a.flag("working"));
+        let rebuilding = replay.is_some();
+        let latest = a.number("latest").unwrap_or_default();
+        let mut children = a.children.drain(..);
+        let viewport = children.next().ok_or("missing viewport")?;
+        let key = viewport.key_ref().ok_or("missing transcript key")?.to_owned();
+        let mut column = children.next().ok_or("missing column")?;
+        let mut rows = Vec::with_capacity(children.len());
+        for row in children {
+            let id = row.key_ref().ok_or("missing row key")?;
+            let rect = Live::new([0.; 4]);
+            rows.push((id.to_owned(), rect.clone()));
+            column.push_child(row.drawn_rect_into(&rect));
+        }
+        let layout = Rc::new(Layout { viewport: Live::new([0.; 4]), rows });
+        let last = saved.clone();
+        let (saved, attempt) = (saved.clone(), attempt.clone());
+        let column_key = format!("history:{}", attempt.get());
+        let column = column.key(column_key.clone())
+            .on_mount(move |_: &mut State, tx| {
+                tx.live_only();
+                let last = last.borrow();
+                let Some(p) = last.as_ref().filter(|p| p.history == history && p.latest == latest && !p.jumping) else { return };
+                let top = p.layout.viewport.get()[1];
+                let anchor = p.layout.rows.iter().find(|(_, rect)| {
+                    let [_, y, _, h] = rect.get();
+                    y + h > top
+                });
+                let Some((id, rect)) = anchor else { return tx.scroll_to_instant(&key, 0., p.offset) };
+                let (row, at) = (format!("{key}/{column_key}/{id}"), rect.get()[1] - top);
+                let (key, offset) = (key.clone(), p.offset);
+                let incomplete = p.revision != revision && working && replay.as_ref() == Some(id);
+                tx.read_layout(row.clone(), move |_: &mut State, now, tx| {
+                    // Widening can shorten an answer past the old inset. Show its start then.
+                    if let Some([_, _, _, height]) = now {
+                        // A partial replay instead clamps at the end so the next part can retry.
+                        tx.scroll_key_to(row, if incomplete || -at < height { at } else { 0. });
+                    } else {
+                        tx.scroll_to_instant(key, 0., offset);
+                    }
+                });
+            });
+        let viewport = viewport.child(column).drawn_rect_into(&layout.viewport)
+            .chain_scroll_offset(move |pos| {
+                if pos.viewport[1] <= 0. { return; }
+                let mut saved = saved.borrow_mut();
+                // On a restart the host streams saved turns as separate actions. If the
+                // position doesn't fit yet, retry on the next render of the growing history.
+                if rebuilding && let Some(p) = saved.as_ref()
+                    && p.history == history && p.revision != revision && p.latest == latest && !p.jumping
+                    && (working || layout.rows.len() < p.layout.rows.len())
+                    && pos.max[1] - pos.offset[1] <= 0.5 && pos.source != rune::ScrollSource::Direct
+                {
+                    attempt.set(attempt.get() + 1);
+                    return;
+                }
+                // Navigating away during a Latest glide should finish it, not save a halfway point.
+                let jumping = latest != 0. && saved.as_ref().is_some_and(|p| p.history == history && (p.jumping || p.latest != latest))
+                    && pos.source != rune::ScrollSource::Direct;
+                *saved = (pos.max[1] - pos.offset[1] > 0.5).then(|| Place {
+                    history, revision, latest, jumping, offset: pos.offset[1], layout: layout.clone(),
+                });
+            });
+        // The image viewer addresses the viewport by pane. Scope it to this conversation
+        // without changing that public key, even if old and new histories arrive in one frame.
+        Ok(rune::col().key(format!("conversation:{history}")).w_full().h_full().child(viewport))
+    }).props(|p| matches!(p, "history" | "revision" | "replay" | "working" | "latest"))
 }
 
 /// Mark the list and filter without adding a layout element or intercepting the target's click.
@@ -119,6 +215,12 @@ pub fn dismiss_picker(s: &mut State, tx: &mut rune::Tx) {
     }
 }
 
+// JavaScript strings and AHP count UTF-16 units; Rune's selections count bytes.
+fn caret(edit: &TextEdit) -> Data {
+    let (start, end) = edit.range();
+    if start == end { Data::Number(edit.text[..end].encode_utf16().count() as f64) } else { Data::Nil }
+}
+
 /// `ui.input`, in the settings' interface font at the text size.
 pub fn input(size: f32, owner: String, chat: Option<String>) -> HostNode {
     HostNode::new("input", move |a| {
@@ -127,9 +229,22 @@ pub fn input(size: f32, owner: String, chat: Option<String>) -> HostNode {
         if let Some(value) = a.string("value")
             && edit.text != value
         {
-            let mut fresh = TextEdit::new(value);
-            fresh.focused = edit.focused;
-            edit = fresh;
+            if let Some(caret) = a.number("caret") {
+                // Picking a path is one undoable edit, unlike clearing a sent draft.
+                let mut units = 0;
+                let at = value.char_indices().find(|(_, c)| {
+                    units += c.len_utf16();
+                    units > caret as usize
+                }).map_or(value.len(), |(i, _)| i);
+                edit.undo_group(|e| {
+                    e.replace_text_recorded(value);
+                    e.set_caret(at);
+                });
+            } else {
+                let mut fresh = TextEdit::new(value);
+                fresh.focused = edit.focused;
+                edit = fresh;
+            }
             EDITS.with(|m| m.borrow_mut().insert(key.clone(), edit.clone()));
             RESETS.with(|r| r.borrow_mut().insert(key.clone(), edit.clone()));
         }
@@ -146,6 +261,7 @@ pub fn input(size: f32, owner: String, chat: Option<String>) -> HostNode {
             }
         };
         let selection = redraw.clone();
+        let moved = a.press_later("onSelection");
         let change = a.press_later("onChange");
         let submit = a.press_later("onSubmit");
         let placeholder = a.string("placeholder").unwrap_or("").to_owned();
@@ -159,7 +275,13 @@ pub fn input(size: f32, owner: String, chat: Option<String>) -> HostNode {
             .placeholder(placeholder, color("muted"))
             .caret(color("accent"), color("accent").alpha(0.32))
             .on_edit(move |s: &mut State| self::edit(s, &k1))
-            .on_input_selection(move |s: &mut State, _| selection(s, &k2))
+            .on_input_selection(move |s: &mut State, tx| {
+                selection(s, &k2);
+                if let Some(p) = &moved {
+                    let at = caret(self::edit(s, &k2));
+                    p.run(s, tx, vec![("caret", at)]);
+                }
+            })
             .on_focus_change({
                 let k = key.clone();
                 move |s: &mut State, focused, _| {
@@ -170,8 +292,9 @@ pub fn input(size: f32, owner: String, chat: Option<String>) -> HostNode {
             .on_input_change(move |s: &mut State, tx| {
                 mirror(s, &k3);
                 if let Some(p) = &change {
-                    let value = s.inputs.get(&k3).map(|e| e.text.clone()).unwrap_or_default();
-                    p.run(s, tx, vec![("value", Data::String(value))]);
+                    let e = self::edit(s, &k3);
+                    let args = vec![("value", Data::String(e.text.clone())), ("caret", caret(e))];
+                    p.run(s, tx, args);
                 }
             });
         let k4 = key.clone();
@@ -238,7 +361,7 @@ pub fn input(size: f32, owner: String, chat: Option<String>) -> HostNode {
         }
         Ok(field)
     })
-    .props(|p| matches!(p, "key" | "value" | "placeholder" | "label" | "onChange" | "onSubmit" | "onHeight" | "acceptImages" | "keys" | "onKey" | "newlineOnEnter" | "disabled"))
+    .props(|p| matches!(p, "key" | "value" | "placeholder" | "label" | "onChange" | "caret" | "onSelection" | "onSubmit" | "onHeight" | "acceptImages" | "keys" | "onKey" | "newlineOnEnter" | "disabled"))
 }
 
 /// Decoded pictures, by their `src`, so a redraw does not decode them again.
@@ -387,6 +510,7 @@ pub fn markdown(size: f32, pane: Option<String>) -> HostNode {
             if !selectable {
                 style = style.text(muted).body_font(TextStyle::new(size - 2., 400.)).paragraph_margin(4., 4.);
             }
+            let inspect = a.press_later("onInspect");
             let cache = conversation.clone();
             md = md.images(move |id| {
                 cache.preview(id).or_else(|| Some(MISSING.with(Clone::clone)))
@@ -399,7 +523,12 @@ pub fn markdown(size: f32, pane: Option<String>) -> HostNode {
                         .on_visible_any(move |visible, _| { if visible { chat.load_preview(&id); } }));
                 }
                 let [w, h] = frame.image.size().unwrap();
-                picture.aspect_ratio(w as f32 / h as f32).cursor(rune::Cursor::Default)
+                let picture = picture.aspect_ratio(w as f32 / h as f32);
+                if let Some(open) = &inspect {
+                    open.attach(picture.cursor(rune::Cursor::Pointer).help("Open image"), vec![("id", Data::String(frame.src.into()))])
+                } else {
+                    picture.cursor(rune::Cursor::Default)
+                }
             });
         }
         if let Some(copy) = a.press_later("onCopyCode") {
@@ -434,7 +563,7 @@ pub fn markdown(size: f32, pane: Option<String>) -> HostNode {
         // As for ui.message, refocusing the composer between down and drag loses the anchor.
         Ok(md.render(&style).w_full().preserve_focus_on_press(chat && selectable))
     })
-    .props(|p| matches!(p, "source" | "streaming" | "agentImages" | "selectable" | "onCopyCode" | "copiedCode" | "key"))
+    .props(|p| matches!(p, "source" | "streaming" | "agentImages" | "onInspect" | "selectable" | "onCopyCode" | "copiedCode" | "key"))
 }
 
 /// rune-kit's Markdown look in the theme's colours (by name) and the text size.

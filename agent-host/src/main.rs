@@ -22,7 +22,7 @@
 //! prompt templates, `pi.rs`) and `drovx/restartAgent` (the agent exited, crashed or could not start: start it again, on
 //! the conversation it was on once saved);
 //! other actions are refused with a reason. The root channel lists the agent's models. The
-//! `completions` command completes `/` commands (`completionTriggerCharacters`); `listSessions`
+//! `completions` command completes `/` commands and `@` files (`completionTriggerCharacters`); `listSessions`
 //! lists the folder's conversations (`sessions.rs`), newest first; `drovx/conversationTree` lists
 //! Leo's messages on every branch of the conversation (`tree.rs`). A turn whose message is one of
 //! drovx's own `/` commands (from a drovx too old to run it) is refused.
@@ -33,6 +33,7 @@
 //! extensions, skills, prompts, AGENTS.md and settings as its TUI does.
 
 mod dialogs;
+mod files;
 mod hub;
 mod pi;
 mod sessions;
@@ -197,6 +198,7 @@ fn serve(shared: Shared, stream: UnixStream, cwd: PathBuf) {
         let _ = writer.shutdown(std::net::Shutdown::Both);
     });
     let mut client: Option<(u64, String)> = None;
+    let mut files = None;
     let mut reader = BufReader::new(stream);
     let mut buf = Vec::new();
     while reader.read_until(b'\n', &mut buf).map(|n| n > 0).unwrap_or(false) {
@@ -210,14 +212,32 @@ fn serve(shared: Shared, stream: UnixStream, cwd: PathBuf) {
         // Bulk replies use their own short-lived connections. Even a stalled
         // SSH reader cannot hold up the action stream. Pin to the run which
         // advertised the capability, not a new host at the same socket.
-        if method == "drovx/readImage" && client.is_none() {
+        if matches!(method, "drovx/readImage" | "drovx/listImages") && client.is_none() {
             let current = params["instance"] == shared.lock().unwrap().hub.instance;
-            let data = params["path"].as_str().filter(|p| current && p.len() <= 4096)
-                .and_then(|p| read_image(&cwd.join(p)));
+            let path = params["path"].as_str().filter(|p| current && p.len() <= 4096).map(|p| cwd.join(p));
             if let Some(id) = id {
-                let _ = tx.send(result(&id, data.map(Value::String).unwrap_or(Value::Null)));
+                let value = if method == "drovx/listImages" {
+                    json!(path.as_deref().and_then(image_siblings))
+                } else {
+                    // Older clients expect null for every failure.
+                    match path.as_deref().ok_or("stale").and_then(read_image) {
+                        Ok(data) => Value::String(data),
+                        Err(reason) if params["explain"] == true => json!({"reason": reason}),
+                        Err(_) => Value::Null,
+                    }
+                };
+                let _ = tx.send(result(&id, value));
             }
             return;
+        }
+        // The composer sends only the active @ token. Never walk under the hub lock,
+        // or hold up this connection's next prompt, cancellation or ping.
+        if method == "completions" && let Some(token) = params["text"].as_str().filter(|t| t.starts_with('@')) {
+            if let Some(id) = id {
+                let worker = files.get_or_insert_with(|| files::worker(cwd.clone(), tx.clone()));
+                let _ = worker.send((id, token.to_owned()));
+            }
+            continue;
         }
         // The reply is queued under the lock, so it reaches the client before any action
         // published after the snapshot it carries.
@@ -237,26 +257,45 @@ fn serve(shared: Shared, stream: UnixStream, cwd: PathBuf) {
     }
 }
 
-fn read_image(path: &Path) -> Option<String> {
+// Names only, never image contents. Don't report a partial directory as the whole sequence.
+fn image_siblings(path: &Path) -> Option<Vec<String>> {
+    let mut names = Vec::new();
+    let mut remaining = 128 * 1024usize;
+    for (i, entry) in std::fs::read_dir(path.parent()?).ok()?.enumerate() {
+        if i >= 4096 { return None; }
+        let entry = entry.ok()?;
+        let Ok(name) = entry.file_name().into_string() else { continue };
+        let Some(ext) = Path::new(&name).extension() else { continue };
+        if ["png", "jpg", "jpeg", "webp", "gif"].iter().any(|e| ext.eq_ignore_ascii_case(e)) && entry.file_type().ok()?.is_file() {
+            remaining = remaining.checked_sub(name.len())?;
+            names.push(name);
+        }
+    }
+    names.sort_unstable();
+    Some(names)
+}
+
+fn read_image(path: &Path) -> Result<String, &'static str> {
     use base64::Engine;
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
     const MAX: u64 = 5 * 1024 * 1024;
     if !path.is_file() {
-        return None;
+        return Err("missing");
     }
     // Even a FIFO swapped in before open must not strand the reader.
-    let file = std::fs::File::options().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY).open(path).ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() > MAX {
-        return None;
-    }
+    let file = std::fs::File::options().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY).open(path).map_err(|_| "unreadable")?;
+    let meta = file.metadata().map_err(|_| "unreadable")?;
+    if !meta.is_file() { return Err("missing"); }
+    if meta.len() > MAX { return Err("large"); }
     let mut bytes = Vec::new();
-    file.take(MAX + 1).read_to_end(&mut bytes).ok()?;
+    file.take(MAX + 1).read_to_end(&mut bytes).map_err(|_| "unreadable")?;
+    if bytes.len() > MAX as usize { return Err("large"); }
     let image = bytes.starts_with(b"\x89PNG\r\n\x1a\n") || bytes.starts_with(b"\xff\xd8\xff")
         || bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")
         || (bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"));
-    (image && bytes.len() <= MAX as usize).then(|| base64::engine::general_purpose::STANDARD.encode(bytes))
+    if !image { return Err("format"); }
+    Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
 }
 
 /// A client as the status log names it: drovx, or the ID it gave.
@@ -303,9 +342,9 @@ fn respond(h: &mut Host, client: &mut Option<(u64, String)>, tx: &std::sync::mps
                 "protocolVersion": version,
                 "serverSeq": h.hub.seq(),
                 "serverInfo": { "name": "drovx-agent-host", "version": env!("CARGO_PKG_VERSION") },
-                "_meta": { "drovx/chat": h.hub.chat_uri, "drovx/instance": h.hub.instance, "drovx/protocol": PROTOCOL, "drovx/images": true, "drovx/readImage": true },
+                "_meta": { "drovx/chat": h.hub.chat_uri, "drovx/instance": h.hub.instance, "drovx/protocol": PROTOCOL, "drovx/images": true, "drovx/readImage": true, "drovx/listImages": true },
                 "snapshots": snapshots,
-                "completionTriggerCharacters": ["/"],
+                "completionTriggerCharacters": ["/", "@"],
             });
             register(h, client, tx, client_id, subs, params["_meta"]["drovx/asks"] == true, value)
         }
@@ -321,7 +360,7 @@ fn respond(h: &mut Host, client: &mut Option<(u64, String)>, tx: &std::sync::mps
             // A client of an earlier run of the host (the pane's program came back after a Rex
             // restart) gets a fresh snapshot: that run's sequence numbers mean nothing here.
             let same_run = params["_meta"]["drovx/instance"].as_str().is_none_or(|i| i == h.hub.instance);
-            let meta = json!({ "drovx/instance": h.hub.instance, "drovx/protocol": PROTOCOL, "drovx/images": true, "drovx/readImage": true });
+            let meta = json!({ "drovx/instance": h.hub.instance, "drovx/protocol": PROTOCOL, "drovx/images": true, "drovx/readImage": true, "drovx/listImages": true });
             let value = match h.hub.replay(last, &subs).filter(|_| same_run) {
                 Some(actions) => json!({ "type": "replay", "actions": actions, "missing": missing, "_meta": meta }),
                 None => {

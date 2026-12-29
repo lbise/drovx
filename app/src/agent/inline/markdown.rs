@@ -75,6 +75,46 @@ pub(super) fn prepare(text: &str, mut register: impl FnMut(&str) -> String) -> S
     apply(text, 0..text.len(), &mut edits)
 }
 
+// Only the prose and inline code of an answer. Never reinterpret a link label,
+// a destination, an alt text or a shell transcript as a filename.
+pub(super) fn mentions(text: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut skip = 0;
+    let mut add = |name: &str| {
+        let Some((_, ext)) = name.rsplit_once('.') else { return };
+        if !super::images::EXTENSIONS.iter().chain(["svg", "bmp", "avif", "tiff"].iter()).any(|e| ext.eq_ignore_ascii_case(e)) {
+            return;
+        }
+        if super::path(name).is_some() && seen.insert(name.to_owned()) {
+            paths.push(name.to_owned());
+        }
+    };
+    // A bracket can split a path (or an IPv6 URL) into several text events.
+    let events = Parser::new_ext(text, OPTIONS).into_offset_iter();
+    for (event, span) in pulldown_cmark::TextMergeWithOffset::new(events) {
+        if span.start < skip { continue; }
+        match event {
+            Event::Start(Tag::Link { .. } | Tag::Image { .. } | Tag::CodeBlock(_)) => skip = span.end,
+            Event::Code(code) => add(code.trim()),
+            Event::Text(run) => {
+                for word in run.split_whitespace() {
+                    // Only remove paired wrappers. A leading bracket can belong
+                    // to the first directory, as in [v2]/tree.png.
+                    let mut name = word.trim_end_matches(['.', ',', ':', ';', '!', '?']);
+                    let pairs = [('(', ')'), ('[', ']'), ('{', '}'), ('"', '"'), ('\'', '\''), ('“', '”'), ('‘', '’')];
+                    while let Some(inner) = pairs.iter().find_map(|&(l, r)| name.strip_prefix(l)?.strip_suffix(r)) {
+                        name = inner;
+                    }
+                    add(name);
+                }
+            }
+            _ => {}
+        }
+    }
+    paths
+}
+
 // Complete only the parser's input. Try the other delimiters only if
 // Markdown still sees an unmatched image opener. Prefer the outermost
 // interrupted image: its title can itself contain links or image syntax.
@@ -119,6 +159,15 @@ fn apply(text: &str, span: Range<usize>, edits: &mut [Edit]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mentions_are_files_not_link_labels_or_code_blocks() {
+        let text = "See (renders/front.png), `/tmp/a b.JPEG` and /abs/x.gif. renders/front.png\n\n\
+            [a.png](https://site/b.png) https://site/c.webp ![d.png](preview:1)\n\n```\ne.png\n```";
+        assert_eq!(mentions(text), ["renders/front.png", "/tmp/a b.JPEG", "/abs/x.gif"]);
+        assert_eq!(mentions("renders[2]/front.png https://[::1]/foo.png"), ["renders[2]/front.png"]);
+        assert_eq!(mentions("[v2]/tree.png [tree.png], (v3)/a.webp “{v4}/b.gif”."), ["[v2]/tree.png", "tree.png", "(v3)/a.webp", "{v4}/b.gif"]);
+    }
 
     #[test]
     fn incomplete_destinations_are_local_and_code_stays_literal() {

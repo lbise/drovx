@@ -52,10 +52,12 @@ impl std::fmt::Display for KeyProblem {
 
 impl std::error::Error for KeyProblem {}
 
-fn key_problem(stderr: &str) -> Option<KeyProblem> {
+pub fn key_problem(stderr: &str) -> Option<KeyProblem> {
     if stderr.contains("REMOTE HOST IDENTIFICATION HAS CHANGED")
         || stderr.contains("REVOKED HOST KEY DETECTED")
         || stderr.contains("POSSIBLE DNS SPOOFING DETECTED")
+        || stderr.contains(" revoked by file ")
+        || stderr.contains("differs from the key for the IP address")
         || stderr.lines().any(|line| {
             line.starts_with("Host key for ")
                 && line.ends_with("has changed and you have requested strict checking.")
@@ -98,6 +100,58 @@ fn auth_problem(stderr: &str) -> bool {
             || lower.contains("too many authentication failures")
             || lower.contains("no more authentication methods to try")
     })
+}
+
+/// Request only the negotiated key and public-key authentication diagnostics.
+pub const LOGIN_LOG: &str = "-oLogVerbose=sshconnect.c:verify_host_key():*,sshconnect2.c:userauth_pubkey():*,sshconnect2.c:get_agent_identities():*,sshconnect2.c:input_userauth_pk_ok():*";
+
+pub fn auth_hint(log: &str) -> Option<String> {
+    // The final methods still required by the server outweigh earlier key attempts.
+    let remaining = log.lines().rev().find_map(|line| {
+        let (_, methods) = line.rsplit_once("Permission denied (")?;
+        Some(methods.split_once(')')?.0)
+    });
+    if let Some(methods) = remaining
+        && methods
+            .split(',')
+            .all(|m| matches!(m, "password" | "keyboard-interactive"))
+    {
+        return Some(format!(
+            "SSH requires an interactive step ({methods}). SSH prompts are disabled in drovx."
+        ));
+    }
+    if log
+        .lines()
+        .any(|line| line.contains("signing failed") && line.contains("agent refused operation"))
+    {
+        return Some(
+            "SSH agent refused to sign. Unlock the key or confirm access in the agent.".into(),
+        );
+    }
+    if !auth_problem(log) && remaining.is_none() {
+        return None;
+    }
+    // Offering a public key doesn't mean that its private half could sign.
+    let offered = log.contains("Offering public key:");
+    Some(if log.contains("agent contains no identities") {
+        "SSH agent has no keys. Load your key with ssh-add."
+    } else if log.contains("ssh_get_authentication_socket:")
+        || log.contains("Error connecting to agent")
+    {
+        "SSH agent unavailable. Start it and check SSH_AUTH_SOCK or IdentityAgent."
+    } else if log.contains("Server accepts key:")
+        || log
+            .lines()
+            .any(|line| !line.starts_with("debug3:") && line.contains("no such identity:"))
+        || log.contains("Load key ")
+        || (!offered && log.contains("Trying private key:"))
+    {
+        "No usable SSH key. Check IdentityFile or load the private key in your SSH agent with ssh-add."
+    } else if offered || log.contains("Too many authentication failures") {
+        "SSH authentication refused. Check the username and authorized public key on the server."
+    } else {
+        "SSH authentication refused. Check the username, private key and SSH agent. Password prompts are disabled."
+    }.into())
 }
 
 /// Facts from the last line of the read-only remote lookup. Legacy replies carry
@@ -574,11 +628,13 @@ async fn drain(mut pipe: tokio::process::ChildStderr, sink: Arc<Mutex<String>>) 
 /// The last line `ssh` printed that explains something, without its `ssh: ` prefix. A
 /// server's parting words (such as Tailscale SSH refusing a user) beat the generic "Connection
 /// closed" that follows them.
-fn last_line(stderr: &str) -> Option<String> {
+pub fn last_line(stderr: &str) -> Option<String> {
     let lines: Vec<&str> = stderr
         .lines()
         .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with("Warning: Permanently added"))
+        .filter(|l| {
+            !l.is_empty() && !l.starts_with("Warning: Permanently added") && !l.starts_with("debug")
+        })
         .collect();
     let generic = |l: &str| {
         l.starts_with("Connection closed by")

@@ -319,10 +319,15 @@ impl Settings {
         }
     }
 
+    /// The interface font at the shard metadata size (kit.size.xs).
+    pub fn metadata_font(&self) -> rune::TextStyle {
+        rune::TextStyle::new((self.font_size * 0.80).round(), 400.)
+    }
+
     /// Text sizes for shards, from the base size: `xs` metadata ... `xl` panel titles.
     pub fn sizes(&self) -> [(&'static str, f32); 5] {
         let b = self.font_size;
-        [("xs", (b * 0.80).round()), ("sm", (b * 0.90).round()), ("md", b), ("lg", (b * 1.15).round()), ("xl", (b * 1.30).round())]
+        [("xs", self.metadata_font().size), ("sm", (b * 0.90).round()), ("md", b), ("lg", (b * 1.15).round()), ("xl", (b * 1.30).round())]
     }
 }
 

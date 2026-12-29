@@ -1,0 +1,2 @@
+#!/bin/sh
+[ "$1" = --version ] && echo 'drovx 1.2.3 (v1.2.3)'

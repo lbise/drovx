@@ -279,6 +279,12 @@ fn install_app(host: &mut Host<'_>) -> JsResult<()> {
         crate::request(crate::Request::Connection(target, connect));
         Ok(Val::UNDEFINED)
     });
+    let accept_host_key = ctx.new_local_fn("acceptHostKey", move |ctx, args| {
+        let target = id(ctx, args.get(0), "acceptHostKey")?;
+        let offer = id(ctx, args.get(1), "acceptHostKey")?;
+        crate::request(crate::Request::AcceptHostKey(target, offer));
+        Ok(Val::UNDEFINED)
+    });
     let workspace = move |target: Option<String>, action: Action| {
         match target {
             Some(t) => crate::request(crate::Request::Workspace(t, action)),
@@ -309,7 +315,7 @@ fn install_app(host: &mut Host<'_>) -> JsResult<()> {
     for (name, f) in [
         ("settings", settings), ("skills", skills), ("themes", themes), ("fonts", fonts), ("set", set), ("close", close), ("copy", copy), ("scrollToBottom", scroll_to_bottom), ("scrollCenter", scroll_center), ("rex", rex),
         ("keys", keys), ("recordKey", record_key), ("unbindKey", unbind_key), ("resetKey", reset_key),
-        ("connection", connection), ("showWorkspace", show_workspace), ("showTab", show_tab), ("newWorkspace", new_workspace), ("newTab", new_tab), ("renameWorkspace", rename_workspace), ("closeWorkspace", close_workspace),
+        ("connection", connection), ("acceptHostKey", accept_host_key), ("showWorkspace", show_workspace), ("showTab", show_tab), ("newWorkspace", new_workspace), ("newTab", new_tab), ("renameWorkspace", rename_workspace), ("closeWorkspace", close_workspace),
         ("closeTab", close_tab), ("shard", shard), ("usage", usage), ("refreshUsage", refresh_usage),
     ] {
         ctx.obj_set_str(module, name, f);
@@ -400,8 +406,8 @@ fn json_of(d: &Data) -> serde_json::Value {
 /// - `steer(text)`, `followUp(text)` → null, or why not: a message for the agent while it works,
 ///   delivered after its current step (steering) or when it finishes (queued); `state()`'s
 ///   `pending: [{ id, kind: "steering" | "queued", text }]` lists them until the agent takes them
-/// - `complete(text)`: asks for the `/` completions of the composer's text (a command's name
-///   being typed; anything else clears them): `state()`'s `completions` becomes
+/// - `complete(text)`: asks for completions of a `/` command or `@` file token (anything else
+///   clears them): `state()`'s `completions` becomes
 ///   `{ text, items: [{ insert, label, description, source, start, end }] }` (insert `insert`
 ///   over `[start, end)`) once the agent host answers
 /// - `setDraft(text)`: keeps the composer's unsent text, across drovx restarts (`state()`'s `draft`)
@@ -639,6 +645,14 @@ fn install_chat(host: &mut Host<'_>, id: &str) -> JsResult<()> {
         Ok(Val::UNDEFINED)
     });
     let reuse = id.to_owned();
+    let pane = id.to_owned();
+    let inspect = ctx.new_local_fn("inspect", move |ctx, args| {
+        if let Some(chat) = crate::agent::get(&pane) && let Some(id) = ctx.as_str(args.get(0)) {
+            let reading_y = args.get(1).as_f64().filter(|y| y.is_finite() && *y >= 0.).map(|y| y as f32);
+            chat.inspect(&id, reading_y);
+        }
+        Ok(Val::NULL)
+    });
     let reuse_images = ctx.new_local_fn("reuseImages", move |ctx, args| {
         let turn = ctx.as_str(args.get(0)).unwrap_or_default();
         let r = crate::agent::get(&reuse).ok_or_else(|| missing(&reuse)).and_then(|c| c.reuse_images(&turn));
@@ -648,7 +662,7 @@ fn install_chat(host: &mut Host<'_>, id: &str) -> JsResult<()> {
     for (name, f) in [
         ("subagent", subagent), ("copyAnswer", copy_answer),
         ("startAgain", start_again), ("trustRule", trust_rule), ("skillsSetup", skills_setup),
-        ("pickImages", pick_images), ("removeImage", remove_image), ("copyImage", copy_image), ("reuseImages", reuse_images),
+        ("pickImages", pick_images), ("removeImage", remove_image), ("copyImage", copy_image), ("reuseImages", reuse_images), ("inspect", inspect),
         ("state", state), ("step", step), ("send", send), ("cancel", cancel),
         ("steer", steer), ("followUp", follow_up), ("complete", complete), ("setDraft", set_draft), ("keys", keys),
         ("models", models), ("setModel", set_model), ("setThinking", set_thinking), ("cycleThinking", cycle_thinking),

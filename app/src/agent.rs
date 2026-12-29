@@ -12,7 +12,7 @@
 //! comes back whole. A socket nobody listens on is a host that is gone: the pane says its agent
 //! ended, and drovx keeps trying, since Rex may bring the host back (ADR 0005). The chat shard
 //! reads it through `@drovx/chat` (host.rs) and sends prompts, steering and queued messages
-//! (`chat/pendingMessageSet`) and cancels as AHP actions, and asks for `/` completions (AHP's
+//! (`chat/pendingMessageSet`) and cancels as AHP actions, and asks for `/` and `@` completions (AHP's
 //! `completions`). It also reads the root channel, which lists the models the agent can use; the
 //! chat's model and thinking level are its config values, set with `chat/configChanged`. The
 //! conversation changes with drovx's own actions (agent-host's `pi.rs`): `drovx/newConversation`,
@@ -171,11 +171,39 @@ pub fn composer_key(block: &str) -> String {
 /// or when the host could not start.
 pub const LABEL: &str = "drovx agent";
 
+fn saved_id(chat: &ChatState) -> Option<&str> {
+    chat.meta.as_ref()?.get(CONVERSATION)?["id"].as_str()
+}
+
+/// Across host runs only a saved ID survives. On older hosts a missed switch can
+/// reuse every past-N key: prefer resetting over guessing from a common prefix.
+fn matches_snapshot(old: &ChatState, new: &ChatState, unbound: bool, new_run: bool) -> bool {
+    fn prompts(c: &ChatState) -> impl Iterator<Item = (&str, Option<&str>, &str)> {
+        c.turns.iter().map(|t| (t.id.as_str(), t.started_at.as_deref(), t.message.text.as_str()))
+            .chain(c.active_turn.iter().map(|t| (t.id.as_str(), Some(t.started_at.as_str()), t.message.text.as_str())))
+    }
+    let mut shared_live_turn = false;
+    for (a, b) in prompts(old).zip(prompts(new)) {
+        if a.2 != b.2 { return false; }
+        shared_live_turn |= a == b && !a.0.starts_with("past-");
+    }
+    if !unbound && let Some(id) = saved_id(old) {
+        return saved_id(new) == Some(id) && (new_run || shared_live_turn);
+    }
+    !new_run && shared_live_turn
+}
+
 /// What the chat shows of one conversation.
 #[derive(Default)]
 pub struct View {
     pub chat_uri: String,
     pub chat: Option<ChatState>,
+    /// Unlike image handles, the reading position survives a snapshot of the same conversation.
+    transcript: u64,
+    /// Server sequence of the last history switch within this host run (hub.rs).
+    generation: Option<u64>,
+    /// New and Fork initially carry the previous history's resumable ID, not their own.
+    unbound: bool,
     /// The root channel: the agent and the models it can use.
     pub root: Option<RootState>,
     /// The last server sequence seen (for `reconnect`).
@@ -193,7 +221,7 @@ pub struct View {
     pub notice: Option<String>,
     /// A prompt sent and not yet echoed: (turn ID, text).
     pub pending: Option<(String, String)>,
-    /// The last `/` completions: the text they complete, and their items as the chat reads them.
+    /// The last `/` or `@` completions: the text they complete, and their items as the chat reads them.
     pub completions: Option<(String, Vec<Value>)>,
     /// The `completions` request awaiting its answer: its JSON-RPC ID and text.
     completing: Option<(u64, String)>,
@@ -331,18 +359,23 @@ impl View {
             }
             self.incompatible = None;
             self.images.supported = r["_meta"]["drovx/images"] == true;
-            // A replay keeps the transcript, including fallbacks cached while offline.
-            self.inline.reset();
+            // Only a replay from this run can keep the selected file. Snapshots
+            // and conversationChanged invalidate it along with the transcript.
+            let replay = r["type"] == "replay" && !self.instance.is_empty() && r["_meta"]["drovx/instance"] == self.instance;
+            self.inline.reconnect(replay);
             self.inline.supported = r["_meta"]["drovx/readImage"] == true;
+            self.inline.can_list = r["_meta"]["drovx/listImages"] == true;
         }
-        if let Some(run) = r["_meta"]["drovx/instance"].as_str() {
+        let run = r["_meta"]["drovx/instance"].as_str();
+        let new_run = run.is_some_and(|run| run != self.instance);
+        if let Some(run) = run {
             self.instance = run.to_owned();
         }
         if let Some(chat) = r["_meta"]["drovx/chat"].as_str() {
             self.seq = r["serverSeq"].as_i64().unwrap_or(0);
             // The root's, asked for at once.
             for s in r["snapshots"].as_array().into_iter().flatten() {
-                self.snapshot(s);
+                self.snapshot(s, new_run);
             }
             if self.chat_uri != chat {
                 self.chat = None;
@@ -356,10 +389,10 @@ impl View {
             self.pending = None;
         }
         if r.get("snapshot").is_some() {
-            self.snapshot(&r["snapshot"]);
+            self.snapshot(&r["snapshot"], new_run);
         }
         for s in r["snapshots"].as_array().into_iter().flatten() {
-            self.snapshot(s);
+            self.snapshot(s, new_run);
         }
         if r["type"] == "replay" {
             for a in r["actions"].as_array().into_iter().flatten() {
@@ -371,7 +404,7 @@ impl View {
         Next::Nothing
     }
 
-    fn snapshot(&mut self, s: &Value) {
+    fn snapshot(&mut self, s: &Value, new_run: bool) {
         if s["resource"] == ahp_types::ROOT_RESOURCE_URI {
             if let Ok(root) = serde_json::from_value::<RootState>(s["state"].clone()) {
                 self.root = Some(root);
@@ -382,8 +415,23 @@ impl View {
         if s["state"]["turns"].is_array()
             && let Ok(chat) = serde_json::from_value::<ChatState>(s["state"].clone())
         {
-            self.chat_uri = s["resource"].as_str().unwrap_or(&self.chat_uri).to_owned();
+            let uri = s["resource"].as_str().unwrap_or(&self.chat_uri);
             self.images.history = images::revision();
+            let history = &s["state"]["_meta"]["drovx/history"];
+            let generation = history["generation"].as_u64();
+            let unbound = history["unbound"].as_bool();
+            let same = uri == self.chat_uri && self.chat.as_ref().is_some_and(|old| {
+                match (self.generation, generation) {
+                    (Some(a), Some(b)) if !new_run => a == b,
+                    _ => unbound != Some(true) && matches_snapshot(old, &chat, self.unbound, new_run),
+                }
+            });
+            self.generation = generation;
+            self.unbound = unbound.unwrap_or_else(|| same && self.unbound && self.chat.as_ref().and_then(saved_id) == saved_id(&chat));
+            if !same {
+                self.transcript = self.images.history;
+            }
+            self.chat_uri = uri.to_owned();
             self.inline.reset();
             self.chat = Some(chat);
             self.seq = self.seq.max(s["fromSeq"].as_i64().unwrap_or(0));
@@ -446,9 +494,20 @@ impl View {
         let Some(chat) = &mut self.chat else { return };
         let _ = ahp::reducers::apply_action_to_chat(chat, &env.action);
         if let StateAction::Unknown(raw) = &env.action {
+            // Only conversationChanged switches a live history. CONVERSATION publishes
+            // the resumable ID, possibly long after New/Fork or not at all on Resume.
             apply_drovx(chat, raw);
-            if raw["type"] == "drovx/conversationChanged" {
+            if raw["type"] == CONVERSATION {
+                self.unbound = false;
+            } else if raw["type"] == "drovx/conversationChanged" {
                 self.images.history = images::revision();
+                if raw["reason"] != "restart" || self.unbound || saved_id(chat).is_none() {
+                    self.generation = Some(env.server_seq);
+                    self.transcript = self.images.history;
+                }
+                if raw["reason"] != "tree" {
+                    self.unbound = matches!(raw["reason"].as_str(), Some("new" | "fork"));
+                }
                 self.inline.reset();
                 self.images.sending.clear();
                 // A prompt in flight went to the conversation left; the list's current one changed.
@@ -541,7 +600,7 @@ impl View {
         json!({
             "id": id, "title": title, "cwd": cwd, "connected": self.connected, "ended": self.ended, "status": self.status, "startAgain": self.can_start_again(),
             "loaded": self.chat.is_some(), "agent": agent, "agentStatus": agent_status, "notice": self.notice,
-            "working": working, "turns": turns, "historyRevision": self.images.history, "pending": pending, "subagents": subagents,
+            "working": working, "turns": turns, "historyRevision": self.images.history, "transcript": self.transcript, "pending": pending, "subagents": subagents,
             "completions": completions, "draft": self.draft, "images": self.images.refs("", &self.images.draft), "conversations": conversations, "compactions": compactions,
             "tree": tree, "moving": moving, "reload": reload,
             "contextWindow": context_window, "contextTokens": usage.and_then(|u| u["tokens"].as_u64()),
@@ -758,7 +817,7 @@ impl Conversation {
             for (i, line) in lines.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()) {
                 let msg: Value = serde_json::from_str(line).map_err(|e| format!("recording line {}: {e}", i + 1))?;
                 // A `listSessions` answer (session summaries): the conversations it lists; a
-                // `completions` answer: what the recording completes `/` commands from.
+                // `completions` answer: what the recording completes `/` and `@` from.
                 if let Some(items) = msg["result"]["items"].as_array() {
                     if items.iter().any(|i| i.get("entryId").is_some()) {
                         v.recorded_tree = Some(items.clone());
@@ -782,6 +841,7 @@ impl Conversation {
 
     pub fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
+        self.view.lock().unwrap().inline.reset();
         *self.out.lock().unwrap() = None;
         CONVERSATIONS.lock().unwrap().remove(&self.id);
     }
@@ -871,11 +931,11 @@ impl Conversation {
         self.pending_message(text, "queued")
     }
 
-    /// Asks for the `/` completions of `text` (the composer's), when it is a command's name being
-    /// typed; else there are none. A recording completes from its recorded items.
+    /// Complete one token on the pane's host. Older hosts return no items for `@`.
     pub fn complete(&self, text: &str) {
         let mut v = self.view.lock().unwrap();
-        if !command_typed(text) {
+        let file = text.starts_with('@');
+        if !file && !command_typed(text) {
             v.completions = None;
             v.completing = None;
             return;
@@ -884,11 +944,15 @@ impl Conversation {
             return;
         }
         let id = self.requests.fetch_add(1, Ordering::SeqCst) as u64;
+        v.completions = None;
         let offset = text.encode_utf16().count();
         let msg = json!({ "jsonrpc": "2.0", "id": id, "method": "completions", "params": { "channel": v.chat_uri, "kind": "userMessage", "text": text, "offset": offset } });
         if self.recorded {
             crate::shard::CHECK_LOG.lock().unwrap().push(format!("chat sends: {msg}"));
-            let items = v.recorded_items.iter().filter(|i| i["attachment"]["label"].as_str().is_some_and(|l| l.starts_with(text))).map(|i| {
+            let items = v.recorded_items.iter().filter(|i| {
+                let a = &i["attachment"];
+                if file { a["_meta"]["drovx/source"] == "file" } else { a["label"].as_str().is_some_and(|l| l.starts_with(text)) }
+            }).map(|i| {
                 let mut i = i.clone();
                 (i["rangeStart"], i["rangeEnd"]) = (json!(0), json!(offset));
                 completion(&i)
@@ -1158,6 +1222,8 @@ impl Conversation {
                     // An SSH forward accepts locally even when the remote socket is gone.
                     tries = if v.connected { 0 } else { tries.saturating_add(1) };
                     v.connected = false;
+                    v.completing = None;
+                    v.completions = None;
                     if tries >= 10 && self.id.starts_with("ssh:") {
                         v.ended = true;
                         v.status = "The remote agent host is not answering. Check the SSH connection or start the agent again.".into();
@@ -1169,8 +1235,7 @@ impl Conversation {
                     v.pending = None;
                     v.images.sending.clear();
                     v.images.supported = false;
-                    v.inline.supported = false;
-                    v.inline.reset();
+                    v.inline.disconnect();
                     v.listing = None;
                     v.tree_listing = None;
                     // The host may have gone back meanwhile: the replay or snapshot shows it.
@@ -1268,6 +1333,7 @@ mod tests {
     use super::*;
 
     mod clipboard;
+    mod transcript;
 
     fn snapshot() -> Value {
         json!({ "jsonrpc": "2.0", "id": 2, "result": { "snapshot": { "resource": "ahp-chat:/x", "fromSeq": 3, "state": {
@@ -1566,7 +1632,7 @@ mod tests {
         let show = |turn: &str, src: &str| {
             let text = format!("![chart]({src})");
             let md = chat.view.lock().unwrap().inline.answer(turn, "part", &text);
-            let id = md.strip_prefix("![chart](").unwrap().strip_suffix(')').unwrap();
+            let id = md["text"].as_str().unwrap().strip_prefix("![chart](").unwrap().strip_suffix(')').unwrap();
             chat.load_preview(id);
             id.to_owned()
         };
@@ -1608,6 +1674,39 @@ mod tests {
         reply("plots/x.png").shutdown(std::net::Shutdown::Both).unwrap();
         assert!(chat.preview(&lost).is_none());
         assert!(requests.try_recv().is_err(), "no retries on redraw");
+
+        let refs = chat.view.lock().unwrap().inline.answer("files", "part", &format!("renders/front.png and `{path}`"));
+        let id = |i: usize| refs["pictures"][i]["id"].as_str().unwrap();
+        chat.load_preview(id(0));
+        assert!(requests.try_recv().is_err(), "mentioning a file never reads it");
+        chat.inspect(id(0), None);
+        let mut slow = reply("renders/front.png");
+        chat.inspect(id(1), None);
+        writeln!(reply(path), "{}", json!({"id":1,"result":remote})).unwrap();
+        let size = || chat.view.lock().unwrap().inline.viewed_size();
+        wait("viewer reads remote, not desktop", || size() == Some([32, 32]));
+        assert!(writeln!(slow, "{}", json!({"id":1,"result":encode(desktop.get_ref())})).is_err(), "previous selection cancelled");
+        assert_eq!(size(), Some([32, 32]));
+        chat.inspect(id(0), None);
+        let mut late = reply("renders/front.png");
+        // Adding a Markdown image replaces the plain mention's display handle.
+        chat.view.lock().unwrap().inline.answer("files", "part", &format!("renders/front.png and `{path}` ![side](side.png)"));
+        chat.news.store(false, Ordering::SeqCst);
+        writeln!(late, "{}", json!({"id":1,"result":null})).unwrap();
+        wait("failed original", || chat.news.load(Ordering::SeqCst));
+        chat.inspect(id(0), None);
+        let mut before_drop = reply("renders/front.png");
+        chat.view.lock().unwrap().inline.disconnect();
+        take(json!({"result":{"type":"replay","actions":[],"_meta":{"drovx/instance":"a","drovx/readImage":true}}}));
+        assert!(writeln!(before_drop, "{}", json!({"id":1,"result":remote})).is_err(), "disconnected read cancelled");
+        assert_eq!(size(), None);
+        chat.inspect(id(0), None);
+        let mut late = reply("renders/front.png");
+        take(action(7, json!({"type":"drovx/conversationChanged"}), None));
+        assert!(writeln!(late, "{}", json!({"id":1,"result":remote})).is_err(), "old history cancelled");
+        assert_eq!(size(), None);
+        chat.inspect(id(0), None);
+        assert!(requests.try_recv().is_err(), "a previous history cannot start another read");
     }
 
     #[test]
@@ -1735,6 +1834,30 @@ mod tests {
         let c = &v.describe("x")["completions"];
         assert_eq!(c["text"], "/sk");
         assert_eq!(c["items"][0], json!({ "insert": "/skill:tdd ", "label": "/skill:tdd", "description": "Test-driven development", "source": "skill", "start": 0, "end": 3 }));
+    }
+
+    #[test]
+    fn late_file_replies_cannot_replace_a_newer_completion_or_revive_a_dismissed_one() {
+        let c = Conversation::new("ssh:example:files", false);
+        let (out, requests) = channel();
+        *c.out.lock().unwrap() = Some(out);
+        let ask = |token: &str| {
+            c.complete(token);
+            let req: Value = serde_json::from_str(&requests.try_recv().unwrap()).unwrap();
+            assert_eq!(req["method"], "completions");
+            assert_eq!(req["params"]["text"], token);
+            json!({"id": req["id"], "result": {"items": []}})
+        };
+        let first = ask("@");
+        let second = ask("@src");
+        let latest = ask("@s");
+        let reply = |msg| { c.view.lock().unwrap().take(&msg, "me"); };
+        reply(latest);
+        reply(first);
+        assert_eq!(c.describe()["completions"]["text"], "@s");
+        c.complete("");
+        reply(second);
+        assert!(c.describe()["completions"].is_null());
     }
 
     #[test]

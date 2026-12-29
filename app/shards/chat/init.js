@@ -6,7 +6,7 @@
 // (while the agent works, it steers: delivered after the current step), Alt+Enter queues a
 // follow-up while it works (delivered when it finishes), Shift+Enter breaks the line, Esc stops
 // the agent (its pending messages come back to the composer). Both kinds show above the composer
-// until the agent takes them. `/` completes the agent's commands, skills and prompt templates
+// until the agent takes them. `/` completes commands, skills and prompts; `@` files in the pane
 // (Up, Down, Tab or Enter to pick, Esc to close). Up in an empty composer brings back the last
 // message sent. The draft outlives drovx (@drovx/chat keeps it).
 //
@@ -76,8 +76,10 @@ let editorWidth = kit.size.md * 32;
 let dragStart = 0;
 // The last message sent (Up in an empty composer brings it back).
 let lastSent = null;
-// The completion picked in the `/` menu, and the text the menu was closed on (Esc).
+// The completion picked, the active file token, and the caret after inserting a path.
 let picked = 0;
+let mention = null;
+let insertCaret;
 let dismissed = null;
 // Why the last send did not go (the host's own refusals come in `notice`).
 let refused = null;
@@ -115,11 +117,16 @@ function seconds(ms) {
   return `${Math.floor(s / 3600)} h ${Math.floor(s / 60) % 60} min`;
 }
 
-function setDraft(text) {
+// Pi starts @ at a token boundary (not in an email), including inside prose wrappers.
+// Send only the token before the caret, never the surrounding draft.
+function setDraft(text, caret) {
   draft = text;
   chat.setDraft(text);
-  // Ask even prefix-only hosts for the whole list once; rank it here as the name changes.
-  chat.complete(/^\/\S*$/.test(text) ? "/" : "");
+  insertCaret = undefined;
+  const token = caret != null && /(?:^|[\s，。：；！？、])[([{<\x60]*(@"[^"\n]*|@[^\s"，。：；！？、]*)$/.exec(text.slice(0, caret))?.[1];
+  mention = token ? { token, end: caret } : null;
+  // Ask even prefix-only hosts for the whole command list once; rank it here.
+  chat.complete(token || (/^\/\S*$/.test(text) ? "/" : ""));
   picked = 0;
 }
 
@@ -452,6 +459,7 @@ const MENU = [
   { key: "menu:new", icon: "plus", label: "New conversation", detail: "Start again, empty", run: () => newConversation() },
   { key: "menu:resume", icon: "clock-counter-clockwise", label: "Resume…", detail: "One of this folder's conversations", run: () => openPicker("resume") },
   { key: "menu:fork", icon: "git-fork", label: "Fork…", detail: "A new conversation from one of your messages", run: () => openPicker("fork") },
+  { key: "menu:images", icon: "image", label: "Open image…", detail: "Inspect an image from an agent reply", run: () => openPicker("images") },
   { key: "menu:compact", icon: "arrows-in-simple", label: "Compact…", detail: "Summarize the conversation to free the context", run: () => openPicker("compact") },
   { key: "menu:tree", icon: "tree-view", label: "Tree…", detail: "Go back to one of your messages, on any branch", run: () => openPicker("tree") },
 ];
@@ -495,6 +503,12 @@ function pickerRows(st) {
       };
     });
   }
+  if (picker.kind === "images") {
+    return st.turns.slice().reverse().flatMap((t) => t.parts.flatMap((p) => (p.pictures || [])
+      .filter((img) => matches(img.name, f))
+      .map((img) => ({ key: `pick:${img.id}`, label: img.name, icon: "image", detail: t.user && oneLine(t.user).slice(0, 160),
+        run: () => { picker = null; inspectImage(img.id); } }))));
+  }
   if (picker.kind === "menu") return MENU.filter((m) => matches(m.label, f));
   if (picker.kind === "resume") {
     const list = (st.conversations && st.conversations.items) || [];
@@ -524,6 +538,7 @@ function pickerRows(st) {
 // What the picker says when it has no rows.
 function pickerEmpty(st) {
   const f = picker.filter;
+  if (picker.kind === "images") return f ? `No image matches "${f}"` : "No images in agent replies yet";
   if (picker.kind === "model") return chat.models().length === 0 ? "The agent has not listed its models yet" : `No model matches "${f}"`;
   if (picker.kind === "resume") {
     const c = st.conversations;
@@ -548,7 +563,7 @@ function pickedAt(rows) {
 }
 
 const LABELS = {
-  model: "Filter the models", menu: "Filter the conversation menu", resume: "Filter the conversations", fork: "Filter your messages",
+  images: "Filter images in agent replies", model: "Filter the models", menu: "Filter the conversation menu", resume: "Filter the conversations", fork: "Filter your messages",
   compact: "What the summary should keep", tree: "Filter your messages", summary: "What to do with the branch you leave", treeInstructions: "What the summary of the branch should keep",
 };
 
@@ -621,7 +636,9 @@ function commandRank(label, query) {
 
 function menuItems(st) {
   const c = st.completions;
-  if (!c || !/^\/\S*$/.test(draft) || dismissed === draft) return [];
+  if (!c) return [];
+  if (mention) return c.text === mention.token ? c.items.map((it) => ({ ...it, mention })) : [];
+  if (c.text !== "/" || !/^\/\S*$/.test(draft) || dismissed === draft) return [];
   const query = draft.slice(1).toLowerCase();
   if (!query) return c.items;
   return c.items.map((it) => ({ it, rank: commandRank(it.label || "", query) }))
@@ -629,6 +646,15 @@ function menuItems(st) {
 }
 
 function pick(it) {
+  if (it.mention) {
+    if (it.mention !== mention) return;
+    const { token, end } = mention;
+    const before = draft.slice(0, end - token.length) + it.insert;
+    const close = token.startsWith('@"') && draft[end] === '"';
+    setDraft(before + draft.slice(close ? end + 1 : end));
+    insertCaret = before.length;
+    return;
+  }
   if (it.source === "drovx") {
     const run = builtin(it.label || "");
     if (run) {
@@ -655,7 +681,7 @@ function stop(st) {
   refused = chat.cancel();
 }
 
-// The `/` menu's own keys, which come before the composer's while it is open.
+// The completion menu's own keys, which come before the composer's while it is open.
 const MENU_KEYS = ["up", "down", "tab", "enter", "escape"];
 const MODEL_PREF_KEYS = ["shift+enter", "alt+enter"];
 
@@ -668,9 +694,18 @@ function composerKeys(st, items, K) {
   const keys = [...K.send.keys, ...K.followUp.keys, ...K.model.keys, ...K.cycleModel.keys, ...K.thinking.keys, ...K.conversations.keys,
     ...K.previous.keys, ...K.next.keys, ...K.latest.keys];
   if (items.length) keys.push(...MENU_KEYS);
+  else if (mention && !st.completions) keys.push("escape");
   if (st.working) keys.push(...K.stop.keys);
   if (draft === "") keys.push(...K.recall.keys);
   return keys;
+}
+
+function movePicker(st, at, rows) {
+  picker.at = at;
+  if (picker.kind === "images") {
+    const row = (rows || pickerRows(st))[at];
+    if (row) app.scrollCenter(row.key);
+  }
 }
 
 // A key while the picker is open: its rows' keys (compact's Enter compacts); Esc or the
@@ -694,8 +729,9 @@ function onPickerKey(e, st, K) {
   const rows = pickerRows(st);
   if (rows.length === 0) return;
   const at = pickedAt(rows);
-  if (e.chord === "up" || e.chord === "down") picker.at = (at + (e.chord === "up" ? rows.length - 1 : 1)) % rows.length;
-  else if (e.chord === "shift+enter") rows[at].ask();
+  if (e.chord === "up" || e.chord === "down") {
+    movePicker(st, (at + (e.chord === "up" ? rows.length - 1 : 1)) % rows.length, rows);
+  } else if (e.chord === "shift+enter") rows[at].ask();
   else rows[at].run();
 }
 
@@ -711,7 +747,13 @@ function onKey(e, st, items, K) {
   if (K.previous.keys.includes(e.chord)) return goToMessage(st, -1);
   if (K.next.keys.includes(e.chord)) return goToMessage(st, 1);
   if (K.latest.keys.includes(e.chord)) return jumpToLatest(st);
+  if (mention && e.chord === "escape" && (items.length || !st.completions)) {
+    mention = null;
+    chat.complete("");
+    return;
+  }
   if (items.length && MENU_KEYS.includes(e.chord)) {
+    if (e.value !== draft) return;
     if (e.chord === "up" || e.chord === "down") picked = (picked + (e.chord === "up" ? items.length - 1 : 1)) % items.length;
     else if (e.chord === "escape") dismissed = draft;
     else pick(items[Math.min(picked, items.length - 1)]);
@@ -1580,16 +1622,27 @@ function errorMessage(key, text, tone) {
 // The answer: Markdown as it streams, errors in their colour.
 function answerParts(t) {
   const running = t.state === "running";
-  return t.parts.map((p, i) => {
+  return t.parts.flatMap((p, i) => {
     if (p.kind === "error") {
       return ui.box({ key: `e${i}`, w: "full", fill: "danger-bg", radius: 6, px: 12, py: 8 }, [errorMessage(`${t.id}:${i}`, p.text)]);
     }
     const prefix = `block:${t.id}:${p.id}:`;
-    return ui.markdown(p.text, {
+    const md = ui.markdown(p.text, {
       key: p.id, agentImages: true, streaming: running && i === t.parts.length - 1,
+      onInspect: (e) => inspectImage(e.id),
       onCopyCode: (e) => copy(prefix + e.block, e.text),
       copiedCode: copied?.startsWith(prefix) ? copied.slice(prefix.length) : null,
     });
+    if (!p.pictures?.length) return md;
+    return [md, ...p.pictures.map((img) => ui.row({
+      key: img.id, w: "full", minH: kit.CONTROL, gap: 6, px: 6, align: "center", radius: 4,
+      hover: "hover", cursor: "pointer", help: withKey("Open image · Conversation menu", chat.keys().conversations),
+      onPress: () => inspectImage(img.id),
+    }, [
+      kit.icon("image", { size: kit.size.md, color: "accent" }),
+      kit.meta(img.name, { grow: 1, minW: 0, truncate: true, color: "text" }),
+      kit.meta("Open", { color: "accent" }),
+    ]))];
   });
 }
 
@@ -1711,11 +1764,16 @@ const COLUMN = kit.size.md * 66;
 
 // Whether the transcript shows its end (it follows the answer then); else "Jump to latest" shows.
 let atBottom = true;
+let readingY = null;
+function inspectImage(id) { chat.inspect(id, readingY); }
+let latest = 0;
+let transcriptId;
 
 const scrollerKey = (st) => `transcript:${st.id}`;
 
 function jumpToLatest(st) {
   focusTurn = null;
+  latest++;
   app.scrollToBottom(scrollerKey(st));
 }
 
@@ -1726,11 +1784,18 @@ function goToMessage(st, by) {
   const at = focusTurn == null ? ids.length : ids.indexOf(focusTurn);
   const next = Math.max(0, Math.min(ids.length, (at < 0 ? ids.length : at) + by));
   if (next === ids.length) return jumpToLatest(st);
+  latest = 0; // This message jump supersedes even an unfinished glide to Latest.
   focusTurn = ids[next];
   app.scrollCenter(`u:${st.id}:${focusTurn}`);
 }
 
 function transcript(st) {
+  if (st.transcript !== transcriptId) {
+    transcriptId = st.transcript;
+    readingY = null;
+    atBottom = true;
+    focusTurn = null;
+  }
   if (!st.loaded) return ui.col({ key: "loading", grow: 1, minH: 0, w: "full", center: true }, []);
   const compactions = st.compactions || [];
   if (st.turns.length === 0 && compactions.length === 0) {
@@ -1744,27 +1809,32 @@ function transcript(st) {
     ]);
   }
   const K = chat.keys();
+  const last = st.turns.at(-1);
   return ui.box({ key: "transcript-frame", w: "full", grow: 1, minH: 0 }, [
-    ui.col({
-      key: scrollerKey(st), w: "full", h: "full", align: "center", scrollY: true, stickBottom: true,
-      onScroll: (e) => {
-        const bottom = e.maxY - e.y < 48;
-        if (bottom !== atBottom) atBottom = bottom;
-        if (bottom) focusTurn = null;
-      },
+    // The host attaches the keyed rows to the column and restores the viewport before paint.
+    ui.transcript({
+      history: st.transcript, revision: st.historyRevision, latest,
+      replay: last?.id.startsWith("past-") ? last.id : null, working: last?.state === "running",
     }, [
-      ui.col({ w: "full", maxW: COLUMN, px: kit.PAD, py: 16, gap: 20 }, [
-        ...compactions.filter((c) => !c.turns).map(compactionLine),
-        ...st.turns.flatMap((t, i) => [
-          ui.col({ key: t.id, w: "full", gap: 14, layout: true }, [
-            t.notification ? completionLine(t) : userBox(st, t),
-            (!t.notification || t.state === "running" || t.parts.length || t.work) && replyBox(st, t),
-          ]),
-          ...compactions.filter((c) => c.turns === i + 1).map(compactionLine),
+      ui.col({
+        key: scrollerKey(st), w: "full", h: "full", align: "center", scrollY: true, stickBottom: true,
+        onScroll: (e) => {
+          readingY = e.maxY - e.y < 1 ? null : e.y;
+          atBottom = e.maxY - e.y < 48;
+          if (atBottom) focusTurn = null;
+        },
+      }, []),
+      ui.col({ w: "full", maxW: COLUMN, px: kit.PAD, py: 16, gap: 20 }, []),
+      ...compactions.filter((c) => !c.turns).map(compactionLine),
+      ...st.turns.flatMap((t, i) => [
+        ui.col({ key: t.id, w: "full", gap: 14, layout: true }, [
+          t.notification ? completionLine(t) : userBox(st, t),
+          (!t.notification || t.state === "running" || t.parts.length || t.work) && replyBox(st, t),
         ]),
-        // Any after the turns shown (a turn still on its way).
-        ...compactions.filter((c) => c.turns > st.turns.length).map(compactionLine),
+        ...compactions.filter((c) => c.turns === i + 1).map(compactionLine),
       ]),
+      // Any after the turns shown (a turn still on its way).
+      ...compactions.filter((c) => c.turns > st.turns.length).map(compactionLine),
     ]),
     !atBottom && ui.row({ key: "jump", pin: { bottom: 12, left: 0, right: 0 }, w: "full", justify: "center" }, [
       ui.row({
@@ -1844,7 +1914,7 @@ function pickerView(st) {
   }));
 }
 
-// The `/` menu: each command, skill or prompt template with what it does.
+// File paths get the whole row. Commands, skills and prompt templates include a description.
 function commandMenu(items) {
   const at = Math.min(picked, items.length - 1);
   return ui.col({ key: "commands", w: "full", fill: "popover", border: "border", borderWidth: 1, radius: 6, py: 4, maxH: 240, scrollY: true },
@@ -1855,9 +1925,10 @@ function commandMenu(items) {
     }, i === at && { fill: "raised" }), [
       ui.box(Object.assign({ key: "band", w: 3, h: "full" }, i === at && { fill: "accent" }), []),
       ui.row({ key: "words", grow: 1, minW: 0, pl: 7, pr: 10, gap: 10, align: "center" }, [
-        ui.text(it.label, { size: kit.size.sm, mono: true, color: "text", truncate: true, maxW: kit.size.md * 15, help: it.label }),
-        ui.text(it.description || "", { size: kit.size.sm, color: "muted", truncate: true, grow: 1, minW: 0 }),
-        it.source && kit.chip(it.source, "neutral", { key: "source" }),
+        ui.text(it.label, { size: kit.size.sm, mono: true, color: "text", truncate: true, help: it.label,
+          ...(it.mention ? { grow: 1, minW: 0 } : { maxW: kit.size.md * 15 }) }),
+        !it.mention && ui.text(it.description || "", { size: kit.size.sm, color: "muted", truncate: true, grow: 1, minW: 0 }),
+        !it.mention && it.source && kit.chip(it.source, "neutral", { key: "source" }),
       ]),
     ])));
 }
@@ -1940,6 +2011,13 @@ function composer(st) {
           acceptImages: resizable && !browsing,
           onHeight: (e) => { viewportHeight = e.height; editorWidth = e.width; },
           value: ask ? asking.replies[asking.at].words : picker ? picker.filter : draft,
+          caret: resizable ? insertCaret : undefined,
+          onSelection: resizable && mention ? (e) => {
+            if (mention && e.caret !== mention.end) {
+              mention = null;
+              chat.complete("");
+            }
+          } : undefined,
           label: ask ? "Your answer to the agent's question" : picker ? LABELS[picker.kind] : "Message to the agent",
           placeholder: ask ? askPlaceholder(ask) : picker ? LABELS[picker.kind] : st.working ? "Steer or queue a follow-up" : "Ask the agent",
           keys: [...keys, ...shortcuts],
@@ -1961,8 +2039,8 @@ function composer(st) {
               if (ask.questions[asking.at].freeform) asking.replies[asking.at].words = e.value;
             } else if (picker) {
               picker.filter = e.value;
-              picker.at = 0;
-            } else setDraft(e.value);
+              movePicker(st, 0);
+            } else setDraft(e.value, e.caret);
           },
           newlineOnEnter: !ask && !picker && !enterSends,
         }),
@@ -1973,6 +2051,7 @@ function composer(st) {
     ]),
     !ask && !picker && statusLine(st),
   ]);
+  insertCaret = undefined; // Only the file pick is an undoable replacement, not restoring a draft after a picker.
   return model ? ui.pickerRegion({ onOutside: (e) => {
     if (picker !== model) return;
     if (e.cancelled || e.heldHeight != null) model.heldHeight = e.heldHeight;
@@ -2007,7 +2086,7 @@ module.exports = {
     return picker?.kind === "model" && !st.ask ? ui.pickerRegion({ pane: true }, [pane]) : pane;
   },
   saveHotState() {
-    return { draft, lastSent, editorHeight, viewing, choosing, openWork, openSteps, openCompactions, openReports, fileHistory, openFileLists, openFiles, atBottom };
+    return { draft, lastSent, editorHeight, viewing, choosing, openWork, openSteps, openCompactions, openReports, fileHistory, openFileLists, openFiles, atBottom, transcriptId, latest };
   },
   loadHotState(s) {
     if (!s) return;
@@ -2024,5 +2103,7 @@ module.exports = {
     if (s.openFileLists) openFileLists = s.openFileLists;
     if (s.openFiles) openFiles = s.openFiles;
     if (typeof s.atBottom === "boolean") atBottom = s.atBottom;
+    transcriptId = s.transcriptId;
+    latest = s.latest || 0;
   },
 };

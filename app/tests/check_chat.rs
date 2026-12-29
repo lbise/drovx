@@ -563,6 +563,47 @@ fn slash_lists_commands_skills_and_prompts_with_descriptions_and_inserts_the_one
 }
 
 #[test]
+fn file_mentions_complete_only_the_token_at_the_caret_and_escape_keeps_the_text() {
+    let item = |path: &str, insert: &str| json!({ "insertText": insert, "attachment": {
+        "type": "simple", "label": path, "_meta": { "drovx/source": "file" }
+    }});
+    let files = json!({ "jsonrpc": "2.0", "id": 100, "result": { "items": [
+        item("src/main.rs", "src/main.rs "), item("docs/Main Notes.md", "\"docs/Main Notes.md\" ")
+    ] } });
+    let rec = recording("files", "conversation.jsonl", None, &[files]);
+    let (_, tree) = play("files-menu", &rec, &[typed("@")]);
+    in_order(&tree, &["src/main.rs", "docs/Main Notes.md"]);
+    let (stdout, tree) = play("files-insert", &rec, &[
+        typed("See @mn"), key("ArrowDown"), key("Enter"), typed("and @ma"), key("Tab"),
+    ]);
+    assert!(actions(&stdout).is_empty(), "{stdout}");
+    assert_eq!(composer_text(&tree), "See \"docs/Main Notes.md\" and src/main.rs ");
+    let requests = sends(&stdout);
+    assert!(requests.iter().any(|r| r["params"]["text"] == "@mn"));
+    assert!(requests.iter().all(|r| r["params"]["text"].as_str().unwrap().starts_with('@')));
+    let (_, tree) = play("files-middle", &rec, &[
+        typed("𝄞 !"), key("ArrowLeft"), typed("@\"Main N"), key("ArrowDown"), key("Tab"), typed("here"),
+    ]);
+    assert_eq!(composer_text(&tree), "𝄞 \"docs/Main Notes.md\" here!");
+    let undo = || (json!({ "type": "key", "name": "z", "ctrl": true, "cmd": true }), 0.5);
+    let (_, tree) = play("files-undo", &rec, &[typed("See !"), key("ArrowLeft"), typed("@ma"), key("Tab"), undo(), typed("x")]);
+    assert_eq!(composer_text(&tree), "See @max!", "undo restores the token and its caret");
+    let redo = (json!({ "type": "key", "name": "z", "ctrl": true, "cmd": true, "shift": true }), 0.5);
+    let (_, tree) = play("files-redo", &rec, &[typed("See !"), key("ArrowLeft"), typed("@ma"), key("Tab"), undo(), redo, typed("x")]);
+    assert_eq!(composer_text(&tree), "See src/main.rs x!", "redo restores the caret beside the inserted path");
+    let (_, tree) = play("files-history", &rec, &[typed("See @ma"), key("Tab"), undo(), undo()]);
+    assert!(composer_text(&tree).len() < "See @ma".len());
+    let (stdout, tree) = play("files-dismiss", &rec, &[typed("a@b.org @m"), key("Escape")]);
+    assert_eq!(composer_text(&tree), "a@b.org @m");
+    assert!(!tree.contains("src/main.rs"));
+    assert_eq!(sends(&stdout).len(), 2, "no completion for an email: {stdout}");
+    let (_, tree) = play("files-move", &rec, &[typed("@m"), key("ArrowLeft"), typed("x ")]);
+    assert_eq!(composer_text(&tree), "@x m");
+    assert!(!tree.contains("src/main.rs"));
+    let _ = std::fs::remove_file(rec);
+}
+
+#[test]
 fn select_all_updates_the_visible_selection_without_editing_the_draft() {
     // Rune's primary shortcut modifier is cmd (Ctrl on Linux).
     let select = (json!({ "type": "key", "name": "a", "ctrl": true, "cmd": true }), 0.5);
@@ -1413,6 +1454,41 @@ fn asked(name: &str, extra: &[Value]) -> PathBuf {
 /// A host's line asking `request` in turn 3.
 fn ask_line(seq: u64, request: Value) -> Value {
     json!({ "jsonrpc": "2.0", "method": "action", "params": { "channel": "ahp-chat:/x", "serverSeq": seq, "action": { "type": "chat/inputRequested", "request": request } } })
+}
+
+#[test]
+fn keyboard_viewer_shows_source_pixels_on_a_scaled_display() {
+    use base64::Engine;
+    let dir = tempfile::tempdir().unwrap();
+    let rec = dir.path().join("detail.jsonl");
+    let stripes = image::RgbaImage::from_fn(3072, 64, |x, _| {
+        if x % 2 == 0 { image::Rgba([255, 0, 0, 255]) } else { image::Rgba([0, 0, 255, 255]) }
+    });
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    stripes.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+    let data = base64::engine::general_purpose::STANDARD.encode(bytes.into_inner());
+    let mut rows: Vec<Value> = std::fs::read_to_string(fixture("conversation.jsonl")).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    rows[3]["params"]["action"]["content"] = format!("![detail](data:image/png;base64,{data})").into();
+    rows.drain(4..rows.len() - 1);
+    std::fs::write(&rec, rows.iter().map(Value::to_string).collect::<Vec<_>>().join("\n")).unwrap();
+    let (script, end) = keys_script("viewer", &[
+        typed("draft"), ctrl_shift("m"), typed("image"), key("Enter"), key("Enter"),
+        (json!({"type":"click", "key":"viewer:check:actual"}), 0.5),
+    ]);
+    let (code, stdout, tree) = check_in(dir.path(), &rec, &["--size", "920x680", "--script", script.to_str().unwrap(), "--wait", &end.to_string()]);
+    let _ = std::fs::remove_file(script);
+    assert_eq!(code, 0, "{stdout}");
+    assert_eq!(composer_text(&tree), "draft");
+    assert!(tree.contains("3072 × 64") && !tree.contains("base64"));
+    let tree: Value = serde_json::from_str(&tree).unwrap();
+    let stage = tree["elements"].as_array().unwrap().iter().find(|e| e["key"] == "viewer:check:stage").unwrap();
+    let r = &stage["rect"];
+    let center = |i: usize| (2. * r[i].as_f64().unwrap() + r[i+2].as_f64().unwrap()) as u32;
+    let (x, y) = (center(0), center(1));
+    let png = image::open(dir.path().join("chat.png")).unwrap().to_rgb8();
+    let mut pair = [png.get_pixel(x, y).0, png.get_pixel(x + 1, y).0];
+    pair.sort();
+    assert_eq!(pair, [[0, 0, 255], [255, 0, 0]], "adjacent screen pixels, not a scaled preview");
 }
 
 #[test]

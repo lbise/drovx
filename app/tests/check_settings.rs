@@ -16,6 +16,9 @@ fn check_in(name: &str, clicks: &[&str], prepare: impl FnOnce(&std::path::Path, 
     let script = dir.join("clicks.json");
     let events: Vec<_> = clicks.iter().enumerate().map(|(i, key)| {
         let t = 0.3 + i as f64 * 0.6;
+        if *key == "select-all" {
+            return serde_json::json!({"t": t, "type": "key", "name": "a", "ctrl": true, "cmd": true});
+        }
         match key.strip_prefix("type:") {
             Some(text) => serde_json::json!({"t": t, "type": "type", "text": text}),
             None => serde_json::json!({"t": t, "type": "click", "key": key}),
@@ -64,6 +67,39 @@ fn hosts_are_saved_edited_and_removed_without_connecting_in_check() {
     assert_eq!(saved["hosts"][0]["startup"], false);
     let (saved, _) = check("remove", &[&add[..], &["remove-dev@box", "confirm-remove"]].concat());
     assert!(saved["hosts"].is_null() || saved["hosts"] == serde_json::json!([]));
+}
+
+#[test]
+fn host_nicknames_survive_restart_and_can_be_changed_or_cleared() {
+    let has = |tree: &Value, text: &str| tree["elements"].as_array().unwrap().iter().any(|e| e["text"] == text);
+    let (saved, drawn) = check("nickname", &[
+        "section-hosts", "add-host", "host-target", "type:dev@box", "host-nickname", "type:  Build lab  ", "save-host",
+    ]);
+    assert_eq!(saved["hosts"][0]["nickname"], "Build lab");
+    assert!(has(&drawn, "Build lab") && has(&drawn, "dev@box"));
+
+    let reopen = |name, settings: &Value, clicks: &[&str]| check_in(name, clicks, |dir, _| {
+        fs::write(dir.join("config/settings.json"), settings.to_string()).unwrap();
+    });
+    let edit = |name, settings, text| reopen(name, settings, &[
+        "section-hosts", "edit-dev@box", "host-nickname", "select-all", text, "save-host",
+    ]);
+    let (edited, _) = edit("rename", &saved, "type:Staging");
+    assert_eq!(edited["hosts"][0]["nickname"], "Staging");
+    let (_, drawn) = reopen("reopen", &edited, &["section-hosts"]);
+    assert!(has(&drawn, "Staging") && has(&drawn, "dev@box"));
+    let (cleared, drawn) = edit("clear", &edited, "type:   ");
+    assert_eq!(cleared["hosts"][0]["nickname"], "");
+    assert!(has(&drawn, "dev@box") && !has(&drawn, "Staging"));
+
+    let old = serde_json::json!({"hosts":[{"target":"dev@box","port":"2222","socket":"/run/rex ","startup":false}]});
+    let (_, drawn) = reopen("legacy", &old, &["section-hosts"]);
+    assert!(has(&drawn, "dev@box:2222"));
+    let (saved, drawn) = edit("label-legacy", &old, "type:Lab");
+    let mut expected = old;
+    expected["hosts"][0]["nickname"] = "Lab".into();
+    assert_eq!(saved["hosts"], expected["hosts"]);
+    assert!(has(&drawn, "Lab") && has(&drawn, "dev@box:2222"));
 }
 
 #[test]

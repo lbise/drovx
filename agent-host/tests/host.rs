@@ -118,22 +118,27 @@ fn host_in(dir: &Path, script: Value, agent: Option<&[&str]>, extra: &[&str], en
 /// Starts the host in folder `dir` (its socket in `dir/agents`) with `args` after its own
 /// `--socket` and `--cwd`, and `env` added to its environment.
 fn launch(dir: PathBuf, owns_dir: bool, args: &[String], env: &[(&str, &str)]) -> Host {
+    let (mut command, socket) = host_command(&dir);
+    let mut child = command.args(args).envs(env.iter().copied()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().expect("start the host");
+    let err = child.stderr.take().unwrap();
+    Host { child, dir, socket, terminal: capture(err), owns_dir }
+}
+
+fn host_command(dir: &Path) -> (Command, PathBuf) {
     let socket = dir.join("agents").join("test-block.sock");
-    let child = Command::new(env!("CARGO_BIN_EXE_drovx-agent-host"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_drovx-agent-host"));
+    command
         .arg("--socket")
         .arg(&socket)
         .arg("--cwd")
-        .arg(&dir)
-        .args(args)
-        .env_remove("OSC7577_TOKEN")
-        .envs(env.iter().copied())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("start the host");
-    let mut child = child;
+        .arg(dir)
+        .env_remove("OSC7577_TOKEN");
+    (command, socket)
+}
+
+fn capture(mut err: impl Read + Send + 'static) -> Arc<Mutex<Vec<u8>>> {
     let terminal = Arc::new(Mutex::new(Vec::new()));
-    let (mut err, sink) = (child.stderr.take().unwrap(), terminal.clone());
+    let sink = terminal.clone();
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
         while let Ok(n) = err.read(&mut buf) {
@@ -143,7 +148,7 @@ fn launch(dir: PathBuf, owns_dir: bool, args: &[String], env: &[(&str, &str)]) -
             sink.lock().unwrap().extend_from_slice(&buf[..n]);
         }
     });
-    Host { child, dir, socket, terminal, owns_dir }
+    terminal
 }
 
 /// An AHP client over the host's socket: JSON-RPC lines, chat actions reduced as drovx does.
@@ -584,6 +589,11 @@ fn inline_images_come_from_the_agents_directory_or_an_absolute_path() {
     for file in ["outside.png", "script.json", "missing", ".", "/dev/zero"] {
         assert!(read(file).is_null());
     }
+    for (file, reason) in [("outside.png", "large"), ("script.json", "format"), ("missing", "missing")] {
+        let response = Client::connect(&h.socket, "viewer").request("drovx/readImage",
+            json!({ "path": file, "instance": c.instance, "explain": true }));
+        assert_eq!(response["reason"], reason);
+    }
     let mut slow = Client::connect(&h.socket, "slow");
     std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(5 * 1024 * 1024).unwrap();
     slow.send(json!({"jsonrpc":"2.0","id":1,"method":"drovx/readImage","params":{"path":path,"instance":c.instance}}));
@@ -591,6 +601,40 @@ fn inline_images_come_from_the_agents_directory_or_an_absolute_path() {
     assert_eq!(c.request("ping", json!({})), json!({}));
     let mut stale = Client::connect(&h.socket, "old");
     assert!(stale.request("drovx/readImage", json!({"path":path,"instance":"previous"})).is_null());
+}
+
+#[test]
+fn viewer_lists_only_sibling_names_and_never_claims_a_partial_count() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = host(json!({}), None, &[]);
+    let mut c = Client::connect(&h.socket, "reader");
+    c.open();
+    assert_eq!(c.init["_meta"]["drovx/listImages"], true);
+    let list = |path: &Path| Client::connect(&h.socket, "viewer").request("drovx/listImages",
+        json!({"path":path, "instance":c.instance}));
+    let dir = h.dir.join("renders");
+    std::fs::create_dir_all(dir.join("nested.png")).unwrap();
+    let png = include_bytes!("../../rex-client/resources/icons/32x32/apps/dev.shuv.rex-rune.png");
+    let file = dir.join("front.png");
+    std::fs::write(&file, png).unwrap();
+    assert_eq!(list(&file), json!(["front.png"]));
+    for name in ["side.webp", "back.JPEG", "walk.gif", "left hand.jpg", "notes.txt", "nested.png/child.png", "x.svg"] {
+        std::fs::write(dir.join(name), []).unwrap();
+    }
+    let names = json!(["back.JPEG", "front.png", "left hand.jpg", "side.webp", "walk.gif"]);
+    assert_eq!(list(Path::new("renders/front.png")), names);
+    assert_eq!(list(&file), names);
+    assert!(Client::connect(&h.socket, "old").request("drovx/listImages", json!({"path":file, "instance":"old"})).is_null());
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o100)).unwrap();
+    if std::fs::read_dir(&dir).is_err() {
+        assert!(list(&file).is_null());
+        assert_eq!(Client::connect(&h.socket, "viewer").request("drovx/readImage", json!({"path":file, "instance":c.instance})), BASE64.encode(png));
+    }
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    for i in 0..600 {
+        std::fs::write(dir.join(format!("{i:0230}.png")), []).unwrap();
+    }
+    assert!(list(&file).is_null());
 }
 
 #[test]
@@ -777,11 +821,82 @@ fn a_cancel_drops_the_pending_messages_and_clears_the_agents_queue_first() {
 }
 
 #[test]
+fn file_completions_search_the_hosts_folder_over_ahp_not_the_clients() {
+    let h = host(json!({}), None, &[]);
+    let mut c = Client::connect(&h.socket, "file-search");
+    c.open();
+    let dir = h.dir.join("src");
+    std::fs::create_dir_all(dir.join("cache")).unwrap();
+    std::fs::write(h.dir.join(".gitignore"), "cache/\n*.tmp\n").unwrap();
+    std::fs::write(dir.join(".gitignore"), "hidden*\n!hidden-ok\n").unwrap();
+    for file in ["Agent Notes.md", "cache/log", "scratch.tmp", "hidden-file", "hidden-ok"] {
+        std::fs::write(dir.join(file), "not part of a suggestion").unwrap();
+    }
+    std::fs::write(h.dir.join("!date"), "").unwrap();
+    std::os::unix::fs::symlink(env!("CARGO_MANIFEST_DIR"), dir.join("outside")).unwrap();
+    let mut files = |token: &str| {
+        c.request("completions", json!({ "channel": c.chat_uri, "kind": "userMessage",
+            "text": token, "offset": token.encode_utf16().count() }))["items"].as_array().unwrap().clone()
+    };
+    assert!(!files("@").is_empty());
+    let all = files("@src/");
+    let labels: Vec<_> = all.iter().filter_map(|i| i["attachment"]["label"].as_str()).collect();
+    assert!(labels.contains(&"src/hidden-ok") && labels.contains(&"src/Agent Notes.md"), "{labels:?}");
+    assert!(!labels.iter().any(|p| matches!(*p, "src/cache/log" | "src/scratch.tmp" | "src/hidden-file")));
+    assert!(files("@Cargo.toml").is_empty());
+    let found = files("@sAGntN");
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0]["insertText"], "\"src/Agent Notes.md\" ");
+    assert_eq!(found[0]["rangeEnd"], 7);
+    assert!(!found[0].to_string().contains("not part of a suggestion"));
+    assert_eq!(files("@hidden-ok")[0]["insertText"], "src/hidden-ok ");
+    assert_eq!(files("@./hidden-ok")[0]["insertText"], "./src/hidden-ok ");
+    assert_eq!(files("@\"hidden")[0]["insertText"], "\"src/hidden-ok\" ");
+    assert_eq!(files("@!")[0]["insertText"], "./!date ");
+}
+
+#[test]
+fn file_search_stops_at_the_repository_and_does_not_follow_ignore_links_or_pipes() {
+    let outer = host(json!({}), None, &[]);
+    let repo = outer.dir.join("inner");
+    let sub = repo.join("sub");
+    std::fs::create_dir(outer.dir.join(".git")).unwrap();
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::write(outer.dir.join(".gitignore"), "alpha.txt\ngamma.txt\n").unwrap();
+    std::fs::write(repo.join(".gitignore"), "beta.txt\n").unwrap();
+    let h = host_in(&sub, json!({}), None, &[], &[]);
+    for name in ["alpha.txt", "beta.txt", "gamma.txt"] {
+        std::fs::write(sub.join(name), "").unwrap();
+    }
+    let mut c = Client::connect(&h.socket, "ignore");
+    c.open();
+    assert_eq!(completions(&mut c, "@alpha"), ["alpha.txt"]);
+    assert!(completions(&mut c, "@beta").is_empty());
+
+    let nested = host_in(&repo.join("build/keep"), json!({}), None, &[], &[]);
+    std::fs::write(nested.dir.join("gamma.txt"), "").unwrap();
+    let mut inside = Client::connect(&nested.socket, "excluded");
+    inside.open();
+    std::fs::write(repo.join(".gitignore"), "build/\n!build/keep/\n").unwrap();
+    assert!(completions(&mut inside, "@gamma").is_empty(), "an exception cannot unignore a child of an excluded directory");
+    std::fs::write(repo.join(".gitignore"), "build/*\n!build/keep/\n").unwrap();
+    assert_eq!(completions(&mut inside, "@gamma"), ["gamma.txt"]);
+
+    let rules = sub.join(".gitignore");
+    std::os::unix::fs::symlink(outer.dir.join(".gitignore"), &rules).unwrap();
+    assert_eq!(completions(&mut c, "@gamma"), ["gamma.txt"]);
+    std::fs::remove_file(&rules).unwrap();
+    assert!(Command::new("mkfifo").arg(&rules).status().unwrap().success());
+    assert_eq!(completions(&mut c, "@gamma"), ["gamma.txt"]);
+    assert_eq!(completions(&mut c, "@alpha"), ["alpha.txt"]);
+}
+
+#[test]
 fn slash_completes_the_agents_commands_skills_and_prompts_with_descriptions() {
     let h = host(json!({}), None, &[]);
     let mut c = Client::connect(&h.socket, "complete");
     c.open();
-    assert_eq!(c.init["completionTriggerCharacters"], json!(["/"]));
+    assert_eq!(c.init["completionTriggerCharacters"], json!(["/", "@"]));
     let chat = c.chat_uri.clone();
     let mut complete = |text: &str| {
         let offset = text.encode_utf16().count();
@@ -1365,10 +1480,14 @@ fn a_conversation_the_agent_cannot_find_is_not_offered_to_rex_again() {
     assert!(why.ends_with(&format!("No session found matching '{SESSION}'")), "the pane says why: {why}");
     assert!(osc(&h.terminal(), "7577").is_empty(), "nothing for Rex to bring back");
     c.dispatch(1, json!({ "type": "drovx/restartAgent" }));
+    let switch = c.until("switch to a fresh conversation", |e| kind(e) == "drovx/conversationChanged");
     c.until("the agent starting again", |e| matches!(&e.action, StateAction::Unknown(a) if a["type"] == "drovx/agent" && a["state"] == "starting"));
     c.wait("the agent ending again", |c| agent_report(c)["state"] == "exited");
     assert!(h.terminal().contains("starting the agent again on a new conversation"), "not on the one it cannot find: {}", h.terminal());
     assert_eq!(c.chat().meta.as_ref().unwrap()["drovx/conversation"]["id"], Value::Null, "nor does drovx keep it");
+    let mut late = Client::connect(&h.socket, "after-failed-resume");
+    late.open();
+    assert_eq!(late.chat().meta.as_ref().unwrap()["drovx/history"]["generation"], switch.server_seq, "the missing session's generation must not survive");
 }
 
 // ---- Model and thinking level ------------------------------------------------------------------
@@ -1681,6 +1800,7 @@ fn forking_from_a_message_starts_a_new_conversation_before_it() {
     let echo = converse(&mut c, 3, json!({ "type": "drovx/forkConversation", "turnId": "t2" }));
     assert!(echo.rejection_reason.is_none(), "{echo:?}");
     let changed = c.until("the switch", |e| kind(e) == "drovx/conversationChanged");
+    let generation = changed.server_seq;
     let changed = serde_json::to_value(&changed.action).unwrap();
     assert_eq!((changed["reason"].as_str(), changed["text"].as_str()), (Some("fork"), Some("second")), "the message forked from comes back");
     while c.chat().turns.is_empty() {
@@ -1691,6 +1811,12 @@ fn forking_from_a_message_starts_a_new_conversation_before_it() {
     c.request("ping", json!({}));
     let texts: Vec<&str> = c.chat().turns.iter().map(|t| t.message.text.as_str()).collect();
     assert_eq!(texts, ["go"], "the conversation up to the message forked from");
+    // An older client can still subscribe and decode the snapshot without any new capability.
+    let mut late = Client::connect(&h.socket, "late");
+    late.old = true;
+    late.open();
+    assert_eq!(late.chat().turns, c.chat().turns);
+    assert_eq!(late.chat().meta.as_ref().unwrap()["drovx/history"], json!({"generation":generation,"unbound":true}));
     let forked = agent_commands(&h).into_iter().find(|c| c["type"] == "fork").expect("fork");
     assert!(forked["entryId"].as_str().is_some_and(|e| e.starts_with('e')), "{forked}");
     let refused = converse(&mut c, 4, json!({ "type": "drovx/forkConversation", "turnId": "nope" }));
@@ -2271,23 +2397,26 @@ fn initialize_names_the_host_its_version_and_drovxs_protocol() {
     assert_eq!(reply["error"]["code"], -32005, "an AHP version the host does not speak is refused: {reply}");
 }
 
-/// The host on Pi's default command (`pi --mode rpc`) with a `PATH` of `dir/bin` and the system's
-/// own folders: there, `pi` is the fake agent playing `script` and saying it is Pi `version`;
-/// without a version, there is no `pi`. Leo's login shell has no PATH to offer.
-fn host_with_pi(dir: &Path, script: Value, version: Option<&str>, extra: &[&str]) -> Host {
-    host_with_pi_and_shell(dir, script, version, extra, "/nonexistent/shell")
-}
-
-fn host_with_pi_and_shell(dir: &Path, script: Value, version: Option<&str>, extra: &[&str], shell: &str) -> Host {
-    let owns_dir = !dir.exists();
+/// The default command with a fixture PATH. If Pi is already there, the shell must not run.
+fn host_with_pi(dir: &Path, script: Value, version: Option<&str>) -> Host {
     std::fs::create_dir_all(dir.join("bin")).unwrap();
     std::fs::write(dir.join("script.json"), script.to_string()).unwrap();
     if let Some(version) = version {
         install_pi(dir, version);
     }
-    let path = format!("{}:/usr/local/bin:/usr/bin:/bin", dir.join("bin").display());
-    let args: Vec<String> = extra.iter().map(|s| s.to_string()).collect();
-    launch(dir.to_path_buf(), owns_dir, &args, &[("PATH", path.as_str()), ("SHELL", shell)])
+    let shell = login_shell(dir, r#": > "$HOME/probed""#);
+    // The host starts outside --cwd. Both the version check and RPC launch resolve bin there.
+    launch(dir.to_path_buf(), true, &[], &[("HOME", dir.to_str().unwrap()), ("PATH", "bin"), ("SHELL", shell.to_str().unwrap())])
+}
+
+/// An interactive greeting before the marked PATH, as in a real shell.
+fn login_shell(dir: &Path, hook: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let shell = dir.join("shell");
+    let body = format!("#!/bin/sh\n{hook}\necho hello\nPATH=\"$HOME/bin:$PATH\"\neval \"$4\"\n");
+    std::fs::write(&shell, body).unwrap();
+    std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+    shell
 }
 
 /// Puts the fake agent as Pi `version` in `dir/bin`, playing `dir/script.json`.
@@ -2295,7 +2424,7 @@ fn install_pi(dir: &Path, version: &str) {
     use std::os::unix::fs::PermissionsExt;
     let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake_pi.py");
     let pi = dir.join("bin/pi");
-    let body = format!("#!/bin/sh\nif [ \"$1\" = --version ]; then echo {version}; exit 0; fi\nexec python3 {} {} \"$@\"\n", fake.display(), dir.join("script.json").display());
+    let body = format!("#!/bin/sh\nif [ \"$1\" = --version ]; then echo {version}; exit 0; fi\nexec /usr/bin/python3 {} {} \"$@\"\n", fake.display(), dir.join("script.json").display());
     std::fs::write(&pi, body).unwrap();
     std::fs::set_permissions(&pi, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
@@ -2327,7 +2456,7 @@ fn open_when(h: &Host, client: &str, done: impl Fn(&Value) -> bool) -> Client {
 
 #[test]
 fn pi_not_installed_says_how_to_install_it() {
-    let h = host_with_pi(&temp("no-pi"), json!({}), None, &[]);
+    let h = host_with_pi(&temp("no-pi"), json!({}), None);
     let c = open_when(&h, "no-pi", |a| a["state"] != "starting");
     let a = agent_report(&c);
     assert_eq!(a["state"], "failed");
@@ -2336,22 +2465,129 @@ fn pi_not_installed_says_how_to_install_it() {
     assert!(why.contains("pi.dev/install.sh"), "what to do: {why}");
 }
 
-#[test]
-fn pi_only_on_the_login_shells_path_runs_with_that_path() {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = temp("shell-pi");
-    std::fs::create_dir_all(dir.join("profile")).unwrap();
+/// Like a Rex pane: the host can open /dev/tty even when a child has null stdin.
+fn pi_in_pty(dir: PathBuf, hook: &str) -> (Host, std::fs::File) {
+    use std::fs::File;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::process::CommandExt;
+    use std::ptr::null_mut;
+
     std::fs::create_dir_all(dir.join("bin")).unwrap();
     install_pi(&dir, "1.9.1");
-    std::fs::rename(dir.join("bin/pi"), dir.join("profile/pi")).unwrap();
-    // A shell that greets, as interactive ones may, then says its PATH.
-    let shell = dir.join("shell");
-    let body = format!("#!/bin/sh\necho hello\nPATH={}:/usr/bin:/bin\neval \"$4\"\n", dir.join("profile").display());
-    std::fs::write(&shell, body).unwrap();
-    std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let h = host_with_pi_and_shell(&dir, json!({ "reply": REPLY }), None, &[], shell.to_str().unwrap());
-    let mut c = open_when(&h, "shell-pi", |a| a["state"] != "starting");
+    std::fs::write(dir.join("script.json"), json!({ "reply": REPLY }).to_string()).unwrap();
+    let shell = login_shell(&dir, hook);
+    let (mut command, socket) = host_command(&dir);
+    command.env("HOME", &dir).env("PATH", "service").env("SHELL", &shell);
+    let (mut master, mut slave) = (-1, -1);
+    // openpty gives us both descriptors; keep only the slave's stdio duplicates across exec.
+    let master = unsafe {
+        assert_eq!(libc::openpty(&mut master, &mut slave, null_mut(), null_mut(), null_mut()), 0);
+        let master = File::from_raw_fd(master);
+        let slave = File::from_raw_fd(slave);
+        for fd in [master.as_raw_fd(), slave.as_raw_fd()] {
+            assert_eq!(libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC), 0);
+        }
+        command.stdin(slave.try_clone().unwrap()).stdout(slave.try_clone().unwrap()).stderr(slave);
+        command.pre_exec(|| {
+            if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+        master
+    };
+    let child = command.spawn().unwrap();
+    (Host { child, dir, socket, terminal: Default::default(), owns_dir: true }, master)
+}
+
+#[test]
+fn pi_only_on_the_login_shells_path_runs_without_prompting_in_the_pane() {
+    let (mut h, master) = pi_in_pty(temp("pi-tty"), r#"
+        if (exec 3<>/dev/tty) 2>/dev/null; then
+            echo 'Fixture passphrase:' >/dev/tty
+            read -r answer </dev/tty
+        fi
+    "#);
+    h.terminal = capture(master);
+    let mut c = open_when(&h, "pi-tty", |a| a["state"] != "starting");
+    assert!(!h.terminal().contains("Fixture passphrase:"), "{}: {}", h.terminal(), agent_report(&c));
     assert_eq!(agent_report(&c)["state"], "running", "{}", agent_report(&c));
+    c.prompt("t1", "hello");
+    c.until("turn end", |e| kind(e) == "chat/turnComplete");
+    assert_eq!(answer(c.chat(), 0), REPLY.concat());
+}
+
+#[test]
+fn a_non_executable_pi_does_not_hide_the_login_shells_pi() {
+    let dir = temp("pi-shadow");
+    std::fs::create_dir_all(dir.join("service")).unwrap();
+    std::fs::write(dir.join("service/pi"), "not a program").unwrap();
+    let (h, _pty) = pi_in_pty(dir, "");
+    let c = open_when(&h, "pi-shadow", |a| a["state"] != "starting");
+    assert_eq!(agent_report(&c)["state"], "running", "{}", agent_report(&c));
+}
+
+#[test]
+fn pi_shell_failure_is_not_a_missing_installation() {
+    let (h, _pty) = pi_in_pty(temp("pi-failure"), "exit 17");
+    let c = open_when(&h, "pi-failure", |a| a["state"] != "starting");
+    let a = agent_report(&c);
+    assert_eq!(a["state"], "failed");
+    let why = a["message"].as_str().unwrap();
+    assert!(why.contains("login shell") && why.contains("17") && !why.contains("not installed"), "{why}");
+}
+
+// A hook like timeout(1) may make a separate process group. The lock lives as long as the job.
+const BLOCKING_HOOK: &str = r#"
+    if [ ! -f "$HOME/recovered" ]; then
+        /usr/bin/python3 -c 'import fcntl, os, sys, time
+os.setpgrp()
+f = open(sys.argv[1], "w")
+fcntl.flock(f, fcntl.LOCK_EX)
+f.write("ready")
+f.flush()
+time.sleep(20)' "$HOME/helper"
+    fi
+"#;
+
+fn assert_helper_stopped(h: &Host) {
+    let helper = std::fs::File::open(h.dir.join("helper")).unwrap();
+    let end = Instant::now() + Duration::from_secs(1);
+    while helper.try_lock().is_err() {
+        assert!(Instant::now() < end, "the shell's helper is still running");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn closing_the_pty_during_pi_discovery_stops_the_helper() {
+    let (mut h, master) = pi_in_pty(temp("pi-hangup"), BLOCKING_HOOK);
+    let end = Instant::now() + Duration::from_secs(3);
+    while std::fs::read_to_string(h.dir.join("helper")).as_deref().ok() != Some("ready") {
+        assert!(Instant::now() < end, "the helper never started");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(master);
+    let end = Instant::now() + Duration::from_secs(2);
+    while h.child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < end, "the host ignored the hangup");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_helper_stopped(&h);
+}
+
+#[test]
+fn pi_shell_timeout_cleans_up_helpers_and_start_again_retries_discovery() {
+    let (h, _pty) = pi_in_pty(temp("pi-timeout"), BLOCKING_HOOK);
+    let mut c = open_when(&h, "pi-timeout", |a| a["state"] != "starting");
+    let a = agent_report(&c);
+    assert_eq!(a["state"], "failed");
+    let why = a["message"].as_str().unwrap();
+    assert!(why.contains("login shell") && why.contains("timed out") && !why.contains("not installed"), "{why}");
+    assert_helper_stopped(&h);
+    std::fs::write(h.dir.join("recovered"), "").unwrap();
+    c.dispatch(1, json!({ "type": "drovx/restartAgent" }));
+    c.wait("the agent running", |c| agent_report(c)["state"] == "running");
     c.prompt("t1", "hello");
     c.until("turn end", |e| kind(e) == "chat/turnComplete");
     assert_eq!(answer(c.chat(), 0), REPLY.concat());
@@ -2360,7 +2596,7 @@ fn pi_only_on_the_login_shells_path_runs_with_that_path() {
 #[test]
 fn once_pi_is_installed_start_again_runs_it() {
     let dir = temp("pi-later");
-    let h = host_with_pi(&dir, json!({ "reply": REPLY }), None, &[]);
+    let h = host_with_pi(&dir, json!({ "reply": REPLY }), None);
     let mut c = open_when(&h, "pi-later", |a| a["state"] == "failed");
     install_pi(&dir, "1.9.1");
     c.dispatch(1, json!({ "type": "drovx/restartAgent" }));
@@ -2372,7 +2608,7 @@ fn once_pi_is_installed_start_again_runs_it() {
 
 #[test]
 fn a_pi_older_than_the_host_supports_says_to_update_it_and_a_recent_one_runs() {
-    let h = host_with_pi(&temp("old-pi"), json!({}), Some("1.0.4"), &[]);
+    let h = host_with_pi(&temp("old-pi"), json!({}), Some("1.0.4"));
     let mut c = open_when(&h, "old-pi", |a| a["state"] != "starting");
     let a = agent_report(&c);
     assert_eq!(a["state"], "failed");
@@ -2384,9 +2620,10 @@ fn a_pi_older_than_the_host_supports_says_to_update_it_and_a_recent_one_runs() {
     let refused = c.until("refusal", |e| e.rejection_reason.is_some());
     assert!(refused.rejection_reason.unwrap().contains("older than"));
 
-    let h = host_with_pi(&temp("new-pi"), json!({ "reply": REPLY }), Some("1.9.1"), &[]);
+    let h = host_with_pi(&temp("new-pi"), json!({ "reply": REPLY }), Some("1.9.1"));
     let mut c = open_when(&h, "new-pi", |a| a["state"] != "starting");
     assert_eq!(agent_report(&c)["state"], "running");
+    assert!(!h.dir.join("probed").exists(), "Pi was already on PATH");
     let argv = agent_seen(&h)["argv"].clone();
     assert_eq!(argv.as_array().unwrap()[1..3], [json!("--mode"), json!("rpc")], "Pi in RPC mode");
     assert_eq!(argv[3], "-e", "with drovx's bridge extension: {argv}");
@@ -2425,6 +2662,9 @@ fn an_agent_that_crashes_says_why_and_starts_again_on_the_same_conversation() {
     c.wait("the agent running again", |c| agent_report(c)["state"] == "running");
     c.wait("its saved turns", |c| c.chat().turns.len() == 1 && c.chat().active_turn.is_none());
     assert_eq!(answer(c.chat(), 0), "Hello world!", "the conversation as Pi saved it");
+    let mut late = Client::connect(&h.socket, "after-restart");
+    late.open();
+    assert_eq!(late.chat().meta.as_ref().unwrap()["drovx/history"], json!({"generation":0,"unbound":false}), "first save and saved restart keep the generation");
     assert!(agent_seen(&h)["pin"].is_null(), "a restart must not reapply the new-pane pin");
     let argv = agent_seen(&h)["argv"].clone();
     assert_eq!(argv.as_array().unwrap()[1..], [json!("--session"), json!(SESSION)], "on the same conversation");
