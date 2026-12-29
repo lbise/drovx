@@ -819,15 +819,14 @@ fn sync_agents(s: &mut State, tx: &mut Tx) -> bool {
             changed = true;
         }
     }
-    // Give the focused chat (including a recording in drovx check) the keys, but never
-    // interrupt a field, selection or Tab traversal through transcript links and images.
+    // Rex picks the fallback composer. Tab can give Rune focus in another pane
+    // without changing the focused Rex block, so never override an existing focus.
     let chat = if s.only.is_some() {
         s.shards.first().and_then(|sh| sh.chat.clone())
     } else {
         s.rex.focused().map(|b| s.rex.agent_id(&b)).filter(|b| s.agents.contains_key(b))
     };
-    if let Some(block) = chat && !tx.focus_within(&format!("viewer:{block}"))
-        && !tx.focus_within("image-modal") && !tx.focus_within("transcript-frame")
+    if let Some(block) = chat && tx.focused().is_none()
         && !agent::get(&block).is_some_and(|chat| chat.fullscreen())
         && s.rex.input_focus.is_none() && s.rex.dialog.is_none() && tx.text_selection().is_none() {
         tx.focus_when_shown(agent::composer_key(&block), false);
