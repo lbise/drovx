@@ -85,9 +85,13 @@ pub fn answer(yes: bool) -> Result<(), String> {
 
 /// Where commands run: the machine of the Rex server the agent panes are on.
 pub trait Machine {
+    fn command(&self, script: &str, args: &[&str]) -> std::process::Command;
+
     /// Runs `script` with `sh -c` (`args` its `$1`, `$2`...), `input` on its stdin: its stdout, or
     /// why it failed.
-    fn sh(&self, script: &str, args: &[&str], input: Option<&[u8]>) -> Result<String, String>;
+    fn sh(&self, script: &str, args: &[&str], input: Option<&[u8]>) -> Result<String, String> {
+        run(&mut self.command(script, args), input)
+    }
 
     fn rex_config(&self, args: &[&str]) -> Result<String, String> {
         self.sh(r#"rex config "$@""#, args, None)
@@ -101,8 +105,12 @@ pub struct Local {
 }
 
 impl Machine for Local {
-    fn sh(&self, script: &str, args: &[&str], input: Option<&[u8]>) -> Result<String, String> {
-        run(std::process::Command::new("sh").args(["-c", script, "sh"]).args(args).envs(self.env.iter().map(|(k, v)| (k, v))), input)
+    fn command(&self, script: &str, args: &[&str]) -> std::process::Command {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", script, "sh"])
+            .args(args)
+            .envs(self.env.iter().map(|(k, v)| (k, v)));
+        cmd
     }
 }
 
@@ -122,6 +130,10 @@ pub fn run(cmd: &mut std::process::Command, input: Option<&[u8]>) -> Result<Stri
         let _ = child.wait();
         return Err(format!("cannot send input: {e}"));
     }
+    finish(child)
+}
+
+fn finish(child: std::process::Child) -> Result<String, String> {
     let out = child.wait_with_output().map_err(|e| format!("sh: {e}"))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
@@ -180,7 +192,12 @@ pub fn trust(m: &dyn Machine, host: &str) -> Result<Trust, String> {
     let said = m
         .rex_config(&["check", "--json"])
         .map_err(|e| format!("cannot read Rex's configuration: {e}"))?;
-    let check: serde_json::Value = serde_json::from_str(&said).map_err(|e| format!("rex config check: {e}"))?;
+    checked_rule(&said, host)
+}
+
+fn checked_rule(said: &str, host: &str) -> Result<Trust, String> {
+    let check: serde_json::Value =
+        serde_json::from_str(said).map_err(|e| format!("rex config check: {e}"))?;
     let want = serde_json::json!([host, "--session", { "match": "uuid" }]);
     let rules = check["resume_rules"]
         .as_array()
@@ -223,12 +240,18 @@ const PREPARE_RELOAD: &str = r#"set -eu
         cp -P --preserve=mode,ownership,xattr "$name" "$tmp/init.lua"
         [ ! -L "$tmp/init.lua" ] && [ -f "$tmp/init.lua" ] || changed "$1"
     fi
-    cat >> "$tmp/init.lua"
+    printf '%s' "$3" >> "$tmp/init.lua"
     candidate=$(stamp "$tmp/init.lua")
-    PATH="$PATH:$HOME/.local/bin" rex config check "$tmp/init.lua" >/dev/null || {
+    printf '%s\n' "$dir/${tmp#./}/init.lua"
+    PATH="$PATH:$HOME/.local/bin" rex config check "$tmp/init.lua" --json </dev/null || {
         echo 'Rex rejected the proposed configuration. The original file was not changed.' >&2; exit 1
     }
+    printf '\0'
+    IFS= read -r action
+    [ "$action" = publish ] || exit 0
     [ "$(stamp "$tmp/init.lua")" = "$candidate" ] || changed "$1"
+    parent=${dir:-/}
+    [ "$(cd -P "$parent" && pwd -P)" = "$parent" ] && [ "$parent" -ef . ] || changed "$1"
     if [ -n "$old" ]; then
         [ "$(stamp "$name")" = "$old" ] || changed "$1"
         mv -fT "$tmp/init.lua" "$name"
@@ -236,6 +259,48 @@ const PREPARE_RELOAD: &str = r#"set -eu
         mv -nT "$tmp/init.lua" "$name"
         [ ! -e "$tmp/init.lua" ] || changed "$1"
     fi"#;
+
+/// Keep the candidate and directory pinned in one shell until we have checked Rex's
+/// effective command. The NUL ends the JSON; only an explicit publish releases the rename.
+fn publish(m: &dyn Machine, o: &Offer, lines: &str) -> Result<(), String> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+    let mut child = m
+        .command(PREPARE_RELOAD, &[&o.file, "add", lines])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot run command: {e}"))?;
+    let mut input = child.stdin.take().unwrap();
+    let output = child.stdout.take().unwrap();
+    // Drain stderr concurrently, including when the configuration check fails early.
+    std::thread::scope(|scope| {
+        let check = scope.spawn(move || {
+            let mut bytes = Vec::new();
+            BufReader::new(output)
+                .read_until(0, &mut bytes)
+                .map_err(|e| e.to_string())?;
+            if bytes.pop() != Some(0) {
+                return Err("Incomplete Rex configuration check".into());
+            }
+            let report = String::from_utf8(bytes).map_err(|e| e.to_string())?;
+            let (path, json) = report.split_once('\n').ok_or("Missing candidate path")?;
+            let checked = checked_rule(json, &o.host);
+            let ok = checked.as_ref().is_ok_and(|t| t.file == path && t.trusted);
+            input
+                .write_all(if ok { b"publish\n" } else { b"cancel\n" })
+                .map_err(|e| e.to_string())?;
+            checked?;
+            if !ok {
+                return Err("Rex does not enable the reviewed rule in the proposed file.".into());
+            }
+            Ok(())
+        });
+        finish(child)?;
+        check.join().unwrap()
+    })
+}
 
 /// A reload-only retry must never write, even if the rule has since disappeared.
 pub fn prepare_reload(m: &dyn Machine, o: &Offer, reload_only: bool) -> Result<(), String> {
@@ -246,17 +311,15 @@ pub fn prepare_reload(m: &dyn Machine, o: &Offer, reload_only: bool) -> Result<(
     if reload_only && !now.trusted {
         return Err("The rule is no longer in the file. Review it again before adding it.".into());
     }
-    let mode = if now.trusted { "verify" } else { "add" };
-    let lines = format!(
-        "\n-- drovx: after a restart, Rex runs drovx's agent host again in its agent panes, on their conversations.\n{}\n",
-        o.line
-    );
-    m.sh(
-        PREPARE_RELOAD,
-        &[&o.file, mode],
-        (!now.trusted).then_some(lines.as_bytes()),
-    )
-    .map(|_| ())
+    if now.trusted {
+        m.sh(PREPARE_RELOAD, &[&o.file, "verify"], None).map(drop)
+    } else {
+        let lines = format!(
+            "\n-- drovx: after a restart, Rex runs drovx's agent host again in its agent panes, on their conversations.\n{}\n",
+            o.line
+        );
+        publish(m, o, &lines)
+    }
     .map_err(|e| format!("cannot prepare {} for reload: {e}", o.file))
 }
 
@@ -423,20 +486,25 @@ pub mod tests {
     }
 
     #[test]
-    fn a_final_lua_return_is_left_intact_when_rex_rejects_the_candidate() {
+    fn a_lua_return_cannot_break_or_silently_skip_the_restart_rule() {
         let dir = tempfile::tempdir().unwrap();
         let Some(m) = with_rex(dir.path()) else {
             return;
         };
         let file = dir.path().join("rex/init.lua");
         std::fs::create_dir(file.parent().unwrap()).unwrap();
-        std::fs::write(&file, "return;\n").unwrap();
         let host = "/opt/fixture/drovx-agent-host";
-        let before = trust(&m, host).unwrap();
-        let o = offer(&before, host, &dir.path().join("declined")).unwrap();
-        let error = prepare_reload(&m, &o, false).unwrap_err();
-        assert!(error.contains("Rex rejected"), "{error}");
-        assert_eq!(std::fs::read_to_string(file).unwrap(), "return;\n");
+        for (lua, reason) in [
+            ("return;\n", "Rex rejected"),
+            ("do return end\n", "does not enable"),
+        ] {
+            std::fs::write(&file, lua).unwrap();
+            let before = trust(&m, host).unwrap();
+            let o = offer(&before, host, &dir.path().join("declined")).unwrap();
+            let error = prepare_reload(&m, &o, false).unwrap_err();
+            assert!(error.contains(reason), "{error}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), lua);
+        }
     }
 
     #[test]

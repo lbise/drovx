@@ -539,7 +539,7 @@ impl Machine for Remote<'_> {
         )
     }
 
-    fn sh(&self, script: &str, args: &[&str], input: Option<&[u8]>) -> Result<String, String> {
+    fn command(&self, script: &str, args: &[&str]) -> Command {
         // ssh joins arguments into a single shell command. Quote every word, including
         // absolute paths returned by the other machine.
         let mut command = format!("sh -c {} sh", quote(script));
@@ -547,7 +547,9 @@ impl Machine for Remote<'_> {
             command.push(' ');
             command.push_str(&quote(arg));
         }
-        install::run(self.slave().args(["drovx", &command]), input)
+        let mut ssh = self.slave();
+        ssh.args(["drovx", &command]);
+        ssh
     }
 }
 

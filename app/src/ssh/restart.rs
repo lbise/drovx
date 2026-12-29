@@ -163,7 +163,15 @@ fn remote_restart_offer_follows_the_installed_host_and_the_reviewed_file() {
                 [ -s "$3" ] || exit 2
                 read -r first < "$3"
                 if [ "$first" = 'return;' ]; then echo 'syntax error' >&2; exit 1; fi
-                if [ -f "$HOME/edit" ]; then echo '-- changed' > "$HOME/other/init.lua"; fi ;;
+                if [ -f "$HOME/edit" ]; then echo '-- changed' > "$HOME/other/init.lua"; fi
+                if [ -f "$HOME/move" ]; then
+                    mv "$HOME/other" "$HOME/backup"
+                    mkdir "$HOME/other"
+                    echo '-- replacement' > "$HOME/other/init.lua"
+                fi
+                rules=$(cat "$HOME/rules.json")
+                if [ "$first" = 'do return end' ]; then rules='[]'; fi
+                printf '{"path":"%s","resume_rules":%s}\n' "$PWD/${3#./}" "$rules" ;;
             'config reload --server unix:///run/fixture rex.sock')
                 echo reload >> "$HOME/reloads"
                 if [ -f "$HOME/fail" ]; then echo 'reload failed' >&2; exit 1; fi ;;
@@ -259,6 +267,7 @@ fn remote_restart_offer_follows_the_installed_host_and_the_reviewed_file() {
     assert_eq!(second.setup.describe(), offer, "stale answer ignored");
     let changed = home.join("other/init.lua");
     let trusted = json!([{"rule":{"command":[host,"--session",{"match":"uuid"}]}}]);
+    fs::write(home.join("rules.json"), trusted.to_string()).unwrap();
     check(&changed, trusted.clone());
     second
         .setup
@@ -302,6 +311,41 @@ fn remote_restart_offer_follows_the_installed_host_and_the_reviewed_file() {
             .contains("syntax error")
     );
     assert_eq!(fs::read_to_string(&changed).unwrap(), "return;\n");
+    fs::write(home.join("move"), "").unwrap();
+    for exists in [true, false] {
+        if !exists {
+            fs::remove_file(&changed).unwrap();
+        } else {
+            fs::write(&changed, "-- original").unwrap();
+        }
+        second.setup.answer(id, true).unwrap();
+        assert!(
+            update(&second)["problem"]
+                .as_str()
+                .unwrap()
+                .contains("changed")
+        );
+        assert_eq!(fs::read_to_string(&changed).unwrap(), "-- replacement\n");
+        let backup = home.join("backup/init.lua");
+        if exists {
+            assert_eq!(fs::read_to_string(&backup).unwrap(), "-- original");
+        } else {
+            assert!(!backup.exists());
+        }
+        assert!(!home.join("reloads").exists());
+        fs::remove_dir_all(home.join("other")).unwrap();
+        fs::rename(home.join("backup"), home.join("other")).unwrap();
+    }
+    fs::remove_file(home.join("move")).unwrap();
+    fs::write(&changed, "do return end\n").unwrap();
+    second.setup.answer(id, true).unwrap();
+    assert!(
+        update(&second)["problem"]
+            .as_str()
+            .unwrap()
+            .contains("does not enable")
+    );
+    assert_eq!(fs::read_to_string(&changed).unwrap(), "do return end\n");
     fs::write(&changed, "-- keep this").unwrap();
     fs::write(home.join("edit"), "").unwrap();
     second.setup.answer(id, true).unwrap();
