@@ -1,4 +1,5 @@
 use super::*;
+use crate::{AgentPane, Shard, agent::Conversation, shard};
 use keys::Action::{Press, Release, Repeat};
 use rune::{Key, PhysicalKeyCode as Code, Runtime};
 
@@ -218,9 +219,109 @@ fn held_workspace_jump_cannot_close_a_remote_pane() {
     );
 }
 
+fn mount_chat(s: &mut State, block: &str, conversation: Arc<Conversation>) {
+    let dir = shard::dir(&s.root, shard::CHAT);
+    let shard = Shard::open_for(
+        shard::CHAT,
+        Some(&conversation.id),
+        &dir,
+        &s.log_dir,
+        &s.looks,
+        &s.settings,
+        s.dark,
+        &s.kit,
+    );
+    s.agents.insert(
+        conversation.id.clone(),
+        AgentPane {
+            target: s.rex.target().to_owned(),
+            block: block.to_owned(),
+            conversation,
+            shard,
+        },
+    );
+}
+
+fn composing_on_ssh(rt: &mut Runtime<State>) -> (flume::Receiver<HostCommand>, String) {
+    let rx = settings_with_remote(rt);
+    rt.update(|s, _| {
+        assert!(s.activate("lab"));
+        s.rex.show_rex();
+        s.rex.model.views.get_mut("dev").unwrap().windows[1].focused_block_id = Some("b".into());
+        let chat = Conversation::recorded(
+            &s.rex.agent_id("b"),
+            include_str!("../../../tests/fixtures/conversation.jsonl"),
+        )
+        .unwrap();
+        mount_chat(s, "b", chat);
+        s.keymap = keymap::Keymap::build(&json!({"workspace.go_9":"shift+f9"}));
+    });
+    let composer = crate::agent::composer_key(&rt.state.rex.agent_id("b"));
+    rt.window_focus(true);
+    rt.frame(0.05);
+    rt.click(&composer);
+    rt.frame(0.05);
+    rt.ime(rune::Ime::Preedit("に".into(), None, vec![]));
+    rt.frame(0.05);
+    assert!(rt.state.inputs[&composer].is_composing());
+    drop(rx.drain());
+    (rx, composer)
+}
+
+#[test]
+fn ime_fallback_reserves_one_key_and_restores_terminal_repeats() {
+    if !crate::shard_tabs::isolated() {
+        return;
+    }
+    let (mut rt, _local) = fixture();
+    let (rx, composer) = composing_on_ssh(&mut rt);
+    for _ in 0..2 {
+        physical(&mut rt, Code::F9, Key::Function(9), Press, true);
+        physical(&mut rt, Code::F9, Key::Function(9), Release, true);
+    }
+    assert!(rx.is_empty() && rt.state.inputs[&composer].is_composing());
+    let reservations = rt.state.captured_keys.len();
+    rt.ime(rune::Ime::Commit("に".into()));
+    rt.frame(0.05);
+    assert!(!rt.state.inputs[&composer].is_composing());
+    rt.update(|s, tx| {
+        tx.blur();
+        s.rex.model.views.get_mut("dev").unwrap().windows[1].focused_block_id = Some("a".into());
+    });
+    physical(&mut rt, Code::F9, Key::Function(9), Press, false);
+    physical(&mut rt, Code::F9, Key::Function(9), Repeat, false);
+    let keys = rx.try_iter().filter(|cmd| matches!(cmd, HostCommand::Terminal {command: Command::Key(payload), ..} if payload["key"] == "f9")).count();
+    assert_eq!(
+        (reservations, keys),
+        (1, 2),
+        "one reservation, then a fresh F9 and its repeat"
+    );
+}
+
+#[test]
+fn ime_fallback_keeps_shift_release_from_closing_the_ssh_chat() {
+    if !crate::shard_tabs::isolated() {
+        return;
+    }
+    let (mut rt, _local) = fixture();
+    let (rx, composer) = composing_on_ssh(&mut rt);
+    rt.state.keymap =
+        keymap::Keymap::build(&json!({"workspace.go_9":"shift+f9", "pane.close":"f9"}));
+    physical(&mut rt, Code::F9, Key::Function(9), Press, true);
+    physical(&mut rt, Code::F9, Key::Function(9), Repeat, false);
+    assert!(rt.state.inputs[&composer].is_composing());
+    assert!(rx.is_empty(), "Shift release reached the remote chat");
+    physical(&mut rt, Code::F9, Key::Function(9), Release, false);
+    physical(&mut rt, Code::F9, Key::Function(9), Press, false);
+    request(
+        &rx,
+        "block.close",
+        json!({"session_id":"dev", "block_id":"b"}),
+    );
+}
+
 #[test]
 fn fullscreen_fallback_cannot_dispatch_one_shot_shortcuts() {
-    use crate::{AgentPane, Shard, agent::Conversation, shard};
     use base64::Engine;
     if !crate::shard_tabs::isolated() {
         return;
@@ -241,26 +342,7 @@ fn fullscreen_fallback_cannot_dispatch_one_shot_shortcuts() {
     rt.update(|s, _| {
         s.rex.toggle_settings();
         s.rex.confirm_close = false;
-        let dir = shard::dir(&s.root, shard::CHAT);
-        let shard = Shard::open_for(
-            shard::CHAT,
-            Some("a"),
-            &dir,
-            &s.log_dir,
-            &s.looks,
-            &s.settings,
-            s.dark,
-            &s.kit,
-        );
-        s.agents.insert(
-            "a".into(),
-            AgentPane {
-                target: String::new(),
-                block: "a".into(),
-                conversation: chat.clone(),
-                shard,
-            },
-        );
+        mount_chat(s, "a", chat.clone());
         s.keymap = keymap::Keymap::build(&json!({
             "workspace.go_2":"shift+f8", "pane.close":"f8", "workspace.next":"f9",
             "workspace.previous":"f10", "tab.close":"f11"

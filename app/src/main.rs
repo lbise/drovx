@@ -903,9 +903,9 @@ fn capture_press(s: &mut State, input: &keymap::Input, tx: &Tx) -> bool {
     true
 }
 
-/// Keys the window takes before anything that has focus (a text field, the chat's composer): a
-/// key the settings tab is recording, and the leader and the key after it.
-fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+/// Rune can skip capture during composition. Both window handlers must discard reserved
+/// repeats and clear the matching reservation on a fresh press before looking up shortcuts.
+fn window_input<'a>(s: &mut State, ev: &'a KeyEvent, tx: &Tx) -> Option<keymap::Input<'a>> {
     let input = keymap::Input { event: ev, code: tx.physical_key(), base: tx.key_base() };
     // Match the physical key across modifier changes, or the logical key for scripted input.
     if let Some(i) = s.captured_keys.iter().position(|(code, key)| match (*code, input.code) {
@@ -913,10 +913,17 @@ fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         _ => key == &ev.key,
     }) {
         if tx.key_repeat() {
-            return true;
+            return None;
         }
         s.captured_keys.swap_remove(i);
     }
+    Some(input)
+}
+
+/// Keys the window takes before anything that has focus (a text field, the chat's composer): a
+/// key the settings tab is recording, and the leader and the key after it.
+fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let Some(input) = window_input(s, ev, tx) else { return true };
     // Don't run window shortcuts behind Rune's modal.
     if s.rex.dialog.is_some() || focused_chat(s).is_some_and(|chat| chat.fullscreen()) {
         return false;
@@ -981,13 +988,13 @@ fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 /// Keys nothing in the window took: the keymap's direct actions; Escape closes a local tab; the
 /// rest goes to the focused pane.
 fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let Some(input) = window_input(s, ev, tx) else { return true };
     if s.rex.dialog.is_some() {
         return true;
     }
-    let input = keymap::Input { event: ev, code: tx.physical_key(), base: tx.key_base() };
     match s.keymap.action(&input) {
         Some(action) if action.capture_only() => {
-            // A modal declined the shortcut. Drop it and its repeats, even if modifiers change.
+            // Capture didn't take the shortcut. Drop it and its repeats, even if modifiers change.
             capture_press(s, &input, tx);
             true
         }
