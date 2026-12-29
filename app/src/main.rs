@@ -84,6 +84,8 @@ pub struct State {
     toast: Option<(String, f64)>,
     /// The leader was pressed: the next key is a leader sequence's (`keymap.rs`).
     pub leader: bool,
+    /// A second shortcut need not stop the first key repeating, even across focus changes.
+    captured_keys: Vec<(Option<rune::PhysicalKeyCode>, rune::Key)>,
 }
 
 /// An agent pane: its conversation with the agent host, and the chat (a built-in shard).
@@ -377,6 +379,7 @@ fn init() -> State {
         links: Default::default(),
         toast: None,
         leader: false,
+        captured_keys: Vec::new(),
     };
     s.rex.restyle(s.settings.font_size, s.looks.for_dark(s.dark));
     s.rex.confirm_close = s.settings.confirm_close;
@@ -891,10 +894,36 @@ fn focused_chat(s: &State) -> Option<std::sync::Arc<agent::Conversation>> {
     Some(s.agents.get(&s.rex.agent_id(&block))?.conversation.clone())
 }
 
+/// Reserve this key's repeats, returning true only for a fresh press.
+fn capture_press(s: &mut State, input: &keymap::Input, tx: &Tx) -> bool {
+    if tx.key_repeat() {
+        return false;
+    }
+    s.captured_keys.push((input.code, input.event.key.clone()));
+    true
+}
+
+/// Rune can skip capture during composition. Both window handlers must discard reserved
+/// repeats and clear the matching reservation on a fresh press before looking up shortcuts.
+fn window_input<'a>(s: &mut State, ev: &'a KeyEvent, tx: &Tx) -> Option<keymap::Input<'a>> {
+    let input = keymap::Input { event: ev, code: tx.physical_key(), base: tx.key_base() };
+    // Match the physical key across modifier changes, or the logical key for scripted input.
+    if let Some(i) = s.captured_keys.iter().position(|(code, key)| match (*code, input.code) {
+        (Some(held), Some(pressed)) => held == pressed,
+        _ => key == &ev.key,
+    }) {
+        if tx.key_repeat() {
+            return None;
+        }
+        s.captured_keys.swap_remove(i);
+    }
+    Some(input)
+}
+
 /// Keys the window takes before anything that has focus (a text field, the chat's composer): a
 /// key the settings tab is recording, and the leader and the key after it.
 fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    let input = keymap::Input { event: ev, code: tx.physical_key(), base: tx.key_base() };
+    let Some(input) = window_input(s, ev, tx) else { return true };
     // Don't run window shortcuts behind Rune's modal.
     if s.rex.dialog.is_some() || focused_chat(s).is_some_and(|chat| chat.fullscreen()) {
         return false;
@@ -915,47 +944,66 @@ fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.only.is_some() {
         return false;
     }
-    let modifier = matches!(ev.key, rune::Key::Modifier { .. });
-    if s.leader {
-        if modifier {
+    use keymap::Action::*;
+    let action = if s.leader {
+        // A held key can't supply the second press, even if its modifiers change.
+        if tx.key_repeat() {
+            return true;
+        }
+        if matches!(ev.key, rune::Key::Modifier { .. }) {
             return false;
         }
         s.leader = false;
         if s.keymap.is_leader(&input) {
             // The leader twice: the pane gets the leader.
-            s.rex.key(ev, None, tx);
-        } else if let Some(action) = s.keymap.after_leader(&input) {
-            s.rex.key(ev, Some(action), tx);
+            s.key(ev, None, tx);
+            return true;
         }
         // Escape, and a key with no action, only end the sequence.
-        return true;
+        let Some(action) = s.keymap.after_leader(&input) else { return true };
+        action
+    } else if s.keymap.is_leader(&input) {
+        Leader
+    } else {
+        // Rebound management shortcuts work from the chat composer too.
+        match s.keymap.action(&input) {
+            Some(action) if action.capture_only() => action,
+            Some(action @ (GoTab(_) | NextTab | PreviousTab | RenameTab | MoveTabLeft | MoveTabRight
+                | RenameWorkspace | CloseWorkspace | RenamePane | MovePane(_) | ResizePane(_)
+                | Settings | Shard(_) | Usage)) => return s.key(ev, Some(action), tx),
+            _ => return false,
+        }
+    };
+    // Capture one-shot presses before dispatch: focus or even the host can change.
+    if capture_press(s, &input, tx) {
+        if action == Leader {
+            s.leader = true;
+        } else {
+            s.key(ev, Some(action), tx);
+        }
     }
-    if s.keymap.is_leader(&input) {
-        s.leader = true;
-        return true;
-    }
-    // Tab and workspace shortcuts work from the chat composer too.
-    use keymap::Action::{GoTab, NextTab, PreviousTab, RenameWorkspace, Settings, Shard, Usage};
-    if let Some(action @ (GoTab(_) | NextTab | PreviousTab | RenameWorkspace | Settings | Shard(_) | Usage)) = s.keymap.action(&input) {
-        return s.rex.key(ev, Some(action), tx);
-    }
-    false
+    true
 }
 
 /// Keys nothing in the window took: the keymap's direct actions; Escape closes a local tab; the
 /// rest goes to the focused pane.
 fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let Some(input) = window_input(s, ev, tx) else { return true };
     if s.rex.dialog.is_some() {
         return true;
     }
-    let input = keymap::Input { event: ev, code: tx.physical_key(), base: tx.key_base() };
     match s.keymap.action(&input) {
-        Some(action) => s.rex.key(ev, Some(action), tx),
+        Some(action) if action.capture_only() => {
+            // Capture didn't take the shortcut. Drop it and its repeats, even if modifiers change.
+            capture_press(s, &input, tx);
+            true
+        }
+        Some(action) => s.key(ev, Some(action), tx),
         None if ev.key == rune::Key::Escape && s.rex.local_active() => {
             s.rex.close_pane(None);
             true
         }
-        None => s.rex.key(ev, None, tx),
+        None => s.key(ev, None, tx),
     }
 }
 

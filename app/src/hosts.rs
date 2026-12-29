@@ -104,18 +104,50 @@ impl State {
         self.rex.invalidate();
     }
 
-    pub fn snapshot(&self) -> String {
-        let mut snapshot = self.rex.snapshot(|id| self.agents.get(id).map(|p| p.conversation.title()));
-        // Labels come from current settings, not the tunnel's startup configuration.
-        let groups: Vec<_> = std::iter::once(("", ""))
+    /// The sidebar and workspace keys share one order: local, then Settings' hosts.
+    fn sidebar_hosts(&self) -> impl Iterator<Item = (&Client, &str)> {
+        std::iter::once(("", ""))
             .chain(self.settings.hosts.iter().map(|h| (h.target.as_str(), h.nickname.as_str())))
             .filter_map(|(target, nickname)| {
                 let client = if target == self.rex.target() { &self.rex } else { self.background.get(target)? };
+                Some((client, nickname))
+            })
+    }
+
+    pub fn navigate_workspace(&mut self, action: crate::keymap::Action) {
+        use crate::keymap::Action::*;
+        let workspaces: Vec<_> = self.sidebar_hosts().flat_map(|(client, _)| {
+            client.model.sessions.iter().map(move |s| (client, s.session_id.as_str()))
+        }).collect();
+        // Cached sessions keep their sidebar positions, but Rex rejects navigation while reconnecting.
+        let destination = match action {
+            GoWorkspace(n @ 1..=9) => workspaces.get(usize::from(n) - 1).filter(|(c, _)| c.model.connected),
+            NextWorkspace | PreviousWorkspace => {
+                let current = workspaces.iter().position(|&(c, id)| c.target() == self.rex.target() && self.rex.model.selected.as_deref() == Some(id));
+                let next = action == NextWorkspace;
+                let (before, after) = workspaces.split_at(current.map_or(0, |i| i + usize::from(next)));
+                let mut cycle = after.iter().chain(before).filter(|(c, _)| c.model.connected);
+                if next { cycle.next() } else { cycle.next_back() }
+            }
+            _ => return,
+        };
+        let Some(&(client, session)) = destination else { return };
+        let (target, session) = (client.target().to_owned(), session.to_owned());
+        if self.activate(&target) {
+            self.rex.show(session, None);
+        }
+    }
+
+    pub fn snapshot(&self) -> String {
+        let mut snapshot = self.rex.snapshot(|id| self.agents.get(id).map(|p| p.conversation.title()));
+        // Labels come from current settings, not the tunnel's startup configuration.
+        let groups: Vec<_> = self.sidebar_hosts()
+            .map(|(client, nickname)| {
                 let mut group = client.group();
                 if !nickname.is_empty() {
                     group["nickname"] = nickname.into();
                 }
-                Some(group)
+                group
             })
             .collect();
         snapshot["hosts"] = groups.into();
