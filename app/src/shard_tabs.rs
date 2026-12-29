@@ -574,10 +574,10 @@ fn sidebar_hands_typing_to_the_selected_chat_after_separate_tab_and_pane_updates
     assert_eq!(rt.state.rex.target(), "lab");
     let a = agent::composer_key(&rt.state.rex.agent_id("a"));
     let b = agent::composer_key(&rt.state.rex.agent_id("b"));
-    // Rex publishes Navigate before the separate focus_block request completes.
+    // A tab update and an unrelated notice can arrive before pane confirmation.
     rt.update(|s, _| {
         s.rex.model.views.get_mut("dev").unwrap().active_window_id = Some("split".into());
-        s.rex.model.navigation_result = Some((1, true));
+        s.rex.model.notice = Some("Unrelated failure".into());
         s.rex.invalidate();
     });
     settle(&mut rt);
@@ -586,6 +586,7 @@ fn sidebar_hands_typing_to_the_selected_chat_after_separate_tab_and_pane_updates
     let intermediate = rt.state.rex.input_focus.clone();
     rt.update(|s, _| {
         s.rex.model.views.get_mut("dev").unwrap().windows[1].focused_block_id = Some("b".into());
+        s.rex.model.navigation_result = Some((1, true));
         s.rex.invalidate();
     });
     settle(&mut rt);
@@ -605,6 +606,24 @@ fn sidebar_hands_typing_to_the_selected_chat_after_separate_tab_and_pane_updates
     });
     settle(&mut rt);
     assert_eq!(rt.state.rex.input_focus.as_ref(), Some(&b));
+
+    // Closing a warning hands the keyboard back to its button, not the drafted chat.
+    rt.update(|s, _| {
+        let local = s.background.get_mut("").unwrap();
+        local.model.status = "Disconnected · unavailable".into();
+        local.invalidate();
+    });
+    settle(&mut rt);
+    leader(&mut rt, "f");
+    let warning = |rt: &Runtime<State>| rt.elements().iter().any(|e| e.focused && e.key.as_deref() == Some("warning:"));
+    assert!(warning(&rt));
+    press(&mut rt, Key::Enter);
+    assert!(rt.presented("host-error").is_some());
+    press(&mut rt, Key::Escape);
+    assert!(warning(&rt), "composer took focus: {:?}", rt.state.rex.input_focus);
+    press(&mut rt, Key::Enter);
+    assert!(rt.presented("host-error").is_some());
+    assert_eq!(crate::nodes::edit(&mut rt.state, &b).text, "private");
 }
 
 #[test]

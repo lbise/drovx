@@ -840,13 +840,14 @@ pub enum HostCommand {
     /// Read the session list and the selected session's layout again, on request. Read-only:
     /// nothing is attached, created or closed.
     RefreshSessions,
-    /// Select a session and optionally focus a window as one correlated navigation.
+    /// Select a session and optionally focus a window and its pane as one navigation.
     Navigate {
         id: u64,
         /// The UI's deadline, including time spent queued behind other commands.
         deadline: Instant,
         session: String,
         window: Option<String>,
+        block: Option<String>,
     },
     /// The sessions whose views to load in the background, for listing their tabs; empty
     /// stops loading.
@@ -3232,8 +3233,8 @@ async fn run_host(
                             &mut theme,
                         )
                         .await;
-                        if let Some(id) = navigation {
-                            shared.update(|m| m.navigation_result = Some((id, outcome.is_ok())));
+                        if let Some(id) = navigation && outcome.is_err() {
+                            shared.update(|m| m.navigation_result = Some((id, false)));
                         }
                         let effect = match outcome {
                             Ok(effect) => effect,
@@ -3911,7 +3912,11 @@ async fn handle_command(
             });
         }
         HostCommand::Navigate {
-            session, window, ..
+            id,
+            deadline,
+            session,
+            window,
+            block,
         } => {
             let selected = shared.model.lock().expect("host model").selected.clone();
             let api19 = control.welcome().api_revision >= FOCUS_HISTORY_MIN_API_REVISION;
@@ -3932,13 +3937,39 @@ async fn handle_command(
                 .await?;
                 refresh(control, shared, state, sweep, &session).await?;
             }
+            if let Some(block) = &block {
+                // The tab round trip can outlive the request or the pane it named.
+                let tab = shared
+                    .model
+                    .lock()
+                    .expect("host model")
+                    .window_with_block(&session, block);
+                if Instant::now() >= deadline || tab.is_none() || tab != window {
+                    shared.update(|m| {
+                        m.navigation_result = Some((id, false));
+                        m.notice = Some("Navigation expired or the pane moved. Try again.".into());
+                    });
+                    return Ok(CommandEffect::Full);
+                }
+                request(
+                    control,
+                    "session.focus_block",
+                    json!({"session_id":session,"block_id":block}),
+                )
+                .await?;
+                refresh_for_event(control, shared, state, sweep, &session).await?;
+            }
             shared.update(|m| {
                 m.background_views.remove(&session);
                 if let Some(window) = &window {
                     m.choose_tab(&session, window);
                 }
                 m.selected = Some(session);
-                m.notice = None;
+                let reached = block.as_deref().is_none_or(|b| {
+                    m.focused() == Some(b) && m.window().is_some_and(|w| w.window_id == window)
+                });
+                m.navigation_result = Some((id, reached));
+                m.notice = (!reached).then(|| "The pane did not take focus. Try again.".into());
             });
         }
         HostCommand::Select(id) => {

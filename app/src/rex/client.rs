@@ -58,6 +58,7 @@ pub struct DividerDrag {
 pub enum Dialog {
     Shards { pins: bool },
     HostError { target: String, message: String },
+    ReturningToWarning,
     Close {
         question: String,
         consequence: &'static str,
@@ -125,7 +126,7 @@ pub struct Client {
     pub confirm_close: bool,
     navigation: u64,
     /// A row selects a tab and then a block. Don't autofocus the tab's previous chat in between.
-    requested_block: Option<String>,
+    awaiting_pane: bool,
     local: LocalTabs,
     /// The window has the system's focus: the tab on screen is seen (Done reads Idle).
     window_focused: bool,
@@ -182,7 +183,7 @@ impl Client {
             name_edit: TextEdit::default(),
             confirm_close: true,
             navigation: 0,
-            requested_block: None,
+            awaiting_pane: false,
             local: LocalTabs::default(),
             window_focused: false,
             input_focus: None,
@@ -210,7 +211,7 @@ impl Client {
     pub fn switch_to(&mut self, mut next: Client) -> Client {
         self.drag = None;
         self.dialog = None;
-        self.requested_block = None;
+        self.awaiting_pane = false;
         self.background = true;
         next.background = false;
         next.area = self.area;
@@ -519,24 +520,15 @@ impl Client {
         self.model.focused().filter(|_| !self.local_active()).map(str::to_owned)
     }
 
-    /// Navigation can publish the new tab before focus_block confirms the pane. A failed
-    /// request, removed destination or disconnect releases the normal focus policy too.
-    pub fn composer_target(&mut self, shown: &HashSet<String>) -> Option<String> {
-        let focused = self.focused();
-        if let Some(block) = &self.requested_block && focused.as_ref() != Some(block)
-            && self.model.connected && !self.local_active()
-        {
-            match self.model.navigation_result {
-                Some((id, ok)) if id == self.navigation => {
-                    if ok && self.model.notice.is_none() && shown.contains(&self.agent_id(block)) {
-                        return None;
-                    }
-                }
-                _ => return None,
-            }
+    /// A pane visit may publish an intermediate tab. Wait for this visit's result,
+    /// then give the keys to the actual selection, including after rejection.
+    pub fn composer_target(&mut self) -> Option<String> {
+        if self.awaiting_pane && self.model.connected && !self.local_active()
+            && self.model.navigation_result.is_none_or(|(id, _)| id != self.navigation) {
+            return None;
         }
-        self.requested_block = None;
-        focused.map(|b| self.agent_id(&b))
+        self.awaiting_pane = false;
+        self.focused().map(|b| self.agent_id(&b))
     }
 
     /// A request about the workspace on screen.
@@ -572,10 +564,14 @@ impl Client {
     }
 
     pub fn show(&mut self, session: String, window: Option<String>) {
+        self.navigate(session, window, None);
+    }
+
+    fn navigate(&mut self, session: String, window: Option<String>, block: Option<String>) {
         self.show_rex();
-        self.requested_block = None;
+        self.awaiting_pane = block.is_some();
         self.navigation += 1;
-        self.send(HostCommand::Navigate { id: self.navigation, deadline: Instant::now() + Duration::from_secs(5), session, window });
+        self.send(HostCommand::Navigate { id: self.navigation, deadline: Instant::now() + Duration::from_secs(5), session, window, block });
     }
 
     pub fn new_tab(&mut self) {
@@ -708,6 +704,11 @@ impl Client {
         self.show_tab(ids[next].clone());
     }
 
+    fn dismiss_dialog(&mut self) {
+        let returning = matches!(self.dialog, Some(Dialog::HostError { .. }));
+        self.set_dialog(returning.then_some(Dialog::ReturningToWarning));
+    }
+
     fn set_dialog(&mut self, dialog: Option<Dialog>) {
         self.dialog = dialog;
         self.invalidate();
@@ -762,7 +763,7 @@ impl Client {
     fn take_dialog_command(&mut self) -> Option<HostCommand> {
         let dialog = self.dialog.take()?;
         let command = match dialog {
-            Dialog::Shards { .. } | Dialog::HostError { .. } => None,
+            Dialog::Shards { .. } | Dialog::HostError { .. } | Dialog::ReturningToWarning => None,
             Dialog::Close { command, epoch, .. } => epoch.is_none_or(|e| e == self.model.connection_epoch).then_some(command),
             Dialog::Rename { ref session, .. } => {
                 let Ok(label) = workspace_name(&self.name_edit.text) else {
@@ -877,13 +878,7 @@ impl Client {
     pub fn act(&mut self, action: Action) {
         match action {
             Action::ShowWorkspace(id) => self.show(id, None),
-            Action::ShowAgent { session, window, block } => {
-                // The old selection is still in our model until Navigate completes. Address the
-                // pane explicitly on the same worker queue, never via request()'s current session.
-                self.show(session.clone(), Some(window));
-                self.requested_block = Some(block.clone());
-                self.send(HostCommand::Request { method: "session.focus_block".into(), payload: json!({"session_id": session, "block_id": block}) });
-            }
+            Action::ShowAgent { session, window, block } => self.navigate(session, Some(window), Some(block)),
             Action::HostError { target, message } => self.set_dialog(Some(Dialog::HostError { target, message })),
             Action::ShowTab(id) => self.show_tab(id),
             Action::Shard(action) => self.shard_action(action),
@@ -1099,6 +1094,10 @@ pub fn dialog(s: &State, dialog: &Dialog) -> El {
                 .on_press_tx(move |_: &mut State, tx| crate::copy_text(copy.clone(), None, tx));
             ("host-error", "dialog", error_title.as_str(), details, action)
         }
+        // Rune polls after dismissal but restores focus at commit. Keep the dialog's
+        // input and clipboard guard until that commit, even if the warning disappeared.
+        Dialog::ReturningToWarning => return el().key("warning-return")
+            .on_mount(|s: &mut State, _| s.rex.set_dialog(None)),
         Dialog::Shards { pins } => return shards::picker(s, *pins),
         Dialog::Close { question, consequence, .. } => (
             "close-dialog", "alertdialog", question.as_str(),
@@ -1133,14 +1132,14 @@ pub fn dialog(s: &State, dialog: &Dialog) -> El {
         .key(key)
         .role(role)
         .label(title.to_owned())
-        .modal(false, |s: &mut State| s.rex.set_dialog(None))
+        .modal(false, |s: &mut State| s.rex.dismiss_dialog())
         .w_full().padding(20.).gap(8.)
         .radius(6.).fill(t.c("card")).border(1., t.c("border"))
         .child(text(title.to_owned()).font(body(s, 600.)).color(t.c("text")).w_full().wrap_anywhere().max_lines(3))
         .child(content)
         .child(
             row().w_full().justify_end().gap(8.).mt(12.)
-                .child(button(cancel, "Esc", "text", "muted").fill(t.c("surface")).hover(t.c("hover")).on_press(|s: &mut State| s.rex.set_dialog(None)))
+                .child(button(cancel, "Esc", "text", "muted").fill(t.c("surface")).hover(t.c("hover")).on_press(|s: &mut State| s.rex.dismiss_dialog()))
                 .child(accept),
         );
     col().pin(Some(0.), Some(0.), Some(0.), Some(0.)).padding(16.).center()
@@ -1716,7 +1715,12 @@ mod tests {
         press(&mut rt, Key::Enter);
         rt.click("Copy");
         settle(&mut rt);
+        // Every target change stamps the event sequence, even if the gate only opens
+        // between the dismissal callback and focus return in a single frame.
+        let before = model.lock().unwrap().clipboard_after;
+        model.lock().unwrap().received_event.store(before + 1, Ordering::SeqCst);
         press(&mut rt, Key::Escape);
+        assert_eq!(model.lock().unwrap().clipboard_after, before, "clipboard reopened during dismissal");
         let diagnostic = clip.text().unwrap();
         assert!(diagnostic.ends_with("Last line"));
         for button in ["warning:lab", "agent-tab"] {
@@ -1963,11 +1967,9 @@ mod tests {
         settle(&mut rt);
         assert_eq!(rt.state.rex.target(), "lab");
         assert!(matches!(received.try_recv(), Ok(HostCommand::Visibility(true))));
-        let HostCommand::Navigate { session, window, .. } = received.try_recv().unwrap() else { panic!("missing navigation") };
-        assert_eq!((session.as_str(), window.as_deref()), ("dev", Some("split")));
-        let HostCommand::Request { method, payload } = received.try_recv().unwrap() else { panic!("missing focus") };
-        assert_eq!(method, "session.focus_block");
-        assert_eq!(payload, json!({"session_id":"dev", "block_id":"second"}));
+        let HostCommand::Navigate { session, window, block, .. } = received.try_recv().unwrap() else { panic!("missing navigation") };
+        assert_eq!((session.as_str(), window.as_deref(), block.as_deref()), ("dev", Some("split"), Some("second")));
+        assert!(!received.try_iter().any(|cmd| matches!(cmd, HostCommand::Request { method, .. } if method == "session.focus_block")));
     }
 
     #[test]

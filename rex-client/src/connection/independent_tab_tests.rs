@@ -473,6 +473,7 @@ async fn navigated(host: &HostConnection, id: u64, session: &str, window: Option
             deadline: Instant::now() + Duration::from_secs(8),
             session: session.into(),
             window: window.map(str::to_owned),
+            block: None,
         })
         .unwrap();
     until(host, |m| m.navigation_result == Some((id, true))).await;
