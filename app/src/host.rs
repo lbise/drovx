@@ -651,7 +651,11 @@ fn install_chat(host: &mut Host<'_>, id: &str) -> JsResult<()> {
     let inspect = ctx.new_local_fn("inspect", move |ctx, args| {
         if let Some(chat) = crate::agent::get(&pane) && let Some(id) = ctx.as_str(args.get(0)) {
             let reading_y = args.get(1).as_f64().filter(|y| y.is_finite() && *y >= 0.).map(|y| y as f32);
-            chat.inspect(&id, reading_y);
+            if ctx.as_str(args.get(2)).as_deref() == Some("modal") {
+                chat.inspect_modal(&id, reading_y);
+            } else {
+                chat.inspect(&id, reading_y);
+            }
         }
         Ok(Val::NULL)
     });

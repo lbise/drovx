@@ -543,6 +543,7 @@ pub fn markdown(size: f32, pane: Option<String>) -> HostNode {
                 style = style.text(muted).body_font(TextStyle::new(size - 2., 400.)).paragraph_margin(4., 4.);
             }
             let inspect = a.press_later("onInspect");
+            let accent = a.palette("accent").unwrap_or(rune::Color::WHITE);
             let cache = conversation.clone();
             md = md.images(move |id| {
                 cache.preview(id).or_else(|| Some(MISSING.with(Clone::clone)))
@@ -562,7 +563,11 @@ pub fn markdown(size: f32, pane: Option<String>) -> HostNode {
                 let [w, h] = frame.image.size().unwrap();
                 let picture = picture.aspect_ratio(w as f32 / h as f32);
                 if let Some(open) = &inspect {
-                    open.attach(picture.cursor(rune::Cursor::Pointer).help("Open image"), vec![("id", Data::String(frame.src.into()))])
+                    let button = picture.key(format!("inline-image:{}", frame.src))
+                        .cursor(rune::Cursor::Pointer).help("Open image").focus_ring(2., -2., accent)
+                        .focusable(true).tab_always(true).press_on_return().keyboard_focus_only().preserve_focus_on_press(true);
+                    // Markdown assigns its own key to the block. Keep the focus target inside it.
+                    rune::col().w_full().child(open.attach(button, vec![("id", Data::String(frame.src.into()))]))
                 } else {
                     picture.cursor(rune::Cursor::Default)
                 }
