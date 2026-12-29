@@ -91,7 +91,13 @@ pub fn poll(s: &mut State, shown: &HashSet<String>) {
             p.reported.last = Some(stamp);
             continue;
         }
-        if !m.connected || (r.state == ProgramState::Blocked && r.kind == Some(BlockedKind::Question) && !p.conversation.live_question()) {
+        if !m.connected {
+            continue;
+        }
+        if r.state == ProgramState::Blocked
+            && r.kind == Some(BlockedKind::Question)
+            && p.conversation.live_question().as_deref().map(str::trim) != Some(r.msg.as_deref().unwrap_or_default())
+        {
             continue;
         }
         let Some(session) = client.session_of(&p.block) else { continue };

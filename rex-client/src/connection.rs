@@ -2374,7 +2374,7 @@ async fn handle_event(
             if seqs.report(&mut change, event.seq) {
                 shared.block_event(id, block, change);
             } else if matches!(change, BlockEvent::StatusChanged { .. }) {
-                shared.update(|m| report_seq::confirm(m.activity.get_mut(&block), &change));
+                shared.update(|m| seqs.confirm(m.activity.get_mut(&block), &change, event.seq));
             }
             // Read-only, and allowed for any session once attach_all is active. The layout
             // read is left to the paced background reader, so it never holds this event up,

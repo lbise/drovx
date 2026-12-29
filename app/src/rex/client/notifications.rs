@@ -102,7 +102,12 @@ async fn exercise() {
     s.rex.host = Some(HostConnection { model: model.clone(), commands, wake: flume::unbounded().1 });
     let mut work = include_str!("../../../tests/fixtures/work.jsonl").lines();
     let lines = work.by_ref().take(58).collect::<Vec<_>>().join("\n").replace("parser test passes.", "parser test passes. See example.png");
-    let asks = include_str!("../../../tests/fixtures/ask.jsonl").lines().take(10).collect::<Vec<_>>().join("\n");
+    let asks = include_str!("../../../tests/fixtures/ask.jsonl")
+        .lines()
+        .take(10)
+        .collect::<Vec<_>>()
+        .join("\n")
+        .replace("Which database should the cache use?", r"  Which database\t should the cache use?  \nMore details");
     for (block, recording) in [("agent", &lines), ("other", &asks)] {
         let conversation = Conversation::recorded(block, recording).unwrap();
         let dir = shard::dir(&s.root, shard::CHAT);
@@ -210,8 +215,9 @@ async fn exercise() {
     let turn_id = |id: &str| chat.view.lock().unwrap().chat.as_mut().unwrap().active_turn.as_mut().unwrap().id = id.into();
     turn_id("past-0");
     other(&mut rt, "s", Blocked, "Historical question?");
-    other(&mut rt, "s", Working, "");
     turn_id("t1");
+    refresh(&mut rt); // Chat reached the live question while Rex still has the historical title.
+    other(&mut rt, "s", Working, "");
     other(&mut rt, "s", Blocked, "Which database should the cache use?");
     assert_eq!(next(), (0, "Needs you · Firmware".into(), "Which database should the cache use?".into()));
     // A later turn must not supply work to a notification still waiting on the desktop.

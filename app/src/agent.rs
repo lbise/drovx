@@ -872,6 +872,7 @@ impl Conversation {
         if !v.connected
             || v.images.history != history
             || chat.active_turn.is_some()
+            || chat.queued_messages.as_ref().is_some_and(|q| !q.is_empty())
             || turn.id != id
             || turn.state != ahp_types::state::TurnState::Complete
         {
@@ -881,14 +882,30 @@ impl Conversation {
         (!summary.is_empty() && summary != "Thought").then_some(summary)
     }
 
-    /// Older hosts can briefly report saved questions as blocked while reconstructing history.
-    pub fn live_question(&self) -> bool {
-        let Ok(v) = self.view.try_lock() else { return false };
-        v.connected
-            && v.chat.as_ref().and_then(|c| c.active_turn.as_ref()).is_some_and(|turn| {
-                !turn.id.starts_with("past-")
-                    && turn.response_parts.iter().any(|p| matches!(p, ResponsePart::InputRequest(r) if r.response.is_none()))
-            })
+    /// Mirror the older host's `Status::of` and `format_status`: Rex can still have a
+    /// saved question when chat has already advanced to a different, live request.
+    pub fn live_question(&self) -> Option<String> {
+        use ahp_types::state::ChatInputQuestion as Q;
+        let v = self.view.try_lock().ok()?;
+        let chat = v.chat.as_ref()?;
+        let turn = chat.active_turn.as_ref()?;
+        if !v.connected || turn.id.starts_with("past-") {
+            return None;
+        }
+        let request = turn.response_parts.iter().find_map(|p| match p {
+            ResponsePart::InputRequest(r) if r.response.is_none() => Some(&r.request),
+            _ => None,
+        })?;
+        let title = request.questions.iter().flatten().find_map(|q| match q {
+            Q::Text(q) => q.title.as_deref(),
+            Q::Number(q) | Q::Integer(q) => q.title.as_deref(),
+            Q::Boolean(q) => q.title.as_deref(),
+            Q::SingleSelect(q) => q.title.as_deref(),
+            Q::MultiSelect(q) => q.title.as_deref(),
+            Q::Unknown(q) => q["title"].as_str(),
+        });
+        let msg = title.or(request.message.as_deref()).unwrap_or(&chat.title);
+        Some(msg.lines().next().unwrap_or_default().chars().filter(|c| !c.is_control()).take(500).collect())
     }
 
     pub fn answer_markdown(&self, turn: &str, history: &str) -> Option<String> {
@@ -1836,6 +1853,20 @@ mod tests {
 
     fn pending_set(id: &str, kind: &str, text: &str) -> Value {
         json!({ "type": "chat/pendingMessageSet", "kind": kind, "id": id, "message": { "text": text, "origin": { "kind": "user" } } })
+    }
+
+    #[test]
+    fn a_done_notification_does_not_borrow_edits_while_a_follow_up_is_queued() {
+        let lines = include_str!("../tests/fixtures/work.jsonl").lines().take(58).collect::<Vec<_>>().join("\n");
+        let agent = Conversation::recorded("test-queued-done", &lines).unwrap();
+        let turn = agent.working_turn().unwrap();
+        {
+            let mut v = agent.view.lock().unwrap();
+            act(&mut v, 59, pending_set("q1", "queued", "Explain the fix"));
+            act(&mut v, 60, json!({ "type": "chat/turnComplete", "turnId": "t1", "duration": 5 }));
+        }
+        // Rex already has Done for the follow-up. Chat hasn't received its turnStarted yet.
+        assert_eq!(agent.completed_work(turn), None);
     }
 
     #[test]
