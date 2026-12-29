@@ -234,7 +234,7 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 }
 
 /// The work line's text: the tool calls counted by kind (files by their path), or "Thought".
-fn summary(parts: &[ResponsePart]) -> String {
+pub fn summary(parts: &[ResponsePart]) -> String {
     let (mut read, mut edited) = (BTreeSet::new(), BTreeSet::new());
     let (mut commands, mut searches, mut others, mut thoughts) = (0, 0, 0, 0);
     for p in parts {

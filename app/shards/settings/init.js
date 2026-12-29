@@ -307,6 +307,17 @@ function chatPage(s) {
     kit.body("When you switch branches with /tree, summarize the branch you leave?", { color: "muted", w: "full", px: kit.PAD, pb: 8, wrap: true }),
     ...TREE_SUMMARY.map(([value, words]) =>
       choice(`tree-${value}`, words, s.treeSummary === value, () => app.set({ treeSummary: value }))),
+  ]), block("Desktop notifications", [
+    kit.body("When drovx is unfocused or the pane is hidden, show the workspace and a short question or work summary.", { color: "muted", w: "full", px: kit.PAD, pb: 8, wrap: true }),
+    ...[["needs", "Needs you"], ["error", "Error"], ["done", "Done"]].map(([kind, label]) => {
+      const on = s.notifications[kind];
+      return kit.item({ key: `notify-${kind}`, help: `Turn ${on ? "off" : "on"} ${label} notifications`,
+        onPress: () => app.set({ notifications: { ...s.notifications, [kind]: !on } }) }, [
+        kit.body(label, { grow: 1 }),
+        kit.meta(on ? "On" : "Off"),
+        kit.icon(on ? "toggle-right" : "toggle-left", { color: on ? "accent" : "muted", weight: on ? "fill" : "regular" }),
+      ]);
+    }),
   ])];
 }
 

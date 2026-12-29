@@ -89,6 +89,9 @@ impl ReportSeqs {
                 && held.live
             {
                 record.live = true;
+                record.transition = held
+                    .transition
+                    .wrapping_add(u64::from(held.state != record.state));
                 if held.state == record.state {
                     record.age = held.age;
                 }
@@ -215,6 +218,17 @@ mod tests {
         assert!(records[""].live);
         let done = vec![(String::new(), record(ProgramState::Done, false))];
         seqs.status(5, &mut records, done);
-        assert_eq!(records[""], record(ProgramState::Done, true));
+        let expected = StatusRecord {
+            transition: 1,
+            ..record(ProgramState::Done, true)
+        };
+        assert_eq!(records[""], expected);
+        // A confirming read must not turn the same completion into another notification.
+        seqs.status(
+            6,
+            &mut records,
+            vec![(String::new(), record(ProgramState::Done, false))],
+        );
+        assert_eq!(records[""], expected);
     }
 }

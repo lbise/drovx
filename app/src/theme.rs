@@ -177,6 +177,7 @@ pub struct Settings {
     pub zoom: u16,
     /// Closing a pane asks first (its program ends).
     pub confirm_close: bool,
+    pub notifications: crate::notify::Preferences,
     pub shards: crate::rex::client::Arrangement,
     pub hosts: Vec<crate::ssh::Host>,
     // Preserve a malformed hand edit when another setting is saved.
@@ -207,6 +208,7 @@ impl Default for Settings {
             font_size: 14.,
             zoom: 100,
             confirm_close: true,
+            notifications: Default::default(),
             shards: Default::default(),
             hosts: vec![],
             invalid_hosts: None,
@@ -248,6 +250,7 @@ impl Settings {
             font_size: j["font_size"].as_f64().map(|v| (v as f32).clamp(9., 24.)).unwrap_or(d.font_size),
             zoom: j["zoom"].as_i64().map(|n| n.clamp(75, 200) as u16).unwrap_or(d.zoom),
             confirm_close: j["confirm_close"].as_bool().unwrap_or(d.confirm_close),
+            notifications: serde_json::from_value(j["notifications"].clone()).unwrap_or_default(),
             hosts,
             invalid_hosts,
             shards: serde_json::from_value(j["shards"].clone()).unwrap_or_default(),
@@ -270,6 +273,7 @@ impl Settings {
             "font_size": self.font_size,
             "zoom": self.zoom,
             "confirm_close": self.confirm_close,
+            "notifications": self.notifications,
         });
         if self.shards != Default::default() {
             json["shards"] = serde_json::json!(self.shards);

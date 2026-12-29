@@ -292,7 +292,7 @@ fn live_host_nicknames_leave_workspace_routes_and_agent_panes_on_their_targets()
         let conversation = agent::Conversation::recorded(&id, include_str!("../tests/fixtures/conversation.jsonl")).unwrap();
         let dir = shard::dir(&s.root, shard::CHAT);
         let shard = Shard::open_for(shard::CHAT, Some(&id), &dir, &s.log_dir, &s.looks, &s.settings, s.dark, &s.kit);
-        s.agents.insert(id, AgentPane { target: "one".into(), block: "agent".into(), conversation, shard });
+        s.agents.insert(id, AgentPane { target: "one".into(), block: "agent".into(), conversation, shard, reported: Default::default() });
     });
     settle(&mut rt);
     let count = |rt: &Runtime<State>, text: &str| rt.elements().iter().filter(|e| e.text.as_deref() == Some(text)).count();

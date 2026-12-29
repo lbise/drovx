@@ -57,6 +57,16 @@ fn the_menu_switches_sections_and_only_shows_the_current_settings() {
 }
 
 #[test]
+fn notification_settings_are_independent_and_survive_restart() {
+    let (saved, _) = check("notifications", &["section-chat", "notify-needs", "notify-done"]);
+    assert_eq!(saved["notifications"], serde_json::json!({"needs": false, "error": true, "done": false}));
+    let (saved, _) = check_in("notifications-reopen", &["section-chat", "notify-error", "notify-needs"], |dir, _| {
+        fs::write(dir.join("config/settings.json"), saved.to_string()).unwrap();
+    });
+    assert_eq!(saved["notifications"], serde_json::json!({"needs": true, "error": false, "done": false}));
+}
+
+#[test]
 fn hosts_are_saved_edited_and_removed_without_connecting_in_check() {
     let add = ["section-hosts", "add-host", "host-target", "type:dev@box", "host-port", "type:2200", "save-host"];
     let (saved, _) = check("host", &add);

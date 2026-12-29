@@ -19,6 +19,8 @@ use rex_client::terminal_theme::TerminalTheme;
 use rune::{Cursor, Cx, El, KeyEvent, Mods, Phase, PointerButton, TextEdit, TextStyle, Tx, Waker, col, el, row, text};
 use serde_json::{Value, json};
 
+#[cfg(test)]
+mod notifications;
 mod shards;
 pub use shards::Arrangement;
 use shards::LocalTabs;
@@ -123,7 +125,7 @@ pub struct Client {
     navigation: u64,
     local: LocalTabs,
     /// The window has the system's focus: the tab on screen is seen (Done reads Idle).
-    window_focused: bool,
+    pub window_focused: bool,
     /// The shard text field that has keyboard focus, if any.
     pub input_focus: Option<String>,
     /// Each tab's agent status, by tab, as of the last poll.
@@ -495,7 +497,16 @@ impl Client {
 
     /// The blocks of the tab on screen.
     pub fn shown(&self) -> HashSet<String> {
-        self.model.window().filter(|_| !self.local_active()).into_iter().flat_map(|w| &w.layers).flat_map(|l| &l.blocks).filter_map(|b| b.block_id.as_ref().map(|id| self.agent_id(id))).collect()
+        let Some(w) = self.model.window().filter(|_| !self.local_active()) else { return HashSet::new() };
+        w.layers
+            .iter()
+            .flat_map(|layer| {
+                layer.blocks.iter().filter_map(move |b| {
+                    let id = b.block_id.as_deref()?;
+                    layout::block_visible(w, layer, id).then(|| self.agent_id(id))
+                })
+            })
+            .collect()
     }
 
     pub fn focused(&self) -> Option<String> {
@@ -597,8 +608,18 @@ impl Client {
     }
 
     /// The workspace `block` is in.
-    fn session_of(&self, block: &str) -> Option<String> {
+    pub fn session_of(&self, block: &str) -> Option<String> {
         self.model.views.iter().find(|(_, v)| v.windows.iter().flat_map(|w| &w.layers).flat_map(|l| &l.blocks).any(|b| b.block_id.as_deref() == Some(block))).map(|(id, _)| id.clone())
+    }
+
+    /// `session.focus_block` also picks the pane's current tab and ends a covering zoom.
+    pub fn show_agent(&mut self, session: String, block: String) {
+        self.set_dialog(None);
+        self.show(session.clone(), None);
+        self.send(HostCommand::Request {
+            method: "session.focus_block".into(),
+            payload: json!({"session_id": session, "block_id": block}),
+        });
     }
 
     /// Starts the agent pane of `block` again, whose host is gone: a new agent pane takes its
@@ -1785,7 +1806,10 @@ mod tests {
             on_key: Some(crate::on_key),
             ..rune::AppSpec::new("Test", size, crate::init, crate::view)
         };
-        let mut rt = rune::App::new(spec).on_key_capture(crate::on_key_capture).headless_runtime(size, rune::Env::new(true, 1.));
+        let mut rt = rune::App::new(spec)
+            .on_focus(crate::window_focus)
+            .on_key_capture(crate::on_key_capture)
+            .headless_runtime(size, rune::Env::new(true, 1.));
         let clip = rune::clipboard::memory();
         rt.use_clipboard(&clip);
         rt.window_focus(true);
