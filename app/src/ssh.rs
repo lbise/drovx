@@ -1,7 +1,9 @@
 //! Saved OpenSSH destinations. Authentication, keys and jump hosts belong in ~/.ssh/config.
 mod host_key;
+mod restart;
 use crate::install::{self, Machine};
 use host_key::{Failure, Prompt};
+pub use restart::Setup;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
@@ -72,6 +74,7 @@ pub struct Tunnel {
     dir: PathBuf,
     requests: Sender<Request>,
     pub updates: Receiver<Update>,
+    pub setup: std::sync::Arc<Setup>,
     agents: HashSet<String>,
     pub status: String,
     pub blocked: bool,
@@ -81,7 +84,8 @@ pub struct Tunnel {
 enum Request {
     Accept,
     Agents(HashSet<String>),
-    Install,
+    Install(PathBuf),
+    Restart(String, bool),
     Skills(crate::skills::Op, rune_psychoscript::Completer),
 }
 
@@ -89,6 +93,7 @@ pub enum Update {
     HostKey(Result<Prompt, String>),
     Status(String, Option<HashMap<String, String>>),
     Installed(Result<String, String>),
+    Restart(serde_json::Value),
 }
 
 impl Tunnel {
@@ -98,6 +103,7 @@ impl Tunnel {
             host,
             dir: PathBuf::new(),
             requests: mpsc::channel().0,
+            setup: std::sync::Arc::new(Setup::new(mpsc::channel().0)),
             updates: mpsc::channel().1,
             agents: HashSet::new(),
             status: String::new(),
@@ -156,7 +162,10 @@ impl Tunnel {
                             }
                         }
                         Ok(Request::Agents(next)) => agents = next,
-                        Ok(Request::Install) => send(Update::Installed(Err("SSH disconnected. Try New agent again.".into()))),
+                        Ok(Request::Install(_)) => send(Update::Installed(Err(
+                            "SSH disconnected. Try New agent again.".into(),
+                        ))),
+                        Ok(Request::Restart(..)) => {} // Offers expire with the SSH session.
                         Ok(Request::Skills(_, done)) => crate::host::settle_skills(done, Err("SSH disconnected. Try again once it reconnects.".into())),
                         Err(RecvTimeoutError::Disconnected) => return,
                         Err(RecvTimeoutError::Timeout) => break,
@@ -167,6 +176,7 @@ impl Tunnel {
         Ok(Self {
             host,
             dir,
+            setup: std::sync::Arc::new(Setup::new(requests.clone())),
             requests,
             updates,
             agents: HashSet::new(),
@@ -204,7 +214,7 @@ impl Tunnel {
     }
 
     pub fn install(&self) {
-        let _ = self.requests.send(Request::Install);
+        let _ = self.requests.send(Request::Install(install::carried()));
     }
 
     /// Looks at or sets up the host's agent skills (`skills.rs`), on the SSH worker.
@@ -457,7 +467,7 @@ struct Remote<'a>(&'a Path);
 fn skills_on_a_remote_machine() {
     use crate::skills::{self, Op};
 
-    if let Some(home) = std::env::var_os("DROVX_TEST_SKILLS_REMOTE") {
+    if let Some(home) = std::env::var_os("DROVX_TEST_FAKE_REMOTE") {
         let remote = Remote(Path::new(&home));
         let mut host = Host { target: "user@lab".into(), nickname: String::new(), port: "2200".into(), socket: String::new(), startup: false };
         let preview = skills::run(&remote, &host.address(), &Op::Preview).unwrap();
@@ -476,23 +486,40 @@ fn skills_on_a_remote_machine() {
         assert!(skills::run(&remote, &host.address(), &Op::Preview).unwrap().approval.changes.is_empty());
         return;
     }
+    fake_remote();
+}
 
+#[cfg(test)]
+fn fake_remote() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("host's home");
     let bin = dir.path().join("bin");
     std::fs::create_dir(&bin).unwrap();
-    for tool in ["sh", "cat", "cmp", "head", "mkdir", "mktemp", "mv", "rm", "rmdir", "stat"] {
+    for tool in [
+        "sh", "cat", "chmod", "cmp", "cp", "head", "ln", "mkdir", "mktemp", "mv", "rm", "rmdir",
+        "stat",
+    ] {
         std::os::unix::fs::symlink(Path::new("/usr/bin").join(tool), bin.join(tool)).unwrap();
     }
-    install::tests::write_program(&bin.join("ssh"), r#"#!/bin/sh
+    install::tests::write_program(
+        &bin.join("ssh"),
+        r#"#!/bin/sh
+        case "$1:$2" in
+          -G:*) exit 0 ;;
+          -T:-M) : > "$4"; read line; exit ;;
+        esac
+        [ "$6" = -O ] && exit 0
         for command do :; done
-        HOME="$DROVX_TEST_SKILLS_REMOTE" exec sh -c "$command""#);
+        export HOME="$DROVX_TEST_FAKE_REMOTE"
+        if [ -f "$HOME/relocated" ]; then export XDG_DATA_HOME="$HOME/other data"; fi
+        exec sh -c "$command""#,
+    );
     let status = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", std::thread::current().name().unwrap()])
         .env_clear()
         .env("PATH", bin)
         .env("HOME", dir.path())
-        .env("DROVX_TEST_SKILLS_REMOTE", home)
+        .env("DROVX_TEST_FAKE_REMOTE", home)
         .status().unwrap();
     assert!(status.success());
     assert!(!dir.path().join(".agents").exists());
@@ -503,7 +530,16 @@ fn quote(s: &str) -> String {
 }
 
 impl Machine for Remote<'_> {
-    fn sh(&self, script: &str, args: &[&str], input: Option<&[u8]>) -> Result<String, String> {
+    fn rex_config(&self, args: &[&str]) -> Result<String, String> {
+        // Use the same PATH as the tunnel's `rex whoami`.
+        self.sh(
+            r#"PATH="$PATH:$HOME/.local/bin" rex config "$@""#,
+            args,
+            None,
+        )
+    }
+
+    fn command(&self, script: &str, args: &[&str]) -> Command {
         // ssh joins arguments into a single shell command. Quote every word, including
         // absolute paths returned by the other machine.
         let mut command = format!("sh -c {} sh", quote(script));
@@ -511,7 +547,9 @@ impl Machine for Remote<'_> {
             command.push(' ');
             command.push_str(&quote(arg));
         }
-        install::run(self.slave().args(["drovx", &command]), input)
+        let mut ssh = self.slave();
+        ssh.args(["drovx", &command]);
+        ssh
     }
 }
 
@@ -651,6 +689,7 @@ impl Remote<'_> {
         self.forward("rex", &rex, true)?;
         send(Update::Status(String::new(), x11));
         let mut forwarded = HashSet::new();
+        let mut restart = restart::Restart::new(self, host.address(), &rex);
         loop {
             if heartbeat.as_ref().is_some_and(|(_, task)| task.is_finished()) {
                 return Err("SSH display relay disconnected.".into());
@@ -665,7 +704,18 @@ impl Remote<'_> {
             match rx.recv_timeout(Duration::from_millis(500)) {
                 Ok(Request::Accept) => {}
                 Ok(Request::Agents(next)) => *agents = next,
-                Ok(Request::Install) => send(Update::Installed(install::install(self, &install::carried()))),
+                Ok(Request::Install(carried)) => {
+                    let installed = install::install(self, &carried);
+                    send(Update::Installed(installed.clone()));
+                    if let Ok(path) = installed {
+                        send(Update::Restart(restart.check(&path)));
+                    }
+                }
+                Ok(Request::Restart(id, yes)) => {
+                    if let Some(preview) = restart.answer(&id, yes) {
+                        send(Update::Restart(preview));
+                    }
+                }
                 Ok(Request::Skills(op, done)) => crate::host::settle_skills(done, crate::skills::run(self, &host.address(), &op)),
                 Err(RecvTimeoutError::Disconnected) => return Ok(()),
                 Err(RecvTimeoutError::Timeout) => {

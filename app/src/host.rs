@@ -457,8 +457,9 @@ fn json_of(d: &Data) -> serde_json::Value {
 /// - `state()`'s `setup` (absent in `drovx check`): `{ trust: { line, file } | null, problem }`:
 ///   the offer to add Rex's trust rule for the agent host to `file` (Rex then brings agent panes
 ///   back after a restart), and why drovx could not install its agent host;
-///   `trustRule(yes)` → null, or why it could not be added: yes adds `line` and has Rex read its
-///   configuration again, no is remembered. `setup.skills`: `{ changes: [words], busy, problem }`
+///   `trustRule(yes, id)` → null or why not: yes adds `line` and reloads Rex, no is remembered.
+///   SSH offers include `machine`, `id` and `busy`; results arrive in `setup` from the worker.
+///   `setup.skills`: `{ changes: [words], busy, problem }`
 ///   or null, the offer to set up this machine's agent skills (`skills.rs`); `skillsSetup(yes)`:
 ///   yes runs setup (`busy` until done), no is remembered for these changes
 /// - `state().subagents` lists delegated runs by tool call ID. `subagent(id)` reads only that run's messages and steps.
@@ -620,9 +621,15 @@ fn install_chat(host: &mut Host<'_>, id: &str) -> JsResult<()> {
         crate::agent::touch_all();
         Ok(Val::UNDEFINED)
     });
+    let pane = id.to_owned();
     let trust_rule = ctx.new_local_fn("trustRule", move |ctx, args| {
-        let yes = matches!(Data::from_val(ctx, args.get(0)), Data::Bool(true));
-        let r = crate::install::answer(yes);
+        let Data::Bool(yes) = Data::from_val(ctx, args.get(0)) else {
+            return Ok(Val::NULL);
+        };
+        let offer = ctx.as_str(args.get(1)).unwrap_or_default();
+        let r = crate::agent::get(&pane)
+            .ok_or_else(|| missing(&pane))
+            .and_then(|c| c.trust_rule(&offer, yes));
         crate::agent::touch_all();
         answer(ctx, r)
     });

@@ -798,13 +798,14 @@ fn sync_agents(s: &mut State, tx: &mut Tx) -> bool {
                 None => Some(agent::socket_for(&block)).filter(|path| path.exists()),
             };
             if let Some(socket) = socket {
-                new.push((target.clone(), block, id, socket));
+                let setup = client.remote.as_ref().map(|r| Arc::downgrade(&r.setup));
+                new.push((target.clone(), block, id, socket, setup));
             }
         }
     }
-    for (target, block, id, socket) in new {
+    for (target, block, id, socket, setup) in new {
         let Some(waker) = s.waker.clone() else { break };
-        let conversation = agent::Conversation::connect(&id, socket, move || waker());
+        let conversation = agent::Conversation::connect(&id, socket, setup, move || waker());
         let dir = shard::dir(&s.root, shard::CHAT);
         let sh = Shard::open_for(shard::CHAT, Some(&id), &dir, &s.log_dir, &s.looks, &s.settings, s.dark, &s.kit);
         sh.script.set_waker(s.waker.clone().expect("checked above"));

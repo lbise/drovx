@@ -276,6 +276,7 @@ impl Client {
                 crate::ssh::Update::HostKey(result) => {
                     self.x11 = None;
                     let remote = self.remote.as_mut().unwrap();
+                    remote.setup.update(Value::Null);
                     remote.blocked = true;
                     remote.status = match result {
                         Ok(prompt) => {
@@ -288,6 +289,7 @@ impl Client {
                 crate::ssh::Update::Status(status, x11) => {
                     self.x11 = x11;
                     let remote = self.remote.as_mut().unwrap();
+                    remote.setup.update(Value::Null);
                     remote.blocked = false;
                     remote.prompt = None;
                     remote.status = status;
@@ -295,6 +297,9 @@ impl Client {
                         let endpoint = remote.endpoint();
                         self.attach(endpoint);
                     }
+                }
+                crate::ssh::Update::Restart(preview) => {
+                    self.remote.as_ref().unwrap().setup.update(preview)
                 }
                 crate::ssh::Update::Installed(result) => {
                     let Some((session, block, launch)) = self.pending.take() else { continue };
