@@ -148,7 +148,8 @@ impl Conversation {
         let inset = 16_f32.min(w * 0.025).min(h * 0.025);
         let panel = v.panel(self, s, w - 2. * inset, h - 2. * inset, scale, true)
             .radius(6.).clip_rounded(6.).outline(1., -1., s.theme().c("border"))
-            .label("Image viewer").modal(false, move |_: &mut State| chat.view.lock().unwrap().inline.modal = None);
+            // Dismiss before Rune clears focus, so composer autofocus can't race the return to the opener.
+            .label("Image viewer").modal_trap().on_escape(move |_: &mut State, _| chat.view.lock().unwrap().inline.modal = None);
         Some(el().absolute(0., 0.).size(w, h).center().fill(s.theme().c("canvas").alpha(0.8)).child(panel))
     }
 

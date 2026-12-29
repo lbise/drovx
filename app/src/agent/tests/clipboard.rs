@@ -398,10 +398,7 @@ pub(super) fn settle(rt: &mut Runtime<State>) {
 
 #[test]
 fn inspect_beside_chat_and_return_without_losing_the_draft_or_focus() {
-    use base64::Engine;
-    let png = include_bytes!("../../../../rex-client/resources/icons/32x32/apps/dev.shuv.rex-rune.png");
-    let data = base64::engine::general_purpose::STANDARD.encode(png);
-    chat(&format!("See renders/front.png or `/tmp/side.webp`.\n\n![sample](data:image/png;base64,{data})"), |rt, _, conv| {
+    chat(&format!("See renders/front.png or `/tmp/side.webp`.\n\n{}", image_reply()), |rt, _, conv| {
         rt.paste("keep this");
         wait("embedded preview", || {
             settle(rt);
@@ -451,6 +448,14 @@ fn inspect_beside_chat_and_return_without_losing_the_draft_or_focus() {
         let reading = rect(rt, "t1");
         rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
         wait("keyboard modal", || { settle(rt); rt.find("image-modal:stage").is_some() });
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        settle(rt);
+        assert!(rt.find("image-modal").is_none());
+        assert_eq!(rt.presented_focus_key(), Some(key.as_str()));
+        rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+        settle(rt);
+        assert!(rt.find("image-modal:close").is_some());
+        assert_eq!(crate::nodes::edit(&mut rt.state, "composer:check").text, "keep this draft");
         rt.click("image-modal:close");
         settle(rt);
         assert!(rt.find("image-modal").is_none() && rt.find("viewer:check").is_none());
@@ -459,6 +464,78 @@ fn inspect_beside_chat_and_return_without_losing_the_draft_or_focus() {
         let path = pictures[1]["id"].as_str().unwrap().to_owned();
         rt.click(&path);
         wait("disconnected file", || { settle(rt); rt.find("viewer:check:retry").is_some() });
+    });
+}
+
+fn image_reply() -> String {
+    use base64::Engine;
+    let png = include_bytes!("../../../../rex-client/resources/icons/32x32/apps/dev.shuv.rex-rune.png");
+    format!("![sample](data:image/png;base64,{})", base64::engine::general_purpose::STANDARD.encode(png))
+}
+
+#[test]
+fn inline_image_modal_is_reachable_past_a_transcript_link() {
+    exchange("See https://example.org", &image_reply(), |rt, _, conv| {
+        let key = format!("inline-image:{}", conv.describe()["turns"][0]["parts"][0]["pictures"][0]["id"].as_str().unwrap());
+        wait("inline image", || { settle(rt); rt.find(&key).is_some() });
+        assert_eq!(rt.presented_focus_key(), Some("composer:check"));
+        for target in ["https://example.org", &key] {
+            rt.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
+            settle(rt);
+            assert_eq!(rt.presented_focus_key(), Some(target));
+        }
+        rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+        settle(rt);
+        assert!(rt.find("image-modal").is_some());
+    });
+}
+
+#[test]
+fn inline_image_modal_blocks_terminal_keys_and_tab_shortcuts() {
+    use rex_client::connection::{Connection, TerminalSender};
+    chat(&image_reply(), |rt, _, conv| {
+        let (send, recv) = flume::unbounded();
+        rt.update(|s, tx| {
+            s.rex.terms.insert("shell".into(), crate::rex::term::Term::new(Connection {
+                model: Default::default(), commands: TerminalSender::new(send, "session".into(), "shell".into()),
+                wake: flume::unbounded().1,
+            }));
+            let window = &mut s.rex.model.views.get_mut("session").unwrap().windows[0];
+            window.focused_block_id = Some("shell".into());
+            window.layers[0] = serde_json::from_value(json!({
+                "kind":"tiled", "layout":{"split":{"direction":"horizontal", "ratio":0.5,
+                    "before":{"block_id":"check"}, "after":{"block_id":"shell"}}},
+                "blocks":[{"block_id":"check"},{"block_id":"shell"}]
+            })).unwrap();
+            s.rex.toggle_settings();
+            s.rex.show("session".into(), Some("one".into()));
+            tx.blur();
+        });
+        let key = format!("inline-image:{}", conv.describe()["turns"][0]["parts"][0]["pictures"][0]["id"].as_str().unwrap());
+        wait("inline image", || { settle(rt); rt.find(&key).is_some() });
+        rt.click(&key);
+        settle(rt);
+        assert_eq!(rt.state.rex.focused().as_deref(), Some("shell"));
+        assert!(rt.find("image-modal").is_some());
+        assert!(recv.is_empty());
+        let letter = KeyEvent { key: Key::Text("x".into()), mods: Mods::default() };
+        let shortcut = KeyEvent { key: Key::Command('2'), mods: Mods { ctrl: true, ..Default::default() } };
+        rt.key(letter.clone());
+        rt.paste("ignored");
+        rt.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
+        settle(rt);
+        assert_eq!(rt.presented_focus_key(), Some("image-modal:close"));
+        rt.key(shortcut.clone());
+        settle(rt);
+        assert_eq!((recv.len(), rt.state.rex.current_tab()), (0, Some("one")));
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        settle(rt);
+        rt.key(letter);
+        settle(rt);
+        assert_eq!(recv.len(), 1);
+        rt.key(shortcut);
+        settle(rt);
+        assert!(rt.state.rex.settings_active());
     });
 }
 

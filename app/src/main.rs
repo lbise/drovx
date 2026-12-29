@@ -820,14 +820,14 @@ fn sync_agents(s: &mut State, tx: &mut Tx) -> bool {
         }
     }
     // Give the focused chat (including a recording in drovx check) the keys, but never
-    // take them back from another field or a transcript selection.
+    // interrupt a field, selection or Tab traversal through transcript links and images.
     let chat = if s.only.is_some() {
         s.shards.first().and_then(|sh| sh.chat.clone())
     } else {
         s.rex.focused().map(|b| s.rex.agent_id(&b)).filter(|b| s.agents.contains_key(b))
     };
     if let Some(block) = chat && !tx.focus_within(&format!("viewer:{block}"))
-        && !tx.focus_within("image-modal") && !tx.focused().is_some_and(|key| key.starts_with("inline-image:"))
+        && !tx.focus_within("image-modal") && !tx.focus_within("transcript-frame")
         && !agent::get(&block).is_some_and(|chat| chat.fullscreen())
         && s.rex.input_focus.is_none() && s.rex.dialog.is_none() && tx.text_selection().is_none() {
         tx.focus_when_shown(agent::composer_key(&block), false);
@@ -949,7 +949,8 @@ fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 /// Keys nothing in the window took: the keymap's direct actions; Escape closes a local tab; the
 /// rest goes to the focused pane.
 fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if s.rex.dialog.is_some() {
+    // Rune passes keys the modal didn't handle back to the window, not to Rex.
+    if s.rex.dialog.is_some() || tx.focus_within("image-modal") {
         return true;
     }
     let input = keymap::Input { event: ev, code: tx.physical_key(), base: tx.key_base() };
