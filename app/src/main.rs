@@ -61,6 +61,8 @@ pub struct State {
     pub builtins: Vec<Shard>,
     /// The Rex client's state as the `workspaces` and `tabs` shards last read it.
     rex_seen: String,
+    /// Reveal a tab on navigation, not on a status refresh while the strip is scrolled away.
+    revealed_tab: Option<(String, Option<String>, String)>,
     /// `@drovx/kit`'s source, as the shards' VMs loaded it.
     kit: std::rc::Rc<str>,
     /// The Rex client: workspaces and their panes (not connected in `drovx check`).
@@ -364,6 +366,7 @@ fn init() -> State {
         want_dark: Cell::new(dark),
         builtins: Vec::new(),
         rex_seen: String::new(),
+        revealed_tab: None,
         kit: read_kit().into(),
         rex: rex::client::Client::new(),
         background: BTreeMap::new(),
@@ -637,7 +640,12 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             Request::Apply => apply(s, Settings::read(), theme::all(), tx),
             Request::Close => s.rex.close_settings(),
             Request::UsageChanged => refresh(s, &["workspaces", "usage"]),
-            Request::Rex(action) => s.rex.act(action),
+            Request::Rex(action) => {
+                if matches!(action, rex::client::Action::ShowTab(_)) {
+                    tx.blur();
+                }
+                s.rex.act(action);
+            }
             Request::Connection(target, connect) => s.connection(&target, connect),
             Request::AcceptHostKey(target, id) => {
                 let client = if s.rex.target() == target {
@@ -651,6 +659,9 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             }
             Request::Workspace(target, action) => {
                 if s.activate(&target) {
+                    if matches!(action, rex::client::Action::ShowAgent { .. }) {
+                        tx.blur();
+                    }
                     s.rex.act(action);
                 }
             }
@@ -699,8 +710,12 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             *rex::client::SNAPSHOT.lock().unwrap() = now.clone();
             s.rex_seen = now;
             refresh(s, &["workspaces", "tabs", "settings"]);
-            if let Some(id) = s.rex.current_tab() {
-                tx.scroll_into_view_in("tabs", id);
+            let tab = s.rex.current_tab().map(|id| (s.rex.target().to_owned(), s.rex.model.selected.clone(), id.to_owned()));
+            if tab != s.revealed_tab {
+                if let Some((_, _, id)) = &tab {
+                    tx.scroll_into_view_in("tabs", id);
+                }
+                s.revealed_tab = tab;
             }
         }
     }
@@ -723,6 +738,21 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         }
         s.discover_shards(names);
         changed = true;
+    }
+    // After both Rex updates and settings reload, the warning or its open diagnostic
+    // may have lost its host. Keep queued input with that control through this commit.
+    let warning = match &s.rex.dialog {
+        Some(rex::client::Dialog::HostError { target, .. }) => Some(target.as_str()),
+        None if tx.focus_within("workspaces") => tx.focused().and_then(|key| key.strip_prefix("warning:")),
+        _ => None,
+    };
+    if s.only.is_none() && let Some(target) = warning {
+        let client = if target == s.rex.target() { Some(&s.rex) } else { s.background.get(target) };
+        if s.background.is_empty() || client.and_then(rex::client::Client::connection_error).is_none() {
+            tx.blur();
+            s.rex.return_from_warning();
+            changed = true;
+        }
     }
     // `system` mode: the view saw the OS switch appearance.
     if s.want_dark.get() != s.dark {
@@ -813,8 +843,9 @@ fn sync_agents(s: &mut State, tx: &mut Tx) -> bool {
     }
     // Off screen, a chat keeps its news for when it is shown.
     let (looks, dark, shown) = (s.looks.clone(), s.dark, s.rex.shown());
-    for (_, p) in s.agents.iter_mut().filter(|(b, _)| shown.contains(*b)) {
-        if p.conversation.news.swap(false, std::sync::atomic::Ordering::SeqCst) {
+    for (id, p) in &mut s.agents {
+        changed |= p.conversation.title_changed.swap(false, std::sync::atomic::Ordering::SeqCst);
+        if shown.contains(id) && p.conversation.news.swap(false, std::sync::atomic::Ordering::SeqCst) {
             p.shard.refresh(&looks, dark);
             changed = true;
         }
@@ -824,10 +855,11 @@ fn sync_agents(s: &mut State, tx: &mut Tx) -> bool {
     let chat = if s.only.is_some() {
         s.shards.first().and_then(|sh| sh.chat.clone())
     } else {
-        s.rex.focused().map(|b| s.rex.agent_id(&b)).filter(|b| s.agents.contains_key(b))
+        s.rex.composer_target().filter(|b| s.agents.contains_key(b))
     };
     if let Some(block) = chat && !tx.focus_within(&format!("viewer:{block}"))
         && !agent::get(&block).is_some_and(|chat| chat.fullscreen())
+        && !navigation_focused(tx)
         && s.rex.input_focus.is_none() && s.rex.dialog.is_none() && tx.text_selection().is_none() {
         tx.focus_when_shown(agent::composer_key(&block), false);
     }
@@ -842,7 +874,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let t = s.theme();
     cx.foreground(t.c("text"));
     // Rune draws all help, including chart values, with one look per window.
-    cx.help_look(rune::HelpLook::system(s.dark)
+    cx.press_on_return();
+    cx.help_look(rune::HelpLook::system(s.dark).on_focus(true)
         .fill(t.c("popover")).ink(t.c("text")).ring(1., t.c("border"))
         .font(s.settings.metadata_font()));
     if s.only.is_some() {
@@ -854,12 +887,14 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             let split = chat.beside(body, s, w, h, cx.env().scale);
             let panel = panel.child(split).children(chat.overlay(s, (w, h), cx.env().scale));
             links::window(panel.preserve_focus_on_press(true).on_background_press_tx(nodes::finish_picker_click), s)
+        } else if let Some(dialog) = &s.rex.dialog {
+            panel.child(body).child(rex::client::dialog(s, dialog))
         } else {
             panel.child(body)
         };
     }
     let body = rex::client::view(s, cx);
-    // A paste no text field takes goes to the focused pane.
+    // A paste no text field takes goes to the pane only while it owns the keys.
     // The window's focus says whether the tab on screen is seen (agent status: Done until seen).
     let mut window = frame::wrap(body, s, own_frame(), cx);
     if let Some(dialog) = &s.rex.dialog {
@@ -870,8 +905,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         window = window.child(viewer);
     }
     links::window(window, s)
-        .on_paste(|s: &mut State, text: &str, _: &mut Tx| {
-            if s.rex.dialog.is_none() {
+        .on_paste(|s: &mut State, text: &str, tx: &mut Tx| {
+            if s.rex.dialog.is_none() && !navigation_focused(tx) {
                 s.rex.paste(text);
             }
         })
@@ -881,6 +916,10 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             }
             s.rex.window_focus(focused)
         })
+}
+
+fn navigation_focused(tx: &Tx) -> bool {
+    tx.focus_within("workspaces") || tx.focus_within("tabs")
 }
 
 fn focused_chat(s: &State) -> Option<std::sync::Arc<agent::Conversation>> {
@@ -922,8 +961,10 @@ fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         s.leader = false;
         if s.keymap.is_leader(&input) {
-            // The leader twice: the pane gets the leader.
-            s.rex.key(ev, None, tx);
+            // The leader twice sends it through only if the pane owns the keys.
+            if !navigation_focused(tx) {
+                s.rex.key(ev, None, tx);
+            }
         } else if let Some(action) = s.keymap.after_leader(&input) {
             s.rex.key(ev, Some(action), tx);
         }
@@ -935,8 +976,8 @@ fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     // Tab and workspace shortcuts work from the chat composer too.
-    use keymap::Action::{GoTab, NextTab, PreviousTab, RenameWorkspace, Settings, Shard, Usage};
-    if let Some(action @ (GoTab(_) | NextTab | PreviousTab | RenameWorkspace | Settings | Shard(_) | Usage)) = s.keymap.action(&input) {
+    use keymap::Action::{FocusWorkspaces, GoTab, NextTab, PreviousTab, RenameWorkspace, Settings, Shard, Usage};
+    if let Some(action @ (FocusWorkspaces | GoTab(_) | NextTab | PreviousTab | RenameWorkspace | Settings | Shard(_) | Usage)) = s.keymap.action(&input) {
         return s.rex.key(ev, Some(action), tx);
     }
     false
@@ -945,12 +986,27 @@ fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 /// Keys nothing in the window took: the keymap's direct actions; Escape closes a local tab; the
 /// rest goes to the focused pane.
 fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if s.rex.dialog.is_some() {
+    if let Some(dialog) = &s.rex.dialog {
+        if matches!(dialog, rex::client::Dialog::HostError { .. }) {
+            match ev.key {
+                rune::Key::PageDown => tx.scroll_page("diagnostic", 1),
+                rune::Key::PageUp => tx.scroll_page("diagnostic", -1),
+                _ => {}
+            }
+        }
         return true;
     }
     let input = keymap::Input { event: ev, code: tx.physical_key(), base: tx.key_base() };
     match s.keymap.action(&input) {
         Some(action) => s.rex.key(ev, Some(action), tx),
+        // Rune handles button activation and traversal first. Don't split the remaining
+        // keystrokes between the focused button and the terminal behind it.
+        None if navigation_focused(tx) => {
+            if ev.key == rune::Key::Escape {
+                tx.blur();
+            }
+            true
+        }
         None if ev.key == rune::Key::Escape && s.rex.local_active() => {
             s.rex.close_pane(None);
             true

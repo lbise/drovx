@@ -32,21 +32,31 @@ async fn navigation_correlates_success_and_failure_without_extra_attaches() {
         reply(&mut ws, &request, 1, boot).await;
         let background = prefetched(&mut ws, "other").await;
         reply(&mut ws, &background, 1, view_of("other")).await;
-        // Same-session navigation focuses on the server without reattaching.
-        let focus = recv(&mut ws).await;
-        assert_eq!(focus["method"], "session.focus_window");
-        assert_eq!(focus["payload"]["window_id"], "w");
-        reply(&mut ws, &focus, 2, json!({})).await;
-        let view = recv(&mut ws).await;
-        assert_eq!(view["method"], "session.view");
-        reply(
-            &mut ws,
-            &view,
-            3,
-            json!({"revision":3,"session_id":SESSION,
-            "active_window_id":"w","windows":[{"window_id":"w","layers":[]}]}),
-        )
-        .await;
+        // A tab acknowledgement is not pane confirmation. Even a successful pane
+        // request can leave another block focused in the refreshed view.
+        for (seq, method, key, target, focused) in [
+            (2, "session.focus_window", "window_id", "w", "a"),
+            (4, "session.focus_block", "block_id", "b", "a"),
+            (6, "session.focus_window", "window_id", "w", "a"),
+            (8, "session.focus_block", "block_id", "b", "b"),
+        ] {
+            let focus = recv(&mut ws).await;
+            assert_eq!(focus["method"], method);
+            assert_eq!(focus["payload"]["session_id"], SESSION);
+            assert_eq!(focus["payload"][key], target);
+            reply(&mut ws, &focus, seq, json!({})).await;
+            let view = recv(&mut ws).await;
+            assert_eq!(view["method"], "session.view");
+            reply(
+                &mut ws,
+                &view,
+                seq + 1,
+                json!({"revision":seq + 1,"session_id":SESSION,
+                "active_window_id":"w","windows":[{"window_id":"w","focused_block_id":focused,
+                "layers":[{"kind":"tiled","blocks":[{"block_id":"a"},{"block_id":"b"}]}]}]}),
+            )
+            .await;
+        }
 
         // A failed focus has its own id, not a generic sticky-notice signal.
         let focus = recv(&mut ws).await;
@@ -64,8 +74,8 @@ async fn navigation_correlates_success_and_failure_without_extra_attaches() {
         reply(
             &mut ws,
             &attach,
-            4,
-            json!({"client_id":"client:test","view":{"revision":4,"session_id":"other",
+            10,
+            json!({"client_id":"client:test","view":{"revision":10,"session_id":"other",
             "active_window_id":"other-w","windows":[{"window_id":"other-w","layers":[]}]}}),
         )
         .await;
@@ -76,9 +86,10 @@ async fn navigation_correlates_success_and_failure_without_extra_attaches() {
     until(&host, |m| m.views.contains_key("other")).await;
     host.model.lock().unwrap().notice = Some("Upload failed".into());
     for (id, session, window, expected) in [
-        (1, SESSION, Some("w"), true),
-        (2, SESSION, Some("closed"), false),
-        (3, "other", None, true),
+        (1, SESSION, Some("w"), false),
+        (2, SESSION, Some("w"), true),
+        (3, SESSION, Some("closed"), false),
+        (4, "other", None, true),
     ] {
         host.commands
             .send(HostCommand::Navigate {
@@ -86,6 +97,7 @@ async fn navigation_correlates_success_and_failure_without_extra_attaches() {
                 deadline: Instant::now() + Duration::from_secs(30),
                 session: session.into(),
                 window: window.map(str::to_owned),
+                block: window.map(|_| "b".into()),
             })
             .unwrap();
         assert_eq!(navigation_result(&host, id).await, expected);
@@ -140,6 +152,7 @@ async fn expired_queued_navigation_never_reaches_the_server() {
             deadline,
             session: "other".into(),
             window: Some("w".into()),
+            block: Some("b".into()),
         })
         .unwrap();
     tokio::time::sleep_until(deadline.into()).await;
@@ -176,6 +189,7 @@ async fn selecting_the_current_session_clears_a_sticky_notice() {
             deadline: Instant::now() + Duration::from_secs(30),
             session: SESSION.into(),
             window: None,
+            block: None,
         })
         .unwrap();
     assert!(navigation_result(&host, 23).await);
@@ -196,6 +210,7 @@ async fn disconnected_navigation_is_failed_by_id_not_replayed() {
             deadline: Instant::now() + Duration::from_secs(30),
             session: SESSION.into(),
             window: Some("w".into()),
+            block: Some("b".into()),
         })
         .unwrap();
     assert!(!navigation_result(&host, 17).await);

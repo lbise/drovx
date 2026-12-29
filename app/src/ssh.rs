@@ -85,6 +85,9 @@ enum Request {
     Skills(crate::skills::Op, rune_psychoscript::Completer),
 }
 
+pub const CONNECTING: &str = "Connecting over SSH…";
+pub const CHECKING_HOST_KEY: &str = "Checking SSH host key…";
+
 pub enum Update {
     HostKey(Result<Prompt, String>),
     Status(String, Option<HashMap<String, String>>),
@@ -148,7 +151,7 @@ impl Tunnel {
                     match request {
                         Ok(Request::Accept) => {
                             if let Some(key) = offer.take() {
-                                send(Update::Status("Checking SSH host key…".into(), None));
+                                send(Update::Status(CHECKING_HOST_KEY.into(), None));
                                 match host_key::trust(&key) {
                                     Ok(()) => break,
                                     Err(e) => send(Update::HostKey(Err(e))),
@@ -170,7 +173,7 @@ impl Tunnel {
             requests,
             updates,
             agents: HashSet::new(),
-            status: "Connecting over SSH…".into(),
+            status: CONNECTING.into(),
             blocked: false,
             prompt: None,
         })

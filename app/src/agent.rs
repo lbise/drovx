@@ -703,6 +703,8 @@ pub struct Conversation {
     closed: AtomicBool,
     /// Set when the view changed, for the UI thread (which redraws the chat).
     pub news: AtomicBool,
+    /// Offscreen chats keep their news until shown, but the sidebar is always visible.
+    pub title_changed: AtomicBool,
     /// The conversation the pane is on and its folder, as last kept on disk.
     whereabouts: Mutex<Option<(Option<String>, String)>>,
 }
@@ -764,6 +766,7 @@ impl Conversation {
             requests: AtomicI64::new(100),
             closed: AtomicBool::new(false),
             news: AtomicBool::new(true),
+            title_changed: AtomicBool::new(false),
             whereabouts: Mutex::new(if recorded { None } else { read_whereabouts(id) }),
         }
     }
@@ -1312,10 +1315,14 @@ impl Conversation {
             }
             if let Ok(msg) = serde_json::from_slice::<Value>(&buf) {
                 let mut v = self.view.lock().unwrap();
+                let title = v.chat.as_ref().map(|c| c.title.clone());
                 if let Next::Subscribe(chat) = v.take(&msg, &self.client_id)
                     && let Some(tx) = self.out.lock().unwrap().as_ref()
                 {
                     let _ = tx.send(request(2, "subscribe", json!({ "channel": chat })));
+                }
+                if title.as_ref() != v.chat.as_ref().map(|c| &c.title) {
+                    self.title_changed.store(true, Ordering::SeqCst);
                 }
                 self.remember(&v);
                 if v.chat.is_some() && !v.connected {

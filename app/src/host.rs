@@ -293,6 +293,18 @@ fn install_app(host: &mut Host<'_>) -> JsResult<()> {
         Ok(Val::UNDEFINED)
     };
     let show_workspace = ctx.new_local_fn("showWorkspace", move |ctx, args| workspace(ctx.as_str(args.get(1)), Action::ShowWorkspace(id(ctx, args.get(0), "showWorkspace")?)));
+    let show_agent = ctx.new_local_fn("showAgent", move |ctx, args| {
+        let session = id(ctx, args.get(0), "showAgent")?;
+        let window = id(ctx, args.get(1), "showAgent")?;
+        let block = id(ctx, args.get(2), "showAgent")?;
+        let target = id(ctx, args.get(3), "showAgent")?;
+        workspace(Some(target), Action::ShowAgent { session, window, block })
+    });
+    let host_error = ctx.new_local_fn("hostError", move |ctx, args| {
+        let target = id(ctx, args.get(0), "hostError")?;
+        let message = id(ctx, args.get(1), "hostError")?;
+        ask(Action::HostError { target, message })
+    });
     let show_tab = ctx.new_local_fn("showTab", move |ctx, args| ask(Action::ShowTab(id(ctx, args.get(0), "showTab")?)));
     let rename_workspace = ctx.new_local_fn("renameWorkspace", move |ctx, args| ask(Action::RenameWorkspace(id(ctx, args.get(0), "renameWorkspace")?)));
     let close_workspace = ctx.new_local_fn("closeWorkspace", move |ctx, args| ask(Action::CloseWorkspace(id(ctx, args.get(0), "closeWorkspace")?)));
@@ -315,6 +327,7 @@ fn install_app(host: &mut Host<'_>) -> JsResult<()> {
     for (name, f) in [
         ("settings", settings), ("skills", skills), ("themes", themes), ("fonts", fonts), ("set", set), ("close", close), ("copy", copy), ("scrollToBottom", scroll_to_bottom), ("scrollCenter", scroll_center), ("rex", rex),
         ("keys", keys), ("recordKey", record_key), ("unbindKey", unbind_key), ("resetKey", reset_key),
+        ("showAgent", show_agent), ("hostError", host_error),
         ("connection", connection), ("acceptHostKey", accept_host_key), ("showWorkspace", show_workspace), ("showTab", show_tab), ("newWorkspace", new_workspace), ("newTab", new_tab), ("renameWorkspace", rename_workspace), ("closeWorkspace", close_workspace),
         ("closeTab", close_tab), ("shard", shard), ("usage", usage), ("refreshUsage", refresh_usage),
     ] {

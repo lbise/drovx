@@ -60,8 +60,11 @@ fn tab_only_overrules_both_requested_and_saved_pins() {
     }
 }
 
-fn window() -> Runtime<State> {
-    let size = (1280., 700.);
+pub(super) fn window() -> Runtime<State> {
+    window_at((1280., 700.))
+}
+
+pub(super) fn window_at(size: (f32, f32)) -> Runtime<State> {
     let spec = AppSpec {
         poll: Some(poll), on_key: Some(on_key),
         ..AppSpec::new("Test", size, init, view)
@@ -71,16 +74,16 @@ fn window() -> Runtime<State> {
     rt
 }
 
-fn settle(rt: &mut Runtime<State>) {
+pub(super) fn settle(rt: &mut Runtime<State>) {
     for _ in 0..12 { rt.frame(0.05); }
 }
 
-fn press(rt: &mut Runtime<State>, key: Key) {
+pub(super) fn press(rt: &mut Runtime<State>, key: Key) {
     rt.key(KeyEvent { key, mods: Mods::default() });
     settle(rt);
 }
 
-fn leader(rt: &mut Runtime<State>, key: &str) {
+pub(super) fn leader(rt: &mut Runtime<State>, key: &str) {
     rt.key(KeyEvent { key: Key::Command(' '), mods: Mods { ctrl: true, ..Mods::default() } });
     press(rt, Key::Text(key.into()));
 }
@@ -479,6 +482,14 @@ fn ssh_host_key_confirmation_is_bound_to_the_displayed_offer() {
     click(&mut rt, "connect-lab");
     wait(&mut rt, &prompt);
     assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some(FP)));
+    // Inspecting a sidebar warning must not confirm or dismiss the Settings offer.
+    click(&mut rt, "warning:lab");
+    assert!(matches!(
+        &rt.state.rex.dialog,
+        Some(rex::client::Dialog::HostError { target, message }) if target == "lab" && message.contains("Settings")
+    ));
+    press(&mut rt, Key::Escape);
+    assert!(prompt(&rt) && !known.exists());
     let stale = rt.state.background["lab"]
         .remote
         .as_ref()
@@ -522,7 +533,179 @@ fn ssh_host_key_confirmation_is_bound_to_the_displayed_offer() {
         })
     });
     assert!(!prompt(&rt));
+    click(&mut rt, "warning:lab");
+    assert!(matches!(
+        &rt.state.rex.dialog,
+        Some(rex::client::Dialog::HostError { message, .. }) if message.contains("SHA256:replacement") && message.contains("Possible attack")
+    ));
     assert_eq!(fs::read_to_string(known).unwrap(), record);
+}
+
+fn sidebar_split() -> (Runtime<State>, String, String) {
+    let mut rt = window();
+    rt.update(|s, _| {
+        s.settings.hosts = ssh::hosts(&json!([{"target":"lab"}])).unwrap();
+        let mut c = rex::client::Client::new();
+        c.remote = Some(ssh::Tunnel::stub(s.settings.hosts[0].clone()));
+        let m = &mut c.model;
+        m.connected = true;
+        m.selected = Some("dev".into());
+        m.sessions = serde_json::from_value(json!([{"session_id":"dev","label":"Dev"}])).unwrap();
+        m.views.insert("dev".into(), serde_json::from_value(json!({
+            "revision":1, "active_window_id":"other", "windows":[{"window_id":"other"},
+                {"window_id":"split", "focused_block_id":"a", "layers":[{"kind":"tiled",
+                 "layout":{"split":{"direction":"horizontal","ratio":0.5,"before":{"block_id":"a"},"after":{"block_id":"b"}}},
+                 "blocks":[{"block_id":"a"},{"block_id":"b"}]}]}]
+        })).unwrap());
+        for block in ["a", "b"] {
+            let id = c.agent_id(block);
+            let conversation = agent::Conversation::recorded(&id, include_str!("../tests/fixtures/conversation.jsonl")).unwrap();
+            let dir = shard::dir(&s.root, shard::CHAT);
+            let shard = Shard::open_for(shard::CHAT, Some(&id), &dir, &s.log_dir, &s.looks, &s.settings, s.dark, &s.kit);
+            s.agents.insert(id, AgentPane { target: "lab".into(), block: block.into(), conversation, shard });
+        }
+        s.background.insert("lab".into(), c);
+    });
+    settle(&mut rt);
+    rt.click("agent:lab:b");
+    settle(&mut rt);
+    assert_eq!(rt.state.rex.target(), "lab");
+    let a = agent::composer_key(&rt.state.rex.agent_id("a"));
+    let b = agent::composer_key(&rt.state.rex.agent_id("b"));
+    // A tab update and an unrelated notice can arrive before pane confirmation.
+    rt.update(|s, _| {
+        s.rex.model.views.get_mut("dev").unwrap().active_window_id = Some("split".into());
+        s.rex.model.notice = Some("Unrelated failure".into());
+        s.rex.invalidate();
+    });
+    settle(&mut rt);
+    assert_eq!(rt.state.rex.focused().as_deref(), Some("a"));
+    assert!(rt.find(&a).is_some() && rt.find(&b).is_some());
+    (rt, a, b)
+}
+
+#[test]
+fn sidebar_settings_does_not_cancel_a_pending_split_visit() {
+    if !isolated() { return; }
+    let (mut rt, a, b) = sidebar_split();
+    for (id, accepted) in [(1, false), (2, true)] {
+        if id == 2 {
+            rt.click("agent:lab:b");
+            settle(&mut rt);
+        }
+        for open in [true, false] {
+            rt.key(KeyEvent { key: Key::Command(','), mods: Mods { ctrl: true, ..Mods::default() } });
+            settle(&mut rt);
+            assert_eq!(rt.state.rex.settings_active(), open);
+        }
+        rt.update(|s, _| {
+            if accepted {
+                s.rex.model.views.get_mut("dev").unwrap().windows[1].focused_block_id = Some("b".into());
+            }
+            s.rex.model.navigation_result = Some((id, accepted));
+            s.rex.invalidate();
+        });
+        settle(&mut rt);
+        if !accepted { assert_eq!(rt.state.rex.input_focus.as_ref(), Some(&a)); }
+    }
+    assert_eq!(rt.state.rex.focused().as_deref(), Some("b"));
+    press(&mut rt, Key::Text("private".into()));
+    assert_eq!(crate::nodes::edit(&mut rt.state, &a).text, "");
+    assert_eq!(crate::nodes::edit(&mut rt.state, &b).text, "private");
+}
+
+#[test]
+fn sidebar_return_by_tab_number_waits_for_both_visits() {
+    if !isolated() { return; }
+    let (mut rt, a, b) = sidebar_split();
+    // Start with A focused in an already visible split.
+    rt.update(|s, _| { s.rex.model.navigation_result = Some((1, false)); s.rex.invalidate(); });
+    settle(&mut rt);
+    assert_eq!(rt.state.rex.input_focus.as_ref(), Some(&a));
+    rt.click("agent:lab:b");
+    settle(&mut rt);
+    for key in [',', '2'] {
+        rt.key(KeyEvent { key: Key::Command(key), mods: Mods { ctrl: true, ..Mods::default() } });
+        settle(&mut rt);
+        assert_eq!(rt.state.rex.settings_active(), key == ',');
+    }
+    let mut between = None;
+    for id in [2, 3] {
+        rt.update(|s, _| {
+            s.rex.model.views.get_mut("dev").unwrap().windows[1].focused_block_id = Some("b".into());
+            s.rex.model.navigation_result = Some((id, true));
+            s.rex.invalidate();
+        });
+        settle(&mut rt);
+        if id == 2 { between = rt.state.rex.input_focus.clone(); }
+    }
+    assert_eq!(rt.state.rex.focused().as_deref(), Some("b"));
+    press(&mut rt, Key::Text("private".into()));
+    assert_eq!(crate::nodes::edit(&mut rt.state, &a).text, "");
+    assert_eq!(crate::nodes::edit(&mut rt.state, &b).text, "private");
+    assert_eq!(between, None);
+}
+
+#[test]
+fn sidebar_hands_typing_to_the_selected_chat_after_separate_tab_and_pane_updates() {
+    if !isolated() { return; }
+    let (mut rt, a, b) = sidebar_split();
+    let intermediate = rt.state.rex.input_focus.clone();
+    rt.update(|s, _| {
+        s.rex.model.views.get_mut("dev").unwrap().windows[1].focused_block_id = Some("b".into());
+        s.rex.model.navigation_result = Some((1, true));
+        s.rex.invalidate();
+    });
+    settle(&mut rt);
+    assert_eq!(rt.state.rex.focused().as_deref(), Some("b"));
+    press(&mut rt, Key::Text("private".into()));
+    assert_eq!(crate::nodes::edit(&mut rt.state, &a).text, "");
+    assert_eq!(crate::nodes::edit(&mut rt.state, &b).text, "private");
+    assert_ne!(intermediate.as_ref(), Some(&a));
+    assert_eq!(rt.state.rex.input_focus.as_ref(), Some(&b));
+
+    // A later rejected switch must not leave ordinary composer focus suspended.
+    rt.click("agent:lab:a");
+    settle(&mut rt);
+    rt.update(|s, _| {
+        s.rex.model.navigation_result = Some((2, false));
+        s.rex.invalidate();
+    });
+    settle(&mut rt);
+    assert_eq!(rt.state.rex.input_focus.as_ref(), Some(&b));
+
+    // Closing a warning hands the keyboard back to its button, not the drafted chat.
+    rt.update(|s, _| {
+        let local = s.background.get_mut("").unwrap();
+        local.model.status = "Disconnected · unavailable".into();
+        local.invalidate();
+    });
+    settle(&mut rt);
+    leader(&mut rt, "f");
+    let warning = |rt: &Runtime<State>| rt.elements().iter().any(|e| e.focused && e.key.as_deref() == Some("warning:"));
+    assert!(warning(&rt));
+    press(&mut rt, Key::Enter);
+    assert!(rt.presented("host-error").is_some());
+    press(&mut rt, Key::Escape);
+    assert!(warning(&rt), "composer took focus: {:?}", rt.state.rex.input_focus);
+    press(&mut rt, Key::Enter);
+    assert!(rt.presented("host-error").is_some());
+    assert_eq!(crate::nodes::edit(&mut rt.state, &b).text, "private");
+
+    // The user pressed Copy, but the host recovers before Rune drains that key.
+    rt.use_clipboard(&rune::clipboard::memory());
+    assert!(rt.elements().iter().any(|e| e.focused && e.key.as_deref() == Some("Copy")));
+    rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+    let local = rt.state.background.get_mut("").unwrap();
+    local.model.connected = true;
+    local.model.status.clear();
+    local.invalidate();
+    settle(&mut rt);
+    assert!(rt.presented("host-error").is_none() && rt.presented("warning:").is_none());
+    assert!(!shard::CHECK_LOG.lock().unwrap().iter().any(|line| line.contains("private")), "draft submitted on recovery");
+    assert_eq!(rt.state.rex.input_focus.as_ref(), Some(&b));
+    press(&mut rt, Key::Text("!".into()));
+    assert_eq!(crate::nodes::edit(&mut rt.state, &b).text, "private!");
 }
 
 #[test]

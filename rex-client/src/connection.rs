@@ -438,6 +438,8 @@ pub struct HostModel {
     pub terminals: HashMap<String, Connection>,
     /// Each terminal block's OSC 7501 records, by record id (empty for the root record).
     pub activity: HashMap<String, BTreeMap<String, StatusRecord>>,
+    /// Also read initial process and title for inactive sessions (the workspace sidebar).
+    pub background_programs: bool,
     /// Each terminal block's foreground program, when the server named one.
     pub programs: HashMap<String, String>,
     /// The executable behind each block's foreground program (a script's interpreter), for
@@ -838,13 +840,14 @@ pub enum HostCommand {
     /// Read the session list and the selected session's layout again, on request. Read-only:
     /// nothing is attached, created or closed.
     RefreshSessions,
-    /// Select a session and optionally focus a window as one correlated navigation.
+    /// Select a session and optionally focus a window and its pane as one navigation.
     Navigate {
         id: u64,
         /// The UI's deadline, including time spent queued behind other commands.
         deadline: Instant,
         session: String,
         window: Option<String>,
+        block: Option<String>,
     },
     /// The sessions whose views to load in the background, for listing their tabs; empty
     /// stops loading.
@@ -951,8 +954,9 @@ struct ControlState {
     view_seq: HashMap<String, u64>,
     /// Sessions attached on this control connection (via `session.bootstrap` or `session.attach`).
     attached: HashSet<String>,
-    /// Blocks whose title and initial process metadata were asked for.
+    /// First foreground metadata lookup. A best-effort sweep must not suppress it.
     queried: HashSet<String>,
+    background_queried: HashSet<String>,
     status_queried: HashSet<String>,
     status_failed: HashSet<String>,
     /// The order of what each block reports besides its layout, by block.
@@ -1047,6 +1051,7 @@ impl ControlState {
 
     fn forget_block(&mut self, block: &str) {
         self.queried.remove(block);
+        self.background_queried.remove(block);
         self.status_queried.remove(block);
         self.status_failed.remove(block);
         self.report_seqs.remove(block);
@@ -2205,6 +2210,7 @@ async fn handle_event(
                     });
                     for block in &forget {
                         state.queried.remove(block);
+                        state.background_queried.remove(block);
                         state.status_queried.remove(block);
                         state.status_failed.remove(block);
                         sweep.cancel_block(block);
@@ -2697,6 +2703,7 @@ async fn run_host(
                 let room = !exclusive && out < status_sweep::IN_FLIGHT;
                 let due = match &next {
                     Some(status_sweep::Work::Status(..)) => room.then(Instant::now),
+                    Some(status_sweep::Work::Metadata(..)) => (out + 2 <= status_sweep::IN_FLIGHT).then(Instant::now),
                     Some(status_sweep::Work::View(_)) => {
                         (room && !prefetch.in_flight()).then(Instant::now)
                     }
@@ -2754,7 +2761,12 @@ async fn run_host(
                         match next {
                             Some(status_sweep::Work::Status(session, block)) => {
                                 state.status_queried.insert(block.clone());
-                                sweep.start(&mut control, session, block).await?;
+                                sweep.start(&mut control, session, block, "program_status").await?;
+                            }
+                            Some(status_sweep::Work::Metadata(session, block)) => {
+                                state.background_queried.insert(block.clone());
+                                sweep.start(&mut control, session.clone(), block.clone(), "title").await?;
+                                sweep.start(&mut control, session, block, "process").await?;
                             }
                             work => {
                                 let id = match work {
@@ -2795,8 +2807,8 @@ async fn run_host(
                             }
                         }
                     }
-                    (session, block, reply) = sweep.finished(), if !exclusive && sweep.in_flight() > 0 => {
-                        status_sweep::record(shared, &mut state, &session, &block, reply);
+                    (session, block, name, reply) = sweep.finished(), if !exclusive && sweep.in_flight() > 0 => {
+                        batch::record(shared, &mut state, &session, &block, name, reply);
                     }
                     finished = state.ports_reads.finished(), if !exclusive && state.ports_reads.in_flight() > 0 => {
                         ports::record_reply(shared, &mut state, finished);
@@ -3221,8 +3233,8 @@ async fn run_host(
                             &mut theme,
                         )
                         .await;
-                        if let Some(id) = navigation {
-                            shared.update(|m| m.navigation_result = Some((id, outcome.is_ok())));
+                        if let Some(id) = navigation && outcome.is_err() {
+                            shared.update(|m| m.navigation_result = Some((id, false)));
                         }
                         let effect = match outcome {
                             Ok(effect) => effect,
@@ -3900,7 +3912,11 @@ async fn handle_command(
             });
         }
         HostCommand::Navigate {
-            session, window, ..
+            id,
+            deadline,
+            session,
+            window,
+            block,
         } => {
             let selected = shared.model.lock().expect("host model").selected.clone();
             let api19 = control.welcome().api_revision >= FOCUS_HISTORY_MIN_API_REVISION;
@@ -3921,13 +3937,39 @@ async fn handle_command(
                 .await?;
                 refresh(control, shared, state, sweep, &session).await?;
             }
+            if let Some(block) = &block {
+                // The tab round trip can outlive the request or the pane it named.
+                let tab = shared
+                    .model
+                    .lock()
+                    .expect("host model")
+                    .window_with_block(&session, block);
+                if Instant::now() >= deadline || tab.is_none() || tab != window {
+                    shared.update(|m| {
+                        m.navigation_result = Some((id, false));
+                        m.notice = Some("Navigation expired or the pane moved. Try again.".into());
+                    });
+                    return Ok(CommandEffect::Full);
+                }
+                request(
+                    control,
+                    "session.focus_block",
+                    json!({"session_id":session,"block_id":block}),
+                )
+                .await?;
+                refresh_for_event(control, shared, state, sweep, &session).await?;
+            }
             shared.update(|m| {
                 m.background_views.remove(&session);
                 if let Some(window) = &window {
                     m.choose_tab(&session, window);
                 }
                 m.selected = Some(session);
-                m.notice = None;
+                let reached = block.as_deref().is_none_or(|b| {
+                    m.focused() == Some(b) && m.window().is_some_and(|w| w.window_id == window)
+                });
+                m.navigation_result = Some((id, reached));
+                m.notice = (!reached).then(|| "The pane did not take focus. Try again.".into());
             });
         }
         HostCommand::Select(id) => {

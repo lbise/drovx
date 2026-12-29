@@ -79,17 +79,13 @@ fn bar(s: &State, own_frame: bool, maximized: bool, cx: &mut Cx<State>) -> El {
         .border_sides([0., 0., 1., 0.], t.c("border"))
         .child(
             row()
-                .pl(14.)
-                .pr(10.)
-                .gap(6.)
-                .items_center()
-                .child(text("drovx").font(rune::TextStyle::new((s.settings.font_size * 0.8).round(), 600.)).color(icon))
-                // The build's `git describe` (set by `scripts/install.sh`), else the crate version.
-                .child(
-                    text(option_env!("DROVX_BUILD").map(str::to_owned).unwrap_or_else(|| format!("v{} dev", env!("CARGO_PKG_VERSION"))))
-                        .font(rune::TextStyle::new((s.settings.font_size * 0.7).round(), 400.))
-                        .color(t.c("dim")),
-                ),
+                .key("brand")
+                .w(crate::rex::client::sidebar_width(s, cx)).h_full().clip_soft(0.)
+                .pl(16.).gap(6.).items_center()
+                .border_sides([0., 1., 0., 0.], t.c("border"))
+                .help(format!("drovx {}", crate::version()))
+                .child(rune::icon(crate::icons::get("drop-half-bottom", "fill").expect("bundled icon"), 20.).color(t.c("accent")))
+                .child(text("drovx").font(rune::TextStyle::new(s.settings.font_size, 600.)).color(t.c("text"))),
         )
         .child(crate::rex::client::tabs(s, cx))
         .child(gear);
