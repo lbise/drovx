@@ -845,12 +845,14 @@ function setupCard(st) {
         ui.text(trust.machine ? `Bring agent panes back after a Rex restart on ${trust.machine}?` : "Bring agent panes back after a Rex restart?",
           { size: kit.size.md, weight: "semibold", color: "text", grow: 1, minW: 0, wrap: true }),
       ]),
-      ui.text(`When Rex restarts, it starts a pane's program again only if its configuration trusts it. This line, added to ${trust.file}, lets Rex start drovx's agent host again in each agent pane, on its conversation. drovx asks once.`,
+      ui.text(trust.retry
+        ? `The line is already in ${trust.file}, but Rex could not reload it. Retry checks the rule and reloads Rex without writing again.`
+        : `When Rex restarts, it starts a pane's program again only if its configuration trusts it. This line, added to ${trust.file}, lets Rex start drovx's agent host again in each agent pane, on its conversation. drovx asks once.`,
         { key: "what", size: kit.size.sm, color: "muted", w: "full", wrap: true, selectable: true }),
       ui.markdown("```lua\n" + trust.line + "\n```", { key: "line" }),
       ui.row({ key: "actions", w: "full", gap: 8, justify: "end" }, [
         kit.button("No, thanks", () => { refused = chat.trustRule(false, trust.id); }, { key: "trust-no", disabled: trust.busy }),
-        kit.button("Add the line", () => { refused = chat.trustRule(true, trust.id); }, { key: "trust-yes", tone: "primary", busy: trust.busy }),
+        kit.button(trust.retry ? "Retry reload" : "Add the line", () => { refused = chat.trustRule(true, trust.id); }, { key: "trust-yes", tone: "primary", busy: trust.busy }),
       ]),
     ]),
   ]);

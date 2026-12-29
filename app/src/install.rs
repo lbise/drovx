@@ -77,7 +77,7 @@ pub fn answer(yes: bool) -> Result<(), String> {
         return Ok(());
     }
     let m = Local::default();
-    add_trust(&m, &o.file, &o.host)?;
+    prepare_reload(&m, &o, false)?;
     reload(&m, None)?;
     *OFFER.lock().unwrap() = None;
     Ok(())
@@ -162,10 +162,9 @@ pub fn install(m: &dyn Machine, carried: &Path) -> Result<String, String> {
 
 /// Whether Rex brings agent panes back after a restart: a trust rule names the host's command.
 #[derive(Debug, PartialEq)]
-pub enum Trust {
-    Trusted,
-    /// No rule names it; `file` is the Rex configuration to add one to.
-    Missing { file: String },
+pub struct Trust {
+    pub file: String,
+    pub trusted: bool,
 }
 
 /// The `init.lua` line that lets Rex run the host at `host` again after a restart, on the
@@ -186,29 +185,79 @@ pub fn trust(m: &dyn Machine, host: &str) -> Result<Trust, String> {
     let rules = check["resume_rules"]
         .as_array()
         .ok_or("rex config check reports no resume rules")?;
-    if rules.iter().any(|r| r["rule"]["command"] == want) {
-        return Ok(Trust::Trusted);
-    }
+    let trusted = rules.iter().any(|r| r["rule"]["command"] == want);
     let file = check["path"]
         .as_str()
         .filter(|s| s.starts_with('/') && !s.chars().any(char::is_control))
         .ok_or("rex config check names no absolute init.lua path")?;
-    Ok(Trust::Missing { file: file.to_owned() })
+    Ok(Trust {
+        file: file.to_owned(),
+        trusted,
+    })
 }
 
-/// Adds the trust rule for the host at `host` to Rex's configuration `file`, unless one is in
-/// force already. Rex applies it once it reads the file again ([`reload`]).
-pub fn add_trust(m: &dyn Machine, file: &str, host: &str) -> Result<(), String> {
-    match trust(m, host)? {
-        Trust::Trusted => return Ok(()),
-        Trust::Missing { file: now } if now != file => {
-            return Err("Rex's configuration path changed. Review the new file first.".into());
-        }
-        Trust::Missing { .. } => {}
+/// Never open the reviewed name for writing. Pin its directory, check a private copy with
+/// Rex, then rename within the directory. `mv -T` cannot follow a replacement link.
+const PREPARE_RELOAD: &str = r#"set -eu
+    umask 077
+    changed() { echo "Rex configuration changed or is not a regular file. Check $1" >&2; exit 1; }
+    cd -P /
+    rest=${1#/}; dir=
+    while [ "${rest#*/}" != "$rest" ]; do
+        part=${rest%%/*}; rest=${rest#*/}; dir=$dir/$part
+        if [ "$2" = add ] && [ ! -e "./$part" ]; then mkdir "./$part"; fi
+        cd -P "./$part"
+        [ "$(pwd -P)" = "$dir" ] || changed "$1"
+    done
+    name=./$rest
+    [ ! -L "$name" ] || changed "$1"
+    if [ "$2" = verify ]; then [ -f "$name" ] || changed "$1"; exit 0; fi
+
+    tmp=$(mktemp -d ./.drovx-rex.XXXXXXXX)
+    trap 'rm -f "$tmp/init.lua"; rmdir "$tmp"' EXIT
+    stamp() { LC_ALL=C stat -c '%d:%i:%f:%s:%z' "$1"; }
+    old=
+    if [ -e "$name" ]; then
+        [ -f "$name" ] && [ -w "$name" ] || changed "$1"
+        old=$(stamp "$name")
+        cp -P --preserve=mode,ownership,xattr "$name" "$tmp/init.lua"
+        [ ! -L "$tmp/init.lua" ] && [ -f "$tmp/init.lua" ] || changed "$1"
+    fi
+    cat >> "$tmp/init.lua"
+    candidate=$(stamp "$tmp/init.lua")
+    PATH="$PATH:$HOME/.local/bin" rex config check "$tmp/init.lua" >/dev/null || {
+        echo 'Rex rejected the proposed configuration. The original file was not changed.' >&2; exit 1
     }
-    let lines = format!("\n-- drovx: after a restart, Rex runs drovx's agent host again in its agent panes, on their conversations.\n{}\n", trust_line(host));
-    let append = r#"f="$1"; mkdir -p "${f%/*}" && cat >> "$f""#;
-    m.sh(append, &[file], Some(lines.as_bytes())).map(|_| ()).map_err(|e| format!("cannot add the rule to {file}: {e}"))
+    [ "$(stamp "$tmp/init.lua")" = "$candidate" ] || changed "$1"
+    if [ -n "$old" ]; then
+        [ "$(stamp "$name")" = "$old" ] || changed "$1"
+        mv -fT "$tmp/init.lua" "$name"
+    else
+        mv -nT "$tmp/init.lua" "$name"
+        [ ! -e "$tmp/init.lua" ] || changed "$1"
+    fi"#;
+
+/// A reload-only retry must never write, even if the rule has since disappeared.
+pub fn prepare_reload(m: &dyn Machine, o: &Offer, reload_only: bool) -> Result<(), String> {
+    let now = trust(m, &o.host)?;
+    if now.file != o.file {
+        return Err("Rex's configuration path changed. Review the new file first.".into());
+    }
+    if reload_only && !now.trusted {
+        return Err("The rule is no longer in the file. Review it again before adding it.".into());
+    }
+    let mode = if now.trusted { "verify" } else { "add" };
+    let lines = format!(
+        "\n-- drovx: after a restart, Rex runs drovx's agent host again in its agent panes, on their conversations.\n{}\n",
+        o.line
+    );
+    m.sh(
+        PREPARE_RELOAD,
+        &[&o.file, mode],
+        (!now.trusted).then_some(lines.as_bytes()),
+    )
+    .map(|_| ())
+    .map_err(|e| format!("cannot prepare {} for reload: {e}", o.file))
 }
 
 /// The offer to add the trust rule: for the host at `host`, to Rex's configuration `file`, the
@@ -223,7 +272,10 @@ pub struct Offer {
 /// The offer to add the trust rule, unless one is in force or Leo said no to it for this install
 /// path (kept in `declined`).
 pub fn offer(trust: &Trust, host: &str, declined: &Path) -> Option<Offer> {
-    let Trust::Missing { file } = trust else { return None };
+    if trust.trusted {
+        return None;
+    }
+    let file = &trust.file;
     if std::fs::read_to_string(declined).is_ok_and(|no| no.lines().any(|path| path == host)) {
         return None;
     }
@@ -357,15 +409,34 @@ pub mod tests {
         let Some(m) = with_rex(&dir) else { return };
         let host = "/home/you/.local/share/drovx/drovx-agent-host";
         let file = dir.join("rex/init.lua").display().to_string();
-        assert_eq!(trust(&m, host).unwrap(), Trust::Missing { file: file.clone() }, "no init.lua yet");
-        add_trust(&m, &file, host).unwrap();
-        assert_eq!(trust(&m, host).unwrap(), Trust::Trusted);
+        let before = trust(&m, host).unwrap();
+        assert_eq!(before.file, file);
+        let o = offer(&before, host, &dir.join("declined")).unwrap();
+        prepare_reload(&m, &o, false).unwrap();
+        assert!(trust(&m, host).unwrap().trusted);
         let written = std::fs::read_to_string(&file).unwrap();
         assert!(written.contains(&trust_line(host)), "{written}");
-        add_trust(&m, &file, host).unwrap();
+        prepare_reload(&m, &o, false).unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), written, "never twice");
-        assert_eq!(trust(&m, "/elsewhere/drovx-agent-host").unwrap(), Trust::Missing { file }, "a rule for another install path does not count");
+        assert!(!trust(&m, "/elsewhere/drovx-agent-host").unwrap().trusted);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_final_lua_return_is_left_intact_when_rex_rejects_the_candidate() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(m) = with_rex(dir.path()) else {
+            return;
+        };
+        let file = dir.path().join("rex/init.lua");
+        std::fs::create_dir(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "return;\n").unwrap();
+        let host = "/opt/fixture/drovx-agent-host";
+        let before = trust(&m, host).unwrap();
+        let o = offer(&before, host, &dir.path().join("declined")).unwrap();
+        let error = prepare_reload(&m, &o, false).unwrap_err();
+        assert!(error.contains("Rex rejected"), "{error}");
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "return;\n");
     }
 
     #[test]
@@ -381,10 +452,17 @@ pub mod tests {
         let dir = temp("offer");
         let declined = dir.join("state/rex-trust-declined");
         let (host, file) = ("/home/you/.local/share/drovx/drovx-agent-host", "/home/you/.config/rex/init.lua");
-        let missing = Trust::Missing { file: file.into() };
+        let missing = Trust {
+            file: file.into(),
+            trusted: false,
+        };
         let o = offer(&missing, host, &declined).expect("offered");
         assert_eq!((o.host.as_str(), o.file.as_str(), o.line), (host, file, trust_line(host)));
-        assert_eq!(offer(&Trust::Trusted, host, &declined), None, "nothing to offer once trusted");
+        let trusted = Trust {
+            file: file.into(),
+            trusted: true,
+        };
+        assert_eq!(offer(&trusted, host, &declined), None);
         decline(host, &declined).unwrap();
         assert_eq!(offer(&missing, host, &declined), None, "a no is remembered");
         assert!(offer(&missing, "/opt/drovx/drovx-agent-host", &declined).is_some(), "a new install path is offered again");

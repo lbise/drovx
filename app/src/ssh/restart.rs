@@ -41,12 +41,29 @@ impl Setup {
     }
 }
 
+struct Pending {
+    id: String,
+    offer: install::Offer,
+    reload_error: Option<String>,
+}
+
+impl Pending {
+    fn new(offer: install::Offer, reload_error: Option<String>) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self {
+            id: NEXT.fetch_add(1, Ordering::Relaxed).to_string(),
+            offer,
+            reload_error,
+        }
+    }
+}
+
 pub(super) struct Restart<'a> {
     machine: &'a dyn Machine,
     address: String,
     socket: &'a str,
     declined: std::path::PathBuf,
-    pending: Option<(String, install::Offer)>,
+    pending: Option<Pending>,
 }
 
 impl<'a> Restart<'a> {
@@ -62,45 +79,59 @@ impl<'a> Restart<'a> {
     }
 
     pub fn check(&mut self, host: &str) -> Value {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let result = install::trust(self.machine, host);
-        let next = result
-            .as_ref()
-            .ok()
-            .and_then(|t| install::offer(t, host, &self.declined));
-        if self.pending.as_ref().map(|(_, o)| o) != next.as_ref() {
-            self.pending =
-                next.map(|offer| (NEXT.fetch_add(1, Ordering::Relaxed).to_string(), offer));
+        let trust = match install::trust(self.machine, host) {
+            Ok(trust) => trust,
+            Err(e) => {
+                self.pending = self
+                    .pending
+                    .take()
+                    .filter(|p| p.offer.host == host && p.reload_error.is_some());
+                return self.preview(Some(e));
+            }
+        };
+        // A check reads disk, not the running server. Another pane must not clear a
+        // failed reload, or turn its Retry button back into permission to write.
+        if self.pending.as_ref().is_some_and(|p| {
+            p.offer.host == host
+                && p.offer.file == trust.file
+                && p.reload_error.is_some() == trust.trusted
+        }) {
+            return self.preview(None);
         }
-        self.preview(result.err())
+        self.pending = install::offer(&trust, host, &self.declined).map(|o| Pending::new(o, None));
+        self.preview(None)
     }
 
     fn preview(&self, problem: Option<String>) -> Value {
         let address = &self.address;
-        let trust = self.pending.as_ref().map(|(id, o)| {
+        let problem = problem.or_else(|| self.pending.as_ref()?.reload_error.clone());
+        let trust = self.pending.as_ref().map(|p| {
             json!({
-                "id": id, "machine": address, "file": o.file, "line": o.line, "busy": false
+                "id": p.id, "machine": address, "file": p.offer.file, "line": p.offer.line,
+                "busy": false, "retry": p.reload_error.is_some()
             })
         });
         json!({ "trust": trust, "problem": problem.map(|e| format!("Rex restart on {address}: {e}")) })
     }
 
     pub fn answer(&mut self, id: &str, yes: bool) -> Option<Value> {
-        let (_, o) = self.pending.as_ref().filter(|(current, _)| current == id)?;
-        let result = if yes {
-            if let Err(e) = install::add_trust(self.machine, &o.file, &o.host) {
-                // The effective file may have changed since review.
-                self.check(&o.host.clone());
+        let p = self.pending.as_ref().filter(|p| p.id == id)?;
+        if !yes {
+            if let Err(e) = install::decline(&p.offer.host, &self.declined) {
                 return Some(self.preview(Some(e)));
             }
-            install::reload(self.machine, Some(self.socket))
-        } else {
-            install::decline(&o.host, &self.declined)
-        };
-        if result.is_ok() {
             self.pending = None;
+        } else if let Err(e) =
+            install::prepare_reload(self.machine, &p.offer, p.reload_error.is_some())
+        {
+            self.check(&p.offer.host.clone());
+            return Some(self.preview(Some(e)));
+        } else {
+            self.pending = install::reload(self.machine, Some(self.socket))
+                .err()
+                .map(|e| Pending::new(p.offer.clone(), Some(e)));
         }
-        Some(self.preview(result.err()))
+        Some(self.preview(None))
     }
 }
 
@@ -108,7 +139,7 @@ impl<'a> Restart<'a> {
 fn remote_restart_offer_follows_the_installed_host_and_the_reviewed_file() {
     use super::{Host, Tunnel, Update, fake_remote};
     use crate::agent::Conversation;
-    use std::{fs, path::PathBuf, sync::Arc, time::Duration};
+    use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf, sync::Arc, time::Duration};
 
     let Some(home) = std::env::var_os("DROVX_TEST_FAKE_REMOTE") else {
         return fake_remote();
@@ -122,7 +153,17 @@ fn remote_restart_offer_follows_the_installed_host_and_the_reviewed_file() {
         &bin.join("rex"),
         r#"#!/bin/sh
         case "$*" in
-            'config check --json') cat "$HOME/check.json" ;;
+            'config check --json')
+                cat "$HOME/check.json"
+                if [ -f "$HOME/swap" ]; then
+                    rm "$HOME/swap"
+                    ln -sf "$HOME/unrelated" "$HOME/other/init.lua"
+                fi ;;
+            'config check '*)
+                [ -s "$3" ] || exit 2
+                read -r first < "$3"
+                if [ "$first" = 'return;' ]; then echo 'syntax error' >&2; exit 1; fi
+                if [ -f "$HOME/edit" ]; then echo '-- changed' > "$HOME/other/init.lua"; fi ;;
             'config reload --server unix:///run/fixture rex.sock')
                 echo reload >> "$HOME/reloads"
                 if [ -f "$HOME/fail" ]; then echo 'reload failed' >&2; exit 1; fi ;;
@@ -217,6 +258,21 @@ fn remote_restart_offer_follows_the_installed_host_and_the_reviewed_file() {
     second.setup.answer(id, true).unwrap();
     assert_eq!(second.setup.describe(), offer, "stale answer ignored");
     let changed = home.join("other/init.lua");
+    let trusted = json!([{"rule":{"command":[host,"--session",{"match":"uuid"}]}}]);
+    check(&changed, trusted.clone());
+    second
+        .setup
+        .answer(offer["trust"]["id"].as_str().unwrap(), true)
+        .unwrap();
+    assert!(
+        update(&second)["problem"]
+            .as_str()
+            .unwrap()
+            .contains("path changed")
+    );
+    assert!(!home.join("reloads").exists());
+    check(&file, json!([]));
+    let offer = install(&second);
     check(&changed, json!([]));
     second
         .setup
@@ -226,9 +282,36 @@ fn remote_restart_offer_follows_the_installed_host_and_the_reviewed_file() {
     assert_eq!(refreshed["trust"]["file"], changed.to_str().unwrap());
     assert!(!file.exists() && !changed.exists() && !home.join("reloads").exists());
     fs::create_dir_all(changed.parent().unwrap()).unwrap();
-    fs::write(&changed, "-- keep this").unwrap();
-    fs::write(home.join("fail"), "").unwrap();
     let id = refreshed["trust"]["id"].as_str().unwrap();
+    fs::write(home.join("unrelated"), "untouched").unwrap();
+    fs::write(home.join("swap"), "").unwrap();
+    second.setup.answer(id, true).unwrap();
+    assert!(update(&second)["problem"].is_string());
+    assert_eq!(
+        fs::read_to_string(home.join("unrelated")).unwrap(),
+        "untouched"
+    );
+    assert!(changed.is_symlink());
+    fs::remove_file(&changed).unwrap();
+    fs::write(&changed, "return;\n").unwrap();
+    second.setup.answer(id, true).unwrap();
+    assert!(
+        update(&second)["problem"]
+            .as_str()
+            .unwrap()
+            .contains("syntax error")
+    );
+    assert_eq!(fs::read_to_string(&changed).unwrap(), "return;\n");
+    fs::write(&changed, "-- keep this").unwrap();
+    fs::write(home.join("edit"), "").unwrap();
+    second.setup.answer(id, true).unwrap();
+    assert!(update(&second)["problem"].is_string());
+    assert_eq!(fs::read_to_string(&changed).unwrap(), "-- changed\n");
+    fs::remove_file(home.join("edit")).unwrap();
+    assert!(!home.join("reloads").exists());
+    fs::write(&changed, "-- keep this").unwrap();
+    fs::set_permissions(&changed, fs::Permissions::from_mode(0o640)).unwrap();
+    fs::write(home.join("fail"), "").unwrap();
     second.setup.answer(id, true).unwrap();
     let failed = update(&second);
     assert!(
@@ -240,12 +323,21 @@ fn remote_restart_offer_follows_the_installed_host_and_the_reviewed_file() {
     let written = fs::read_to_string(&changed).unwrap();
     assert!(written.starts_with("-- keep this\n"));
     assert_eq!(written.lines().last(), trust["line"].as_str());
-    check(
-        &changed,
-        json!([{"rule":{"command":[host,"--session",{"match":"uuid"}]}}]),
+    assert_eq!(
+        fs::metadata(&changed).unwrap().permissions().mode() & 0o777,
+        0o640
     );
+    check(&changed, trusted);
+    assert_eq!(failed["trust"]["retry"], true);
+    assert_eq!(
+        install(&second),
+        failed,
+        "a new pane retains the error and retry"
+    );
+    let retry = failed["trust"]["id"].as_str().unwrap();
+    assert_ne!(retry, id);
     fs::remove_file(home.join("fail")).unwrap();
-    second.setup.answer(id, true).unwrap();
+    second.setup.answer(retry, true).unwrap();
     assert!(update(&second)["trust"].is_null());
     assert!(install(&second)["trust"].is_null(), "already effective");
     assert_eq!(fs::read_to_string(&changed).unwrap(), written);

@@ -496,7 +496,8 @@ fn fake_remote() {
     let bin = dir.path().join("bin");
     std::fs::create_dir(&bin).unwrap();
     for tool in [
-        "sh", "cat", "chmod", "cmp", "head", "mkdir", "mktemp", "mv", "rm", "rmdir", "stat",
+        "sh", "cat", "chmod", "cmp", "cp", "head", "ln", "mkdir", "mktemp", "mv", "rm", "rmdir",
+        "stat",
     ] {
         std::os::unix::fs::symlink(Path::new("/usr/bin").join(tool), bin.join(tool)).unwrap();
     }
