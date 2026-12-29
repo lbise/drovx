@@ -827,6 +827,7 @@ fn sync_agents(s: &mut State, tx: &mut Tx) -> bool {
         s.rex.focused().map(|b| s.rex.agent_id(&b)).filter(|b| s.agents.contains_key(b))
     };
     if let Some(block) = chat && !tx.focus_within(&format!("viewer:{block}"))
+        && !tx.focus_within("image-modal") && !tx.focused().is_some_and(|key| key.starts_with("inline-image:"))
         && !agent::get(&block).is_some_and(|chat| chat.fullscreen())
         && s.rex.input_focus.is_none() && s.rex.dialog.is_none() && tx.text_selection().is_none() {
         tx.focus_when_shown(agent::composer_key(&block), false);
@@ -852,7 +853,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         return if let Some(chat) = focused_chat(s) {
             let (w, h) = cx.window_size();
             let split = chat.beside(body, s, w, h, cx.env().scale);
-            let panel = panel.child(split).children(chat.overlay(s, (w, h), cx.env().scale));
+            let overlay = chat.image_modal(s, (w, h), cx.env().scale).or_else(|| chat.overlay(s, (w, h), cx.env().scale));
+            let panel = panel.child(split).children(overlay);
             links::window(panel.preserve_focus_on_press(true).on_background_press_tx(nodes::finish_picker_click), s)
         } else {
             panel.child(body)
@@ -864,10 +866,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let mut window = frame::wrap(body, s, own_frame(), cx);
     if let Some(dialog) = &s.rex.dialog {
         window = window.child(rex::client::dialog(s, dialog));
-    } else if let Some(chat) = focused_chat(s)
-        && let Some(viewer) = chat.overlay(s, cx.window_size(), cx.env().scale)
-    {
-        window = window.child(viewer);
+    } else {
+        // A reply can be clicked in a visible pane that doesn't own Rex focus.
+        let modal = s.rex.shown().into_iter().find_map(|id| {
+            s.agents.get(&id)?.conversation.image_modal(s, cx.window_size(), cx.env().scale)
+        });
+        window = window.children(modal.or_else(|| focused_chat(s)?.overlay(s, cx.window_size(), cx.env().scale)));
     }
     links::window(window, s)
         .on_paste(|s: &mut State, text: &str, _: &mut Tx| {
@@ -896,7 +900,7 @@ fn focused_chat(s: &State) -> Option<std::sync::Arc<agent::Conversation>> {
 fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let input = keymap::Input { event: ev, code: tx.physical_key(), base: tx.key_base() };
     // Don't run window shortcuts behind Rune's modal.
-    if s.rex.dialog.is_some() || focused_chat(s).is_some_and(|chat| chat.fullscreen()) {
+    if s.rex.dialog.is_some() || tx.focus_within("image-modal") || focused_chat(s).is_some_and(|chat| chat.fullscreen()) {
         return false;
     }
     if let Some(rec) = keymap::recording() {

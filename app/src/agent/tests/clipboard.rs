@@ -412,7 +412,19 @@ fn inspect_beside_chat_and_return_without_losing_the_draft_or_focus() {
         let pic = rt.elements().into_iter().find(|e| e.label.as_deref() == Some("sample")).unwrap().rect;
         rt.pointer_down(pic[0] + 8., pic[1] + 8.);
         rt.pointer_up(pic[0] + 8., pic[1] + 8.);
-        wait("inspector", || { settle(rt); rt.find("viewer:check:actual").is_some() });
+        wait("inline modal", || { settle(rt); rt.find("image-modal:actual").is_some() });
+        assert_eq!(rect(rt, "transcript:check"), before);
+        assert!(rt.find("viewer:check").is_none());
+        rt.click("image-modal:actual");
+        settle(rt);
+        assert_eq!(rect(rt, "image-modal:pixels").map(f32::round)[2..], [32., 32.]);
+        rt.click("image-modal:beside");
+        settle(rt);
+        assert!(rt.find("image-modal").is_none());
+        assert_eq!(rt.presented_focus_key(), Some("composer:check"));
+        rt.paste(" draft");
+        settle(rt);
+        assert_ne!(rect(rt, "transcript:check"), before);
         assert!(rt.find("viewer:check:next").is_none());
         rt.click("viewer:check:actual");
         settle(rt);
@@ -430,12 +442,150 @@ fn inspect_beside_chat_and_return_without_losing_the_draft_or_focus() {
         rt.click("viewer:check:close");
         settle(rt);
         assert_eq!(rect(rt, "transcript:check"), before);
-        rt.paste(" draft");
-        settle(rt);
         assert_eq!(crate::nodes::edit(&mut rt.state, "composer:check").text, "keep this draft");
-        let path = conv.describe()["turns"][0]["parts"][0]["pictures"][1]["id"].as_str().unwrap().to_owned();
+        let pictures = &conv.describe()["turns"][0]["parts"][0]["pictures"];
+        let key = format!("inline-image:{}", pictures[0]["id"].as_str().unwrap());
+        rt.key(KeyEvent { key: Key::Tab, mods: Mods::default() });
+        settle(rt);
+        assert_eq!(rt.presented_focus_key(), Some(key.as_str()));
+        let reading = rect(rt, "t1");
+        rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+        wait("keyboard modal", || { settle(rt); rt.find("image-modal:stage").is_some() });
+        rt.click("image-modal:close");
+        settle(rt);
+        assert!(rt.find("image-modal").is_none() && rt.find("viewer:check").is_none());
+        assert_eq!(rt.presented_focus_key(), Some(key.as_str()));
+        assert_eq!(rect(rt, "t1"), reading);
+        let path = pictures[1]["id"].as_str().unwrap().to_owned();
         rt.click(&path);
         wait("disconnected file", || { settle(rt); rt.find("viewer:check:retry").is_some() });
+    });
+}
+
+#[test]
+fn inline_image_modal_is_workspace_sized_and_isolates_the_chat() {
+    use base64::Engine;
+    // Alternating one-pixel stripes cannot survive a round trip through the 2048 px preview.
+    let stripes = image::GrayImage::from_fn(3072, 1536, |x, _| image::Luma([(x % 2) as u8 * 255]));
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    stripes.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+    let data = base64::engine::general_purpose::STANDARD.encode(bytes.into_inner());
+    let reply = format!("{}![stripes](data:image/png;base64,{data})\n\nBelow", "Above\n\n".repeat(40));
+    chat(&reply, |rt, _, conv| {
+        rt.update(|s, _| {
+            s.rex.model.views.get_mut("session").unwrap().windows[0].layers[0] = serde_json::from_value(json!({
+                "kind":"tiled", "layout":{"split":{"direction":"horizontal", "ratio":0.45,
+                    "before":{"block_id":"check"}, "after":{"block_id":"other"}}},
+                "blocks":[{"block_id":"check"},{"block_id":"other"}]
+            })).unwrap();
+        });
+        rt.paste("unsent");
+        let id = conv.describe()["turns"][0]["parts"][0]["pictures"][0]["id"].as_str().unwrap().to_string();
+        let key = format!("inline-image:{id}");
+        wait("visible stripes", || { settle(rt); rt.find(&key).is_some() });
+        let (x, y) = rt.find("transcript:check").unwrap();
+        rt.wheel(x, y, 100.);
+        settle(rt);
+        assert!(rt.find("pill").is_some());
+        assert!(conv.preview(&id).unwrap().size().unwrap()[0] < 3072);
+        let rect = |rt: &Runtime<State>, key| rt.presented(key).unwrap().0.map(f32::round);
+        let layout = |rt: &Runtime<State>| (rect(rt, "transcript:check"), rect(rt, "t1"), rect(rt, "composer:check"));
+        let before = layout(rt);
+        assert!(before.0[2] < 380. && before.1[1] < 0.);
+        let press = |rt: &mut Runtime<State>, key| { rt.key(KeyEvent { key, mods: Mods::default() }); settle(rt); };
+        // Runtime::click calls settle_all, which itself re-pins a scrolled-up transcript.
+        let click = |rt: &mut Runtime<State>, key: &str| {
+            let (x, y) = rt.find(key).unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            settle(rt);
+        };
+        click(rt, &key);
+        wait("modal", || { settle(rt); rt.find("image-modal:fit").is_some() });
+        let fit = rect(rt, "image-modal:pixels");
+        assert!(fit[2] > 720. && (fit[2] - fit[3] * 2.).abs() < 1.);
+        assert_eq!(layout(rt), before);
+        rt.wheel(x, y, -360.);
+        rt.paste("ignored");
+        press(rt, Key::Text("x".into()));
+        press(rt, Key::PageDown);
+        assert_eq!(layout(rt), before);
+        assert_eq!(crate::nodes::edit(&mut rt.state, "composer:check").text, "unsent");
+        click(rt, "image-modal:actual");
+        let actual = rect(rt, "image-modal:pixels");
+        assert_eq!(actual[2..], [3072., 1536.]);
+        let pixels = rt.capture_subtree_pixels("image-modal:stage").unwrap();
+        let row = pixels.rgba();
+        assert!(row[0].abs_diff(row[4]) > 250);
+        let (x, y) = rt.find("image-modal:stage").unwrap();
+        rt.pointer_down(x, y);
+        settle(rt);
+        rt.pointer_move(x + 50., y - 30.);
+        rt.pointer_up(x + 50., y - 30.);
+        settle(rt);
+        let moved = rect(rt, "image-modal:pixels");
+        assert_eq!([moved[0] - actual[0], moved[1] - actual[1]], [50., -30.]);
+        click(rt, "image-modal:in");
+        assert!(rect(rt, "image-modal:pixels")[2] > actual[2]);
+        click(rt, "image-modal:out");
+        assert_eq!(rect(rt, "image-modal:pixels"), moved);
+        click(rt, "image-modal:fit");
+        assert_eq!(rect(rt, "image-modal:pixels"), fit);
+        press(rt, Key::Escape);
+        assert!(rt.find("image-modal").is_none() && rt.find("viewer:check").is_none());
+        assert_eq!(rt.presented_focus_key(), Some("composer:check"));
+        assert_eq!(layout(rt), before);
+    });
+}
+
+#[test]
+fn inline_image_modal_hands_the_ssh_original_to_the_side_viewer() {
+    use base64::Engine;
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("ssh-forward.sock");
+    let requests = fake_host(&socket);
+    let file = dir.path().join("front.png");
+    image::GrayImage::new(12, 9).save(&file).unwrap();
+    exchange_at("hi", &format!("![remote]({})", file.display()), Some(socket), |rt, _, conv| {
+        let id = conv.describe()["turns"][0]["parts"][0]["pictures"][0]["id"].as_str().unwrap().to_string();
+        let key = format!("inline-image:{id}");
+        let reply = || {
+            let (msg, mut stream) = requests.recv_timeout(Duration::from_secs(3)).unwrap();
+            assert_eq!(msg["params"]["path"], json!(file));
+            assert_eq!(msg["params"]["instance"], "remote");
+            let result = match msg["method"].as_str().unwrap() {
+                "drovx/listImages" => json!(["front.png", "side.png"]),
+                "drovx/readImage" => json!(base64::engine::general_purpose::STANDARD.encode(
+                    include_bytes!("../../../../rex-client/resources/icons/32x32/apps/dev.shuv.rex-rune.png"))),
+                other => panic!("unexpected {other}"),
+            };
+            writeln!(stream, "{}", json!({"id":1, "result":result})).unwrap();
+        };
+        reply();
+        wait("remote thumbnail", || { settle(rt); rt.find(&key).is_some() });
+        rt.click(&key);
+        settle(rt);
+        reply();
+        reply();
+        wait("remote original and siblings", || { settle(rt); rt.find("image-modal:next").is_some() && rt.find("image-modal:actual").is_some() });
+        rt.click("image-modal:actual");
+        settle(rt);
+        assert_eq!(rt.presented("image-modal:pixels").unwrap().0.map(f32::round)[2..], [32., 32.]);
+        rt.click("image-modal:beside");
+        settle(rt);
+        assert!(rt.find("image-modal").is_none());
+        let selected = rt.presented("viewer:check:pixels").unwrap().0;
+        assert_eq!(selected.map(f32::round)[2..], [32., 32.]);
+        assert!(rt.find("viewer:check:next").is_some() && requests.try_recv().is_err());
+        // Peeking again and dismissing must leave the existing split and selection alone.
+        let before = rt.presented("transcript:check").unwrap().0;
+        rt.click(&key);
+        settle(rt);
+        assert!(rt.find("image-modal:close").is_some());
+        rt.click("image-modal:close");
+        settle(rt);
+        assert_eq!(rt.presented("transcript:check").unwrap().0, before);
+        assert_eq!(rt.presented("viewer:check:pixels").unwrap().0, selected);
     });
 }
 

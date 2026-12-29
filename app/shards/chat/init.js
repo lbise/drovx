@@ -1629,7 +1629,7 @@ function answerParts(t) {
     const prefix = `block:${t.id}:${p.id}:`;
     const md = ui.markdown(p.text, {
       key: p.id, agentImages: true, streaming: running && i === t.parts.length - 1,
-      onInspect: (e) => inspectImage(e.id),
+      onInspect: (e) => chat.inspect(e.id, readingY, "modal"),
       onCopyCode: (e) => copy(prefix + e.block, e.text),
       copiedCode: copied?.startsWith(prefix) ? copied.slice(prefix.length) : null,
     });

@@ -35,6 +35,7 @@ pub(super) struct Inline {
     loaded: VecDeque<String>,
     bytes: usize,
     viewer: Option<viewer::Viewer>,
+    modal: Option<viewer::Viewer>,
 }
 
 impl Inline {
@@ -168,7 +169,7 @@ fn decode(data: &str, original: bool) -> Picture {
     Ok(picture)
 }
 
-// Only the current viewer holds a strong reference. Replacing or closing it
+// Only the owning viewer holds a strong reference. Replacing or closing it
 // interrupts both the directory request and the image read, even over SSH.
 #[derive(Default)]
 struct Transfers(Mutex<Vec<Weak<UnixStream>>>);
@@ -218,7 +219,7 @@ fn image_data(result: Value) -> Result<String, &'static str> {
 
 enum Load<'a> {
     Preview(&'a str),
-    Open(&'a str, Option<f32>),
+    Open { id: &'a str, reading_y: Option<f32>, modal: bool },
     Step(isize),
 }
 
@@ -232,7 +233,11 @@ impl Conversation {
     }
 
     pub fn inspect(self: &Arc<Self>, id: &str, reading_y: Option<f32>) {
-        self.load_image(Load::Open(id, reading_y));
+        self.load_image(Load::Open { id, reading_y, modal: false });
+    }
+
+    pub fn inspect_modal(self: &Arc<Self>, id: &str, reading_y: Option<f32>) {
+        self.load_image(Load::Open { id, reading_y, modal: true });
     }
 
     fn load_image(self: &Arc<Self>, load: Load<'_>) {
@@ -244,20 +249,21 @@ impl Conversation {
                 v.inline.previews.insert(id.to_owned(), None);
                 (id.to_owned(), src, None)
             }
-            Load::Open(id, reading_y) => {
-                let Some(src) = v.inline.sources.get(id).cloned().or_else(|| v.inline.selected(id)) else { return };
-                let viewer = v.inline.select(id, src.clone(), reading_y);
+            Load::Open { id, reading_y, modal } => {
+                let Some(src) = v.inline.sources.get(id).cloned().or_else(|| v.inline.selected(id, modal)) else { return };
+                let viewer = v.inline.select(id, src.clone(), reading_y, modal);
                 (id.to_owned(), src, Some(viewer))
             }
             Load::Step(delta) => {
-                let Some(viewer) = v.inline.viewer.as_mut().and_then(|v| v.step(delta)) else { return };
+                let inline = &mut v.inline;
+                let Some(viewer) = inline.modal.as_mut().or(inline.viewer.as_mut()).and_then(|v| v.step(delta)) else { return };
                 (viewer.id.clone(), viewer.source.clone(), Some(viewer))
             }
         };
         let request = viewer.map(|v| (v.request, Arc::downgrade(&v.transfers)));
         let remote = self.socket.clone().filter(|_| v.inline.supported).map(|socket| (socket, v.instance.clone()));
         let connected = v.connected;
-        let list = v.inline.can_list && matches!(load, Load::Open(..));
+        let list = v.inline.can_list && matches!(load, Load::Open { .. });
         drop(v);
         if list && let Some((request, transfers)) = &request
             && let Some((socket, instance)) = &remote && let Some(path) = path(&src)
