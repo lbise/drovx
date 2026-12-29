@@ -11,6 +11,15 @@ fn exchange(user: &str, source: &str, test: impl FnOnce(&mut Runtime<State>, &ru
     exchange_at(user, source, None, test);
 }
 
+fn recording(user: &str, source: &str) -> String {
+    [
+        snapshot(),
+        action(4, started("t1", user), None),
+        action(5, json!({ "type": "chat/responsePart", "turnId": "t1",
+            "part": { "kind": "markdown", "id": "p", "content": source } }), None),
+    ].map(|v| v.to_string()).join("\n")
+}
+
 fn exchange_at(user: &str, source: &str, socket: Option<PathBuf>, test: impl FnOnce(&mut Runtime<State>, &rune::clipboard::MemoryClipboard, &Conversation)) {
     // Isolate the app's process-wide recording, settings, and request queue.
     if std::env::var_os("DROVX_CLIPBOARD_TEST").is_none() {
@@ -22,13 +31,7 @@ fn exchange_at(user: &str, source: &str, socket: Option<PathBuf>, test: impl FnO
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         return;
     }
-    let lines = [
-        snapshot(),
-        action(4, started("t1", user), None),
-        action(5, json!({ "type": "chat/responsePart", "turnId": "t1",
-            "part": { "kind": "markdown", "id": "p", "content": source } }), None),
-    ].map(|v| v.to_string()).join("\n");
-    let mut conv = Conversation::recorded("check", &lines).unwrap();
+    let mut conv = Conversation::recorded("check", &recording(user, source)).unwrap();
     if let Some(socket) = socket {
         let mut chats = CONVERSATIONS.lock().unwrap();
         chats.remove("check");
@@ -487,6 +490,55 @@ fn inline_image_modal_is_reachable_past_a_transcript_link() {
         rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
         settle(rt);
         assert!(rt.find("image-modal").is_some());
+    });
+}
+
+#[test]
+fn inline_image_modal_is_reachable_past_another_chats_viewer() {
+    chat(&image_reply(), |rt, _, conv| {
+        let other = Conversation::recorded("other", &recording("show me", "`renders/side.png`")).unwrap();
+        let path = other.describe()["turns"][0]["parts"][0]["pictures"][0]["id"].as_str().unwrap().to_owned();
+        rt.update(|s, _| {
+            let dir = crate::shard::dir(&s.root, "chat");
+            let shard = crate::shard::Shard::open_for("chat", Some("other"), &dir, &s.log_dir, &s.looks, &s.settings, s.dark, &s.kit);
+            s.agents.insert("other".into(), crate::AgentPane {
+                target: String::new(), block: "other".into(), conversation: other, shard,
+            });
+            s.rex.model.views.get_mut("session").unwrap().windows[0].layers[0] = serde_json::from_value(json!({
+                "kind":"tiled", "layout":{"split":{"direction":"horizontal", "ratio":0.5,
+                    "before":{"block_id":"check"}, "after":{"block_id":"other"}}},
+                "blocks":[{"block_id":"check"},{"block_id":"other"}]
+            })).unwrap();
+        });
+        let key = format!("inline-image:{}", conv.describe()["turns"][0]["parts"][0]["pictures"][0]["id"].as_str().unwrap());
+        wait("both replies", || { settle(rt); rt.find(&key).is_some() && rt.find(&path).is_some() });
+        rt.click("composer:other");
+        rt.paste("right draft");
+        settle(rt);
+        rt.click(&path);
+        wait("other side viewer", || { settle(rt); rt.find("viewer:other:retry").is_some() });
+        let viewer = rt.presented("viewer:other").unwrap().0;
+        rt.click("composer:check");
+        settle(rt);
+        assert_eq!(rt.presented_focus_key(), Some("composer:check"));
+        let press = |rt: &mut Runtime<State>, key| { rt.key(KeyEvent { key, mods: Mods::default() }); settle(rt); };
+        for target in ["composer:other", "viewer:other", &key] {
+            press(rt, Key::Tab);
+            assert_eq!(rt.presented_focus_key(), Some(target));
+            assert_eq!(rt.state.rex.focused().as_deref(), Some("check"));
+        }
+        press(rt, Key::Enter);
+        wait("left original", || { settle(rt); rt.find("image-modal:stage").is_some() });
+        assert_eq!(rt.presented("viewer:other").unwrap().0, viewer);
+        press(rt, Key::Escape);
+        assert_eq!(rt.presented_focus_key(), Some(key.as_str()));
+        assert_eq!(rt.state.rex.focused().as_deref(), Some("check"));
+        assert_eq!(rt.presented("viewer:other").unwrap().0, viewer);
+        assert_eq!(crate::nodes::edit(&mut rt.state, "composer:check").text, "");
+        assert_eq!(crate::nodes::edit(&mut rt.state, "composer:other").text, "right draft");
+        rt.update(|_, tx| tx.blur());
+        settle(rt);
+        assert_eq!(rt.presented_focus_key(), Some("composer:check"));
     });
 }
 
