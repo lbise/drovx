@@ -217,6 +217,11 @@ impl Action {
         ACTIONS.iter().find(|s| s.name == name).map(|s| s.action)
     }
 
+    /// These direct shortcuts must own the press before they can change tabs or hosts.
+    pub fn capture_only(self) -> bool {
+        matches!(self, Self::CloseTab | Self::GoWorkspace(_) | Self::NextWorkspace | Self::PreviousWorkspace)
+    }
+
     /// The composer's, not the window's.
     pub fn in_chat(self) -> bool {
         CHAT_ACTIONS.iter().any(|(a, _)| *a == self)

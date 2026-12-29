@@ -894,6 +894,15 @@ fn focused_chat(s: &State) -> Option<std::sync::Arc<agent::Conversation>> {
     Some(s.agents.get(&s.rex.agent_id(&block))?.conversation.clone())
 }
 
+/// Reserve this key's repeats, returning true only for a fresh press.
+fn capture_press(s: &mut State, input: &keymap::Input, tx: &Tx) -> bool {
+    if tx.key_repeat() {
+        return false;
+    }
+    s.captured_keys.push((input.code, input.event.key.clone()));
+    true
+}
+
 /// Keys the window takes before anything that has focus (a text field, the chat's composer): a
 /// key the settings tab is recording, and the leader and the key after it.
 fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -951,7 +960,7 @@ fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     } else {
         // Rebound management shortcuts work from the chat composer too.
         match s.keymap.action(&input) {
-            Some(action @ (CloseTab | GoWorkspace(_) | NextWorkspace | PreviousWorkspace)) => action,
+            Some(action) if action.capture_only() => action,
             Some(action @ (GoTab(_) | NextTab | PreviousTab | RenameTab | MoveTabLeft | MoveTabRight
                 | RenameWorkspace | CloseWorkspace | RenamePane | MovePane(_) | ResizePane(_)
                 | Settings | Shard(_) | Usage)) => return s.key(ev, Some(action), tx),
@@ -959,8 +968,7 @@ fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
     };
     // Capture one-shot presses before dispatch: focus or even the host can change.
-    if !tx.key_repeat() {
-        s.captured_keys.push((input.code, ev.key.clone()));
+    if capture_press(s, &input, tx) {
         if action == Leader {
             s.leader = true;
         } else {
@@ -978,6 +986,11 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     let input = keymap::Input { event: ev, code: tx.physical_key(), base: tx.key_base() };
     match s.keymap.action(&input) {
+        Some(action) if action.capture_only() => {
+            // A modal declined the shortcut. Drop it and its repeats, even if modifiers change.
+            capture_press(s, &input, tx);
+            true
+        }
         Some(action) => s.key(ev, Some(action), tx),
         None if ev.key == rune::Key::Escape && s.rex.local_active() => {
             s.rex.close_pane(None);

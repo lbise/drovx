@@ -219,6 +219,83 @@ fn held_workspace_jump_cannot_close_a_remote_pane() {
 }
 
 #[test]
+fn fullscreen_fallback_cannot_dispatch_one_shot_shortcuts() {
+    use crate::{AgentPane, Shard, agent::Conversation, shard};
+    use base64::Engine;
+    if !crate::shard_tabs::isolated() {
+        return;
+    }
+    let (mut rt, local) = fixture();
+    let remote = settings_with_remote(&mut rt);
+    let png =
+        include_bytes!("../../../../rex-client/resources/icons/32x32/apps/dev.shuv.rex-rune.png");
+    let data = base64::engine::general_purpose::STANDARD.encode(png);
+    let lines = include_str!("../../../tests/fixtures/conversation.jsonl").replacen(
+        "Here is a quick tour",
+        &format!("![test](data:image/png;base64,{data})"),
+        1,
+    );
+    let chat = Conversation::recorded("a", &lines).unwrap();
+    let image = &chat.describe()["turns"][0]["parts"][0]["pictures"][0]["id"];
+    chat.inspect(image.as_str().unwrap(), None);
+    rt.update(|s, _| {
+        s.rex.toggle_settings();
+        s.rex.confirm_close = false;
+        let dir = shard::dir(&s.root, shard::CHAT);
+        let shard = Shard::open_for(
+            shard::CHAT,
+            Some("a"),
+            &dir,
+            &s.log_dir,
+            &s.looks,
+            &s.settings,
+            s.dark,
+            &s.kit,
+        );
+        s.agents.insert(
+            "a".into(),
+            AgentPane {
+                target: String::new(),
+                block: "a".into(),
+                conversation: chat.clone(),
+                shard,
+            },
+        );
+        s.keymap = keymap::Keymap::build(&json!({
+            "workspace.go_2":"shift+f8", "pane.close":"f8", "workspace.next":"f9",
+            "workspace.previous":"f10", "tab.close":"f11"
+        }));
+    });
+    rt.frame(0.05);
+    rt.click("viewer:a:fullscreen");
+    rt.frame(0.05);
+    assert!(chat.fullscreen());
+    assert!(local.is_empty() && remote.is_empty());
+    physical(&mut rt, Code::F8, Key::Function(8), Press, true);
+    physical(&mut rt, Code::F8, Key::Function(8), Repeat, false);
+    assert_eq!(rt.state.rex.target(), "");
+    assert!(
+        local.is_empty() && remote.is_empty(),
+        "the held shortcut reached a pane"
+    );
+    physical(&mut rt, Code::F8, Key::Function(8), Release, false);
+    for (code, n) in [(Code::F9, 9), (Code::F10, 10), (Code::F11, 11)] {
+        physical(&mut rt, code, Key::Function(n), Press, false);
+        physical(&mut rt, code, Key::Function(n), Release, false);
+    }
+    assert!(chat.fullscreen() && local.is_empty() && remote.is_empty());
+    press(&mut rt, Key::Escape, false);
+    assert!(!chat.fullscreen());
+    physical(&mut rt, Code::F8, Key::Function(8), Press, true);
+    assert_eq!(rt.state.rex.target(), "lab");
+    assert!(
+        remote
+            .try_iter()
+            .any(|cmd| matches!(cmd, HostCommand::Navigate { .. }))
+    );
+}
+
+#[test]
 fn shifted_leader_needs_a_fresh_second_press_to_jump_to_ssh() {
     if !crate::shard_tabs::isolated() {
         return;
