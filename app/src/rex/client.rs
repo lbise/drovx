@@ -260,6 +260,17 @@ impl Client {
         }
     }
 
+    #[cfg(test)]
+    pub fn capture_commands(&mut self) -> flume::Receiver<HostCommand> {
+        let (commands, rx) = flume::unbounded();
+        self.host = Some(HostConnection {
+            model: Arc::new(std::sync::Mutex::new(self.model.clone())),
+            commands,
+            wake: flume::unbounded().1,
+        });
+        rx
+    }
+
     fn send(&self, command: HostCommand) {
         if let Some(host) = &self.host {
             let _ = host.commands.try_send(command);
@@ -802,6 +813,8 @@ impl Client {
         snapshot["tabs"] = Value::Array(tabs);
         snapshot["sidebar"] = json!(self.local.layout.selected);
         snapshot["sidebarVisible"] = json!(self.local.visible_pin().is_some());
+        snapshot["preview"] = json!(self.local.preview_name());
+        snapshot["hasShards"] = json!(self.local.has_shards());
         snapshot
     }
 

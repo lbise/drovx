@@ -11,6 +11,7 @@ pub(super) fn isolated() -> bool {
     let status = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
         .env("DROVX_SHARD_TEST", "1").env("DROVX_HOME", home.path())
+        .env("XDG_STATE_HOME", home.path())
         .env_remove("DROVX_SHARDS").env_remove("DROVX_OPEN_SETTINGS")
         .status().unwrap();
     assert!(status.success());
@@ -83,6 +84,235 @@ fn press(rt: &mut Runtime<State>, key: Key) {
 fn leader(rt: &mut Runtime<State>, key: &str) {
     rt.key(KeyEvent { key: Key::Command(' '), mods: Mods { ctrl: true, ..Mods::default() } });
     press(rt, Key::Text(key.into()));
+}
+
+#[test]
+fn new_panel_from_empty_and_existing_workspaces() {
+    use rex_client::connection::HostCommand;
+    use std::fs;
+    if std::env::var_os("DROVX_PANEL_TEST").is_none() {
+        for custom in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            for tool in [
+                "sh", "cat", "cmp", "head", "readlink", "mkdir", "ln", "rm", "mv", "mktemp", "env",
+                "cp", "rmdir", "stat",
+            ] {
+                std::os::unix::fs::symlink(format!("/usr/bin/{tool}"), home.path().join(tool))
+                    .unwrap();
+            }
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args([
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env("DROVX_PANEL_TEST", "1")
+                .env("HOME", home.path())
+                .env("PATH", home.path());
+            if custom {
+                child.env("DROVX_SHARDS", home.path().join("my panels"));
+            }
+            assert!(child.status().unwrap().success());
+        }
+        return;
+    }
+    let machine = install::Local::default();
+    let approval = skills::run(&machine, "", &skills::Op::Preview)
+        .unwrap()
+        .approval;
+    skills::run(&machine, "", &skills::Op::Setup(approval)).unwrap();
+    assert_eq!(
+        fs::read_to_string(home().join(".agents/skills/drovx-ui/SKILL.md")).unwrap(),
+        skills::CARRIED
+    );
+    let custom = std::env::var_os("DROVX_SHARDS").is_some();
+    let root = home().join(if custom {
+        "my panels"
+    } else {
+        ".config/drovx/shards"
+    });
+    let mut rt = window();
+    assert!(rt.find("shard.new").is_some());
+    leader(&mut rt, "o");
+    assert!(rt.find("first-panel").is_some());
+    press(&mut rt, Key::Escape);
+    rt.update(|s, _| {
+        s.rex.model.connected = true;
+        if custom {
+            s.rex.model.selected = Some("dev".into());
+            s.rex.toggle_settings();
+        }
+    });
+    let rx = rt.state.rex.capture_commands();
+    if custom {
+        leader(&mut rt, "m");
+    } else {
+        rt.click("shard.new");
+        settle(&mut rt);
+    }
+    let layout = match rx.try_recv().unwrap() {
+        HostCommand::CreateSessionWithLayout(layout) if !custom => layout,
+        HostCommand::Request { method, payload } if custom => {
+            assert_eq!(method, "session.new_window");
+            assert_eq!(payload["session_id"], "dev");
+            assert_eq!(payload["focus"], true);
+            payload["layout"].clone()
+        }
+        _ => panic!("expected a local agent, not a terminal inheriting another pane's cwd"),
+    };
+    assert!(!rt.state.rex.local_active());
+    let options = &layout["block"]["options"];
+    assert_eq!(options["cwd"], json!(root));
+    assert_eq!(options["env"]["DROVX_SHARDS"], json!(root));
+    let args = options["command"].as_array().unwrap();
+    assert_eq!(
+        &args[1..],
+        &[
+            json!("--cwd"),
+            json!(root),
+            json!("--title"),
+            json!("New panel")
+        ]
+    );
+
+    // Play the host's empty chat with that title and cwd. The real composer sends to its log.
+    let lines = json!({"jsonrpc":"2.0", "id":2, "result":{"snapshot":{"resource":"ahp-chat:/panel", "fromSeq":3, "state":{
+        "resource":"ahp-chat:/panel", "title":args[4], "status":1, "modifiedAt":"2026-01-01T00:00:00Z", "turns":[],
+        "_meta":{"drovx/agent":{"state":"running", "message":""}, "drovx/conversation":{"cwd":args[2]}}
+    }}}});
+    rt.update(|s, _| {
+        let mut model = s.rex.model.clone();
+        model.selected = Some("dev".into());
+        model.views.insert("dev".into(), serde_json::from_value(json!({"revision":1, "windows":[{
+            "window_id":"panel", "focused_block_id":"builder", "layers":[{"kind":"tiled", "layout":{"block_id":"builder"}, "blocks":[{"block_id":"builder"}]}]
+        }]})).unwrap());
+        s.rex.model = model;
+        let _ = s.rex.capture_commands();
+        let conversation = agent::Conversation::recorded("builder", &lines.to_string()).unwrap();
+        let dir = shard::dir(&s.root, shard::CHAT);
+        let shard = Shard::open_for(shard::CHAT, Some("builder"), &dir, &s.log_dir, &s.looks, &s.settings, s.dark, &s.kit);
+        s.agents.insert("builder".into(), AgentPane { target: String::new(), block: "builder".into(), conversation, shard });
+    });
+    settle(&mut rt);
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.text.as_deref() == Some("What should your panel show?"))
+    );
+    let request = "Show PRs & builds";
+    press(&mut rt, Key::Text(request.into()));
+    press(&mut rt, Key::Enter);
+    let log = shard::CHECK_LOG.lock().unwrap();
+    let sent: Vec<serde_json::Value> = log
+        .iter()
+        .filter_map(|l| l.split_once("chat sends: "))
+        .map(|(_, m)| {
+            serde_json::from_str::<serde_json::Value>(m).unwrap()["params"]["action"].clone()
+        })
+        .filter(|a| a["type"] == "chat/turnStarted")
+        .collect();
+    drop(log);
+    assert_eq!(sent.len(), 1);
+    let prompt = sent[0]["message"]["text"].as_str().unwrap();
+    assert!(prompt.starts_with("/skill:drovx-ui ") && prompt.ends_with(request));
+    let token = prompt
+        .split_once("\"previewFor\":\"")
+        .unwrap()
+        .1
+        .split('"')
+        .next()
+        .unwrap();
+    let discover = |rt: &mut Runtime<State>| {
+        let names = shard::scan(&root);
+        let stamp = stamp(&root, &names);
+        *rt.state.found.lock().unwrap() = (names, stamp);
+        settle(rt);
+    };
+    install("other", json!({"initialPlacement":"sidebar"}));
+    discover(&mut rt);
+    let snap = |rt: &Runtime<State>| rt.state.rex.snapshot(|_| None);
+    assert_eq!(snap(&rt)["sidebar"], "other");
+    assert!(snap(&rt)["preview"].is_null());
+    install("build", json!({"previewFor":token}));
+    discover(&mut rt);
+    assert_eq!(snap(&rt)["preview"], "build");
+    assert!(rt.find("view:build").is_some());
+    assert_eq!(rt.state.rex.focused().as_deref(), Some("builder"));
+    fs::write(
+        root.join("build/init.js"),
+        "module.exports = {render(){return require('@rune/ui').text('Ready',{key:'live'});}};",
+    )
+    .unwrap();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while !rt
+        .elements()
+        .iter()
+        .any(|e| e.text.as_deref() == Some("Ready"))
+    {
+        assert!(
+            std::time::Instant::now() < until,
+            "preview did not reload: {}",
+            snap(&rt)
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        settle(&mut rt);
+    }
+    rt.click(if custom {
+        "shard.pin"
+    } else {
+        "shard.move_to_tab"
+    });
+    settle(&mut rt);
+    assert!(snap(&rt)["preview"].is_null());
+    assert_eq!(snap(&rt)["sidebar"], if custom { "build" } else { "other" });
+    assert_eq!(snap(&rt)["sidebarVisible"], true);
+    if !custom {
+        assert_eq!(snap(&rt)["tabs"][1]["label"], "build");
+    }
+}
+
+#[test]
+fn new_panel_never_previews_tab_only_or_changes_a_hidden_sidebar() {
+    if !isolated() {
+        return;
+    }
+    install("saved", json!({"initialPlacement":"sidebar"}));
+    let mut rt = window();
+    leader(&mut rt, "b");
+    rt.update(|s, _| {
+        s.rex.model.selected = Some("dev".into());
+        s.rex.model.views.insert("dev".into(), serde_json::from_value(json!({"revision":1, "windows":[{
+            "window_id":"panel", "focused_block_id":"builder", "layers":[{"kind":"tiled", "layout":{"block_id":"builder"}, "blocks":[{"block_id":"builder"}]}]
+        }]})).unwrap());
+        s.rex.preview_panel("builder".into(), "wide".into());
+    });
+    install(
+        "wide",
+        json!({"previewFor":"wide", "placements":["tab"], "initialPlacement":"sidebar"}),
+    );
+    rt.update(|s, _| s.discover_shards(shard::scan(&s.root)));
+    settle(&mut rt);
+    let snap = |rt: &Runtime<State>| rt.state.rex.snapshot(|_| None);
+    assert!(snap(&rt)["preview"].is_null());
+    assert!(rt.find("view:wide").is_none());
+    install(
+        "small",
+        json!({"previewFor":"small", "initialPlacement":"sidebar"}),
+    );
+    rt.update(|s, _| {
+        s.rex.preview_panel("builder".into(), "small".into());
+        s.discover_shards(shard::scan(&s.root));
+    });
+    settle(&mut rt);
+    assert_eq!(snap(&rt)["preview"], "small");
+    leader(&mut rt, "u");
+    leader(&mut rt, "u");
+    assert!(snap(&rt)["preview"].is_null());
+    assert_eq!(snap(&rt)["sidebar"], "saved");
+    assert_eq!(snap(&rt)["sidebarVisible"], false);
+    assert_eq!(snap(&rt)["tabs"].as_array().unwrap().len(), 3);
 }
 
 #[test]

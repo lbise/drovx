@@ -1,8 +1,10 @@
 //! Window-local tabs and the one right sidebar. Only the foreground client carries them.
 use std::collections::BTreeMap;
 
+use rex_client::{connection::HostCommand, layout};
 use rune::{Cursor, El, col, el, row, text};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 use super::{Client, Dialog, LOCAL, State, body, small};
 use crate::keymap::ShardAction;
@@ -28,8 +30,16 @@ struct Installed {
     manifest: Manifest,
 }
 
+/// The preview borrows the sidebar, not the saved pin or its visibility.
+struct Preview {
+    block: String,
+    token: String,
+    name: Option<String>,
+}
+
 #[derive(Default)]
 pub(super) struct LocalTabs {
+    preview: Option<Preview>,
     pub(super) builtins: Vec<&'static str>,
     pub(super) active: Option<String>,
     installed: Vec<Installed>,
@@ -57,11 +67,67 @@ impl LocalTabs {
 }
 
 impl State {
+    pub fn new_panel(&mut self) -> Result<(), String> {
+        // Shards are local even when the foreground workspace is on an SSH host.
+        let local = if self.rex.remote.is_none() {
+            &self.rex
+        } else {
+            &self.background[""]
+        };
+        if !local.model.connected {
+            return Err("New panel needs a local Rex connection. Try again when connected.".into());
+        }
+        let root = std::path::absolute(&self.root)
+            .map_err(|e| format!("Cannot locate the shards folder: {e}"))?;
+        std::fs::create_dir_all(&root)
+            .map_err(|e| format!("Cannot create the shards folder: {e}"))?;
+        let cwd = root
+            .to_str()
+            .ok_or("The shards folder path is not UTF-8.")?;
+        let mut layout = local.new_agent_layout(crate::install::host_program());
+        layout::with_cwd(&mut layout, cwd);
+        let options = &mut layout["block"]["options"];
+        options["env"]["DROVX_SHARDS"] = json!(cwd);
+        options["command"].as_array_mut().unwrap().extend([
+            json!("--cwd"),
+            json!(cwd),
+            json!("--title"),
+            json!(crate::agent::PANEL_TITLE),
+        ]);
+        let command = match &local.model.selected {
+            Some(session) => HostCommand::Request {
+                method: "session.new_window".into(),
+                payload: json!({"session_id":session, "window_label":"New panel", "layout":layout, "focus":true}),
+            },
+            None => HostCommand::CreateSessionWithLayout(layout),
+        };
+        if !local
+            .host
+            .as_ref()
+            .is_some_and(|h| h.commands.try_send(command).is_ok())
+        {
+            return Err("Could not start the panel agent. Try again.".into());
+        }
+        self.activate("");
+        self.rex.show_rex();
+        Ok(())
+    }
+
     pub fn discover_shards(&mut self, names: Vec<String>) {
         let local = &mut self.rex.local;
         local.layout = self.settings.shards.clone();
         local.installed = names.into_iter().map(|name| {
             let manifest = Manifest::read(&self.root.join(&name));
+            if let Some(preview) = &mut local.preview
+                && preview.name.is_none()
+                && manifest.preview_for.as_ref() == Some(&preview.token)
+                && !local.layout.placements.contains_key(&name)
+            {
+                local.layout.placements.insert(name.clone(), Place::Tab);
+                if !manifest.tab_only {
+                    preview.name = Some(name.clone());
+                }
+            }
             let place = local.layout.placements.entry(name.clone()).or_insert(if manifest.initial_pin { Place::Sidebar } else { Place::Tab });
             if manifest.tab_only && *place == Place::Sidebar {
                 *place = Place::Tab;
@@ -70,6 +136,13 @@ impl State {
         }).collect();
         local.installed.sort_by(|a, b| (a.manifest.order, &a.name).cmp(&(b.manifest.order, &b.name)));
         local.select_pin();
+        if local.preview_name().is_some_and(|name| {
+            !local
+                .at(Place::Tab)
+                .any(|sh| sh.name == name && !sh.manifest.tab_only)
+        }) {
+            local.preview = None;
+        }
         if !local.tabs().any(|t| Some(t.0) == local.active.as_deref()) {
             local.active = None;
         }
@@ -112,12 +185,20 @@ impl State {
 }
 
 impl LocalTabs {
+    pub(super) fn has_shards(&self) -> bool {
+        !self.installed.is_empty()
+    }
+
+    pub(super) fn preview_name(&self) -> Option<&str> {
+        self.preview.as_ref()?.name.as_deref()
+    }
+
     pub(super) fn active_shard(&self) -> Option<&str> {
         self.active.as_deref()?.strip_prefix(PREFIX)
     }
 
     pub(super) fn visible_pin(&self) -> Option<&str> {
-        if self.active.is_none() && !self.layout.hidden {
+        if self.active.is_none() && self.preview_name().is_none() && !self.layout.hidden {
             self.layout.selected.as_deref()
         } else {
             None
@@ -128,15 +209,39 @@ impl LocalTabs {
         if let Some(name) = id.strip_prefix(PREFIX)
             && let Some(place @ Place::Tab) = self.layout.placements.get_mut(name) {
             *place = Place::Closed;
+            if self.preview_name() == Some(name) {
+                self.preview = None;
+            }
         }
     }
 }
 
 impl Client {
+    pub fn preview_panel(&mut self, block: String, token: String) {
+        self.local.preview = Some(Preview {
+            block,
+            token,
+            name: None,
+        });
+    }
+
+    pub fn end_preview_if_away(&mut self) -> bool {
+        if let Some(p) = &self.local.preview
+            && (self.remote.is_some() || self.focused().as_ref() != Some(&p.block))
+        {
+            self.local.preview = None;
+            return true;
+        }
+        false
+    }
+
     pub(super) fn shard_available(&self, action: ShardAction) -> bool {
         let l = &self.local;
+        if l.preview_name().is_some() {
+            return !matches!(action, ShardAction::Toggle | ShardAction::Switch);
+        }
         match action {
-            ShardAction::Pick => true,
+            ShardAction::New | ShardAction::Pick => true,
             ShardAction::Pin => l.tabs().any(|(id, _, _, pin)| pin && Some(id) == l.active.as_deref()),
             ShardAction::ToTab => l.visible_pin().is_some(),
             ShardAction::Toggle | ShardAction::Switch => l.layout.selected.is_some(),
@@ -150,11 +255,17 @@ impl Client {
         }
         let l = &mut self.local;
         match action {
+            ShardAction::New => crate::request(crate::Request::NewPanel),
             ShardAction::Pick | ShardAction::Switch => {
                 self.dialog = Some(Dialog::Shards { pins: action == ShardAction::Switch });
             }
             ShardAction::Pin => {
-                let name = l.active_shard().unwrap().to_owned();
+                let name = l
+                    .preview_name()
+                    .or_else(|| l.active_shard())
+                    .unwrap()
+                    .to_owned();
+                l.preview = None;
                 l.layout.placements.insert(name.clone(), Place::Sidebar);
                 l.layout.selected = Some(name);
                 l.layout.hidden = false;
@@ -163,6 +274,9 @@ impl Client {
             ShardAction::Toggle => {
                 l.layout.hidden = l.visible_pin().is_some();
                 l.active = None;
+            }
+            ShardAction::ToTab | ShardAction::Close if l.preview_name().is_some() => {
+                l.preview = None
             }
             ShardAction::ToTab | ShardAction::Close => {
                 let name = l.active_shard().or_else(|| l.visible_pin()).unwrap().to_owned();
@@ -179,6 +293,7 @@ impl Client {
         self.set_dialog(None);
         let l = &mut self.local;
         let Some(sh) = l.installed.iter().find(|sh| sh.name == name) else { return };
+        l.preview = None;
         if l.layout.placements[name] == Place::Sidebar {
             l.active = None;
             l.layout.selected = Some(name.into());
@@ -197,7 +312,7 @@ pub(super) fn views(mut area: El, s: &State, cx: &mut rune::Cx<State>) -> El {
     let l = &s.rex.local;
     for sh in &s.shards {
         let key = format!("view:{}", sh.name);
-        let pinned = l.visible_pin() == Some(&sh.name);
+        let pinned = l.preview_name().or_else(|| l.visible_pin()) == Some(&sh.name);
         let mut panel = col().key(key.clone()).motion(super::STILL).min_h(0.).min_w(0.).clip_soft(0.);
         panel = if l.active_shard() == Some(&sh.name) {
             panel.grow(1.).h_full()
@@ -246,7 +361,35 @@ pub(super) fn picker(s: &State, pins: bool) -> El {
         count += 1;
     }
     if count == 0 {
-        list = list.child(text("No shards installed").font(body(s, 400.)).color(t.c("muted")).padding(10.));
+        let new = row()
+            .key("first-panel")
+            .px(10.)
+            .py(8.)
+            .items_center()
+            .radius(4.)
+            .role("button")
+            .label("New panel")
+            .focusable(true)
+            .autofocus()
+            .press_on_return()
+            .hover(t.c("hover"))
+            .focus_within_ring(1., -1., t.c("accent"))
+            .cursor(Cursor::Pointer)
+            .child(text("New panel").font(body(s, 600.)).color(t.c("accent")))
+            .on_press(|s: &mut State| {
+                s.rex.set_dialog(None);
+                s.rex.shard_action(ShardAction::New);
+            });
+        list = list
+            .child(
+                text("Ask an agent to build your first panel. Try “Show my open pull requests”.")
+                    .font(body(s, 400.))
+                    .color(t.c("muted"))
+                    .padding(10.)
+                    .w_full()
+                    .wrap(),
+            )
+            .child(new);
     }
     let dialog = col().key("shard-picker").role("dialog").label(title)
         .modal(true, |s: &mut State| s.rex.set_dialog(None))

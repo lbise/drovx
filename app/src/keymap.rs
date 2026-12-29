@@ -75,7 +75,15 @@ pub enum Action {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ShardAction { Pick, Pin, ToTab, Toggle, Switch, Close }
+pub enum ShardAction {
+    New,
+    Pick,
+    Pin,
+    ToTab,
+    Toggle,
+    Switch,
+    Close,
+}
 
 /// An action as the keymap knows it: its name in `settings.json`, what it does, where the
 /// Settings tab lists it, and its default keys.
@@ -99,6 +107,7 @@ pub const ACTIONS: &[Spec] = &[
     Spec { action: Action::Leader, name: "leader", label: "Leader: press it, then a key", group: APP, defaults: &["ctrl+space"] },
     Spec { action: Action::Settings, name: "app.settings", label: "Open or close the settings", group: APP, defaults: &["ctrl+,"] },
     Spec { action: Action::Usage, name: "app.usage", label: "Open or close usage", group: APP, defaults: &["leader+u"] },
+    Spec { action: Action::Shard(ShardAction::New), name: "shard.new", label: "New panel", group: APP, defaults: &["leader+m"] },
     Spec { action: Action::Shard(ShardAction::Pick), name: "shard.pick", label: "Open shard picker", group: APP, defaults: &["leader+o"] },
     Spec { action: Action::Shard(ShardAction::Pin), name: "shard.pin", label: "Pin shard to sidebar", group: APP, defaults: &["leader+i"] },
     Spec { action: Action::Shard(ShardAction::ToTab), name: "shard.move_to_tab", label: "Move pin to a tab", group: APP, defaults: &["leader+t"] },

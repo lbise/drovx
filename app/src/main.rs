@@ -284,6 +284,11 @@ pub enum Request {
     UsageChanged,
     /// Something of the Rex client's: show or make a workspace or tab.
     Rex(rex::client::Action),
+    NewPanel,
+    PreviewPanel {
+        block: String,
+        token: String,
+    },
     Connection(String, bool),
     AcceptHostKey(String, String),
     Workspace(String, rex::client::Action),
@@ -638,6 +643,12 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
             Request::Close => s.rex.close_settings(),
             Request::UsageChanged => refresh(s, &["workspaces", "usage"]),
             Request::Rex(action) => s.rex.act(action),
+            Request::NewPanel => {
+                if let Err(why) = s.new_panel() {
+                    toast(s, why, 5., tx);
+                }
+            }
+            Request::PreviewPanel { block, token } => s.rex.preview_panel(block, token),
             Request::Connection(target, connect) => s.connection(&target, connect),
             Request::AcceptHostKey(target, id) => {
                 let client = if s.rex.target() == target {
@@ -690,6 +701,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     for c in s.background.values_mut() {
         rex_changed |= c.poll(tx);
     }
+    rex_changed |= s.rex.end_preview_if_away();
     rex_changed |= sync_agents(s, tx);
     changed |= rex_changed;
     // The workspace list and tab bar redraw when what they show changed, not for terminal output.

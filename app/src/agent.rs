@@ -170,6 +170,7 @@ pub fn composer_key(block: &str) -> String {
 /// The label of an agent pane's block: drovx knows the pane by it before its host has a socket,
 /// or when the host could not start.
 pub const LABEL: &str = "drovx agent";
+pub const PANEL_TITLE: &str = "New panel";
 
 fn saved_id(chat: &ChatState) -> Option<&str> {
     chat.meta.as_ref()?.get(CONVERSATION)?["id"].as_str()
@@ -850,7 +851,10 @@ impl Conversation {
     /// (`install.rs`), why the host could not be installed, and the offer to set up the agent
     /// skills (`skills.rs`).
     pub fn describe(&self) -> Value {
-        let mut d = self.view.lock().unwrap().describe(&self.id);
+        let mut v = self.view.lock().unwrap();
+        let mut d = v.describe(&self.id);
+        d["newPanel"] = self.new_panel(&v).into();
+        drop(v);
         if !self.recorded && !self.id.starts_with("ssh:") {
             let offer = crate::install::current_offer().map(|o| json!({ "line": o.line, "file": o.file }));
             d["setup"] = json!({ "trust": offer, "problem": crate::install::problem(), "skills": crate::skills::current_offer() });
@@ -888,6 +892,18 @@ impl Conversation {
         self.view.lock().unwrap().step(turn, step)
     }
 
+    /// Only the empty local panel builder gets a skill invocation, never a resumed chat.
+    fn new_panel(&self, v: &View) -> bool {
+        !self.id.starts_with("ssh:")
+            && v.chat.as_ref().is_some_and(|c| {
+                c.title == PANEL_TITLE && c.turns.is_empty() && c.active_turn.is_none()
+            })
+            && v.pending.is_none()
+            && v.whereabouts().is_some_and(|(_, dir)| {
+                std::path::absolute(crate::shards_root()).is_ok_and(|root| root == Path::new(&dir))
+            })
+    }
+
     /// Sends a prompt: a new turn. Err says why it cannot be sent now.
     pub fn send(&self, text: &str) -> Result<(), String> {
         let text = text.trim_end();
@@ -897,8 +913,25 @@ impl Conversation {
         }
         let n = self.client_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let turn = format!("{}-{}-{n}", self.client_id, jiff::Timestamp::now().as_millisecond());
+        let preview = self.new_panel(&v).then(|| jiff::Timestamp::now().as_nanosecond().to_string());
+        let prompt;
+        let text = if let Some(token) = &preview {
+            // Match this request, not whichever folder another agent happens to create first.
+            prompt = format!(
+                "/skill:drovx-ui Build a new panel in a new subfolder of the current directory. Before init.js, set \"previewFor\":\"{token}\" in shard.json.\n\n{text}"
+            );
+            &prompt
+        } else {
+            text
+        };
         let action = json!({ "type": "chat/turnStarted", "turnId": turn, "startedAt": now(), "message": v.message(text)? });
         self.dispatch(&v.chat_uri, n, action)?;
+        if let Some(token) = preview {
+            crate::request(crate::Request::PreviewPanel {
+                block: self.id.clone(),
+                token,
+            });
+        }
         v.images.sending = std::mem::take(&mut v.images.draft);
         v.pending = Some((turn, text.to_owned()));
         v.quiet();
