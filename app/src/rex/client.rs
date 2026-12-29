@@ -523,7 +523,7 @@ impl Client {
     /// A pane visit may publish an intermediate tab. Wait for this visit's result,
     /// then give the keys to the actual selection, including after rejection.
     pub fn composer_target(&mut self) -> Option<String> {
-        if self.awaiting_pane && self.model.connected && !self.local_active()
+        if self.awaiting_pane && self.model.connected
             && self.model.navigation_result.is_none_or(|(id, _)| id != self.navigation) {
             return None;
         }
@@ -704,7 +704,7 @@ impl Client {
         self.show_tab(ids[next].clone());
     }
 
-    fn dismiss_dialog(&mut self) {
+    pub(crate) fn dismiss_dialog(&mut self) {
         let returning = matches!(self.dialog, Some(Dialog::HostError { .. }));
         self.set_dialog(returning.then_some(Dialog::ReturningToWarning));
     }
@@ -1854,9 +1854,16 @@ mod tests {
         press(&mut rt, Key::Tab);
         press(&mut rt, Key::Enter);
         assert!(rt.presented("host-error").is_some());
-        rt.update(|s, _| { s.background.remove("lab"); s.settings.hosts.clear(); s.rex.invalidate(); });
+        assert!(focused(&rt, "Copy"));
+        // Remove the host after Enter on Copy is queued, before the frame routes it.
+        rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+        rt.state.connection("lab", false);
+        rt.state.settings.hosts.clear();
         settle(&mut rt);
-        assert!(rt.presented("host-error").is_none());
+        assert!(rt.presented("host-error").is_none() && rt.presented("warning:lab").is_none());
+        assert!(input().is_empty(), "removing the warning sent Enter to the shell");
+        press(&mut rt, Key::Enter);
+        assert_eq!(input(), [json!(["other", "enter"])]);
     }
 
     #[test]

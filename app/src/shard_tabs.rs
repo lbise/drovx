@@ -541,9 +541,7 @@ fn ssh_host_key_confirmation_is_bound_to_the_displayed_offer() {
     assert_eq!(fs::read_to_string(known).unwrap(), record);
 }
 
-#[test]
-fn sidebar_hands_typing_to_the_selected_chat_after_separate_tab_and_pane_updates() {
-    if !isolated() { return; }
+fn sidebar_split() -> (Runtime<State>, String, String) {
     let mut rt = window();
     rt.update(|s, _| {
         s.settings.hosts = ssh::hosts(&json!([{"target":"lab"}])).unwrap();
@@ -583,6 +581,43 @@ fn sidebar_hands_typing_to_the_selected_chat_after_separate_tab_and_pane_updates
     settle(&mut rt);
     assert_eq!(rt.state.rex.focused().as_deref(), Some("a"));
     assert!(rt.find(&a).is_some() && rt.find(&b).is_some());
+    (rt, a, b)
+}
+
+#[test]
+fn sidebar_settings_does_not_cancel_a_pending_split_visit() {
+    if !isolated() { return; }
+    let (mut rt, a, b) = sidebar_split();
+    for (id, accepted) in [(1, false), (2, true)] {
+        if id == 2 {
+            rt.click("agent:lab:b");
+            settle(&mut rt);
+        }
+        for open in [true, false] {
+            rt.key(KeyEvent { key: Key::Command(','), mods: Mods { ctrl: true, ..Mods::default() } });
+            settle(&mut rt);
+            assert_eq!(rt.state.rex.settings_active(), open);
+        }
+        rt.update(|s, _| {
+            if accepted {
+                s.rex.model.views.get_mut("dev").unwrap().windows[1].focused_block_id = Some("b".into());
+            }
+            s.rex.model.navigation_result = Some((id, accepted));
+            s.rex.invalidate();
+        });
+        settle(&mut rt);
+        if !accepted { assert_eq!(rt.state.rex.input_focus.as_ref(), Some(&a)); }
+    }
+    assert_eq!(rt.state.rex.focused().as_deref(), Some("b"));
+    press(&mut rt, Key::Text("private".into()));
+    assert_eq!(crate::nodes::edit(&mut rt.state, &a).text, "");
+    assert_eq!(crate::nodes::edit(&mut rt.state, &b).text, "private");
+}
+
+#[test]
+fn sidebar_hands_typing_to_the_selected_chat_after_separate_tab_and_pane_updates() {
+    if !isolated() { return; }
+    let (mut rt, a, b) = sidebar_split();
     let intermediate = rt.state.rex.input_focus.clone();
     rt.update(|s, _| {
         s.rex.model.views.get_mut("dev").unwrap().windows[1].focused_block_id = Some("b".into());
@@ -624,6 +659,21 @@ fn sidebar_hands_typing_to_the_selected_chat_after_separate_tab_and_pane_updates
     press(&mut rt, Key::Enter);
     assert!(rt.presented("host-error").is_some());
     assert_eq!(crate::nodes::edit(&mut rt.state, &b).text, "private");
+
+    // The user pressed Copy, but the host recovers before Rune drains that key.
+    rt.use_clipboard(&rune::clipboard::memory());
+    assert!(rt.elements().iter().any(|e| e.focused && e.key.as_deref() == Some("Copy")));
+    rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
+    let local = rt.state.background.get_mut("").unwrap();
+    local.model.connected = true;
+    local.model.status.clear();
+    local.invalidate();
+    settle(&mut rt);
+    assert!(rt.presented("host-error").is_none() && rt.presented("warning:").is_none());
+    assert!(!shard::CHECK_LOG.lock().unwrap().iter().any(|line| line.contains("private")), "draft submitted on recovery");
+    assert_eq!(rt.state.rex.input_focus.as_ref(), Some(&b));
+    press(&mut rt, Key::Text("!".into()));
+    assert_eq!(crate::nodes::edit(&mut rt.state, &b).text, "private!");
 }
 
 #[test]

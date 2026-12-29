@@ -705,8 +705,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         let client = if target == s.rex.target() { Some(&s.rex) } else { s.background.get(target) };
         // Keep the text being read or selected intact across failed retries.
         if client.and_then(rex::client::Client::connection_error).is_none() {
-            s.rex.dialog = None;
-            s.rex.invalidate();
+            s.rex.dismiss_dialog();
             changed = true;
         }
     }
