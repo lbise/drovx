@@ -53,6 +53,11 @@ impl Status {
             "exited" | "failed" => return s("error", agent.1),
             _ => {}
         }
+        // History rebuilds even answered and dismissed requests as open, then completed.
+        // None of that intermediate state is live program activity.
+        if chat.turns.len() < loaded {
+            return None;
+        }
         // A question open in the running turn: the agent needs Leo.
         let open = chat.active_turn.iter().flat_map(|t| &t.response_parts).find_map(|p| match p {
             ResponsePart::InputRequest(r) if r.response.is_none() => Some(&r.request),

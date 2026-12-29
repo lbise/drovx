@@ -26,14 +26,28 @@ impl Default for Preferences {
     }
 }
 
-#[derive(Default)]
-pub struct Reported(Option<(u64, ProgramState, u64)>);
-
-impl Reported {
-    fn transition(&mut self, epoch: u64, record: Option<&StatusRecord>) -> bool {
-        let next = record.map(|r| (epoch, r.state, r.transition));
-        std::mem::replace(&mut self.0, next) != next && record.is_some_and(|r| r.live)
+impl Preferences {
+    // A typo in one switch must never undo another switch's opt-out.
+    pub fn read(value: &serde_json::Value) -> Self {
+        let defaults = Self::default();
+        Self {
+            needs: value["needs"].as_bool().unwrap_or(defaults.needs),
+            error: value["error"].as_bool().unwrap_or(defaults.error),
+            done: value["done"].as_bool().unwrap_or(defaults.done),
+        }
     }
+}
+
+#[derive(Default)]
+pub struct Reported {
+    last: Option<(u64, ProgramState, u64)>,
+    // History revision and active AHP turn during the preceding Rex Working/Blocked state.
+    turn: Option<(u64, String)>,
+}
+
+enum Body {
+    Text(String),
+    Completed(u64, String),
 }
 
 pub type Desktop = mpsc::Sender<Note>;
@@ -41,29 +55,63 @@ pub type Desktop = mpsc::Sender<Note>;
 pub struct Note {
     pane: Weak<Conversation>,
     summary: String,
-    body: Option<String>,
+    body: Body,
 }
 
 pub fn poll(s: &mut State, shown: &HashSet<String>) {
     let Some(desktop) = &s.notifications else { return };
     let prefs = &s.settings.notifications;
+    let covered = s.rex.dialog.is_none() && crate::focused_chat(s).is_some_and(|c| c.fullscreen());
     for (id, p) in &mut s.agents {
         let client = if p.target == s.rex.target() { &s.rex } else { &s.background[&p.target] };
         let m = &client.model;
         let record = m.activity.get(&p.block).and_then(|records| records.values().max_by_key(|r| r.state));
-        // Consume transitions even when disabled or visible: leaving a tab isn't news.
-        if !p.reported.transition(m.activity_epoch, record) || !m.connected || (s.rex.window_focused && shown.contains(id)) {
+        // A status read can precede its live confirmation by a frame.
+        let Some(r) = record.filter(|r| r.live) else {
+            p.reported = Reported::default();
+            continue;
+        };
+        let stamp = (m.activity_epoch, r.state, r.transition);
+        let previous = p.reported.last;
+        if matches!(r.state, ProgramState::Working | ProgramState::Blocked) && (previous != Some(stamp) || p.reported.turn.is_none()) {
+            p.reported.turn = p.conversation.working_turn();
+        }
+        if previous == Some(stamp) {
             continue;
         }
-        let Some(r) = record else { continue };
-        let (kind, body) = match r.state {
-            ProgramState::Blocked if prefs.needs => ("Needs you", Some(question(r).to_owned())),
-            ProgramState::Error if prefs.error => ("Error", Some(failure(r.msg.as_deref().unwrap_or_default()).to_owned())),
-            ProgramState::Done if prefs.done => ("Done", None),
-            _ => continue,
+        let enabled = match r.state {
+            ProgramState::Blocked => prefs.needs,
+            ProgramState::Error => prefs.error,
+            ProgramState::Done => prefs.done,
+            _ => false,
         };
+        // Consume visible or disabled transitions. Defer unseen news until the host and
+        // workspace are ready, even when the next poll only changes the layout.
+        if !enabled || (s.rex.window_focused && !covered && shown.contains(id)) {
+            p.reported.last = Some(stamp);
+            continue;
+        }
+        if !m.connected || (r.state == ProgramState::Blocked && r.kind == Some(BlockedKind::Question) && !p.conversation.live_question()) {
+            continue;
+        }
         let Some(session) = client.session_of(&p.block) else { continue };
         let Some(workspace) = m.sessions.iter().find(|w| w.session_id == session) else { continue };
+        p.reported.last = Some(stamp);
+        let (kind, body) = match r.state {
+            ProgramState::Blocked => ("Needs you", Body::Text(question(r).to_owned())),
+            ProgramState::Error => ("Error", Body::Text(failure(r.msg.as_deref().unwrap_or_default()).to_owned())),
+            ProgramState::Done => {
+                // Do not borrow counts from a previous turn when a whole turn fit between polls.
+                let adjacent = matches!(previous, Some((epoch, ProgramState::Working | ProgramState::Blocked, n))
+                    if epoch == m.activity_epoch && n.wrapping_add(1) == r.transition);
+                let body = match p.reported.turn.take() {
+                    Some((revision, id)) if adjacent => Body::Completed(revision, id),
+                    _ => Body::Text(REPLIED.into()),
+                };
+                ("Done", body)
+            }
+            _ => continue,
+        };
         let name: String = workspace.label.chars().filter(|c| !c.is_control()).take(80).collect();
         let _ = desktop.try_send(Note { pane: Arc::downgrade(&p.conversation), summary: format!("{kind} · {name}"), body });
     }
@@ -108,20 +156,7 @@ fn failure(message: &str) -> &'static str {
     }
 }
 
-fn completed(chat: &Conversation) -> String {
-    let view = chat.view.lock().unwrap();
-    if let Some(chat) = &view.chat {
-        // The status and AHP travel over different sockets: the last step may still be active.
-        let parts = chat.active_turn.as_ref().map(|t| &t.response_parts).or_else(|| chat.turns.last().map(|t| &t.response_parts));
-        if let Some(parts) = parts {
-            let summary = crate::work::summary(parts);
-            if !summary.is_empty() && summary != "Thought" {
-                return summary;
-            }
-        }
-    }
-    "The agent finished its reply.".into()
-}
+const REPLIED: &str = "The agent finished its reply.";
 
 pub fn install(handle: AppHandle<State>) {
     let (tx, rx) = mpsc::channel(64);
@@ -145,7 +180,10 @@ struct Bus {
 
 async fn send(bus: &mut Option<Bus>, note: Note) -> zbus::Result<()> {
     let Some(chat) = note.pane.upgrade() else { return Ok(()) };
-    let body = note.body.unwrap_or_else(|| completed(&chat));
+    let body = match note.body {
+        Body::Text(text) => text,
+        Body::Completed(revision, id) => chat.completed_work((revision, id)).unwrap_or_else(|| REPLIED.into()),
+    };
     let conn = match bus {
         Some(b) => b.proxy.connection().clone(),
         None => Connection::session().await?,
@@ -181,6 +219,7 @@ fn open(handle: &AppHandle<State>, pane: Weak<Conversation>, token: String) {
         let Some(session) = client.session_of(&p.block) else { return };
         let (target, block) = (p.target.clone(), p.block.clone());
         if s.activate(&target) {
+            chat.exit_fullscreen();
             s.rex.show_agent(session, block);
             tx.clear_text_selection();
             tx.focus_when_shown(crate::agent::composer_key(&chat.id), false);

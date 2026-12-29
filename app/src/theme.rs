@@ -250,7 +250,7 @@ impl Settings {
             font_size: j["font_size"].as_f64().map(|v| (v as f32).clamp(9., 24.)).unwrap_or(d.font_size),
             zoom: j["zoom"].as_i64().map(|n| n.clamp(75, 200) as u16).unwrap_or(d.zoom),
             confirm_close: j["confirm_close"].as_bool().unwrap_or(d.confirm_close),
-            notifications: serde_json::from_value(j["notifications"].clone()).unwrap_or_default(),
+            notifications: crate::notify::Preferences::read(&j["notifications"]),
             hosts,
             invalid_hosts,
             shards: serde_json::from_value(j["shards"].clone()).unwrap_or_default(),

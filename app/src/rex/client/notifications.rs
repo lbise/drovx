@@ -7,7 +7,10 @@ use std::sync::Mutex;
 const PATH: &str = "/org/freedesktop/Notifications";
 const SERVICE: &str = "org.freedesktop.Notifications";
 
-struct Daemon(flume::Sender<(u32, String, String)>);
+struct Daemon {
+    tx: flume::Sender<(u32, String, String)>,
+    next: std::sync::atomic::AtomicU32,
+}
 
 #[zbus::interface(name = "org.freedesktop.Notifications")]
 impl Daemon {
@@ -29,8 +32,8 @@ impl Daemon {
     ) -> u32 {
         assert_eq!(app, "drovx");
         assert_eq!(actions, ["default", "Show pane"]);
-        self.0.send((replaces, summary, body)).unwrap();
-        73
+        self.tx.send((replaces, summary, body)).unwrap();
+        if replaces == 0 { self.next.fetch_add(1, Ordering::Relaxed) } else { replaces }
     }
 }
 
@@ -69,8 +72,9 @@ fn agent_notifications() {
 
 async fn exercise() {
     let (tx, notes) = flume::unbounded();
+    let service = Daemon { tx, next: 73.into() };
     let daemon =
-        zbus::connection::Builder::session().unwrap().name(SERVICE).unwrap().serve_at(PATH, Daemon(tx)).unwrap().build().await.unwrap();
+        zbus::connection::Builder::session().unwrap().name(SERVICE).unwrap().serve_at(PATH, service).unwrap().build().await.unwrap();
     let size = (800., 600.);
     let spec = rune::AppSpec { poll: Some(crate::poll), ..rune::AppSpec::new("Test", size, crate::init, crate::view) };
     let app = rune::App::new(spec).on_focus(crate::window_focus);
@@ -86,8 +90,9 @@ async fn exercise() {
     model.views.insert(
         "s".into(),
         serde_json::from_value(json!({
-            "revision": 1, "windows": [{"window_id": "one", "focused_block_id": "shell",
-            "layers": [{"kind": "tiled", "blocks": [{"block_id": "shell"}, {"block_id": "agent"}]}]}]
+            "revision": 1, "windows": [{"window_id": "one", "focused_block_id": "other",
+            "layers": [{"kind": "tiled", "bounds":[0,0,1,1], "blocks": [{"block_id": "other"}, {"block_id": "agent"}],
+                "layout":{"split":{"direction":"horizontal","ratio":0.5,"before":{"block_id":"other"},"after":{"block_id":"agent"}}}}]}]
         }))
         .unwrap(),
     );
@@ -95,14 +100,19 @@ async fn exercise() {
     let (commands, requests) = flume::unbounded();
     let s = &mut rt.state;
     s.rex.host = Some(HostConnection { model: model.clone(), commands, wake: flume::unbounded().1 });
-    let lines = include_str!("../../../tests/fixtures/work.jsonl").lines().take(59).collect::<Vec<_>>().join("\n");
-    let conversation = Conversation::recorded("agent", &lines).unwrap();
-    let dir = shard::dir(&s.root, shard::CHAT);
-    let shard = shard::Shard::open_for(shard::CHAT, Some("agent"), &dir, &s.log_dir, &s.looks, &s.settings, s.dark, &s.kit);
-    s.agents.insert(
-        "agent".into(),
-        AgentPane { target: String::new(), block: "agent".into(), conversation, shard, reported: Default::default() },
-    );
+    let mut work = include_str!("../../../tests/fixtures/work.jsonl").lines();
+    let lines = work.by_ref().take(58).collect::<Vec<_>>().join("\n").replace("parser test passes.", "parser test passes. See example.png");
+    let asks = include_str!("../../../tests/fixtures/ask.jsonl").lines().take(10).collect::<Vec<_>>().join("\n");
+    for (block, recording) in [("agent", &lines), ("other", &asks)] {
+        let conversation = Conversation::recorded(block, recording).unwrap();
+        let dir = shard::dir(&s.root, shard::CHAT);
+        let shard = shard::Shard::open_for(shard::CHAT, Some(block), &dir, &s.log_dir, &s.looks, &s.settings, s.dark, &s.kit);
+        s.agents.insert(
+            block.into(),
+            AgentPane { target: String::new(), block: block.into(), conversation, shard, reported: Default::default() },
+        );
+    }
+    let agent = s.agents["agent"].conversation.clone();
     rt.frame(0.05);
     rt.window_focus(true);
     let report = |rt: &mut rune::Runtime<State>, state, live, text: &str| {
@@ -118,11 +128,31 @@ async fn exercise() {
     rt.window_focus(false);
     report(&mut rt, Blocked, true, "Repeat?");
     report(&mut rt, Error, false, "Read back");
+    // The status sweep won the race. report_seq::confirm only changes the live bit.
+    let refresh = |rt: &mut rune::Runtime<State>| {
+        rt.state.rex.invalidate();
+        rt.frame(0.05);
+    };
+    model.lock().unwrap().activity.get_mut("agent").unwrap().get_mut("pi").unwrap().live = true;
+    refresh(&mut rt);
+    assert_eq!(next().1, "Error · Firmware");
+    report(&mut rt, Error, true, "Repeat");
+    // News can also arrive before a connection finishes reading the workspace list.
+    model.lock().unwrap().connected = false;
+    report(&mut rt, Done, true, "");
+    model.lock().unwrap().connected = true;
+    refresh(&mut rt);
+    assert_eq!(next().1, "Done · Firmware");
+    let sessions = std::mem::take(&mut model.lock().unwrap().sessions);
+    report(&mut rt, Error, true, "");
+    model.lock().unwrap().sessions = sessions;
+    refresh(&mut rt);
+    assert_eq!(next().1, "Error · Firmware");
     report(&mut rt, Working, true, "");
     report(&mut rt, Blocked, true, "Deploy to staging?");
-    assert_eq!(next(), (0, "Needs you · Firmware".into(), "Deploy to staging?".into()));
+    assert_eq!(next(), (73, "Needs you · Firmware".into(), "Deploy to staging?".into()));
     rt.window_focus(true);
-    model.lock().unwrap().views.get_mut("s").unwrap().windows[0].zoomed_block_id = Some("shell".into());
+    model.lock().unwrap().views.get_mut("s").unwrap().windows[0].zoomed_block_id = Some("other".into());
     report(&mut rt, Error, true, "401: Bearer private-secret");
     assert_eq!(next(), (73, "Error · Firmware".into(), "The agent couldn't sign in.".into()));
     rt.state.settings.notifications = serde_json::from_value(json!({"done": false})).unwrap();
@@ -132,6 +162,8 @@ async fn exercise() {
     rt.state.rex.toggle_settings();
     report(&mut rt, Blocked, true, "<a href='file:///private'>secret</a>");
     assert_eq!(next().2, "The agent has a question for you.");
+    let turn = agent.working_turn().unwrap();
+    agent.view.lock().unwrap().take(&serde_json::from_str(work.next().unwrap()).unwrap(), "me");
     report(&mut rt, Done, true, "private");
     let (_, summary, body) = next();
     assert_eq!(summary, "Done · Firmware");
@@ -144,7 +176,65 @@ async fn exercise() {
         BlockEvent::StatusChanged { id: "pi".into(), record: StatusRecord { state: Working, live: true, ..Default::default() } },
     );
     report(&mut rt, Done, true, "again");
-    assert_eq!(next().1, summary);
+    let (_, again, body) = next();
+    assert_eq!(again, summary);
+    assert_eq!(body, "The agent finished its reply.", "AHP is one turn behind");
+    agent.view.lock().unwrap().connected = false;
+    assert!(agent.completed_work(turn.clone()).is_none());
+    agent.view.lock().unwrap().connected = true;
+
+    // The real viewer covers both splits, even in a focused window.
+    rt.state.rex.close_settings();
+    {
+        let mut m = model.lock().unwrap();
+        let w = &mut m.views.get_mut("s").unwrap().windows[0];
+        w.zoomed_block_id = None;
+        w.focused_block_id = Some("agent".into());
+    }
+    let picture = agent.describe()["turns"][0]["parts"][0]["pictures"][0]["id"].as_str().unwrap().to_owned();
+    agent.inspect(&picture, None);
+    for _ in 0..5 {
+        refresh(&mut rt);
+    }
+    rt.click("viewer:agent:fullscreen");
+    refresh(&mut rt);
+    assert!(agent.fullscreen());
+    let other = |rt: &mut rune::Runtime<State>, session, state, msg: &str| {
+        let kind = (state == Blocked).then_some(rex_client::connection::activity::BlockedKind::Question);
+        let record = StatusRecord { state, live: true, kind, msg: Some(msg.into()), ..Default::default() };
+        model.lock().unwrap().apply_block_event(session, "other".into(), BlockEvent::StatusChanged { id: "pi".into(), record });
+        refresh(rt);
+    };
+    // A mixed-build host can still emit a transient Blocked for a saved turn.
+    let chat = rt.state.agents["other"].conversation.clone();
+    let turn_id = |id: &str| chat.view.lock().unwrap().chat.as_mut().unwrap().active_turn.as_mut().unwrap().id = id.into();
+    turn_id("past-0");
+    other(&mut rt, "s", Blocked, "Historical question?");
+    other(&mut rt, "s", Working, "");
+    turn_id("t1");
+    other(&mut rt, "s", Blocked, "Which database should the cache use?");
+    assert_eq!(next(), (0, "Needs you · Firmware".into(), "Which database should the cache use?".into()));
+    // A later turn must not supply work to a notification still waiting on the desktop.
+    agent.view.lock().unwrap().take(&serde_json::from_str(work.next().unwrap()).unwrap(), "me");
+    assert!(agent.completed_work(turn).is_none());
+    rt.window_focus(false);
+    report(&mut rt, Error, true, "timeout");
+    assert_eq!(next().0, 73);
+    // Two outstanding IDs in different workspaces: click the first, not the most recent.
+    {
+        let mut m = model.lock().unwrap();
+        m.sessions.push(serde_json::from_value(json!({"session_id":"lab", "label":"Lab"})).unwrap());
+        m.views.get_mut("s").unwrap().windows[0].layers[0].blocks.remove(0);
+        m.views.insert(
+            "lab".into(),
+            serde_json::from_value(json!({"revision":1, "windows":[{"window_id":"two",
+            "layers":[{"kind":"tiled","blocks":[{"block_id":"other"}]}]}]}))
+            .unwrap(),
+        );
+    }
+    other(&mut rt, "lab", Error, "timeout");
+    assert_eq!(next(), (74, "Error · Lab".into(), "The agent's request timed out.".into()));
+    rt.state.rex.toggle_settings();
     daemon.emit_signal(None::<&str>, PATH, SERVICE, "ActivationToken", &(73u32, "test-token")).await.unwrap();
     for id in [17u32, 73, 73] {
         daemon.emit_signal(None::<&str>, PATH, SERVICE, "ActionInvoked", &(id, "default")).await.unwrap();
@@ -155,6 +245,7 @@ async fn exercise() {
         rt.frame(0.05);
     }
     assert!(!rt.state.rex.settings_active());
+    assert!(!agent.fullscreen());
     let focus: Vec<_> = requests
         .try_iter()
         .filter_map(|c| match c {

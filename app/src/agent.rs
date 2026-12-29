@@ -858,6 +858,39 @@ impl Conversation {
         d
     }
 
+    /// Rex and the chat arrive independently. Only associate work with a turn observed live.
+    pub fn working_turn(&self) -> Option<(u64, String)> {
+        let v = self.view.try_lock().ok()?;
+        let turn = v.chat.as_ref()?.active_turn.as_ref()?;
+        (v.connected && !turn.id.starts_with("past-")).then(|| (v.images.history, turn.id.clone()))
+    }
+
+    pub fn completed_work(&self, (history, id): (u64, String)) -> Option<String> {
+        let v = self.view.lock().unwrap();
+        let chat = v.chat.as_ref()?;
+        let turn = chat.turns.last()?;
+        if !v.connected
+            || v.images.history != history
+            || chat.active_turn.is_some()
+            || turn.id != id
+            || turn.state != ahp_types::state::TurnState::Complete
+        {
+            return None;
+        }
+        let summary = crate::work::summary(&turn.response_parts);
+        (!summary.is_empty() && summary != "Thought").then_some(summary)
+    }
+
+    /// Older hosts can briefly report saved questions as blocked while reconstructing history.
+    pub fn live_question(&self) -> bool {
+        let Ok(v) = self.view.try_lock() else { return false };
+        v.connected
+            && v.chat.as_ref().and_then(|c| c.active_turn.as_ref()).is_some_and(|turn| {
+                !turn.id.starts_with("past-")
+                    && turn.response_parts.iter().any(|p| matches!(p, ResponsePart::InputRequest(r) if r.response.is_none()))
+            })
+    }
+
     pub fn answer_markdown(&self, turn: &str, history: &str) -> Option<String> {
         let v = self.view.lock().unwrap();
         if history != v.images.history.to_string() {

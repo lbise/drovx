@@ -67,6 +67,15 @@ fn notification_settings_are_independent_and_survive_restart() {
 }
 
 #[test]
+fn malformed_notification_switch_preserves_other_opt_outs_on_save() {
+    let (saved, _) = check_in("notifications-mixed", &["zoom-plus"], |dir, _| {
+        fs::write(dir.join("config/settings.json"), r#"{"notifications":{"needs":false,"error":false,"done":"off"}}"#).unwrap();
+    });
+    assert_eq!(saved["zoom"], 105);
+    assert_eq!(saved["notifications"], serde_json::json!({"needs": false, "error": false, "done": true}));
+}
+
+#[test]
 fn hosts_are_saved_edited_and_removed_without_connecting_in_check() {
     let add = ["section-hosts", "add-host", "host-target", "type:dev@box", "host-port", "type:2200", "save-host"];
     let (saved, _) = check("host", &add);
