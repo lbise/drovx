@@ -694,6 +694,8 @@ pub struct Conversation {
     /// Lines to the host, while connected; `None` for a recording (sends are logged instead).
     out: Mutex<Option<Sender<String>>>,
     socket: Option<PathBuf>,
+    // A chat must not keep its SSH tunnel running after detach.
+    remote: Option<std::sync::Weak<crate::ssh::Setup>>,
     recorded: bool,
     client_seq: AtomicI64,
     /// Numbers the client's requests after `initialize` and `subscribe` (1 and 2).
@@ -755,6 +757,7 @@ impl Conversation {
             view: Mutex::new(View { status: "Connecting to the agent host…".into(), draft: std::fs::read_to_string(draft_path(id)).unwrap_or_default(), ..View::default() }),
             out: Mutex::new(None),
             socket: None,
+            remote: None,
             recorded,
             client_seq: AtomicI64::new(0),
             requests: AtomicI64::new(100),
@@ -800,8 +803,17 @@ impl Conversation {
 
     /// Connects to the agent host at `socket` and keeps connected until [`Conversation::close`];
     /// `wake` tells the UI thread of news.
-    pub fn connect(id: &str, socket: PathBuf, wake: impl Fn() + Send + 'static) -> Arc<Conversation> {
-        let conv = Arc::new(Conversation { socket: Some(socket.clone()), ..Conversation::new(id, false) });
+    pub fn connect(
+        id: &str,
+        socket: PathBuf,
+        remote: Option<std::sync::Weak<crate::ssh::Setup>>,
+        wake: impl Fn() + Send + 'static,
+    ) -> Arc<Conversation> {
+        let conv = Arc::new(Conversation {
+            socket: Some(socket.clone()),
+            remote,
+            ..Conversation::new(id, false)
+        });
         CONVERSATIONS.lock().unwrap().insert(id.to_owned(), conv.clone());
         let c = conv.clone();
         std::thread::spawn(move || c.run(&socket, &wake));
@@ -851,11 +863,23 @@ impl Conversation {
     /// skills (`skills.rs`).
     pub fn describe(&self) -> Value {
         let mut d = self.view.lock().unwrap().describe(&self.id);
-        if !self.recorded && !self.id.starts_with("ssh:") {
+        if let Some(remote) = &self.remote {
+            d["setup"] = remote.upgrade().map_or(Value::Null, |s| s.describe());
+        } else if !self.recorded && !self.id.starts_with("ssh:") {
             let offer = crate::install::current_offer().map(|o| json!({ "line": o.line, "file": o.file }));
             d["setup"] = json!({ "trust": offer, "problem": crate::install::problem(), "skills": crate::skills::current_offer() });
         }
         d
+    }
+
+    pub fn trust_rule(&self, id: &str, yes: bool) -> Result<(), String> {
+        if let Some(remote) = &self.remote {
+            remote.upgrade().ok_or("SSH disconnected.")?.answer(id, yes)
+        } else if !self.recorded && !self.id.starts_with("ssh:") && id.is_empty() {
+            crate::install::answer(yes)
+        } else {
+            Err("This setup offer is no longer available.".into())
+        }
     }
 
     pub fn answer_markdown(&self, turn: &str, history: &str) -> Option<String> {
@@ -1716,7 +1740,7 @@ mod tests {
         let socket = dir.join("x.sock");
         let _ = std::fs::remove_file(&socket);
         let requests = fake_host(&socket);
-        let conv = Conversation::connect("test-live", socket.clone(), || {});
+        let conv = Conversation::connect("test-live", socket.clone(), None, || {});
         let next = |what: &str| loop {
             let (msg, w) = requests.recv_timeout(Duration::from_secs(5)).unwrap_or_else(|_| panic!("no {what}"));
             if msg["method"] == what {
@@ -1770,7 +1794,7 @@ mod tests {
         let _ = std::fs::remove_file(&socket);
         // A dead host's socket: the file, nobody listening (Rex restarted and did not bring it back).
         drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
-        let conv = Conversation::connect("test-ended", socket.clone(), || {});
+        let conv = Conversation::connect("test-ended", socket.clone(), None, || {});
         wait("the agent ended", || conv.describe()["ended"] == true);
         let d = conv.describe();
         assert!(d["status"].as_str().unwrap().contains("ended"), "{d}");

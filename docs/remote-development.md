@@ -63,10 +63,10 @@ Rex keeps work running through client disconnects. A reboot is different: it sto
 
 On the server, verify `loginctl show-user "$USER" -p Linger` says `yes` and `systemctl --user is-enabled rex.socket` says `enabled`. If needed use `loginctl enable-linger` and `systemctl --user enable rex.socket`. Don't start a second socket over a manually running Rex. After a planned reboot, connecting activates Rex. Check `rex whoami --json` for the **running** version and `pi --version` in a Rex terminal.
 
-After starting an agent from the installed client, verify `~/.local/share/drovx/drovx-agent-host --version` on the server. If you trust that executable to run automatically on restored panes, add this rule **once** to the server's `init.lua` named by `rex config check --json` (adjust the absolute path for another user):
+After starting an agent, review the restart offer in chat. Check the SSH destination, the server's `init.lua` named by `rex config check --json` and the absolute agent host path. If you trust that executable to run automatically on restored panes, **Add the line** appends the rule and reloads Rex there. **No, thanks** is remembered for that SSH destination and install path. To set this up manually instead, add the rule **once**, adjusting the absolute path:
 
 ```lua
 rex.set("resume.trust.drovx_agent", { command = { "/home/leo/.local/share/drovx/drovx-agent-host", "--session", rex.match.uuid } })
 ```
 
-Run `rex config check` and only if successful `rex config reload`. A conversation needs at least one saved turn. Test with a disposable conversation before relying on recovery. Back up the server checkout and Pi histories separately; the preview cache is not a backup.
+For manual setup, run `rex config check` and only if successful `rex config reload`. A conversation needs at least one saved turn. Test with a disposable conversation before relying on recovery. Back up the server checkout and Pi histories separately; the preview cache is not a backup.

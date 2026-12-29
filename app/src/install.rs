@@ -72,13 +72,13 @@ pub fn current_offer() -> Option<Offer> {
 pub fn answer(yes: bool) -> Result<(), String> {
     let Some(o) = current_offer() else { return Ok(()) };
     if !yes {
-        decline(&o.host, &declined_path());
+        decline(&o.host, &declined_path())?;
         *OFFER.lock().unwrap() = None;
         return Ok(());
     }
     let m = Local::default();
     add_trust(&m, &o.file, &o.host)?;
-    reload(&m)?;
+    reload(&m, None)?;
     *OFFER.lock().unwrap() = None;
     Ok(())
 }
@@ -88,6 +88,10 @@ pub trait Machine {
     /// Runs `script` with `sh -c` (`args` its `$1`, `$2`...), `input` on its stdin: its stdout, or
     /// why it failed.
     fn sh(&self, script: &str, args: &[&str], input: Option<&[u8]>) -> Result<String, String>;
+
+    fn rex_config(&self, args: &[&str]) -> Result<String, String> {
+        self.sh(r#"rex config "$@""#, args, None)
+    }
 }
 
 /// This machine, with `env` added to the commands' environment.
@@ -131,10 +135,18 @@ pub fn run(cmd: &mut std::process::Command, input: Option<&[u8]>) -> Result<Stri
 pub fn install(m: &dyn Machine, carried: &Path) -> Result<String, String> {
     let want = version(carried)?;
     // Where the copy goes, and what it says it is (nothing when it is not there).
-    let probe = r#"f="${XDG_DATA_HOME:-$HOME/.local/share}/drovx/drovx-agent-host"; echo "$f"; [ -x "$f" ] && "$f" --version 2>/dev/null; true"#;
+    let probe = r#"f="${XDG_DATA_HOME:-$HOME/.local/share}/drovx/drovx-agent-host"; printf '%s\n' "$f"; [ -x "$f" ] && "$f" --version 2>/dev/null; true"#;
     let said = m.sh(probe, &[], None)?;
     let mut lines = said.lines();
-    let path = lines.next().filter(|p| p.starts_with('/')).ok_or_else(|| format!("cannot tell where the agent host goes on the machine: {said:?}"))?.to_owned();
+    let path = lines
+        .next()
+        .filter(|p| {
+            p.starts_with('/')
+                && p.ends_with("/drovx/drovx-agent-host")
+                && !p.chars().any(char::is_control)
+        })
+        .ok_or_else(|| format!("cannot tell where the agent host goes on the machine: {said:?}"))?
+        .to_owned();
     if lines.next().map(str::trim) == Some(want.as_str()) {
         return Ok(path);
     }
@@ -166,21 +178,33 @@ pub fn trust_line(host: &str) -> String {
 /// Whether a trust rule in force names the host at `host` (`rex config check`, Rex's own reading
 /// of its configuration).
 pub fn trust(m: &dyn Machine, host: &str) -> Result<Trust, String> {
-    let said = m.sh("rex config check --json", &[], None).map_err(|e| format!("cannot read Rex's configuration: {e}"))?;
+    let said = m
+        .rex_config(&["check", "--json"])
+        .map_err(|e| format!("cannot read Rex's configuration: {e}"))?;
     let check: serde_json::Value = serde_json::from_str(&said).map_err(|e| format!("rex config check: {e}"))?;
     let want = serde_json::json!([host, "--session", { "match": "uuid" }]);
-    if check["resume_rules"].as_array().into_iter().flatten().any(|r| r["rule"]["command"] == want) {
+    let rules = check["resume_rules"]
+        .as_array()
+        .ok_or("rex config check reports no resume rules")?;
+    if rules.iter().any(|r| r["rule"]["command"] == want) {
         return Ok(Trust::Trusted);
     }
-    let file = check["path"].as_str().ok_or("rex config check names no init.lua")?;
+    let file = check["path"]
+        .as_str()
+        .filter(|s| s.starts_with('/') && !s.chars().any(char::is_control))
+        .ok_or("rex config check names no absolute init.lua path")?;
     Ok(Trust::Missing { file: file.to_owned() })
 }
 
 /// Adds the trust rule for the host at `host` to Rex's configuration `file`, unless one is in
 /// force already. Rex applies it once it reads the file again ([`reload`]).
 pub fn add_trust(m: &dyn Machine, file: &str, host: &str) -> Result<(), String> {
-    if trust(m, host)? == Trust::Trusted {
-        return Ok(());
+    match trust(m, host)? {
+        Trust::Trusted => return Ok(()),
+        Trust::Missing { file: now } if now != file => {
+            return Err("Rex's configuration path changed. Review the new file first.".into());
+        }
+        Trust::Missing { .. } => {}
     }
     let lines = format!("\n-- drovx: after a restart, Rex runs drovx's agent host again in its agent panes, on their conversations.\n{}\n", trust_line(host));
     let append = r#"f="$1"; mkdir -p "${f%/*}" && cat >> "$f""#;
@@ -200,23 +224,41 @@ pub struct Offer {
 /// path (kept in `declined`).
 pub fn offer(trust: &Trust, host: &str, declined: &Path) -> Option<Offer> {
     let Trust::Missing { file } = trust else { return None };
-    if std::fs::read_to_string(declined).is_ok_and(|no| no.trim() == host) {
+    if std::fs::read_to_string(declined).is_ok_and(|no| no.lines().any(|path| path == host)) {
         return None;
     }
     Some(Offer { host: host.into(), file: file.clone(), line: trust_line(host) })
 }
 
 /// Remembers that Leo does not want the trust rule for the host at `host` (in `declined`).
-pub fn decline(host: &str, declined: &Path) {
-    if let Some(dir) = declined.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let _ = std::fs::write(declined, host);
+pub fn decline(host: &str, declined: &Path) -> Result<(), String> {
+    use std::io::Write;
+    let save = || -> std::io::Result<()> {
+        if let Some(dir) = declined.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        // Older clients wrote a single path without a final newline.
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(declined)?;
+        if file.metadata()?.len() > 0 {
+            writeln!(file)?;
+        }
+        write!(file, "{host}")
+    };
+    save().map_err(|e| format!("Cannot remember the refusal: {e}"))
 }
 
 /// Makes the Rex server read its configuration again.
-pub fn reload(m: &dyn Machine) -> Result<(), String> {
-    m.sh("rex config reload", &[], None).map(|_| ()).map_err(|e| format!("rex config reload: {e}"))
+pub fn reload(m: &dyn Machine, socket: Option<&str>) -> Result<(), String> {
+    let result = match socket {
+        Some(path) => m.rex_config(&["reload", "--server", &format!("unix://{path}")]),
+        None => m.rex_config(&["reload"]),
+    };
+    result
+        .map(|_| ())
+        .map_err(|e| format!("rex config reload: {e}"))
 }
 
 /// What the host at `program` (on this machine) says it is: `drovx-agent-host 0.2.0 (v0.2.0)`.
@@ -343,7 +385,7 @@ pub mod tests {
         let o = offer(&missing, host, &declined).expect("offered");
         assert_eq!((o.host.as_str(), o.file.as_str(), o.line), (host, file, trust_line(host)));
         assert_eq!(offer(&Trust::Trusted, host, &declined), None, "nothing to offer once trusted");
-        decline(host, &declined);
+        decline(host, &declined).unwrap();
         assert_eq!(offer(&missing, host, &declined), None, "a no is remembered");
         assert!(offer(&missing, "/opt/drovx/drovx-agent-host", &declined).is_some(), "a new install path is offered again");
         let _ = std::fs::remove_dir_all(&dir);
