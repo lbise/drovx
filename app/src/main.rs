@@ -287,7 +287,7 @@ pub enum Request {
     NewPanel,
     PreviewPanel {
         block: String,
-        token: String,
+        name: String,
     },
     Connection(String, bool),
     AcceptHostKey(String, String),
@@ -648,7 +648,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
                     toast(s, why, 5., tx);
                 }
             }
-            Request::PreviewPanel { block, token } => s.rex.preview_panel(block, token),
+            Request::PreviewPanel { block, name } => s.rex.preview_panel(block, name),
             Request::Connection(target, connect) => s.connection(&target, connect),
             Request::AcceptHostKey(target, id) => {
                 let client = if s.rex.target() == target {
@@ -816,7 +816,16 @@ fn sync_agents(s: &mut State, tx: &mut Tx) -> bool {
     }
     for (target, block, id, socket) in new {
         let Some(waker) = s.waker.clone() else { break };
-        let conversation = agent::Conversation::connect(&id, socket, move || waker());
+        let builder = if target.is_empty() && s.rex.launching_panel(&block) {
+            if s.rex.focused().as_ref() != Some(&block) {
+                continue;
+            }
+            tx.focus_when_shown(agent::composer_key(&block), false);
+            Some(s.rex.take_builder())
+        } else {
+            None
+        };
+        let conversation = agent::Conversation::connect(&id, socket, builder, move || waker());
         let dir = shard::dir(&s.root, shard::CHAT);
         let sh = Shard::open_for(shard::CHAT, Some(&id), &dir, &s.log_dir, &s.looks, &s.settings, s.dark, &s.kit);
         sh.script.set_waker(s.waker.clone().expect("checked above"));

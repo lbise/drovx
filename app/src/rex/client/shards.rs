@@ -33,8 +33,44 @@ struct Installed {
 /// The preview borrows the sidebar, not the saved pin or its visibility.
 struct Preview {
     block: String,
-    token: String,
-    name: Option<String>,
+    name: String,
+    visible: bool,
+}
+
+impl Arrangement {
+    /// Claim a fresh user folder atomically, including against other simultaneous builders.
+    pub fn reserve_panel(&self, request: &str) -> Result<String, String> {
+        let root = crate::shards_root();
+        let mut stem = request
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|s| !s.is_empty())
+            .take(5)
+            .collect::<Vec<_>>()
+            .join("-")
+            .to_ascii_lowercase();
+        stem.truncate(48);
+        if stem.is_empty() {
+            stem = "panel".into();
+        }
+        for i in 1..=1000 {
+            let name = if i == 1 {
+                stem.clone()
+            } else {
+                format!("{stem}-{i}")
+            };
+            if self.placements.contains_key(&name)
+                || crate::shard::BUILTIN.iter().any(|(n, _)| *n == name)
+            {
+                continue;
+            }
+            match std::fs::create_dir(root.join(&name)) {
+                Ok(()) => return Ok(name),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("Cannot create the panel folder: {e}")),
+            }
+        }
+        Err("No free panel folder. Try a different name.".into())
+    }
 }
 
 #[derive(Default)]
@@ -84,7 +120,14 @@ impl State {
         let cwd = root
             .to_str()
             .ok_or("The shards folder path is not UTF-8.")?;
+        let builder = crate::agent::Builder::at_launch();
+        let label = format!(
+            "{}{}",
+            crate::agent::PANEL_LABEL,
+            jiff::Timestamp::now().as_nanosecond()
+        );
         let mut layout = local.new_agent_layout(crate::install::host_program());
+        layout["block"]["label"] = json!(label);
         layout::with_cwd(&mut layout, cwd);
         let options = &mut layout["block"]["options"];
         options["env"]["DROVX_SHARDS"] = json!(cwd);
@@ -110,6 +153,8 @@ impl State {
         }
         self.activate("");
         self.rex.show_rex();
+        self.rex.panel_draft = Default::default();
+        self.rex.set_dialog(Some(Dialog::Panel { label, builder }));
         Ok(())
     }
 
@@ -119,14 +164,10 @@ impl State {
         local.installed = names.into_iter().map(|name| {
             let manifest = Manifest::read(&self.root.join(&name));
             if let Some(preview) = &mut local.preview
-                && preview.name.is_none()
-                && manifest.preview_for.as_ref() == Some(&preview.token)
-                && !local.layout.placements.contains_key(&name)
+                && preview.name == name && !local.layout.placements.contains_key(&name)
             {
                 local.layout.placements.insert(name.clone(), Place::Tab);
-                if !manifest.tab_only {
-                    preview.name = Some(name.clone());
-                }
+                preview.visible = !manifest.tab_only;
             }
             let place = local.layout.placements.entry(name.clone()).or_insert(if manifest.initial_pin { Place::Sidebar } else { Place::Tab });
             if manifest.tab_only && *place == Place::Sidebar {
@@ -190,7 +231,10 @@ impl LocalTabs {
     }
 
     pub(super) fn preview_name(&self) -> Option<&str> {
-        self.preview.as_ref()?.name.as_deref()
+        self.preview
+            .as_ref()
+            .filter(|p| p.visible)
+            .map(|p| p.name.as_str())
     }
 
     pub(super) fn active_shard(&self) -> Option<&str> {
@@ -217,11 +261,35 @@ impl LocalTabs {
 }
 
 impl Client {
-    pub fn preview_panel(&mut self, block: String, token: String) {
+    // Match only the block tagged by this launch. Rex may report the layout before focusing it.
+    pub fn launching_panel(&self, block: &str) -> bool {
+        let Some(Dialog::Panel { label, .. }) = &self.dialog else {
+            return false;
+        };
+        self.remote.is_none()
+            && self
+                .model
+                .views
+                .values()
+                .flat_map(|v| &v.windows)
+                .flat_map(|w| &w.layers)
+                .flat_map(|l| &l.blocks)
+                .any(|b| b.block_id.as_deref() == Some(block) && b.label.as_ref() == Some(label))
+    }
+
+    pub fn take_builder(&mut self) -> (crate::agent::Builder, String) {
+        let Some(Dialog::Panel { builder, .. }) = self.dialog.take() else {
+            unreachable!()
+        };
+        self.invalidate();
+        (builder, std::mem::take(&mut self.panel_draft.text))
+    }
+
+    pub fn preview_panel(&mut self, block: String, name: String) {
         self.local.preview = Some(Preview {
             block,
-            token,
-            name: None,
+            name,
+            visible: false,
         });
     }
 
@@ -330,6 +398,59 @@ pub(super) fn views(mut area: El, s: &State, cx: &mut rune::Cx<State>) -> El {
         area = area.child(panel);
     }
     area
+}
+
+/// Keep keystrokes and paste out of the previous pane until Rex hands back the builder.
+pub(super) fn starting(s: &State) -> El {
+    let t = s.theme();
+    let input = rune::text_input(&s.rex.panel_draft, body(s, 400.))
+        .key("panel-draft")
+        .label("Describe your panel")
+        .autofocus()
+        .w_full()
+        .wrap_anywhere()
+        .placeholder("Describe your panel", t.c("muted"))
+        .color(t.c("text"))
+        .caret(t.c("accent"), t.c("accent").alpha(0.32))
+        .on_edit(|s: &mut State| &mut s.rex.panel_draft);
+    let dialog = col()
+        .key("panel-start")
+        .role("dialog")
+        .label("New panel")
+        .modal(false, |s: &mut State| s.rex.set_dialog(None))
+        .w_full()
+        .max_w(480.)
+        .padding(16.)
+        .gap(10.)
+        .radius(6.)
+        .fill(t.c("card"))
+        .border(1., t.c("border"))
+        .child(
+            text("Starting the panel agent…")
+                .font(body(s, 600.))
+                .color(t.c("text")),
+        )
+        .child(
+            el().w_full()
+                .px(10.)
+                .py(8.)
+                .radius(6.)
+                .fill(t.c("surface"))
+                .border(1., t.c("accent"))
+                .child(input),
+        )
+        .child(
+            text("Your draft will move to the chat. Esc to dismiss.")
+                .font(small(s))
+                .color(t.c("muted"))
+                .w_full()
+                .wrap(),
+        );
+    el().pin(Some(0.), Some(0.), Some(0.), Some(0.))
+        .padding(16.)
+        .center()
+        .fill(rune::Color::BLACK.alpha(0.48))
+        .child(dialog)
 }
 
 pub(super) fn picker(s: &State, pins: bool) -> El {

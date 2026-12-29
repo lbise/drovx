@@ -21,7 +21,6 @@ pub struct Manifest {
     pub order: i64,
     pub initial_pin: bool,
     pub tab_only: bool,
-    pub preview_for: Option<String>,
     /// What `run` may start: each entry is a command line's start, `"python3"` (any python3
     /// command) or `["python3", "fetch.py"]` (only that script).
     pub commands: Vec<Vec<String>>,
@@ -35,7 +34,6 @@ impl Manifest {
             width: json["width"].as_f64().map(|w| w as f32),
             order: json["order"].as_i64().unwrap_or(0),
             initial_pin: json["initialPlacement"] == "sidebar",
-            preview_for: json["previewFor"].as_str().map(String::from),
             tab_only: json["placements"].as_array().is_some_and(|places| !places.iter().any(|p| p == "sidebar")),
             commands: json["commands"]
                 .as_array()

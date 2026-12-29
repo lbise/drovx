@@ -54,6 +54,7 @@ pub struct DividerDrag {
 }
 
 pub enum Dialog {
+    Panel { label: String, builder: crate::agent::Builder },
     Shards { pins: bool },
     Close {
         question: String,
@@ -118,6 +119,7 @@ pub struct Client {
     pub dialog: Option<Dialog>,
     // Rune can write back to the field after the key that closed the dialog.
     name_edit: TextEdit,
+    panel_draft: TextEdit,
     /// Closing a pane asks first (the settings' `confirm_close`).
     pub confirm_close: bool,
     navigation: u64,
@@ -173,6 +175,7 @@ impl Client {
             drag: None,
             dialog: None,
             name_edit: TextEdit::default(),
+            panel_draft: TextEdit::default(),
             confirm_close: true,
             navigation: 0,
             local: LocalTabs::default(),
@@ -360,7 +363,7 @@ impl Client {
         // Remote panes advertise themselves by label. Preserve forwards during a reconnect.
         if let Some(remote) = &mut self.remote && model.connected {
             let blocks = model.views.values().flat_map(|v| &v.windows).flat_map(|w| &w.layers).flat_map(|l| &l.blocks);
-            let agents = blocks.filter(|b| b.label.as_deref() == Some(crate::agent::LABEL)).filter_map(|b| b.block_id.clone());
+            let agents = blocks.filter(|b| b.label.as_deref().is_some_and(crate::agent::labelled)).filter_map(|b| b.block_id.clone());
             remote.forward(agents.collect());
         }
         if let Some(Dialog::Rename { session, epoch }) = &self.dialog
@@ -733,7 +736,7 @@ impl Client {
     fn take_dialog_command(&mut self) -> Option<HostCommand> {
         let dialog = self.dialog.take()?;
         let command = match dialog {
-            Dialog::Shards { .. } => None,
+            Dialog::Shards { .. } | Dialog::Panel { .. } => None,
             Dialog::Close { command, epoch, .. } => epoch.is_none_or(|e| e == self.model.connection_epoch).then_some(command),
             Dialog::Rename { ref session, .. } => {
                 let Ok(label) = workspace_name(&self.name_edit.text) else {
@@ -796,7 +799,7 @@ impl Client {
                 let pane = panes.clone().find(|b| b.block_id == w.focused_block_id).or_else(|| panes.next());
                 let block = pane.and_then(|b| b.block_id.as_deref());
                 let title = block.and_then(|b| agent(&self.agent_id(b)));
-                let (name, icon) = if title.is_some() || pane.and_then(|b| b.label.as_deref()) == Some(crate::agent::LABEL) {
+                let (name, icon) = if title.is_some() || pane.and_then(|b| b.label.as_deref()).is_some_and(crate::agent::labelled) {
                     ("Agent", "robot")
                 } else {
                     terminal_label(block.and_then(|b| m.programs.get(b)).map(String::as_str))
@@ -1020,6 +1023,7 @@ pub fn dialog(s: &State, dialog: &Dialog) -> El {
     };
     let (key, role, title, content, accept) = match dialog {
         Dialog::Shards { pins } => return shards::picker(s, *pins),
+        Dialog::Panel { .. } => return shards::starting(s),
         Dialog::Close { question, consequence, .. } => (
             "close-dialog", "alertdialog", question.as_str(),
             text(*consequence).font(body(s, 400.)).color(t.c("muted")).w_full().wrap(),
@@ -1323,7 +1327,16 @@ fn pane(s: &State, p: &Placement, aw: f32, ah: f32, outlined: bool) -> El {
     }
     // An agent pane whose host never served its socket and has exited: it could not start, and
     // its terminal shows what it said.
-    let labelled = c.model.window().into_iter().flat_map(|w| &w.layers).flat_map(|l| &l.blocks).any(|b| b.block_id.as_deref() == Some(p.block.as_str()) && b.label.as_deref() == Some(crate::agent::LABEL));
+    let labelled = c
+        .model
+        .window()
+        .into_iter()
+        .flat_map(|w| &w.layers)
+        .flat_map(|l| &l.blocks)
+        .any(|b| {
+            b.block_id.as_deref() == Some(p.block.as_str())
+                && b.label.as_deref().is_some_and(crate::agent::labelled)
+        });
     if labelled && term.status().status.starts_with("Process exited") {
         let words = "The agent host did not start: what it said is above. Close this pane, and start a new agent once it is fixed.";
         card = card.child(
