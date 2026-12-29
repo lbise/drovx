@@ -864,6 +864,8 @@ pub enum HostCommand {
         shell: Option<String>,
         env: Option<HashMap<String, String>>,
     },
+    /// Create and select a session whose first window is not a default shell.
+    CreateSessionWithLayout(Value),
     Request {
         method: String,
         payload: Value,
@@ -3196,6 +3198,7 @@ async fn run_host(
                             HostCommand::Select(_)
                                 | HostCommand::Navigate { .. }
                                 | HostCommand::CreateSession { .. }
+                                | HostCommand::CreateSessionWithLayout(_)
                                 | HostCommand::ReverseFocusHistory { .. }
                         ) {
                             preferred = None;
@@ -3948,14 +3951,21 @@ async fn handle_command(
             let selected = shared.model.lock().expect("host model").selected.clone();
             after_request(control, shared, workers, state, sweep, selected.as_deref()).await?;
         }
-        HostCommand::CreateSession { label, shell, env } => {
-            let mut layout = crate::layout::shell_layout(
-                shell.as_deref(),
-                new_block_theme(shared, theme.as_ref()),
-            );
-            if let Some(env) = env {
-                layout["block"]["options"]["env"] = json!(env);
-            }
+        HostCommand::CreateSession { .. } | HostCommand::CreateSessionWithLayout(_) => {
+            let (label, layout) = match command {
+                HostCommand::CreateSessionWithLayout(layout) => (None, layout),
+                HostCommand::CreateSession { label, shell, env } => {
+                    let mut layout = crate::layout::shell_layout(
+                        shell.as_deref(),
+                        new_block_theme(shared, theme.as_ref()),
+                    );
+                    if let Some(env) = env {
+                        layout["block"]["options"]["env"] = json!(env);
+                    }
+                    (label, layout)
+                }
+                _ => unreachable!(),
+            };
             let mut payload =
                 json!({"initial_windows":[{"window_label":DEFAULT_TAB_LABEL,"layout":layout}]});
             if let Some(label) = label.filter(|l| !l.trim().is_empty()) {

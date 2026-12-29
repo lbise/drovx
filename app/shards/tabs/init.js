@@ -40,15 +40,23 @@ module.exports = {
         ...rex.tabs.map(tab),
         workspace && kit.iconButton("plus", () => app.newTab(), { key: "new", help: withKey("New tab", "tab.new") }),
       ]),
-      rex.tabs.some(t => t.picked && t.pinnable) && shardButton("shard.pin", "push-pin", "Pin to sidebar"),
-      rex.sidebarVisible && shardButton("shard.move_to_tab", "push-pin-slash", "Move to tab"),
-      rex.sidebar && ui.row({ key: "shard.switch", maxW: 144, h: kit.CONTROL, radius: 6, px: 6, gap: 4, align: "center",
+      rex.preview && kit.meta(`Preview: ${rex.preview}`, { truncate: true, maxW: 144, minW: 0, shrink: true }),
+      (rex.preview || rex.tabs.some(t => t.picked && t.pinnable)) && shardButton("shard.pin", "push-pin", "Pin to sidebar"),
+      rex.preview ? shardButton("shard.move_to_tab", "x", "End preview and keep the tab")
+        : rex.sidebarVisible && shardButton("shard.move_to_tab", "push-pin-slash", "Move to tab"),
+      !rex.preview && rex.sidebar && ui.row({ key: "shard.switch", maxW: 144, h: kit.CONTROL, radius: 6, px: 6, gap: 4, align: "center",
         cursor: "pointer", hover: "raised", help: withKey("Switch pinned shard: " + rex.sidebar, "shard.switch"),
         onPress: () => app.shard("shard.switch") }, [
         kit.body(rex.sidebar, { color: rex.sidebarVisible ? "text" : "muted", truncate: true, minW: 0, shrink: true }),
         kit.icon("caret-down"),
       ]),
-      rex.sidebar && shardButton("shard.sidebar", "sidebar-simple", rex.sidebarVisible ? "Hide sidebar" : "Show sidebar", rex.sidebarVisible),
+      !rex.preview && rex.sidebar && shardButton("shard.sidebar", "sidebar-simple", rex.sidebarVisible ? "Hide sidebar" : "Show sidebar", rex.sidebarVisible),
+      rex.hasShards === false
+        ? ui.row({ key: "shard.new", h: kit.CONTROL, radius: 6, px: 8, gap: 4, align: "center", cursor: "pointer", hover: "raised",
+            help: withKey("Ask an agent to build your first panel", "shard.new"), onPress: () => app.shard("shard.new") }, [
+            kit.icon("plus-square"), kit.body("New panel"),
+          ])
+        : shardButton("shard.new", "plus-square", "New panel"),
       shardButton("shard.pick", "squares-four", "Open shard picker"),
       kit.iconButton("gauge", () => app.showTab("drovx:usage"), { key: "usage", help: withKey("Usage", "app.usage"), active: rex.tabs.some(t => t.id === "drovx:usage" && t.picked) }),
     ]);

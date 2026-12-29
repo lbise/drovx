@@ -594,18 +594,18 @@ const BUILTINS = {
 function builtin(text) {
   const m = /^\/(\S+)(?:\s+([\s\S]*))?$/.exec(text.trim());
   const run = m && Object.prototype.hasOwnProperty.call(BUILTINS, m[1]) && BUILTINS[m[1]];
-  return run ? () => run((m[2] || "").trim()) : null;
+  return run ? () => {
+    refused = null;
+    run((m[2] || "").trim());
+    if (!refused) setDraft("");
+  } : null;
 }
 
 // Sends `text`: `how` is send (a new turn), steer or followUp. A built-in runs instead.
 function send(st, text, how) {
   if (!text.trim() && !st.images.length) return;
   const run = builtin(text);
-  if (run) {
-    setDraft("");
-    run();
-    return;
-  }
+  if (run) return run();
   const why = how === "steer" ? chat.steer(text) : how === "followUp" ? chat.followUp(text) : chat.send(text);
   if (why === null) {
     lastSent = text.trim();
@@ -657,11 +657,7 @@ function pick(it) {
   }
   if (it.source === "drovx") {
     const run = builtin(it.label || "");
-    if (run) {
-      setDraft("");
-      run();
-      return;
-    }
+    if (run) return run();
   }
   // The host completed "/" but the entire typed name is the replacement range.
   setDraft(it.insert);
@@ -1800,9 +1796,9 @@ function transcript(st) {
   const compactions = st.compactions || [];
   if (st.turns.length === 0 && compactions.length === 0) {
     return ui.col({ key: "empty", grow: 1, minH: 0, w: "full", px: kit.PAD, gap: 8, center: true }, [
-      kit.icon("terminal-window", { size: kit.ROW, color: "accent" }),
-      kit.body(st.title ? `Ask about ${st.title}` : "Ask the agent", { weight: "semibold", textAlign: "center", maxLines: 2, w: "full" }),
-      ui.row({ key: "resume", align: "center", h: kit.CONTROL, px: 8, gap: 6, radius: 4, hover: "hover", cursor: "pointer", onPress: () => openPicker("resume") }, [
+      kit.icon(st.newPanel ? "squares-four" : "terminal-window", { size: kit.ROW, color: "accent" }),
+      kit.body(st.newPanel ? "What should your panel show?" : st.title ? `Ask about ${st.title}` : "Ask the agent", { weight: "semibold", textAlign: "center", maxLines: 2, w: "full" }),
+      st.newPanel ? kit.meta("Try “Show my open pull requests, grouped by project”.", { textAlign: "center", w: "full" }) : ui.row({ key: "resume", align: "center", h: kit.CONTROL, px: 8, gap: 6, radius: 4, hover: "hover", cursor: "pointer", onPress: () => openPicker("resume") }, [
         kit.icon("clock-counter-clockwise", { size: kit.size.sm }),
         kit.meta("Resume a conversation"),
       ]),
@@ -2019,7 +2015,7 @@ function composer(st) {
             }
           } : undefined,
           label: ask ? "Your answer to the agent's question" : picker ? LABELS[picker.kind] : "Message to the agent",
-          placeholder: ask ? askPlaceholder(ask) : picker ? LABELS[picker.kind] : st.working ? "Steer or queue a follow-up" : "Ask the agent",
+          placeholder: ask ? askPlaceholder(ask) : picker ? LABELS[picker.kind] : st.working ? "Steer or queue a follow-up" : st.newPanel ? "Describe your panel" : "Ask the agent",
           keys: [...keys, ...shortcuts],
           onKey: (e) => {
             // While picking a model these shortcuts take precedence over rebound chat keys.

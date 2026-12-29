@@ -170,6 +170,41 @@ pub fn composer_key(block: &str) -> String {
 /// The label of an agent pane's block: drovx knows the pane by it before its host has a socket,
 /// or when the host could not start.
 pub const LABEL: &str = "drovx agent";
+pub const PANEL_TITLE: &str = "New panel";
+pub const PANEL_LABEL: &str = "drovx agent:panel:";
+
+pub fn labelled(label: &str) -> bool {
+    label == LABEL || label.starts_with(PANEL_LABEL)
+}
+
+// Pi caches its skill list. A setup between launch and the first message needs a reload.
+type SkillStamp = (u64, i64, i64);
+
+fn panel_skill() -> Option<SkillStamp> {
+    use std::os::unix::fs::MetadataExt;
+    let m = crate::home()
+        .join(".agents/skills/drovx-ui/SKILL.md")
+        .metadata()
+        .ok()?;
+    m.is_file().then(|| (m.ino(), m.ctime(), m.ctime_nsec()))
+}
+
+pub struct Builder {
+    loaded: Option<SkillStamp>,
+    reloading: Option<SkillStamp>,
+    /// Client sequence awaiting a refusal or a replacement history, not just the command echo.
+    switching: Option<i64>,
+}
+
+impl Builder {
+    pub fn at_launch() -> Self {
+        Self {
+            loaded: panel_skill(),
+            reloading: None,
+            switching: None,
+        }
+    }
+}
 
 fn saved_id(chat: &ChatState) -> Option<&str> {
     chat.meta.as_ref()?.get(CONVERSATION)?["id"].as_str()
@@ -196,6 +231,7 @@ fn matches_snapshot(old: &ChatState, new: &ChatState, unbound: bool, new_run: bo
 /// What the chat shows of one conversation.
 #[derive(Default)]
 pub struct View {
+    builder: Option<Builder>,
     pub chat_uri: String,
     pub chat: Option<ChatState>,
     /// Unlike image handles, the reading position survives a snapshot of the same conversation.
@@ -297,6 +333,16 @@ pub enum Next {
 }
 
 impl View {
+    fn ready(&self) -> Result<(), String> {
+        if !self.connected || self.chat_uri.is_empty() || self.chat.is_none() {
+            return Err("Wait for the chat to connect, then send again.".into());
+        }
+        if self.builder.as_ref().is_some_and(|b| b.switching.is_some()) {
+            return Err("Wait for the conversation to change, then try again.".into());
+        }
+        Ok(())
+    }
+
     /// Clears the line over the composer (what the host last refused, or that the agent reloaded):
     /// the chat sent something new.
     fn quiet(&mut self) {
@@ -426,6 +472,9 @@ impl View {
                     _ => unbound != Some(true) && matches_snapshot(old, &chat, self.unbound, new_run),
                 }
             });
+            if !chat.turns.is_empty() || chat.active_turn.is_some() || generation.is_some_and(|g| g != 0) {
+                self.builder = None;
+            }
             self.generation = generation;
             self.unbound = unbound.unwrap_or_else(|| same && self.unbound && self.chat.as_ref().and_then(saved_id) == saved_id(&chat));
             if !same {
@@ -455,11 +504,21 @@ impl View {
         let reload = matches!(&env.action, StateAction::Unknown(raw) if raw["type"] == RELOAD);
         if mine && reload {
             self.reload = env.rejection_reason.is_none().then_some(true);
+            if let Some(builder) = &mut self.builder
+                && self.reload == Some(true)
+            {
+                builder.loaded = builder.reloading.take();
+            }
             // The agent's commands, skills and prompt templates may have changed.
             self.completions = None;
         }
         if let Some(why) = &env.rejection_reason {
             if mine {
+                if let Some(builder) = &mut self.builder
+                    && builder.switching == env.origin.as_ref().map(|o| o.client_seq)
+                {
+                    builder.switching = None;
+                }
                 self.notice = Some(if reload && why == OLD_HOST { OLD_HOST_RELOAD.into() } else { why.clone() });
                 let message = match &env.action {
                     StateAction::ChatTurnStarted(a) => Some(&a.message),
@@ -488,8 +547,11 @@ impl View {
         if self.chat.is_none() {
             return;
         }
-        if mine && pending_turn(&env.action).is_some() {
-            self.quiet();
+        if matches!(env.action, StateAction::ChatTurnStarted(_)) {
+            self.builder = None;
+            if mine {
+                self.quiet();
+            }
         }
         let Some(chat) = &mut self.chat else { return };
         let _ = ahp::reducers::apply_action_to_chat(chat, &env.action);
@@ -500,6 +562,7 @@ impl View {
             if raw["type"] == CONVERSATION {
                 self.unbound = false;
             } else if raw["type"] == "drovx/conversationChanged" {
+                self.builder = None;
                 self.images.history = images::revision();
                 if raw["reason"] != "restart" || self.unbound || saved_id(chat).is_none() {
                     self.generation = Some(env.server_seq);
@@ -717,6 +780,7 @@ pub fn get(id: &str) -> Option<Arc<Conversation>> {
 /// Every chat redraws (what they all show changed: the setup offer).
 pub fn touch_all() {
     for c in CONVERSATIONS.lock().unwrap().values() {
+        c.refresh_builder();
         c.news.store(true, Ordering::SeqCst);
     }
 }
@@ -804,8 +868,14 @@ impl Conversation {
 
     /// Connects to the agent host at `socket` and keeps connected until [`Conversation::close`];
     /// `wake` tells the UI thread of news.
-    pub fn connect(id: &str, socket: PathBuf, wake: impl Fn() + Send + 'static) -> Arc<Conversation> {
+    pub fn connect(id: &str, socket: PathBuf, builder: Option<(Builder, String)>, wake: impl Fn() + Send + 'static) -> Arc<Conversation> {
         let conv = Arc::new(Conversation { socket: Some(socket.clone()), ..Conversation::new(id, false) });
+        if let Some((builder, draft)) = builder {
+            conv.view.lock().unwrap().builder = Some(builder);
+            if !draft.is_empty() {
+                conv.set_draft(&draft);
+            }
+        }
         CONVERSATIONS.lock().unwrap().insert(id.to_owned(), conv.clone());
         let c = conv.clone();
         std::thread::spawn(move || c.run(&socket, &wake));
@@ -854,7 +924,10 @@ impl Conversation {
     /// (`install.rs`), why the host could not be installed, and the offer to set up the agent
     /// skills (`skills.rs`).
     pub fn describe(&self) -> Value {
-        let mut d = self.view.lock().unwrap().describe(&self.id);
+        let mut v = self.view.lock().unwrap();
+        let mut d = v.describe(&self.id);
+        d["newPanel"] = (v.builder.is_some() && v.pending.is_none()).into();
+        drop(v);
         if !self.recorded && !self.id.starts_with("ssh:") {
             let offer = crate::install::current_offer().map(|o| json!({ "line": o.line, "file": o.file }));
             d["setup"] = json!({ "trust": offer, "problem": crate::install::problem(), "skills": crate::skills::current_offer() });
@@ -892,6 +965,17 @@ impl Conversation {
         self.view.lock().unwrap().step(turn, step)
     }
 
+    fn refresh_builder(&self) {
+        let mut v = self.view.lock().unwrap();
+        if let Some(builder) = &v.builder
+            && v.connected
+            && v.reload != Some(false)
+            && panel_skill().is_some_and(|stamp| Some(stamp) != builder.loaded)
+        {
+            let _ = self.converse_locked(&mut v, json!({"type": RELOAD}));
+        }
+    }
+
     /// Sends a prompt: a new turn. Err says why it cannot be sent now.
     pub fn send(&self, text: &str) -> Result<(), String> {
         let text = text.trim_end();
@@ -899,10 +983,47 @@ impl Conversation {
         if v.pending.is_some() || v.chat.as_ref().is_some_and(|c| c.active_turn.is_some()) {
             return Err("The agent is working; wait for it to finish".into());
         }
+        v.ready()?;
+        let mut message = v.message(text)?;
+        let mut preview = None;
+        if let Some(builder) = &v.builder {
+            let state = v
+                .chat
+                .as_ref()
+                .and_then(|c| c.meta.as_ref()?.get(AGENT_META));
+            if !state.is_some_and(|a| a["state"] == "running") {
+                return Err("Wait for the panel agent to start, then send again.".into());
+            }
+            if v.reload == Some(false) {
+                return Err(RELOADING.into());
+            }
+            let stamp = panel_skill()
+                .ok_or("Set up drovx-ui in Settings → Skills before sending your panel request.")?;
+            if builder.loaded != Some(stamp) {
+                self.converse_locked(&mut v, json!({"type": RELOAD}))?;
+                return Err(RELOADING.into());
+            }
+            let name = crate::theme::Settings::read().shards.reserve_panel(text)?;
+            message["text"] = json!(format!(
+                "/skill:drovx-ui Build a new panel in the empty folder ./{name}/ under the current directory.\n\n{text}"
+            ));
+            preview = Some(name);
+        }
         let n = self.client_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let turn = format!("{}-{}-{n}", self.client_id, jiff::Timestamp::now().as_millisecond());
-        let action = json!({ "type": "chat/turnStarted", "turnId": turn, "startedAt": now(), "message": v.message(text)? });
-        self.dispatch(&v.chat_uri, n, action)?;
+        let action = json!({ "type": "chat/turnStarted", "turnId": turn, "startedAt": now(), "message": message });
+        if let Err(why) = self.dispatch(&v.chat_uri, n, action) {
+            if let Some(name) = preview {
+                let _ = std::fs::remove_dir(crate::shards_root().join(name));
+            }
+            return Err(why);
+        }
+        if let Some(name) = preview {
+            crate::request(crate::Request::PreviewPanel {
+                block: self.id.clone(),
+                name,
+            });
+        }
         v.images.sending = std::mem::take(&mut v.images.draft);
         v.pending = Some((turn, text.to_owned()));
         v.quiet();
@@ -1054,7 +1175,11 @@ impl Conversation {
     /// Sends a conversation action (new, resume, fork, compact, tree, reload); refused while the
     /// agent works.
     fn converse(&self, action: Value) -> Result<(), String> {
-        let mut v = self.view.lock().unwrap();
+        self.converse_locked(&mut self.view.lock().unwrap(), action)
+    }
+
+    fn converse_locked(&self, v: &mut View, action: Value) -> Result<(), String> {
+        v.ready()?;
         let queued = v.chat.as_ref().is_some_and(|c| c.queued_messages.as_ref().is_some_and(|q| !q.is_empty()) || c.steering_message.is_some());
         if v.pending.is_some() || v.chat.as_ref().is_some_and(|c| c.active_turn.is_some()) || queued {
             return Err(WORKING.into());
@@ -1066,12 +1191,27 @@ impl Conversation {
             return Err(RELOADING.into());
         }
         let reload = action["type"] == RELOAD;
+        let switch = matches!(
+            action["type"].as_str(),
+            Some(
+                "drovx/newConversation"
+                    | "drovx/resumeConversation"
+                    | "drovx/forkConversation"
+                    | "drovx/treeConversation"
+            )
+        );
+        let skill = (reload && v.builder.is_some()).then(panel_skill).flatten();
         let n = self.client_seq.fetch_add(1, Ordering::SeqCst) + 1;
         self.dispatch(&v.chat_uri, n, action)?;
         v.quiet();
         // Before the host can answer (the lock is held).
         if reload {
             v.reload = Some(false);
+            if let Some(builder) = &mut v.builder {
+                builder.reloading = skill;
+            }
+        } else if switch && let Some(builder) = &mut v.builder {
+            builder.switching = Some(n);
         }
         Ok(())
     }
@@ -1245,6 +1385,10 @@ impl Conversation {
                     // The host may have gone back meanwhile: the replay or snapshot shows it.
                     v.moving = None;
                     v.reload = None;
+                    // A missed switch may leave even an empty history in another conversation.
+                    if v.builder.as_ref().is_some_and(|b| b.switching.is_some()) {
+                        v.builder = None;
+                    }
                     // So is an answer in flight: the question shows again until the host says.
                     v.answered = None;
                     drop(v);
@@ -1318,12 +1462,19 @@ impl Conversation {
                     let _ = tx.send(request(2, "subscribe", json!({ "channel": chat })));
                 }
                 self.remember(&v);
-                if v.chat.is_some() && !v.connected {
+                let connected = v.chat.is_some()
+                    && !v.connected
+                    && (msg["id"] == 2
+                        || matches!(msg["result"]["type"].as_str(), Some("snapshot" | "replay")));
+                if connected {
                     v.connected = true;
                     v.ended = false;
                     v.status.clear();
                 }
                 drop(v);
+                if connected {
+                    self.refresh_builder();
+                }
                 self.changed(wake);
             }
             // Keep room for streaming actions, not a whole snapshot per idle pane.
@@ -1765,7 +1916,7 @@ mod tests {
         let socket = dir.join("x.sock");
         let _ = std::fs::remove_file(&socket);
         let requests = fake_host(&socket);
-        let conv = Conversation::connect("test-live", socket.clone(), || {});
+        let conv = Conversation::connect("test-live", socket.clone(), None, || {});
         let next = |what: &str| loop {
             let (msg, w) = requests.recv_timeout(Duration::from_secs(5)).unwrap_or_else(|_| panic!("no {what}"));
             if msg["method"] == what {
@@ -1819,7 +1970,7 @@ mod tests {
         let _ = std::fs::remove_file(&socket);
         // A dead host's socket: the file, nobody listening (Rex restarted and did not bring it back).
         drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
-        let conv = Conversation::connect("test-ended", socket.clone(), || {});
+        let conv = Conversation::connect("test-ended", socket.clone(), None, || {});
         wait("the agent ended", || conv.describe()["ended"] == true);
         let d = conv.describe();
         assert!(d["status"].as_str().unwrap().contains("ended"), "{d}");
