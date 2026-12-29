@@ -705,9 +705,16 @@ impl Client {
         self.show_tab(ids[next].clone());
     }
 
-    pub(crate) fn dismiss_dialog(&mut self) {
-        let returning = matches!(self.dialog, Some(Dialog::HostError { .. }));
-        self.set_dialog(returning.then_some(Dialog::ReturningToWarning));
+    pub(crate) fn return_from_warning(&mut self) {
+        self.set_dialog(Some(Dialog::ReturningToWarning));
+    }
+
+    fn dismiss_dialog(&mut self) {
+        if matches!(self.dialog, Some(Dialog::HostError { .. })) {
+            self.return_from_warning();
+        } else {
+            self.set_dialog(None);
+        }
     }
 
     fn set_dialog(&mut self, dialog: Option<Dialog>) {
@@ -1752,11 +1759,15 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_foreground_removal_keeps_copy_enter_out_of_local_shell() {
+    fn sidebar_foreground_removal_keeps_copy_and_warning_enter_out_of_local_shell() {
         use crate::shard_tabs::{isolated, leader, press, settle};
         use rune::Key;
         if !isolated() { return; }
-        for (recovered, reload) in [(false, false), (false, true), (true, true)] {
+        #[derive(Clone, Copy, Debug)]
+        enum Removal { Disconnect, Apply, Reload, RecoverAndReload }
+        use Removal::*;
+        for (reopen, removal) in [(false, Disconnect), (false, Reload), (false, RecoverAndReload),
+            (true, Apply), (true, Disconnect), (true, Reload), (true, RecoverAndReload)] {
             let (mut rt, received, _) = sidebar_shell();
             let clip = rune::clipboard::memory();
             rt.use_clipboard(&clip);
@@ -1765,25 +1776,39 @@ mod tests {
             let model = rt.state.rex.host.as_ref().unwrap().model.clone();
             let accepts = || clipboard::accepts(&model.lock().unwrap(), "dev", "shell");
             assert!(accepts());
+            if reopen {
+                // No agent rows to rescue focus when the only warning disappears.
+                model.lock().unwrap().programs.clear();
+                rt.state.rex.invalidate();
+                press(&mut rt, Key::Text("x".into()));
+            }
             rt.update(|s, _| assert!(s.activate("lab")));
             settle(&mut rt);
             leader(&mut rt, "f");
-            press(&mut rt, Key::Tab);
+            if !reopen { press(&mut rt, Key::Tab); }
             press(&mut rt, Key::Enter);
             assert!(rt.elements().iter().any(|e| e.focused && e.key.as_deref() == Some("Copy")));
+            if reopen {
+                press(&mut rt, Key::Escape);
+                assert!(rt.state.rex.dialog.is_none());
+                let buttons: Vec<_> = rt.elements().into_iter().filter(|e| e.focusable).map(|e| (e.key, e.focused)).collect();
+                assert_eq!(buttons, [(Some("warning:lab".into()), true)]);
+            }
             assert!(!accepts());
             rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
-            if recovered {
+            if matches!(removal, RecoverAndReload) {
                 rt.state.rex.remote.as_mut().unwrap().status.clear();
                 rt.state.rex.model.connected = true;
                 rt.state.rex.invalidate();
             }
-            if reload {
-                // The same poll reloads the isolated settings, which omit lab.
-                rt.state.seen = 1;
-                rt.state.found.lock().unwrap().1 = 2;
-            } else {
-                rt.state.connection("lab", false);
+            match removal {
+                Disconnect => rt.state.connection("lab", false),
+                Apply => crate::request(crate::Request::Apply),
+                Reload | RecoverAndReload => {
+                    // The same poll reloads the isolated settings, which omit lab.
+                    rt.state.seen = 1;
+                    rt.state.found.lock().unwrap().1 = 2;
+                }
             }
             settle(&mut rt);
             assert_eq!(rt.state.rex.target(), "");
@@ -1791,7 +1816,7 @@ mod tests {
             let enters = || received.try_iter().filter(|cmd| matches!(cmd,
                 HostCommand::Terminal { block, command: Command::Key(k), .. } if block == "shell" && k["key"] == "enter"
             )).count();
-            assert_eq!(enters(), 0, "Copy Enter reached local shell: recovered={recovered}, reload={reload}");
+            assert_eq!(enters(), 0, "Enter reached local shell: reopen={reopen}, removal={removal:?}");
             assert!(accepts());
             press(&mut rt, Key::Enter);
             assert_eq!(enters(), 1);

@@ -701,14 +701,6 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     for c in s.background.values_mut() {
         rex_changed |= c.poll(tx);
     }
-    if let Some(rex::client::Dialog::HostError { target, .. }) = &s.rex.dialog && s.only.is_none() {
-        let client = if target == s.rex.target() { Some(&s.rex) } else { s.background.get(target) };
-        // Keep the text being read or selected intact across failed retries.
-        if client.and_then(rex::client::Client::connection_error).is_none() {
-            s.rex.dismiss_dialog();
-            changed = true;
-        }
-    }
     rex_changed |= sync_agents(s, tx);
     changed |= rex_changed;
     // The workspace list and tab bar redraw when what they show changed, not for terminal output.
@@ -746,6 +738,21 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
         }
         s.discover_shards(names);
         changed = true;
+    }
+    // After both Rex updates and settings reload, the warning or its open diagnostic
+    // may have lost its host. Keep queued input with that control through this commit.
+    let warning = match &s.rex.dialog {
+        Some(rex::client::Dialog::HostError { target, .. }) => Some(target.as_str()),
+        None if tx.focus_within("workspaces") => tx.focused().and_then(|key| key.strip_prefix("warning:")),
+        _ => None,
+    };
+    if s.only.is_none() && let Some(target) = warning {
+        let client = if target == s.rex.target() { Some(&s.rex) } else { s.background.get(target) };
+        if s.background.is_empty() || client.and_then(rex::client::Client::connection_error).is_none() {
+            tx.blur();
+            s.rex.return_from_warning();
+            changed = true;
+        }
     }
     // `system` mode: the view saw the OS switch appearance.
     if s.want_dark.get() != s.dark {
