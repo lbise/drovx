@@ -686,7 +686,7 @@ fn poll(s: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     if matches!(s.rex.dialog, Some(rex::client::Dialog::StartPanel)) {
         if let Err(why) = s.new_panel() {
-            toast(s, why, 5., tx);
+            s.rex.dialog = Some(rex::client::Dialog::PanelFailed(why));
         }
         changed = true;
     }

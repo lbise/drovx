@@ -173,17 +173,14 @@ fn window_fixture(variants: &[bool]) -> bool {
     false
 }
 
-#[test]
-fn new_panel_keeps_same_frame_input_out_of_the_ssh_shell() {
-    use rex_client::connection::{Command, Connection, HostCommand, TerminalSender};
-    if !isolated() {
-        return;
-    }
+fn ssh_shell() -> (
+    Runtime<State>,
+    flume::Receiver<rex_client::connection::HostCommand>,
+) {
+    use rex_client::connection::{Connection, TerminalSender};
     let mut rt = window();
     rt.use_clipboard(&rune::clipboard::memory());
     rt.window_focus(true);
-    rt.state.rex.model.connected = true;
-    let _local = rt.state.rex.capture_commands();
     let (send, recv) = flume::unbounded();
     rt.update(|s, _| {
         let mut remote = rex::client::Client::new();
@@ -201,13 +198,11 @@ fn new_panel_keeps_same_frame_input_out_of_the_ssh_shell() {
     });
     settle(&mut rt);
     assert_eq!(rt.state.rex.focused().as_deref(), Some("shell"));
-    queue_leader(&mut rt, "m");
-    rt.key(KeyEvent {
-        key: Key::Text("b".into()),
-        mods: Mods::default(),
-    });
-    rt.paste("uild");
-    settle(&mut rt);
+    (rt, recv)
+}
+
+fn no_shell_input(recv: &flume::Receiver<rex_client::connection::HostCommand>) {
+    use rex_client::connection::{Command, HostCommand};
     assert!(!recv.try_iter().any(|cmd| matches!(
         cmd,
         HostCommand::Terminal {
@@ -215,12 +210,113 @@ fn new_panel_keeps_same_frame_input_out_of_the_ssh_shell() {
             ..
         }
     )));
+}
+
+#[test]
+fn new_panel_keeps_same_frame_input_out_of_the_ssh_shell() {
+    if !isolated() {
+        return;
+    }
+    let (mut rt, recv) = ssh_shell();
+    let local = rt.state.background.get_mut("").unwrap();
+    local.model.connected = true;
+    let _local = local.capture_commands();
+    queue_leader(&mut rt, "m");
+    rt.key(KeyEvent {
+        key: Key::Text("b".into()),
+        mods: Mods::default(),
+    });
+    rt.paste("uild");
+    settle(&mut rt);
+    no_shell_input(&recv);
     assert!(
         rt.elements()
             .iter()
             .any(|e| e.focused && e.key.as_deref() == Some("panel-draft"))
     );
     assert_eq!(rt.state.rex.take_builder().1, "build");
+}
+
+#[test]
+fn new_panel_failed_launch_keeps_the_draft_until_retry_or_dismissal() {
+    use rex_client::connection::HostCommand;
+    if !isolated() {
+        return;
+    }
+    let (mut rt, shell) = ssh_shell();
+    let failed = |rt: &Runtime<State>, why: &str| {
+        no_shell_input(&shell);
+        assert_eq!(rt.state.rex.target(), "lab");
+        let elements = rt.elements();
+        assert!(
+            elements
+                .iter()
+                .any(|e| e.focused && e.key.as_deref() == Some("panel-draft"))
+        );
+        assert!(
+            elements
+                .iter()
+                .any(|e| e.text.as_deref().is_some_and(|s| s.contains(why)))
+        );
+        assert!(rt.find("Retry").is_some());
+    };
+    leader(&mut rt, "m");
+    failed(&rt, "local Rex connection");
+    press(&mut rt, Key::Escape);
+    assert!(rt.find("panel-draft").is_none());
+    assert_eq!(rt.state.rex.focused().as_deref(), Some("shell"));
+
+    queue_leader(&mut rt, "m");
+    press(&mut rt, Key::Text("b".into()));
+    press(&mut rt, Key::Text("u".into()));
+    rt.paste("ild");
+    settle(&mut rt);
+    failed(&rt, "local Rex connection");
+
+    let local = rt.state.background.get_mut("").unwrap();
+    local.model.connected = true;
+    let commands = local.capture_commands();
+    settle(&mut rt);
+    failed(&rt, "local Rex connection");
+    assert!(commands.is_empty(), "reconnecting must not retry");
+
+    rt.state.root = home().join("not-a-directory");
+    std::fs::write(&rt.state.root, "fixture").unwrap();
+    press(&mut rt, Key::Tab);
+    press(&mut rt, Key::Enter);
+    rt.paste(" a");
+    settle(&mut rt);
+    failed(&rt, "Cannot create the shards folder");
+    assert!(commands.is_empty());
+
+    rt.state.root = shards_root();
+    drop(commands);
+    rt.click("Retry");
+    settle(&mut rt);
+    rt.paste(" panel");
+    settle(&mut rt);
+    failed(&rt, "Could not start the panel agent");
+
+    let commands = rt.state.background.get_mut("").unwrap().capture_commands();
+    settle(&mut rt);
+    assert!(commands.is_empty());
+    rt.click("Retry");
+    settle(&mut rt);
+    no_shell_input(&shell);
+    assert_eq!(rt.state.rex.target(), "");
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.focused && e.key.as_deref() == Some("panel-draft"))
+    );
+    assert_eq!(
+        commands
+            .try_iter()
+            .filter(|c| matches!(c, HostCommand::CreateSessionWithLayout(_)))
+            .count(),
+        1
+    );
+    assert_eq!(rt.state.rex.take_builder().1, "build a panel");
 }
 
 #[test]

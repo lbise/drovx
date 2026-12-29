@@ -104,7 +104,6 @@ impl LocalTabs {
 
 impl State {
     pub fn new_panel(&mut self) -> Result<(), String> {
-        self.rex.set_dialog(None);
         // Shards are local even when the foreground workspace is on an SSH host.
         let local = if self.rex.remote.is_none() {
             &self.rex
@@ -407,8 +406,12 @@ pub(super) fn views(mut area: El, s: &State, cx: &mut rune::Cx<State>) -> El {
 }
 
 /// Keep keystrokes and paste out of the previous pane until Rex hands back the builder.
-pub(super) fn starting(s: &State) -> El {
+pub(super) fn starting(s: &State, failure: Option<(&str, El)>) -> El {
     let t = s.theme();
+    let (title, ink) = match &failure {
+        Some((why, _)) => (*why, "danger"),
+        None => ("Starting the panel agent…", "text"),
+    };
     let input = rune::text_input(&s.rex.panel_draft, body(s, 400.))
         .key("panel-draft")
         .label("Describe your panel")
@@ -419,7 +422,7 @@ pub(super) fn starting(s: &State) -> El {
         .color(t.c("text"))
         .caret(t.c("accent"), t.c("accent").alpha(0.32))
         .on_edit(|s: &mut State| &mut s.rex.panel_draft);
-    let dialog = col()
+    let mut dialog = col()
         .key("panel-start")
         .role("dialog")
         .label("New panel")
@@ -432,9 +435,11 @@ pub(super) fn starting(s: &State) -> El {
         .fill(t.c("card"))
         .border(1., t.c("border"))
         .child(
-            text("Starting the panel agent…")
+            text(title.to_owned())
                 .font(body(s, 600.))
-                .color(t.c("text")),
+                .color(t.c(ink))
+                .w_full()
+                .wrap_anywhere(),
         )
         .child(
             el().w_full()
@@ -452,6 +457,9 @@ pub(super) fn starting(s: &State) -> El {
                 .w_full()
                 .wrap(),
         );
+    if let Some((_, retry)) = failure {
+        dialog = dialog.child(row().w_full().justify_end().child(retry));
+    }
     el().pin(Some(0.), Some(0.), Some(0.), Some(0.))
         .padding(16.)
         .center()

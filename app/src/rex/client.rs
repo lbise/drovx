@@ -55,6 +55,7 @@ pub struct DividerDrag {
 
 pub enum Dialog {
     StartPanel,
+    PanelFailed(String),
     Panel { label: String, builder: crate::agent::Builder },
     Shards { pins: bool },
     Close {
@@ -737,7 +738,10 @@ impl Client {
     fn take_dialog_command(&mut self) -> Option<HostCommand> {
         let dialog = self.dialog.take()?;
         let command = match dialog {
-            Dialog::Shards { .. } | Dialog::StartPanel | Dialog::Panel { .. } => None,
+            Dialog::Shards { .. }
+            | Dialog::StartPanel
+            | Dialog::PanelFailed(_)
+            | Dialog::Panel { .. } => None,
             Dialog::Close { command, epoch, .. } => epoch.is_none_or(|e| e == self.model.connection_epoch).then_some(command),
             Dialog::Rename { ref session, .. } => {
                 let Ok(label) = workspace_name(&self.name_edit.text) else {
@@ -1020,11 +1024,20 @@ pub fn dialog(s: &State, dialog: &Dialog) -> El {
             .cursor(Cursor::Pointer)
             .px(12.).py(8.).gap(8.).items_center().radius(6.)
             .child(text(label).font(body(s, 600.)).color(t.c(ink)))
-            .child(text(key).font(small(s)).color(t.c(hint)))
+            .children((!key.is_empty()).then(|| text(key).font(small(s)).color(t.c(hint))))
     };
     let (key, role, title, content, accept) = match dialog {
         Dialog::Shards { pins } => return shards::picker(s, *pins),
-        Dialog::StartPanel | Dialog::Panel { .. } => return shards::starting(s),
+        Dialog::StartPanel | Dialog::Panel { .. } => return shards::starting(s, None),
+        Dialog::PanelFailed(why) => {
+            let retry = button("Retry", "", "accent-text", "accent-text")
+                .fill(t.c("accent"))
+                .on_press_tx(|s: &mut State, tx: &mut Tx| {
+                    s.rex.set_dialog(Some(Dialog::StartPanel));
+                    tx.focus("panel-draft", false);
+                });
+            return shards::starting(s, Some((why, retry)));
+        }
         Dialog::Close { question, consequence, .. } => (
             "close-dialog", "alertdialog", question.as_str(),
             text(*consequence).font(body(s, 400.)).color(t.c("muted")).w_full().wrap(),
