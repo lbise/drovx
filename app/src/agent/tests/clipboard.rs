@@ -610,6 +610,27 @@ fn viewer_keeps_the_reading_position_in_a_long_answer() {
 }
 
 #[test]
+fn inline_size_errors_show_the_limit_and_keep_the_alt_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("agent.sock");
+    let requests = fake_host(&socket);
+    exchange_at("hi", "![Screen](new.png)\n\n![Map](old.png)", Some(socket), |rt, _, _| {
+        for _ in 0..2 {
+            let (msg, mut stream) = requests.recv_timeout(Duration::from_secs(2)).unwrap();
+            let mut result = json!({"reason":"large"});
+            if msg["params"]["path"] == "new.png" { result["maxBytes"] = json!(20 << 20); }
+            writeln!(stream, "{}", json!({"id":1,"result":result})).unwrap();
+        }
+        wait("inline size errors", || {
+            settle(rt);
+            [("Screen", "20 MiB"), ("Map", "5 MiB")].iter().all(|(alt, limit)| {
+                rt.elements().iter().any(|e| e.text.as_deref().is_some_and(|s| s.contains(alt) && s.contains(limit)))
+            })
+        });
+    });
+}
+
+#[test]
 fn an_image_split_across_deltas_renders_and_copies_the_original_markdown() {
     use base64::Engine;
     let png = include_bytes!("../../../../rex-client/resources/icons/32x32/apps/dev.shuv.rex-rune.png");

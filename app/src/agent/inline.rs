@@ -32,7 +32,7 @@ pub(super) struct Inline {
     questions: HashMap<(String, bool), Value>,
     sources: HashMap<String, Arc<str>>,
     // Only visible references start loads. Evicted pictures can load again on scroll.
-    previews: HashMap<String, Option<rune::Image>>,
+    previews: HashMap<String, Option<Picture>>,
     loaded: VecDeque<String>,
     bytes: usize,
     viewer: Option<viewer::Viewer>,
@@ -99,17 +99,17 @@ impl Inline {
         }).clone()
     }
 
-    fn finish(&mut self, id: String, picture: Option<rune::Image>) {
+    fn finish(&mut self, id: String, picture: Picture) {
         if !self.sources.contains_key(&id) {
             self.previews.remove(&id);
             return;
         }
         self.bytes += picture.as_ref().map_or(0, rune::Image::decoded_bytes);
-        self.previews.insert(id.clone(), picture);
+        self.previews.insert(id.clone(), Some(picture));
         self.loaded.push_back(id);
         while self.bytes > 192 << 20 || self.loaded.len() > 512 {
             let oldest = self.loaded.pop_front().unwrap();
-            if let Some(Some(old)) = self.previews.remove(&oldest) {
+            if let Some(Some(Ok(old))) = self.previews.remove(&oldest) {
                 self.bytes -= old.decoded_bytes();
             }
         }
@@ -147,6 +147,7 @@ fn embedded(src: &str) -> Option<&str> {
 }
 
 const LARGE: &str = "Image exceeds 20 MiB. Export a smaller file.";
+const LEGACY_LARGE: &str = "This agent host can only send images up to 5 MiB. Update the host or export a smaller file.";
 const FORMAT: &str = "Unsupported or damaged image. Use PNG, JPEG, WebP or GIF.";
 const OFFLINE: &str = "Cannot reach the agent host. Check the connection and try again.";
 type Picture = Result<rune::Image, &'static str>;
@@ -211,7 +212,7 @@ fn image_data(result: Value) -> Result<String, &'static str> {
             Some("missing") => "File not found on the agent host. Check the path and try again.",
             Some("unreadable") => "Cannot read this file. Check permissions on the agent host.",
             Some("large") if failure["maxBytes"] == MAX_BYTES => LARGE,
-            Some("large") => "This agent host can only send images up to 5 MiB. Update the host or export a smaller file.",
+            Some("large") => LEGACY_LARGE,
             Some("format") => FORMAT,
             Some("stale") => OFFLINE,
             // The previous host returns null without a reason.
@@ -228,7 +229,14 @@ enum Load<'a> {
 
 impl Conversation {
     pub fn preview(&self, id: &str) -> Option<rune::Image> {
-        self.view.lock().unwrap().inline.previews.get(id).cloned().flatten()
+        self.view.lock().unwrap().inline.previews.get(id)?.as_ref()?.as_ref().ok().cloned()
+    }
+
+    pub fn preview_size_error(&self, id: &str) -> Option<&'static str> {
+        match self.view.lock().unwrap().inline.previews.get(id)? {
+            Some(Err(reason @ (LARGE | LEGACY_LARGE))) => Some(reason),
+            _ => None,
+        }
     }
 
     pub fn load_preview(self: &Arc<Self>, id: &str) {
@@ -293,7 +301,7 @@ impl Conversation {
                 if let Some((request, _)) = request {
                     v.inline.complete(request, picture);
                 } else {
-                    v.inline.finish(id, picture.ok());
+                    v.inline.finish(id, picture);
                 }
                 drop(v);
                 chat.changed(&crate::wake);
@@ -312,13 +320,13 @@ mod tests {
         let mut cache = Inline::default();
         for _ in 0..512 {
             let id = register(&mut cache.sources, "missing.png", false);
-            cache.finish(id, None);
+            cache.finish(id, Err(OFFLINE));
         }
         let id = register(&mut cache.sources, "new.png", false);
         let png = include_bytes!("../../../rex-client/resources/icons/32x32/apps/dev.shuv.rex-rune.png");
-        cache.finish(id.clone(), decode(&STANDARD.encode(png), false).ok());
+        cache.finish(id.clone(), decode(&STANDARD.encode(png), false));
         assert_eq!(cache.previews.len(), 512);
-        assert_eq!(cache.previews[&id].as_ref().unwrap().size(), Some([32, 32]));
+        assert_eq!(cache.previews[&id].as_ref().unwrap().as_ref().unwrap().size(), Some([32, 32]));
     }
 
     #[test]
