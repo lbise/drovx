@@ -1662,6 +1662,41 @@ mod tests {
     }
 
     #[test]
+    fn large_pngs_render_inline_and_open_from_both_sources() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use image::{ImageEncoder, codecs::png::{CompressionType, FilterType, PngEncoder}};
+        let mut png = Vec::new();
+        PngEncoder::new_with_quality(&mut png, CompressionType::Uncompressed, FilterType::NoFilter)
+            .write_image(&vec![0; 8 << 20], 2048, 1024, image::ExtendedColorType::Rgba8).unwrap();
+        assert!(png.len() > 5 << 20);
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("host.sock");
+        let requests = fake_host(&socket);
+        let chat = Arc::new(Conversation { socket: Some(socket), ..Conversation::new("ssh:test:pane", false) });
+        chat.view.lock().unwrap().inline.supported = true;
+        for remote in [false, true] {
+            if remote { png.resize(20 << 20, 0); }
+            let data = STANDARD.encode(&png);
+            let src = if remote { "shot.png".into() } else { format!("data:image/png;base64,{data}") };
+            let md = chat.view.lock().unwrap().inline.answer("turn", "part", &format!("![shot]({src})"));
+            let id = md["pictures"][0]["id"].as_str().unwrap();
+            let reply = || {
+                if remote {
+                    let (msg, mut stream) = requests.recv_timeout(Duration::from_secs(2)).unwrap();
+                    assert_eq!(msg["params"]["maxBytes"], 20 << 20);
+                    writeln!(stream, r#"{{"id":1,"result":"{data}"}}"#).unwrap();
+                }
+            };
+            chat.load_preview(id);
+            reply();
+            wait("large preview", || chat.preview(id).is_some());
+            chat.inspect(id, None);
+            reply();
+            wait("large original", || chat.view.lock().unwrap().inline.viewed_size() == Some([2048, 1024]));
+        }
+    }
+
+    #[test]
     fn inline_files_only_come_from_the_current_agent_even_if_the_desktop_has_them() {
         use base64::Engine;
         let dir = tempfile::tempdir().unwrap();
