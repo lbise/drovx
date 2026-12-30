@@ -521,7 +521,12 @@ pub fn markdown(size: f32, pane: Option<String>) -> HostNode {
                 cache.preview(id).or_else(|| Some(MISSING.with(Clone::clone)))
             }).image_frame(move |picture, frame| {
                 if MISSING.with(|m| m.id() == frame.image.id()) {
-                    let label = if frame.alt.is_empty() { "Image unavailable".to_owned() } else { format!("Image unavailable: {}", frame.alt) };
+                    let label = match (conversation.preview_size_error(frame.src), frame.alt.is_empty()) {
+                        (Some(reason), false) => format!("{}: {reason}", frame.alt),
+                        (Some(reason), true) => reason.to_owned(),
+                        (None, false) => format!("Image unavailable: {}", frame.alt),
+                        (None, true) => "Image unavailable".to_owned(),
+                    };
                     let chat = conversation.clone();
                     let id = frame.src.to_owned();
                     return rune::el().w_full().child(rune::text(label).key(id.clone()).font(TextStyle::new(size, 400.)).color(muted).w_full().wrap_anywhere()
