@@ -594,8 +594,18 @@ fn inline_images_come_from_the_agents_directory_or_an_absolute_path() {
             json!({ "path": file, "instance": c.instance, "explain": true }));
         assert_eq!(response["reason"], reason);
     }
+    let limit = 20 * 1024 * 1024u64;
+    let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    let display = |max: u64| Client::connect(&h.socket, "viewer").request("drovx/readImage",
+        json!({"path":path, "instance":c.instance, "explain":true, "maxBytes":max}));
+    file.set_len(limit).unwrap();
+    let data = display(limit);
+    assert_eq!(data.as_str().expect("20 MiB is allowed").len() as u64, limit.div_ceil(3) * 4);
+    file.set_len(limit + 1).unwrap();
+    assert_eq!(display(limit + 1), json!({"reason":"large","maxBytes":limit}));
+
     let mut slow = Client::connect(&h.socket, "slow");
-    std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(5 * 1024 * 1024).unwrap();
+    file.set_len(5 * 1024 * 1024).unwrap();
     slow.send(json!({"jsonrpc":"2.0","id":1,"method":"drovx/readImage","params":{"path":path,"instance":c.instance}}));
     // Leave the bulk reply unread: the subscribed connection must stay responsive.
     assert_eq!(c.request("ping", json!({})), json!({}));

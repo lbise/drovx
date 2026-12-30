@@ -219,9 +219,11 @@ fn serve(shared: Shared, stream: UnixStream, cwd: PathBuf) {
                 let value = if method == "drovx/listImages" {
                     json!(path.as_deref().and_then(image_siblings))
                 } else {
-                    // Older clients expect null for every failure.
-                    match path.as_deref().ok_or("stale").and_then(read_image) {
+                    // Older clients bound the socket reply to a 5 MiB image.
+                    let max = params["maxBytes"].as_u64().unwrap_or(5 << 20).min(20 << 20);
+                    match path.as_deref().ok_or("stale").and_then(|p| read_image(p, max)) {
                         Ok(data) => Value::String(data),
+                        Err("large") if params["explain"] == true => json!({"reason":"large", "maxBytes":max}),
                         Err(reason) if params["explain"] == true => json!({"reason": reason}),
                         Err(_) => Value::Null,
                     }
@@ -275,11 +277,10 @@ fn image_siblings(path: &Path) -> Option<Vec<String>> {
     Some(names)
 }
 
-fn read_image(path: &Path) -> Result<String, &'static str> {
+fn read_image(path: &Path, max: u64) -> Result<String, &'static str> {
     use base64::Engine;
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
-    const MAX: u64 = 5 * 1024 * 1024;
     if !path.is_file() {
         return Err("missing");
     }
@@ -287,10 +288,10 @@ fn read_image(path: &Path) -> Result<String, &'static str> {
     let file = std::fs::File::options().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY).open(path).map_err(|_| "unreadable")?;
     let meta = file.metadata().map_err(|_| "unreadable")?;
     if !meta.is_file() { return Err("missing"); }
-    if meta.len() > MAX { return Err("large"); }
+    if meta.len() > max { return Err("large"); }
     let mut bytes = Vec::new();
-    file.take(MAX + 1).read_to_end(&mut bytes).map_err(|_| "unreadable")?;
-    if bytes.len() > MAX as usize { return Err("large"); }
+    file.take(max + 1).read_to_end(&mut bytes).map_err(|_| "unreadable")?;
+    if bytes.len() > max as usize { return Err("large"); }
     let image = bytes.starts_with(b"\x89PNG\r\n\x1a\n") || bytes.starts_with(b"\xff\xd8\xff")
         || bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")
         || (bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"));

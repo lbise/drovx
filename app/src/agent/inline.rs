@@ -14,7 +14,8 @@ use std::time::Duration;
 mod markdown;
 mod viewer;
 
-const MAX_ENCODED: usize = images::MAX_BYTES.div_ceil(3) * 4;
+const MAX_BYTES: usize = 20 << 20;
+const MAX_ENCODED: usize = MAX_BYTES.div_ceil(3) * 4;
 
 #[derive(Default)]
 struct Answer {
@@ -145,7 +146,7 @@ fn embedded(src: &str) -> Option<&str> {
     (matches!(mime, "png" | "jpeg" | "webp" | "gif") && data.len() <= MAX_ENCODED).then_some(data)
 }
 
-const LARGE: &str = "Image exceeds 5 MiB. Export a smaller file.";
+const LARGE: &str = "Image exceeds 20 MiB. Export a smaller file.";
 const FORMAT: &str = "Unsupported or damaged image. Use PNG, JPEG, WebP or GIF.";
 const OFFLINE: &str = "Cannot reach the agent host. Check the connection and try again.";
 type Picture = Result<rune::Image, &'static str>;
@@ -153,7 +154,7 @@ type Picture = Result<rune::Image, &'static str>;
 fn decode(data: &str, original: bool) -> Picture {
     use image::ImageFormat::{Gif, Jpeg, Png, WebP};
     let bytes = STANDARD.decode(data).map_err(|_| FORMAT)?;
-    if bytes.len() > images::MAX_BYTES { return Err(LARGE); }
+    if bytes.len() > MAX_BYTES { return Err(LARGE); }
     if !matches!(image::guess_format(&bytes), Ok(Png | Jpeg | WebP | Gif)) {
         return Err(FORMAT);
     }
@@ -192,7 +193,8 @@ fn image_request(socket: &Path, instance: &str, path: &str, method: &str, transf
     let timeout = Some(Duration::from_secs(15));
     stream.set_read_timeout(timeout).map_err(|_| OFFLINE)?;
     stream.set_write_timeout(timeout).map_err(|_| OFFLINE)?;
-    let msg = json!({"jsonrpc":"2.0","id":1,"method":method,"params":{"instance":instance,"path":path,"explain":true}});
+    let mut msg = json!({"jsonrpc":"2.0","id":1,"method":method,"params":{"instance":instance,"path":path,"explain":true}});
+    if method == "drovx/readImage" { msg["params"]["maxBytes"] = json!(MAX_BYTES); }
     writeln!(stream, "{msg}").map_err(|_| OFFLINE)?;
     let mut line = String::new();
     let limit = if method == "drovx/listImages" { 1 << 20 } else { MAX_ENCODED + 256 };
@@ -204,14 +206,16 @@ fn image_request(socket: &Path, instance: &str, path: &str, method: &str, transf
 fn image_data(result: Value) -> Result<String, &'static str> {
     match result {
         Value::String(data) if data.len() <= MAX_ENCODED => Ok(data),
+        Value::String(_) => Err(LARGE),
         failure => Err(match failure["reason"].as_str() {
             Some("missing") => "File not found on the agent host. Check the path and try again.",
             Some("unreadable") => "Cannot read this file. Check permissions on the agent host.",
-            Some("large") => LARGE,
+            Some("large") if failure["maxBytes"] == MAX_BYTES => LARGE,
+            Some("large") => "This agent host can only send images up to 5 MiB. Update the host or export a smaller file.",
             Some("format") => FORMAT,
             Some("stale") => OFFLINE,
             // The previous host returns null without a reason.
-            _ => "Check the agent path and permissions. Use PNG, JPEG, WebP or GIF up to 5 MiB.",
+            _ => "Check the agent path, permissions and file size. Older hosts only support images up to 5 MiB.",
         }),
     }
 }
@@ -327,11 +331,26 @@ mod tests {
     }
 
     #[test]
+    fn display_limit_counts_decoded_bytes_including_the_last_base64_group() {
+        let mut png = include_bytes!("../../../rex-client/resources/icons/32x32/apps/dev.shuv.rex-rune.png").to_vec();
+        png.resize(20 << 20, 0);
+        let src = |png: &[u8]| format!("data:image/png;base64,{}", STANDARD.encode(png));
+        assert!(decode(embedded(&src(&png)).unwrap(), true).is_ok());
+        // One more byte still fits in the same number of base64 characters.
+        png.push(0);
+        assert_eq!(decode(embedded(&src(&png)).unwrap(), false).err(), Some(LARGE));
+        assert!(LARGE.contains("20 MiB"));
+        assert_eq!(image_data(json!({"reason":"large","maxBytes":20 << 20})).unwrap_err(), LARGE);
+        assert!(image_data(json!({"reason":"large"})).unwrap_err().contains("5 MiB"));
+    }
+
+    #[test]
     fn embedded_pictures_accept_only_supported_bounded_images() {
         use image::ImageFormat::*;
         for (format, mime) in [(Png, "png"), (Jpeg, "jpeg"), (Gif, "gif"), (WebP, "webp")] {
             let mut bytes = std::io::Cursor::new(Vec::new());
             image::RgbImage::new(17, 9).write_to(&mut bytes, format).unwrap();
+            bytes.get_mut().resize((5 << 20) + 1, 0);
             let src = format!("data:image/{mime};base64,{}", STANDARD.encode(bytes.into_inner()));
             for original in [true, false] {
                 assert_eq!(decode(embedded(&src).unwrap(), original).unwrap().size(), Some([17, 9]));

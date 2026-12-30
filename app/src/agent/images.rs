@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif"];
-pub(super) const MAX_BYTES: usize = 5 * 1024 * 1024;
+const MAX_BYTES: usize = 5 * 1024 * 1024;
 const MAX_IMAGES: usize = 4;
 
 // Turn IDs can repeat on resume, and draft positions can be reused after a removal.
@@ -44,6 +44,15 @@ fn image(bytes: &[u8], label: String) -> Result<Attachment, String> {
         selection: None,
         extra: Default::default(),
     }))
+}
+
+#[test]
+fn outgoing_images_still_stop_at_five_mib() {
+    let mut png = include_bytes!("../../../rex-client/resources/icons/32x32/apps/dev.shuv.rex-rune.png").to_vec();
+    png.resize(5 << 20, 0);
+    assert!(image(&png, "shot".into()).is_ok());
+    png.push(0);
+    assert!(image(&png, "shot".into()).unwrap_err().contains("5 MiB"));
 }
 
 fn read_files(paths: Vec<PathBuf>) -> Result<Vec<Attachment>, String> {
