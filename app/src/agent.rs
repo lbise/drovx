@@ -306,7 +306,7 @@ impl View {
 
     /// One message from the host: a response (initialize, subscribe, reconnect) or an action.
     /// `me` is this client's ID (its own refused actions show their reason).
-    pub fn take(&mut self, msg: &Value, me: &str) -> Next {
+    pub fn take(&mut self, mut msg: Value, me: &str) -> Next {
         if msg["method"] == "action" {
             if let Ok(env) = serde_json::from_value::<ActionEnvelope>(msg["params"].clone()) {
                 self.apply(&env, me);
@@ -342,10 +342,11 @@ impl View {
             self.status = e["message"].as_str().unwrap_or("the agent host refused").to_owned();
             return Next::Nothing;
         }
-        let r = msg.get("result").unwrap_or(msg);
+        let mut r = msg.get_mut("result").map(Value::take).unwrap_or(msg);
         // `initialize`'s and `reconnect`'s reply: the host must speak drovx's protocol (one of
         // before the protocol number speaks the first).
-        if r["_meta"]["drovx/chat"].is_string() || r["_meta"]["drovx/instance"].is_string() {
+        let handshake = r["_meta"]["drovx/chat"].is_string() || r["_meta"]["drovx/instance"].is_string();
+        if handshake {
             let protocol = r["_meta"]["drovx/protocol"].as_u64().unwrap_or(1);
             if protocol != PROTOCOL {
                 let version = r["serverInfo"]["version"].as_str().map(|v| format!(" {v}")).unwrap_or_default();
@@ -357,6 +358,35 @@ impl View {
                 self.chat = None;
                 return Next::Nothing;
             }
+        }
+
+        // Decode before a reconnect can reset the previous run's sequence or reading position.
+        let batch = match r.get_mut("snapshots").map(Value::take) {
+            Some(Value::Array(snapshots)) => snapshots,
+            _ => Vec::new(),
+        };
+        let mut root = None;
+        let mut chat = None;
+        for mut s in r.get_mut("snapshot").map(Value::take).into_iter().chain(batch) {
+            let Some(state) = s.get_mut("state").map(Value::take) else { continue };
+            if s["resource"] == ahp_types::ROOT_RESOURCE_URI {
+                root = serde_json::from_value::<RootState>(state).ok();
+            } else if state["turns"].is_array() {
+                let Some(from_seq) = s["fromSeq"].as_i64().filter(|&n| n >= 0) else { return Next::Nothing };
+                let Ok(decoded) = serde_json::from_value::<ChatState>(state) else { return Next::Nothing };
+                if decoded.resource.is_empty() || s["resource"] != decoded.resource {
+                    return Next::Nothing;
+                }
+                chat = Some((decoded, from_seq));
+            }
+        }
+        if r["type"] == "snapshot" && chat.is_none() {
+            return Next::Nothing;
+        }
+        if let Some(root) = root {
+            self.root = Some(root);
+        }
+        if handshake {
             self.incompatible = None;
             self.images.supported = r["_meta"]["drovx/images"] == true;
             // Only a replay from this run can keep the selected file. Snapshots
@@ -371,28 +401,23 @@ impl View {
         if let Some(run) = run {
             self.instance = run.to_owned();
         }
-        if let Some(chat) = r["_meta"]["drovx/chat"].as_str() {
+        let subscribe = r["_meta"]["drovx/chat"].as_str();
+        if subscribe.is_some() {
             self.seq = r["serverSeq"].as_i64().unwrap_or(0);
-            // The root's, asked for at once.
-            for s in r["snapshots"].as_array().into_iter().flatten() {
-                self.snapshot(s, new_run);
-            }
-            if self.chat_uri != chat {
-                self.chat = None;
-            }
-            self.chat_uri = chat.to_owned();
-            return Next::Subscribe(chat.to_owned());
-        }
-        if r["type"] == "snapshot" {
+        } else if r["type"] == "snapshot" {
             // A fresh start (too far behind, or another run of the host): its sequence rules.
             self.seq = 0;
             self.pending = None;
         }
-        if r.get("snapshot").is_some() {
-            self.snapshot(&r["snapshot"], new_run);
+        if let Some((chat, from_seq)) = chat {
+            self.chat_snapshot(chat, from_seq, new_run);
         }
-        for s in r["snapshots"].as_array().into_iter().flatten() {
-            self.snapshot(s, new_run);
+        if let Some(uri) = subscribe {
+            if self.chat_uri != uri {
+                self.chat = None;
+            }
+            self.chat_uri = uri.to_owned();
+            return Next::Subscribe(uri.to_owned());
         }
         if r["type"] == "replay" {
             for a in r["actions"].as_array().into_iter().flatten() {
@@ -404,38 +429,26 @@ impl View {
         Next::Nothing
     }
 
-    fn snapshot(&mut self, s: &Value, new_run: bool) {
-        if s["resource"] == ahp_types::ROOT_RESOURCE_URI {
-            if let Ok(root) = serde_json::from_value::<RootState>(s["state"].clone()) {
-                self.root = Some(root);
+    fn chat_snapshot(&mut self, chat: ChatState, from_seq: i64, new_run: bool) {
+        self.images.history = images::revision();
+        let history = chat.meta.as_ref().and_then(|m| m.get("drovx/history")).unwrap_or(&Value::Null);
+        let generation = history["generation"].as_u64();
+        let unbound = history["unbound"].as_bool();
+        let same = chat.resource == self.chat_uri && self.chat.as_ref().is_some_and(|old| {
+            match (self.generation, generation) {
+                (Some(a), Some(b)) if !new_run => a == b,
+                _ => unbound != Some(true) && matches_snapshot(old, &chat, self.unbound, new_run),
             }
-            return;
+        });
+        self.generation = generation;
+        self.unbound = unbound.unwrap_or_else(|| same && self.unbound && self.chat.as_ref().and_then(saved_id) == saved_id(&chat));
+        if !same {
+            self.transcript = self.images.history;
         }
-        // A chat's snapshot (the root's has no turns).
-        if s["state"]["turns"].is_array()
-            && let Ok(chat) = serde_json::from_value::<ChatState>(s["state"].clone())
-        {
-            let uri = s["resource"].as_str().unwrap_or(&self.chat_uri);
-            self.images.history = images::revision();
-            let history = &s["state"]["_meta"]["drovx/history"];
-            let generation = history["generation"].as_u64();
-            let unbound = history["unbound"].as_bool();
-            let same = uri == self.chat_uri && self.chat.as_ref().is_some_and(|old| {
-                match (self.generation, generation) {
-                    (Some(a), Some(b)) if !new_run => a == b,
-                    _ => unbound != Some(true) && matches_snapshot(old, &chat, self.unbound, new_run),
-                }
-            });
-            self.generation = generation;
-            self.unbound = unbound.unwrap_or_else(|| same && self.unbound && self.chat.as_ref().and_then(saved_id) == saved_id(&chat));
-            if !same {
-                self.transcript = self.images.history;
-            }
-            self.chat_uri = uri.to_owned();
-            self.inline.reset();
-            self.chat = Some(chat);
-            self.seq = self.seq.max(s["fromSeq"].as_i64().unwrap_or(0));
-        }
+        self.chat_uri.clone_from(&chat.resource);
+        self.inline.reset();
+        self.chat = Some(chat);
+        self.seq = self.seq.max(from_seq);
     }
 
     fn apply(&mut self, env: &ActionEnvelope, me: &str) {
@@ -832,7 +845,7 @@ impl Conversation {
                     }
                     continue;
                 }
-                if let Next::Subscribe(_) = v.take(&msg, &conv.client_id) {}
+                v.take(msg, &conv.client_id);
             }
             v.connected = v.chat.is_some();
             v.images.supported = true;
@@ -1312,7 +1325,7 @@ impl Conversation {
             }
             if let Ok(msg) = serde_json::from_slice::<Value>(&buf) {
                 let mut v = self.view.lock().unwrap();
-                if let Next::Subscribe(chat) = v.take(&msg, &self.client_id)
+                if let Next::Subscribe(chat) = v.take(msg, &self.client_id)
                     && let Some(tx) = self.out.lock().unwrap().as_ref()
                 {
                     let _ = tx.send(request(2, "subscribe", json!({ "channel": chat })));
@@ -1406,26 +1419,26 @@ mod tests {
     fn initialize_names_the_chat_to_subscribe_to() {
         let mut v = View::default();
         let init = json!({ "jsonrpc": "2.0", "id": 1, "result": { "protocolVersion": "1.1.0", "serverSeq": 7, "_meta": { "drovx/chat": "ahp-chat:/x" }, "snapshots": [] } });
-        assert_eq!(v.take(&init, "me"), Next::Subscribe("ahp-chat:/x".into()));
+        assert_eq!(v.take(init, "me"), Next::Subscribe("ahp-chat:/x".into()));
         assert_eq!(v.seq, 7);
     }
 
     #[test]
     fn a_streamed_answer_reads_as_one_markdown_part() {
         let mut v = View::default();
-        v.take(&snapshot(), "me");
+        v.take(snapshot(), "me");
         v.pending = Some(("t1".into(), "hi".into()));
-        v.take(&action(4, started("t1", "hi"), Some("me")), "me");
+        v.take(action(4, started("t1", "hi"), Some("me")), "me");
         assert!(v.pending.is_none(), "the echo replaces the pending prompt");
-        v.take(&action(5, json!({ "type": "chat/responsePart", "turnId": "t1", "part": { "kind": "markdown", "id": "p", "content": "" } }), None), "me");
+        v.take(action(5, json!({ "type": "chat/responsePart", "turnId": "t1", "part": { "kind": "markdown", "id": "p", "content": "" } }), None), "me");
         for (i, d) in ["Hello ", "**world**"].iter().enumerate() {
-            v.take(&action(6 + i as u64, json!({ "type": "chat/delta", "turnId": "t1", "partId": "p", "content": d }), None), "me");
+            v.take(action(6 + i as u64, json!({ "type": "chat/delta", "turnId": "t1", "partId": "p", "content": d }), None), "me");
         }
         let d = v.describe("x");
         assert_eq!(d["working"], true);
         assert_eq!(d["turns"][0]["state"], "running");
         assert_eq!(d["turns"][0]["parts"][0]["text"], "Hello **world**");
-        v.take(&action(8, json!({ "type": "chat/turnComplete", "turnId": "t1", "duration": 5 }), None), "me");
+        v.take(action(8, json!({ "type": "chat/turnComplete", "turnId": "t1", "duration": 5 }), None), "me");
         let d = v.describe("x");
         assert_eq!(d["working"], false);
         assert_eq!(d["turns"][0]["state"], "complete");
@@ -1435,12 +1448,12 @@ mod tests {
     #[test]
     fn a_refused_image_returns_to_the_draft_and_never_sends_to_an_old_host() {
         let mut v = View::default();
-        v.take(&snapshot(), "me");
+        v.take(snapshot(), "me");
         let mut prompt = started("t1", "");
         prompt["message"]["attachments"] = json!([{ "type": "embeddedResource", "contentType": "image/png", "data": "YWJj", "label": "Screenshot" }]);
         let mut refused = action(4, prompt.clone(), Some("me"));
         refused["params"]["rejectionReason"] = json!("The agent is not running");
-        v.take(&refused, "me");
+        v.take(refused, "me");
         let state = v.describe("x");
         assert_eq!(state["images"][0]["label"], "Screenshot");
         assert!(!state.to_string().contains("YWJj"), "no payload on each render");
@@ -1452,18 +1465,18 @@ mod tests {
     #[test]
     fn a_refused_prompt_shows_why_and_leaves_no_turn() {
         let mut v = View::default();
-        v.take(&snapshot(), "me");
+        v.take(snapshot(), "me");
         v.pending = Some(("t1".into(), "hi".into()));
         let mut refused = action(4, started("t1", "hi"), Some("me"));
         refused["params"]["rejectionReason"] = json!("The agent is not running");
-        v.take(&refused, "me");
+        v.take(refused, "me");
         let d = v.describe("x");
         assert_eq!(d["notice"], "The agent is not running");
         assert_eq!(d["turns"].as_array().unwrap().len(), 0);
     }
 
     fn act(v: &mut View, seq: u64, a: Value) {
-        v.take(&action(seq, a, None), "me");
+        v.take(action(seq, a, None), "me");
     }
 
     fn tool(v: &mut View, seq: &mut u64, id: &str, name: &str, input: Value, label: &str) {
@@ -1488,7 +1501,7 @@ mod tests {
     /// running another, after writing a line of text.
     fn working() -> View {
         let mut v = View::default();
-        v.take(&snapshot(), "me");
+        v.take(snapshot(), "me");
         let mut seq = 4;
         act(&mut v, seq, started("t1", "fix it"));
         seq += 1;
@@ -1505,6 +1518,87 @@ mod tests {
         done(&mut v, &mut seq, "c4", "bash make test → exit 2", false, json!([{ "type": "text", "text": "1 failed" }]), Value::Null);
         tool(&mut v, &mut seq, "c5", "bash", json!({ "command": "make test V=1" }), "bash make test V=1");
         v
+    }
+
+    #[test]
+    fn large_tool_snapshot_survives_decode_and_the_next_action() {
+        use ahp_types::state::{ToolCallState, ToolResultContent};
+
+        const SIZE: usize = 8 * 1024 * 1024;
+        let lines = {
+            let mut msg = snapshot();
+            let snap = &mut msg["result"]["snapshot"];
+            snap["state"] = json!(working().chat);
+            let parts = &mut snap["state"]["activeTurn"]["responseParts"];
+            parts[1]["toolCall"]["content"][0]["text"] = Value::String("x".repeat(SIZE));
+            parts[2]["toolCall"]["content"][0]["data"] = Value::String("YWJj".repeat(SIZE / 4));
+            snap["fromSeq"] = json!(40);
+            let complete = action(41, json!({"type":"chat/turnComplete","turnId":"t1","duration":5}), None);
+            format!("{msg}\n{complete}")
+        };
+        let conv = Conversation::recorded("test-large-tool-snapshot", &lines).unwrap();
+        {
+            let v = conv.view.lock().unwrap();
+            assert_eq!(v.seq, 41);
+            let chat = v.chat.as_ref().unwrap();
+            assert!(chat.active_turn.is_none());
+            let parts = &chat.turns[0].response_parts;
+            let output = |i: usize| {
+                let ResponsePart::ToolCall(part) = &parts[i] else { panic!("missing tool call") };
+                let ToolCallState::Completed(call) = &part.tool_call else { panic!("missing result") };
+                &call.content.as_ref().unwrap()[0]
+            };
+            let ToolResultContent::Text(text) = output(1) else { panic!("missing text") };
+            let ToolResultContent::EmbeddedResource(image) = output(2) else { panic!("missing image") };
+            assert_eq!((text.text.len(), image.data.len()), (SIZE, SIZE));
+            assert!(text.text.bytes().all(|b| b == b'x'));
+            assert!(image.data.as_bytes().chunks(4).all(|chunk| chunk == b"YWJj"));
+        }
+        conv.close();
+    }
+
+    #[test]
+    fn reconnect_only_replaces_valid_state_after_decoding_the_chat() {
+        let mut v = View::default();
+        v.take(snapshot(), "me");
+        v.pending = Some(("t1".into(), "hi".into()));
+        let place = v.transcript;
+        let images = v.images.history;
+        let root = json!({"resource":"ahp-root://","fromSeq":2,"state":{"agents":[]}});
+        let reconnect = |chat: &Value| json!({"result":{"type":"snapshot","snapshots":[root,chat],"_meta":{"drovx/instance":"next"}}});
+        let mut chat = snapshot()["result"]["snapshot"].take();
+        chat["fromSeq"] = json!(2);
+        chat["state"]["_meta"]["drovx/history"] = json!({"generation":1,"unbound":true});
+        chat["state"]["title"] = json!("fork");
+        for (field, value) in [
+            ("/state/title", json!(false)),
+            ("/fromSeq", json!("broken")),
+            ("/fromSeq", json!(-1)),
+            ("/resource", json!("ahp-chat:/y")),
+            ("/resource", Value::Null),
+        ] {
+            let mut bad = chat.clone();
+            *bad.pointer_mut(field).unwrap() = value;
+            v.take(reconnect(&bad), "me");
+            assert_eq!((v.seq, v.instance.as_str()), (3, ""), "{field}");
+            assert!(v.pending.is_some());
+            assert_eq!(v.chat_uri, "ahp-chat:/x");
+            assert_eq!(v.chat.as_ref().unwrap().title, "drovx");
+            assert_eq!((v.transcript, v.images.history), (place, images));
+        }
+
+        v.take(reconnect(&chat), "me");
+        assert!(v.root.is_some());
+        assert_eq!((v.seq, v.instance.as_str()), (2, "next"));
+        assert!(v.pending.is_none());
+        assert_eq!(v.chat.as_ref().unwrap().title, "fork");
+        assert_eq!((v.generation, v.unbound), (Some(1), true));
+        assert_ne!(v.transcript, place);
+        let place = v.transcript;
+        let images = v.images.history;
+        v.take(reconnect(&chat), "me");
+        assert_eq!(v.transcript, place);
+        assert_ne!(v.images.history, images);
     }
 
     #[test]
@@ -1565,8 +1659,8 @@ mod tests {
     #[test]
     fn the_agent_report_reaches_the_view() {
         let mut v = View::default();
-        v.take(&snapshot(), "me");
-        v.take(&action(4, json!({ "type": "drovx/agent", "state": "exited", "message": "the agent exited" }), None), "me");
+        v.take(snapshot(), "me");
+        v.take(action(4, json!({ "type": "drovx/agent", "state": "exited", "message": "the agent exited" }), None), "me");
         assert_eq!(v.describe("x")["agent"]["state"], "exited");
     }
 
@@ -1575,23 +1669,23 @@ mod tests {
         let mut v = View::default();
         let init = json!({ "jsonrpc": "2.0", "id": 1, "result": { "protocolVersion": "1.1.0", "serverSeq": 7,
             "serverInfo": { "name": "drovx-agent-host", "version": "9.0.0" }, "_meta": { "drovx/chat": "ahp-chat:/x", "drovx/protocol": 2 }, "snapshots": [] } });
-        assert_eq!(v.take(&init, "me"), Next::Nothing, "no subscribing to it");
+        assert_eq!(v.take(init, "me"), Next::Nothing, "no subscribing to it");
         let d = v.describe("x");
         assert!(d["status"].as_str().unwrap().contains("9.0.0"), "{}", d["status"]);
         assert_eq!(d["startAgain"], true);
         let mut v = View::default();
         let init = json!({ "jsonrpc": "2.0", "id": 1, "result": { "protocolVersion": "1.1.0", "serverSeq": 7, "_meta": { "drovx/chat": "ahp-chat:/x" }, "snapshots": [] } });
-        assert_eq!(v.take(&init, "me"), Next::Subscribe("ahp-chat:/x".into()), "a host of before the protocol number speaks the first");
+        assert_eq!(v.take(init, "me"), Next::Subscribe("ahp-chat:/x".into()), "a host of before the protocol number speaks the first");
     }
 
     #[test]
     fn an_agent_that_exited_or_could_not_start_or_whose_host_is_gone_can_be_started_again() {
         let mut v = View::default();
-        v.take(&snapshot(), "me");
+        v.take(snapshot(), "me");
         v.connected = true;
         assert_eq!(v.describe("x")["startAgain"], false, "the agent runs");
         for state in ["exited", "failed"] {
-            v.take(&action(4, json!({ "type": "drovx/agent", "state": state, "message": "why" }), None), "me");
+            v.take(action(4, json!({ "type": "drovx/agent", "state": state, "message": "why" }), None), "me");
             assert_eq!(v.describe("x")["startAgain"], true, "{state}");
         }
         let mut v = View { ended: true, ..View::default() };
@@ -1601,10 +1695,10 @@ mod tests {
     #[test]
     fn the_conversation_the_pane_is_on_reaches_the_view() {
         let mut v = View::default();
-        v.take(&snapshot(), "me");
-        v.take(&action(4, json!({ "type": "drovx/conversation", "id": null, "cwd": "/src/app" }), None), "me");
+        v.take(snapshot(), "me");
+        v.take(action(4, json!({ "type": "drovx/conversation", "id": null, "cwd": "/src/app" }), None), "me");
         assert_eq!(v.whereabouts(), Some((None, "/src/app".into())));
-        v.take(&action(5, json!({ "type": "drovx/conversation", "id": "c1", "cwd": "/src/app" }), None), "me");
+        v.take(action(5, json!({ "type": "drovx/conversation", "id": "c1", "cwd": "/src/app" }), None), "me");
         assert_eq!(v.whereabouts(), Some((Some("c1".into()), "/src/app".into())));
     }
 
@@ -1711,7 +1805,7 @@ mod tests {
         let uri = url::Url::from_file_path(&file).unwrap();
         let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
         let remote = encode(include_bytes!("../../rex-client/resources/icons/32x32/apps/dev.shuv.rex-rune.png"));
-        let take = |msg: Value| { chat.view.lock().unwrap().take(&msg, "me"); };
+        let take = |msg: Value| { chat.view.lock().unwrap().take(msg, "me"); };
         take(snapshot());
         let show = |turn: &str, src: &str| {
             let text = format!("![chart]({src})");
@@ -1830,8 +1924,8 @@ mod tests {
     fn a_new_run_of_the_host_replaces_the_conversation_and_its_sequence() {
         let mut v = View::default();
         let init = json!({ "jsonrpc": "2.0", "id": 1, "result": { "protocolVersion": "1.1.0", "serverSeq": 2, "_meta": { "drovx/chat": "ahp-chat:/x", "drovx/instance": "run-1" }, "snapshots": [] } });
-        v.take(&init, "me");
-        v.take(&snapshot(), "me");
+        v.take(init, "me");
+        v.take(snapshot(), "me");
         for seq in 4..50 {
             act(&mut v, seq, json!({ "type": "drovx/agent", "state": "running", "message": "" }));
         }
@@ -1840,7 +1934,7 @@ mod tests {
         let mut snap = snapshot()["result"]["snapshot"].clone();
         snap["fromSeq"] = json!(5);
         snap["state"]["title"] = json!("again");
-        v.take(&json!({ "jsonrpc": "2.0", "id": 1, "result": { "type": "snapshot", "snapshots": [snap], "_meta": { "drovx/instance": "run-2" } } }), "me");
+        v.take(json!({ "jsonrpc": "2.0", "id": 1, "result": { "type": "snapshot", "snapshots": [snap], "_meta": { "drovx/instance": "run-2" } } }), "me");
         assert_eq!(v.seq, 5, "the next reconnect asks from the new run's sequence");
         assert_eq!(v.instance, "run-2");
         assert_eq!(v.describe("x")["title"], "again");
@@ -1892,7 +1986,7 @@ mod tests {
     #[test]
     fn pending_messages_show_steering_first_until_the_agent_takes_them() {
         let mut v = View::default();
-        v.take(&snapshot(), "me");
+        v.take(snapshot(), "me");
         act(&mut v, 4, started("t1", "go"));
         act(&mut v, 5, pending_set("q1", "queued", "then the docs"));
         act(&mut v, 6, pending_set("s1", "steering", "use tabs"));
@@ -1911,10 +2005,10 @@ mod tests {
     #[test]
     fn completions_answer_the_text_they_were_asked_for() {
         let mut v = View::default();
-        v.take(&snapshot(), "me");
+        v.take(snapshot(), "me");
         v.completing = Some((100, "/sk".into()));
         let item = json!({ "insertText": "/skill:tdd ", "rangeStart": 0, "rangeEnd": 3, "attachment": { "type": "simple", "label": "/skill:tdd", "_meta": { "drovx/description": "Test-driven development", "drovx/source": "skill" } } });
-        v.take(&json!({ "jsonrpc": "2.0", "id": 100, "result": { "items": [item] } }), "me");
+        v.take(json!({ "jsonrpc": "2.0", "id": 100, "result": { "items": [item] } }), "me");
         let c = &v.describe("x")["completions"];
         assert_eq!(c["text"], "/sk");
         assert_eq!(c["items"][0], json!({ "insert": "/skill:tdd ", "label": "/skill:tdd", "description": "Test-driven development", "source": "skill", "start": 0, "end": 3 }));
@@ -1935,7 +2029,7 @@ mod tests {
         let first = ask("@");
         let second = ask("@src");
         let latest = ask("@s");
-        let reply = |msg| { c.view.lock().unwrap().take(&msg, "me"); };
+        let reply = |msg| { c.view.lock().unwrap().take(msg, "me"); };
         reply(latest);
         reply(first);
         assert_eq!(c.describe()["completions"]["text"], "@s");
@@ -2005,11 +2099,11 @@ mod tests {
         let mut v = View::default();
         let root = json!({ "resource": "ahp-root://", "fromSeq": 1, "state": { "agents": [{ "provider": "pi", "displayName": "Pi", "description": "", "models": [] }] } });
         let init = json!({ "jsonrpc": "2.0", "id": 1, "result": { "protocolVersion": "1.1.0", "serverSeq": 2, "_meta": { "drovx/chat": "ahp-chat:/x" }, "snapshots": [root] } });
-        v.take(&init, "me");
-        v.take(&snapshot(), "me");
+        v.take(init, "me");
+        v.take(snapshot(), "me");
         assert_eq!(v.describe("x")["model"], Value::Null, "none known yet");
-        v.take(&models_listed(4), "me");
-        v.take(&configured(5, "anthropic/sonnet", "high"), "me");
+        v.take(models_listed(4), "me");
+        v.take(configured(5, "anthropic/sonnet", "high"), "me");
         let d = v.describe("x");
         assert_eq!(d["model"], json!({ "id": "anthropic/sonnet", "name": "Claude Sonnet", "provider": "anthropic" }));
         assert_eq!(d["thinking"], "high");
@@ -2024,14 +2118,14 @@ mod tests {
     #[test]
     fn the_composer_and_picker_select_only_the_pinned_provider_when_names_contain_slashes() {
         let mut v = View::default();
-        v.take(&snapshot(), "me");
+        v.take(snapshot(), "me");
         let mut listed = models_listed(4);
         listed["params"]["action"]["agents"][0]["models"] = json!([
             { "id": "team/server/my-model", "provider": "pi", "name": "Other", "vendor": "team" },
             { "id": "team%2Fserver/my-model", "provider": "pi", "name": "Pinned", "vendor": "team/server" }
         ]);
-        v.take(&listed, "me");
-        v.take(&configured(5, "team%2Fserver/my-model", "off"), "me");
+        v.take(listed, "me");
+        v.take(configured(5, "team%2Fserver/my-model", "off"), "me");
         assert_eq!(v.describe("x")["model"]["provider"], "team/server");
         assert_eq!(v.models()[0]["current"], false);
         assert_eq!(v.models()[1]["current"], true);
@@ -2040,7 +2134,7 @@ mod tests {
     #[test]
     fn context_estimates_can_be_unknown_and_do_not_follow_a_conversation_switch() {
         let mut v = View::default();
-        v.take(&snapshot(), "me");
+        v.take(snapshot(), "me");
         act(&mut v, 4, json!({ "type": CONTEXT, "usage": { "tokens": 8000, "contextWindow": 128000 } }));
         assert_eq!(v.describe("x")["contextTokens"], 8000);
         act(&mut v, 5, json!({ "type": CONTEXT, "usage": { "tokens": null, "contextWindow": 128000 } }));
@@ -2053,7 +2147,7 @@ mod tests {
     #[test]
     fn the_agent_status_is_working_error_or_idle() {
         let mut v = View::default();
-        v.take(&snapshot(), "me");
+        v.take(snapshot(), "me");
         assert_eq!(v.describe("x")["agentStatus"], "idle");
         act(&mut v, 4, started("t1", "go"));
         assert_eq!(v.describe("x")["agentStatus"], "working");
@@ -2100,7 +2194,7 @@ mod tests {
     #[test]
     fn a_changed_conversation_replaces_the_turns_and_compactions_show() {
         let mut v = View::default();
-        v.take(&snapshot(), "me");
+        v.take(snapshot(), "me");
         act(&mut v, 4, started("t1", "go"));
         act(&mut v, 5, json!({ "type": "chat/turnComplete", "turnId": "t1", "duration": 5 }));
         let running = json!([{ "id": "c1", "turns": 1, "state": "running" }]);
@@ -2115,12 +2209,12 @@ mod tests {
     #[test]
     fn the_folders_conversations_are_listed_as_the_host_answers() {
         let mut v = View::default();
-        v.take(&snapshot(), "me");
+        v.take(snapshot(), "me");
         v.listing = Some(101);
         assert_eq!(v.describe("x")["conversations"]["loading"], true);
         let item = json!({ "provider": "pi", "title": "Crate rename", "status": 1, "resource": "file:///s/a.jsonl", "createdAt": "2026-12-05T09:00:00Z",
             "modifiedAt": "2026-12-05T09:01:00Z", "_meta": { "drovx/conversation": "abc", "drovx/messages": 2, "drovx/current": true, "drovx/skill": "implement", "drovx/prompt": "rename the crate" } });
-        v.take(&json!({ "jsonrpc": "2.0", "id": 101, "result": { "items": [item] } }), "me");
+        v.take(json!({ "jsonrpc": "2.0", "id": 101, "result": { "items": [item] } }), "me");
         let c = &v.describe("x")["conversations"];
         assert_eq!(c["loading"], false);
         assert_eq!(c["items"][0], json!({ "id": "abc", "title": "Crate rename", "modifiedAt": 1_796_461_260_000i64, "messages": 2, "current": true, "skill": "implement", "prompt": "rename the crate" }));
@@ -2178,12 +2272,12 @@ mod tests {
 
         // The host's answer (published or refused) ends the wait; a changed conversation's tree goes.
         let mut v = View::default();
-        v.take(&snapshot(), "me");
+        v.take(snapshot(), "me");
         v.tree = Some(vec![row.clone()]);
         v.moving = Some(false);
         let mut refused = action(4, json!({ "type": "drovx/treeConversation", "entryId": "u1" }), Some("me"));
         refused["params"]["rejectionReason"] = json!("No model available for summarization");
-        v.take(&refused, "me");
+        v.take(refused, "me");
         let d = v.describe("x");
         assert_eq!((d["moving"].clone(), d["notice"].clone()), (Value::Null, json!("No model available for summarization")));
         act(&mut v, 5, json!({ "type": "drovx/conversationChanged", "reason": "tree", "text": "go" }));
@@ -2211,13 +2305,13 @@ mod tests {
 
         // Published: done (and the completions asked again) until the chat sends something else.
         let mut v = View::default();
-        v.take(&snapshot(), "me");
+        v.take(snapshot(), "me");
         v.reload = Some(false);
         v.completions = Some(("/sk".into(), vec![]));
-        v.take(&action(4, json!({ "type": RELOAD }), Some("me")), "me");
+        v.take(action(4, json!({ "type": RELOAD }), Some("me")), "me");
         let d = v.describe("x");
         assert_eq!((d["reload"].clone(), d["completions"].clone()), (json!("done"), Value::Null));
-        v.take(&action(5, started("t2", "next"), Some("me")), "me");
+        v.take(action(5, started("t2", "next"), Some("me")), "me");
         assert!(v.describe("x")["reload"].is_null());
 
         // Refused: why, the host's own words, or what to do when the host is too old to reload.
@@ -2225,7 +2319,7 @@ mod tests {
             v.reload = Some(false);
             let mut refused = action(6, json!({ "type": RELOAD }), Some("me"));
             refused["params"]["rejectionReason"] = json!(why);
-            v.take(&refused, "me");
+            v.take(refused, "me");
             let d = v.describe("x");
             assert_eq!((d["reload"].clone(), d["notice"].clone()), (Value::Null, json!(notice)));
         }

@@ -33,7 +33,7 @@ fn exchange_at(user: &str, source: &str, socket: Option<PathBuf>, test: impl FnO
         let mut chats = CONVERSATIONS.lock().unwrap();
         chats.remove("check");
         Arc::get_mut(&mut conv).unwrap().socket = Some(socket);
-        conv.view.lock().unwrap().take(&json!({"result":{"type":"replay", "actions":[], "_meta":{
+        conv.view.lock().unwrap().take(json!({"result":{"type":"replay", "actions":[], "_meta":{
             "drovx/instance":"remote", "drovx/readImage":true, "drovx/listImages":true
         }}}), "me");
         chats.insert("check".into(), conv.clone());
@@ -219,7 +219,7 @@ fn streaming_a_different_host_under_a_held_click_cancels_it() {
         rt.pointer_down(x, y);
         settle(rt);
         let delta = json!({ "type": "chat/delta", "turnId": "t1", "partId": "p", "content": ".org/path" });
-        conv.view.lock().unwrap().take(&action(6, delta, None), &conv.client_id);
+        conv.view.lock().unwrap().take(action(6, delta, None), &conv.client_id);
         conv.news.store(true, Ordering::SeqCst);
         settle(rt);
         assert!(rt.find("https://one.example.org/path").is_some());
@@ -309,7 +309,7 @@ fn copying_from_the_transcript_also_dismisses_the_model_picker() {
 #[test]
 fn an_open_model_picker_tracks_pins_from_another_pane() {
     chat("reply", |rt, _, conv| {
-        conv.view.lock().unwrap().take(&models_listed(6), &conv.client_id);
+        conv.view.lock().unwrap().take(models_listed(6), &conv.client_id);
         open_model_picker(rt);
         let pinned = |rt: &Runtime<State>| rt.elements().iter().any(|e| e.help.as_deref().is_some_and(|s| s.starts_with("Clear default model")));
         assert!(!pinned(rt));
@@ -331,7 +331,7 @@ fn reused_turn_ids_do_not_reopen_a_previous_conversations_files() {
         let mut seq = 5;
         let mut send = |update| {
             seq += 1;
-            conv.view.lock().unwrap().take(&action(seq, update, None), &conv.client_id);
+            conv.view.lock().unwrap().take(action(seq, update, None), &conv.client_id);
             conv.news.store(true, Ordering::SeqCst);
         };
         for pass in 0..2 {
@@ -643,7 +643,7 @@ fn an_image_split_across_deltas_renders_and_copies_the_original_markdown() {
             (6, json!({ "type": "chat/delta", "turnId": "t1", "partId": "p", "content": end })),
             (7, json!({ "type": "chat/turnComplete", "turnId": "t1", "duration": 5 })),
         ] {
-            conv.view.lock().unwrap().take(&action(seq, update, None), &conv.client_id);
+            conv.view.lock().unwrap().take(action(seq, update, None), &conv.client_id);
             conv.news.store(true, Ordering::SeqCst);
             wait("inline preview", || {
                 settle(rt);
@@ -691,7 +691,7 @@ fn copy_each_block_as_the_answer_streams() {
             (6, json!({ "type": "chat/delta", "turnId": "t1", "partId": "p", "content": tail })),
             (7, json!({ "type": "chat/turnComplete", "turnId": "t1", "duration": 5 })),
         ] {
-            conv.view.lock().unwrap().take(&action(seq, update, None), &conv.client_id);
+            conv.view.lock().unwrap().take(action(seq, update, None), &conv.client_id);
             conv.news.store(true, Ordering::SeqCst);
             settle(rt);
             assert_eq!(rt.elements().iter().filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("copy:code:"))).count(), 2);
