@@ -25,7 +25,7 @@ use rex_client::{
     terminal_theme::{TerminalTheme, is_light},
 };
 use rune::{
-    El, LineCap, Mods, Path, Shape, Span, TextEdit, TextStyle, canvas, el, memo, rich, text,
+    El, LineCap, Mods, Path, Shape, Span, TextStyle, canvas, el, memo, rich, text,
 };
 use serde_json::json;
 use std::{
@@ -73,9 +73,10 @@ pub struct Term {
     /// The link a Ctrl+press went down on; releasing over the same link opens it.
     pub pressed_link: Option<Link>,
     /// The search field over the grid, while this terminal is being searched.
-    pub search: Option<TextEdit>,
-    /// The last text searched here and the corner the find bar is in.
-    pub find: super::find::Memory,
+    pub search: Option<super::find::Find>,
+    /// Find next/previous can reopen this terminal's last search.
+    pub last_search: String,
+    pub(super) query_id: u64,
     /// Monotonically increasing copy-mode epoch allocated on this pane.
     copy_epoch: u64,
     /// Active copy-mode epoch on this pane, if any (for defense-in-depth guards).
@@ -290,7 +291,8 @@ impl Term {
             hovered: false,
             pressed_link: None,
             search: None,
-            find: Default::default(),
+            last_search: String::new(),
+            query_id: 0,
             copy_epoch: 0,
             copy_mode_active: None,
             copy_ended_epoch,
@@ -731,6 +733,24 @@ impl Term {
         (self.rect[2] / cell.0).floor().max(1.) as usize
     }
 
+    /// Rex reports the leading cell of the last character, even for wide glyphs.
+    pub(super) fn match_end(cells: &[Cell], last: usize) -> usize {
+        last + 1 + usize::from(cells.get(last + 1).is_some_and(|c| c.spacer_tail))
+    }
+
+    /// Another Rex client can own a wider terminal. Crop just enough to
+    /// reveal the selected match (its first piece if it wraps).
+    pub fn display_col(&self, cell: (f32, f32)) -> usize {
+        let Some(frame) = &self.frame else { return 0 };
+        let Some(found) = self.find_results().and_then(|r| r.selected) else { return 0 };
+        let end = if found.start.1 == found.end.1 {
+            Self::match_end(&frame.cells[usize::from(found.end.1)], usize::from(found.end.0))
+        } else {
+            usize::from(frame.cols)
+        };
+        end.saturating_sub(self.visible_cols(cell)).min(usize::from(found.start.0))
+    }
+
     pub fn display_row(&self, cell: (f32, f32)) -> usize {
         self.frame
             .as_ref()
@@ -776,7 +796,7 @@ impl Term {
     pub fn index(&self, x: f32, y: f32, cell: (f32, f32)) -> usize {
         let cols = self.frame.as_ref().map_or(1, |f| f.cols) as usize;
         let rows = self.frame.as_ref().map_or(1, |f| f.rows) as usize;
-        let col = (x / cell.0).max(0.) as usize;
+        let col = (x / cell.0).max(0.) as usize + self.display_col(cell);
         let row = ((y / cell.1).max(0.) as usize).min(self.visible_rows(cell).saturating_sub(1));
         (row + self.display_row(cell)).min(rows - 1) * cols + col.min(cols - 1)
     }
@@ -789,7 +809,7 @@ impl Term {
     /// Unlike a selection, a captured release outside the grid must not hit an edge cell.
     pub fn link_at(&self, x: f32, y: f32, cell: (f32, f32)) -> Option<Link> {
         let frame = self.display_frame()?;
-        let width = self.rect[2].min(f32::from(frame.cols) * cell.0);
+        let width = self.rect[2].min((usize::from(frame.cols) - self.display_col(cell)) as f32 * cell.0);
         let height = self.rect[3].min(self.visible_rows(cell).min(frame.rows as usize) as f32 * cell.1);
         if !(0.0..width).contains(&x) || !(0.0..height).contains(&y) {
             return None;
@@ -861,7 +881,7 @@ impl Term {
     pub fn cell_at(&self, x: f32, y: f32, cell: (f32, f32)) -> (u16, u16) {
         let cols = self.frame.as_ref().map_or(1, |f| f.cols).max(1);
         let rows = self.frame.as_ref().map_or(1, |f| f.rows).max(1);
-        let col = (x / cell.0).floor().max(0.) as usize;
+        let col = (x / cell.0).floor().max(0.) as usize + self.display_col(cell);
         let row = (y / cell.1).floor().max(0.) as usize + self.display_row(cell);
         (
             col.min(cols as usize - 1) as u16,
@@ -974,7 +994,7 @@ impl Term {
         // Ghostty uses an integer cell width to choose which half of the cell was
         // hit. Keep the pointer in that same coordinate system, including its
         // fractional progress across the cell.
-        let x = f64::from(x) * (f64::from(cell_width) / f64::from(cell.0));
+        let x = (f64::from(x) / f64::from(cell.0) + self.display_col(cell) as f64) * f64::from(cell_width);
         self.selection_revision = self.selection_revision.wrapping_add(1);
         self.copy_wanted = None;
         let input = Input {
@@ -1444,7 +1464,7 @@ fn row_pass(
         for &(a, b, selected) in marks.search {
             let mark = el()
                 .absolute(a as f32 * cw, 0.)
-                .size((b + 1 - a) as f32 * cw, ch)
+                .size((Term::match_end(cells, b) - a) as f32 * cw, ch)
                 .radius(SEARCH_RADIUS);
             let tone = rgb(colors.search_match);
             // An unselected match keeps the terminal's own text, so its tint stays light
@@ -1829,9 +1849,8 @@ pub fn grid(key: &str, term: &Term, m: &Metrics, look: GridLook, hovered: Option
                         selected_on(y + 1),
                     )
                 }),
-                search: frame
-                    .search
-                    .as_ref()
+                search: term
+                    .find_results()
                     .map(|search| search.on_row(y))
                     .unwrap_or_default(),
             };
@@ -2069,7 +2088,13 @@ pub fn grid(key: &str, term: &Term, m: &Metrics, look: GridLook, hovered: Option
             );
         }
     }
-    grid
+    let shift = term.display_col(m.cell) as f32 * cw;
+    if shift > 0. {
+        el().w_full().h_full().clip_rounded(0.)
+            .child(grid.absolute(-shift, 0.).w(term.rect[2] + shift))
+    } else {
+        grid
+    }
 }
 
 /// The cell `(col, pane_row)` inside the visible grid where the IME anchor and inline preedit
