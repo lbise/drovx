@@ -63,6 +63,83 @@ fn append(c: &Conversation, seq: u64) {
 fn answer() -> String { "A line of the answer.\n\n".repeat(100) }
 
 #[test]
+fn the_shard_only_fetches_new_turns_until_history_changes() {
+    let mut v = View::default();
+    v.take(&snapshot(), "me");
+    act(&mut v, 4, started("t1", "old"));
+    act(&mut v, 5, json!({"type":"chat/turnComplete","turnId":"t1","duration":5}));
+    let initial = v.describe("check");
+    let revision = initial["turnsRevision"].as_u64().unwrap();
+    assert_eq!(initial["finished"], 1);
+    act(&mut v, 6, started("t2", "new"));
+    let delta = v.describe_since("check", revision, 1);
+    assert_eq!(delta["turnsStart"], 1);
+    assert_eq!(delta["turns"].as_array().unwrap().len(), 1);
+    assert_eq!(delta["turns"][0]["user"], "new");
+    assert_eq!(delta["finished"], 1);
+
+    let mut replacement = snapshot();
+    replacement["result"]["snapshot"]["state"] = json!(v.chat);
+    replacement["result"]["snapshot"]["state"]["turns"][0]["message"]["text"] = json!("replacement");
+    v.take(&replacement, "me");
+    let full = v.describe_since("check", revision, 1);
+    assert_eq!(full["turnsStart"], 0);
+    assert_eq!(full["turns"][0]["user"], "replacement");
+}
+
+// The first row may not be mounted. Find the turn crossing the viewport's top edge.
+fn reading(rt: &Runtime<State>, id: &str, turns: usize) -> (String, f32) {
+    let top = rt.presented(&viewport(id)).unwrap().0[1];
+    (1..=turns).find_map(|i| {
+        let row = format!("t{i}");
+        let [_, y, _, h] = rt.presented(&row)?.0;
+        (y + h > top).then_some((row, y))
+    }).unwrap()
+}
+
+#[test]
+fn scrolling_and_streaming_only_mount_nearby_turns() {
+    chat("first", |rt, _, _| {
+        rt.update(|s, _| another(s, "long", 73));
+        settle(rt);
+        let c = get("long").unwrap();
+        let key = viewport("long");
+        assert_eq!(rt.scroll_pinned(&key), Some(true));
+        assert!(rt.presented("r:long:t73").is_some());
+        assert!(rt.presented("r:long:t1").is_none());
+        let (x, y) = rt.find(&key).unwrap();
+        for _ in 0..60 {
+            rt.wheel(x, y, 60.);
+            rt.frame(0.016);
+        }
+        settle(rt);
+        let (row, before) = reading(rt, "long", 73);
+        assert!(rt.find("pill").is_some());
+        show(rt, "session");
+        settle(rt);
+        show(rt, "long");
+        assert!((rt.presented(&row).unwrap().0[1] - before).abs() < 2.);
+        receive(&c, action(223, started("next", "More?"), None));
+        receive(&c, action(224, json!({"type":"chat/responsePart","turnId":"next","part":{"kind":"markdown","id":"p","content":answer()}}), None));
+        settle(rt);
+        assert!((rt.presented(&row).unwrap().0[1] - before).abs() < 2.);
+        for _ in 0..60 {
+            rt.wheel(x, y, -60.);
+            rt.frame(0.016);
+        }
+        assert!(rt.presented(&row).is_none());
+        // Jump to the prompt even when the bottom of its long answer is offscreen.
+        rt.key(rune::KeyEvent { key: rune::Key::Up, mods: rune::Mods { alt: true, ..Default::default() } });
+        settle(rt);
+        assert!(rt.find("u:long:next").is_some());
+        rt.click("pill");
+        settle(rt);
+        assert_eq!(rt.scroll_pinned(&key), Some(true));
+        assert!(rt.presented("r:long:next").is_some());
+    });
+}
+
+#[test]
 fn independent_readers_return_before_paint_with_and_without_appends() {
     chat(&answer(), |rt, _, c| {
         let one = read(rt, "check", 470.);
@@ -180,10 +257,11 @@ fn switching_tabs_reanchors_after_wrap_and_releases_a_closed_chat() {
             s.rex.model.selected = Some("session".into());
         });
         settle(rt);
-        read(rt, "other", 920.);
-        let y = |rt: &Runtime<State>, i| rt.presented(&format!("t{i}")).unwrap().0[1];
-        let at = (1..=16).rev().find(|i| y(rt, *i) <= rt.presented(&viewport("other")).unwrap().0[1]).unwrap();
-        let before = y(rt, at);
+        let (x, y) = rt.find(&viewport("other")).unwrap();
+        rt.wheel(x, y, 920.);
+        settle(rt);
+        assert!(rt.find("pill").is_some());
+        let (row, before) = reading(rt, "other", 16);
         let switch = |rt: &mut Runtime<State>, tab: &str| {
             rt.update(|s, _| s.rex.model.views.get_mut("session").unwrap().active_window_id = Some(tab.into()));
             rt.frame(0.016);
@@ -194,7 +272,7 @@ fn switching_tabs_reanchors_after_wrap_and_releases_a_closed_chat() {
         rt.set_viewport((410., 900.), 1.);
         settle(rt);
         switch(rt, "other");
-        assert!((y(rt, at) - before).abs() < 2.);
+        assert!((rt.presented(&row).unwrap().0[1] - before).abs() < 2.);
         switch(rt, "one");
         rt.state.agents.remove("other").unwrap().conversation.close();
         settle(rt);

@@ -70,7 +70,8 @@ pub fn transcript() -> HostNode {
 
     struct Layout {
         viewport: Live<[f32; 4]>,
-        rows: Vec<(String, Live<[f32; 4]>)>,
+        ids: Vec<Data>,
+        rows: RefCell<std::collections::BTreeMap<usize, Live<[f32; 4]>>>,
     }
 
     struct Place {
@@ -82,50 +83,61 @@ pub fn transcript() -> HostNode {
         layout: Rc<Layout>,
     }
 
+    let current = RefCell::new(None::<Rc<Layout>>);
     let saved = Rc::new(RefCell::new(None::<Place>));
     let attempt = Rc::new(std::cell::Cell::new(0_u64));
     HostNode::new("transcript", move |a| {
+        // Rune builds just the mounted rows, after the viewport has been built.
+        if let Some(index) = a.number("row") {
+            let row = a.children.pop().ok_or("missing transcript row")?;
+            let rect = Live::new([0.; 4]);
+            let current = current.borrow();
+            let layout = current.as_ref().ok_or("missing transcript")?;
+            layout.rows.borrow_mut().insert(index as usize, rect.clone());
+            return Ok(row.drawn_rect_into(&rect));
+        }
         let history = a.number("history").ok_or("missing history")?;
         let revision = a.number("revision").ok_or("missing revision")?;
         let (replay, working) = (a.string("replay").map(str::to_owned), a.flag("working"));
         let rebuilding = replay.is_some();
         let latest = a.number("latest").unwrap_or_default();
+        let Some(Data::List(ids)) = a.data("ids") else { return Err("missing row keys".into()) };
         let mut children = a.children.drain(..);
         let viewport = children.next().ok_or("missing viewport")?;
         let key = viewport.key_ref().ok_or("missing transcript key")?.to_owned();
-        let mut column = children.next().ok_or("missing column")?;
-        let mut rows = Vec::with_capacity(children.len());
-        for row in children {
-            let id = row.key_ref().ok_or("missing row key")?;
-            let rect = Live::new([0.; 4]);
-            rows.push((id.to_owned(), rect.clone()));
-            column.push_child(row.drawn_rect_into(&rect));
-        }
-        let layout = Rc::new(Layout { viewport: Live::new([0.; 4]), rows });
+        let column = children.next().ok_or("missing column")?;
+        let layout = Rc::new(Layout { viewport: Live::new([0.; 4]), rows: RefCell::default(), ids });
+        current.replace(Some(layout.clone()));
         let last = saved.clone();
         let (saved, attempt) = (saved.clone(), attempt.clone());
-        let column_key = format!("history:{}", attempt.get());
-        let column = column.key(column_key.clone())
+        let column_key = column.key_ref().ok_or("missing column key")?.to_owned();
+        let mounted = layout.clone();
+        let column = rune::col().w_full().items_center().key(format!("history:{}", attempt.get())).child(column)
             .on_mount(move |_: &mut State, tx| {
                 tx.live_only();
                 let last = last.borrow();
                 let Some(p) = last.as_ref().filter(|p| p.history == history && p.latest == latest && !p.jumping) else { return };
                 let top = p.layout.viewport.get()[1];
-                let anchor = p.layout.rows.iter().find(|(_, rect)| {
+                let rows = p.layout.rows.borrow();
+                let anchor = rows.iter().find(|(_, rect)| {
                     let [_, y, _, h] = rect.get();
-                    y + h > top
+                    h > 0. && y + h > top
                 });
-                let Some((id, rect)) = anchor else { return tx.scroll_to_instant(&key, 0., p.offset) };
-                let (row, at) = (format!("{key}/{column_key}/{id}"), rect.get()[1] - top);
-                let (key, offset) = (key.clone(), p.offset);
-                let incomplete = p.revision != revision && working && replay.as_ref() == Some(id);
+                let Some((&i, rect)) = anchor else { return tx.scroll_to_instant(&key, 0., p.offset) };
+                let Some(id) = p.layout.ids.get(i).and_then(Data::as_str)
+                    .filter(|id| mounted.ids.iter().any(|v| v.as_str() == Some(*id))) else {
+                    return tx.scroll_to_instant(&key, 0., p.offset);
+                };
+                let (row, at) = (format!("{column_key}/{id}"), rect.get()[1] - top);
+                let incomplete = p.revision != revision && working && replay.as_deref() == Some(id);
                 tx.read_layout(row.clone(), move |_: &mut State, now, tx| {
                     // Widening can shorten an answer past the old inset. Show its start then.
                     if let Some([_, _, _, height]) = now {
                         // A partial replay instead clamps at the end so the next part can retry.
                         tx.scroll_key_to(row, if incomplete || -at < height { at } else { 0. });
                     } else {
-                        tx.scroll_to_instant(key, 0., offset);
+                        // A virtual row outside the initial window mounts on reveal.
+                        tx.scroll_key_to(row, at);
                     }
                 });
             });
@@ -137,7 +149,7 @@ pub fn transcript() -> HostNode {
                 // position doesn't fit yet, retry on the next render of the growing history.
                 if rebuilding && let Some(p) = saved.as_ref()
                     && p.history == history && p.revision != revision && p.latest == latest && !p.jumping
-                    && (working || layout.rows.len() < p.layout.rows.len())
+                    && (working || layout.ids.len() < p.layout.ids.len())
                     && pos.max[1] - pos.offset[1] <= 0.5 && pos.source != rune::ScrollSource::Direct
                 {
                     attempt.set(attempt.get() + 1);
@@ -153,7 +165,7 @@ pub fn transcript() -> HostNode {
         // The image viewer addresses the viewport by pane. Scope it to this conversation
         // without changing that public key, even if old and new histories arrive in one frame.
         Ok(rune::col().key(format!("conversation:{history}")).w_full().h_full().child(viewport))
-    }).props(|p| matches!(p, "history" | "revision" | "replay" | "working" | "latest"))
+    }).props(|p| matches!(p, "history" | "revision" | "replay" | "working" | "latest" | "ids" | "row"))
 }
 
 /// Mark the list and filter without adding a layout element or intercepting the target's click.

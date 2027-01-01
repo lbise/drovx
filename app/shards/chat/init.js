@@ -1786,7 +1786,7 @@ function goToMessage(st, by) {
   if (next === ids.length) return jumpToLatest(st);
   latest = 0; // This message jump supersedes even an unfinished glide to Latest.
   focusTurn = ids[next];
-  app.scrollCenter(`u:${st.id}:${focusTurn}`);
+  app.scrollCenter(`turns:${st.id}/${focusTurn}/u:${st.id}:${focusTurn}`);
 }
 
 function transcript(st) {
@@ -1810,10 +1810,14 @@ function transcript(st) {
   }
   const K = chat.keys();
   const last = st.turns.at(-1);
+  const rows = st.turns.map((turn) => ({ id: turn.id, turn }));
+  for (const c of compactions.slice().reverse()) {
+    rows.splice(Math.min(c.turns || 0, st.turns.length), 0, { id: `compaction-${c.id}`, compaction: c });
+  }
   return ui.box({ key: "transcript-frame", w: "full", grow: 1, minH: 0 }, [
-    // The host attaches the keyed rows to the column and restores the viewport before paint.
+    // The host tracks mounted rows and restores the reading position before paint.
     ui.transcript({
-      history: st.transcript, revision: st.historyRevision, latest,
+      history: st.transcript, revision: st.historyRevision, latest, ids: rows.map((r) => r.id),
       replay: last?.id.startsWith("past-") ? last.id : null, working: last?.state === "running",
     }, [
       ui.col({
@@ -1824,17 +1828,18 @@ function transcript(st) {
           if (atBottom) focusTurn = null;
         },
       }, []),
-      ui.col({ w: "full", maxW: COLUMN, px: kit.PAD, py: 16, gap: 20 }, []),
-      ...compactions.filter((c) => !c.turns).map(compactionLine),
-      ...st.turns.flatMap((t, i) => [
-        ui.col({ key: t.id, w: "full", gap: 14, layout: true }, [
-          t.notification ? completionLine(t) : userBox(st, t),
-          (!t.notification || t.state === "running" || t.parts.length || t.work) && replyBox(st, t),
-        ]),
-        ...compactions.filter((c) => c.turns === i + 1).map(compactionLine),
-      ]),
-      // Any after the turns shown (a turn still on its way).
-      ...compactions.filter((c) => c.turns > st.turns.length).map(compactionLine),
+      ui.virtualList({
+        key: `turns:${st.id}`, scrollY: false, w: "full", maxW: COLUMN, px: kit.PAD, py: 16, gap: 20,
+        count: rows.length, estimatedRowHeight: 400, rowKey: (i) => rows[i].id,
+        renderRow: (i) => {
+          const { turn: t, compaction } = rows[i];
+          const row = compaction ? compactionLine(compaction) : ui.col({ key: t.id, w: "full", gap: 14, layout: true }, [
+            t.notification ? completionLine(t) : userBox(st, t),
+            (!t.notification || t.state === "running" || t.parts.length || t.work) && replyBox(st, t),
+          ]);
+          return ui.transcript({ row: i }, [row]);
+        },
+      }),
     ]),
     !atBottom && ui.row({ key: "jump", pin: { bottom: 12, left: 0, right: 0 }, w: "full", justify: "center" }, [
       ui.row({
@@ -2059,9 +2064,15 @@ function composer(st) {
   } }, [body]) : body;
 }
 
+// Keep the completed prefix in this VM. The active turn and pending prompt always come fresh.
+let finished = [];
+let turnsRevision;
 module.exports = {
   render() {
-    const st = chat.state();
+    const st = chat.state(turnsRevision, finished.length);
+    if (st.turnsStart) st.turns = finished.concat(st.turns);
+    finished = st.turns.slice(0, st.finished || 0);
+    turnsRevision = st.turnsRevision;
     // Resumed histories reuse turn IDs, even for different conversations.
     if (fileHistory !== st.historyRevision) {
       fileHistory = st.historyRevision;
