@@ -200,6 +200,8 @@ pub struct View {
     pub chat: Option<ChatState>,
     /// Unlike image handles, the reading position survives a snapshot of the same conversation.
     transcript: u64,
+    /// Finished turns are append-only within a revision of their shard projection.
+    turns_revision: u64,
     /// Server sequence of the last history switch within this host run (hub.rs).
     generation: Option<u64>,
     /// New and Fork initially carry the previous history's resumable ID, not their own.
@@ -405,6 +407,7 @@ impl View {
     }
 
     fn snapshot(&mut self, s: &Value, new_run: bool) {
+        self.turns_revision = images::revision();
         if s["resource"] == ahp_types::ROOT_RESOURCE_URI {
             if let Ok(root) = serde_json::from_value::<RootState>(s["state"].clone()) {
                 self.root = Some(root);
@@ -477,6 +480,8 @@ impl View {
             return;
         }
         if env.channel == ahp_types::ROOT_RESOURCE_URI {
+            // Model names in previous turns come from the root.
+            self.turns_revision = images::revision();
             // A recording may have no root snapshot.
             let root = self.root.get_or_insert_with(|| serde_json::from_value(json!({ "agents": [] })).expect("an empty root"));
             let _ = ahp::reducers::apply_action_to_root(root, &env.action);
@@ -492,15 +497,21 @@ impl View {
             self.quiet();
         }
         let Some(chat) = &mut self.chat else { return };
+        if matches!(env.action, StateAction::ChatTruncated(_) | StateAction::ChatTurnsLoaded(_) | StateAction::ChatTurnResume(_)) {
+            self.turns_revision = images::revision();
+        }
         let _ = ahp::reducers::apply_action_to_chat(chat, &env.action);
         if let StateAction::Unknown(raw) = &env.action {
             // Only conversationChanged switches a live history. CONVERSATION publishes
             // the resumable ID, possibly long after New/Fork or not at all on Resume.
             apply_drovx(chat, raw);
             if raw["type"] == CONVERSATION {
+                // The working directory shortens paths on the work line.
+                self.turns_revision = images::revision();
                 self.unbound = false;
             } else if raw["type"] == "drovx/conversationChanged" {
                 self.images.history = images::revision();
+                self.turns_revision = self.images.history;
                 if raw["reason"] != "restart" || self.unbound || saved_id(chat).is_none() {
                     self.generation = Some(env.server_seq);
                     self.transcript = self.images.history;
@@ -520,7 +531,14 @@ impl View {
 
     /// The chat as the shard reads it (`@drovx/chat`'s `state()`): each turn's message, its work
     /// (steps and work line, `work.rs`) and its answer.
+    #[cfg(test)]
     pub fn describe(&mut self, id: &str) -> Value {
+        self.describe_since(id, 0, 0)
+    }
+
+    fn describe_since(&mut self, id: &str, revision: u64, count: usize) -> Value {
+        let finished = self.chat.as_ref().map_or(0, |c| c.turns.len());
+        let start = if revision == self.turns_revision && count <= finished { count } else { 0 };
         let ms = |at: Option<&str>| at.and_then(|a| a.parse::<jiff::Timestamp>().ok()).map(|t| t.as_millisecond());
         let mut turns: Vec<Value> = Vec::new();
         let mut working = false;
@@ -540,7 +558,7 @@ impl View {
                     "report":m.meta.as_ref().and_then(|meta| meta.get("drovx/report")),
                 }))
             };
-            for t in &chat.turns {
+            for t in &chat.turns[start..] {
                 let state = serde_json::to_value(t.state).unwrap_or(Value::Null);
                 let at = ms(t.started_at.as_deref());
                 let (work, parts) = crate::work::turn(&t.response_parts, false, t.duration, at, cwd, |part, text| self.inline.answer(&t.id, part, text));
@@ -600,6 +618,7 @@ impl View {
         json!({
             "id": id, "title": title, "cwd": cwd, "connected": self.connected, "ended": self.ended, "status": self.status, "startAgain": self.can_start_again(),
             "loaded": self.chat.is_some(), "agent": agent, "agentStatus": agent_status, "notice": self.notice,
+            "turnsRevision": self.turns_revision, "turnsStart": start, "finished": finished,
             "working": working, "turns": turns, "historyRevision": self.images.history, "transcript": self.transcript, "pending": pending, "subagents": subagents,
             "completions": completions, "draft": self.draft, "images": self.images.refs("", &self.images.draft), "conversations": conversations, "compactions": compactions,
             "tree": tree, "moving": moving, "reload": reload,
@@ -853,8 +872,13 @@ impl Conversation {
     /// The chat as the shard reads it, with the machine's setup: the offer of Rex's trust rule
     /// (`install.rs`), why the host could not be installed, and the offer to set up the agent
     /// skills (`skills.rs`).
+    #[cfg(test)]
     pub fn describe(&self) -> Value {
-        let mut d = self.view.lock().unwrap().describe(&self.id);
+        self.describe_since(0, 0)
+    }
+
+    pub fn describe_since(&self, revision: u64, count: usize) -> Value {
+        let mut d = self.view.lock().unwrap().describe_since(&self.id, revision, count);
         if !self.recorded && !self.id.starts_with("ssh:") {
             let offer = crate::install::current_offer().map(|o| json!({ "line": o.line, "file": o.file }));
             d["setup"] = json!({ "trust": offer, "problem": crate::install::problem(), "skills": crate::skills::current_offer() });

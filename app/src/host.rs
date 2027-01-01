@@ -479,8 +479,10 @@ fn install_chat(host: &mut Host<'_>, id: &str) -> JsResult<()> {
     let (a, b, c, d) = (id.to_owned(), id.to_owned(), id.to_owned(), id.to_owned());
     let (e, f, g, h) = (id.to_owned(), id.to_owned(), id.to_owned(), id.to_owned());
     let missing = |id: &str| format!("no conversation {id}");
-    let state = ctx.new_local_fn("state", move |ctx, _| {
-        let value = crate::agent::get(&a).map(|c| c.describe()).unwrap_or_else(|| serde_json::json!({ "id": a, "loaded": false, "connected": false, "status": missing(&a), "turns": [] }));
+    let state = ctx.new_local_fn("state", move |ctx, args| {
+        let revision = args.get(0).as_f64().unwrap_or_default() as u64;
+        let count = args.get(1).as_f64().unwrap_or_default() as usize;
+        let value = crate::agent::get(&a).map(|c| c.describe_since(revision, count)).unwrap_or_else(|| serde_json::json!({ "id": a, "loaded": false, "connected": false, "status": missing(&a), "turns": [] }));
         ctx.parse_json(&value.to_string())
     });
     let parent = id.to_owned();
