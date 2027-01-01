@@ -72,6 +72,14 @@ pub fn transcript() -> HostNode {
         viewport: Live<[f32; 4]>,
         ids: Vec<Data>,
         rows: RefCell<std::collections::BTreeMap<usize, Live<[f32; 4]>>>,
+        restore: RefCell<Option<Restore>>,
+    }
+
+    struct Restore {
+        index: usize,
+        row: String,
+        at: f32,
+        incomplete: bool,
     }
 
     struct Place {
@@ -92,9 +100,20 @@ pub fn transcript() -> HostNode {
             let row = a.children.pop().ok_or("missing transcript row")?;
             let rect = Live::new([0.; 4]);
             let current = current.borrow();
-            let layout = current.as_ref().ok_or("missing transcript")?;
+            let layout = current.as_ref().ok_or("missing transcript")?.clone();
             layout.rows.borrow_mut().insert(index as usize, rect.clone());
-            return Ok(row.drawn_rect_into(&rect));
+            return Ok(row.drawn_rect_into(&rect).on_mount(move |_: &mut State, tx| {
+                tx.live_only();
+                let Some(place) = layout.restore.borrow_mut().take_if(|p| p.index == index as usize) else { return };
+                let Restore { row, at, incomplete, .. } = place;
+                tx.read_layout(row.clone(), move |_: &mut State, now, tx| {
+                    // Widening can shorten the turn past the old inset. A partial replay
+                    // instead clamps at the end so the next part can retry.
+                    if let Some([_, _, _, height]) = now {
+                        tx.scroll_key_to(row, if incomplete || -at < height { at } else { 0. });
+                    }
+                });
+            }));
         }
         let history = a.number("history").ok_or("missing history")?;
         let revision = a.number("revision").ok_or("missing revision")?;
@@ -106,7 +125,7 @@ pub fn transcript() -> HostNode {
         let viewport = children.next().ok_or("missing viewport")?;
         let key = viewport.key_ref().ok_or("missing transcript key")?.to_owned();
         let column = children.next().ok_or("missing column")?;
-        let layout = Rc::new(Layout { viewport: Live::new([0.; 4]), rows: RefCell::default(), ids });
+        let layout = Rc::new(Layout { viewport: Live::new([0.; 4]), rows: RefCell::default(), restore: RefCell::default(), ids });
         current.replace(Some(layout.clone()));
         let last = saved.clone();
         let (saved, attempt) = (saved.clone(), attempt.clone());
@@ -124,22 +143,18 @@ pub fn transcript() -> HostNode {
                     h > 0. && y + h > top
                 });
                 let Some((&i, rect)) = anchor else { return tx.scroll_to_instant(&key, 0., p.offset) };
-                let Some(id) = p.layout.ids.get(i).and_then(Data::as_str)
-                    .filter(|id| mounted.ids.iter().any(|v| v.as_str() == Some(*id))) else {
+                let Some(id) = p.layout.ids.get(i).and_then(Data::as_str) else { return };
+                let Some(index) = mounted.ids.iter().position(|v| v.as_str() == Some(id)) else {
                     return tx.scroll_to_instant(&key, 0., p.offset);
                 };
                 let (row, at) = (format!("{column_key}/{id}"), rect.get()[1] - top);
                 let incomplete = p.revision != revision && working && replay.as_deref() == Some(id);
-                tx.read_layout(row.clone(), move |_: &mut State, now, tx| {
-                    // Widening can shorten an answer past the old inset. Show its start then.
-                    if let Some([_, _, _, height]) = now {
-                        // A partial replay instead clamps at the end so the next part can retry.
-                        tx.scroll_key_to(row, if incomplete || -at < height { at } else { 0. });
-                    } else {
-                        // A virtual row outside the initial window mounts on reveal.
-                        tx.scroll_key_to(row, at);
-                    }
-                });
+                // Mount the target before applying its inset. Rune runs the row's
+                // mount handler after this one, still before the first paint.
+                if !mounted.rows.borrow().contains_key(&index) {
+                    tx.scroll_key_to(row.clone(), 0.);
+                }
+                mounted.restore.replace(Some(Restore { index, row, at, incomplete }));
             });
         let viewport = viewport.child(column).drawn_rect_into(&layout.viewport)
             .chain_scroll_offset(move |pos| {
