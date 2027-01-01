@@ -539,6 +539,24 @@ fn inline_image_modal_is_reachable_past_another_chats_viewer() {
         rt.update(|_, tx| tx.blur());
         settle(rt);
         assert_eq!(rt.presented_focus_key(), Some("composer:check"));
+
+        // A directional shortcut changes Rex focus without a pointer press or blur.
+        let select = |rt: &mut Runtime<State>, block: &str| {
+            rt.update(|s, _| s.rex.model.views.get_mut("session").unwrap().windows[0].focused_block_id = Some(block.into()));
+            settle(rt);
+        };
+        rt.click("viewer:other");
+        settle(rt);
+        select(rt, "other");
+        assert_eq!(rt.presented_focus_key(), Some("viewer:other"));
+        select(rt, "check");
+        assert_eq!(rt.state.rex.focused().as_deref(), Some("check"));
+        assert_eq!(rt.presented_focus_key(), Some("composer:check"));
+        for ch in "hello".chars() {
+            press(rt, Key::Text(ch.to_string()));
+        }
+        assert_eq!(crate::nodes::edit(&mut rt.state, "composer:check").text, "hello");
+        assert_eq!(crate::nodes::edit(&mut rt.state, "composer:other").text, "right draft");
     });
 }
 

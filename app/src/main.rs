@@ -74,6 +74,7 @@ pub struct State {
     pub inputs: std::collections::HashMap<String, rune::TextEdit>,
     /// Agent panes, by block: each one's conversation and the chat shard showing it.
     pub agents: BTreeMap<String, AgentPane>,
+    last_focused_chat: Option<String>,
     /// When the dead sockets of gone panes were last removed (`agent::sweep`).
     pub agents_swept: std::time::Instant,
     /// An outside press whose chat is waiting for a click or cancellation (nodes.rs).
@@ -371,6 +372,7 @@ fn init() -> State {
         symbols_loaded: false,
         inputs: Default::default(),
         agents: BTreeMap::new(),
+        last_focused_chat: None,
         agents_swept: std::time::Instant::now(),
         picker_dismissal: None,
         picker_released: false,
@@ -819,18 +821,21 @@ fn sync_agents(s: &mut State, tx: &mut Tx) -> bool {
             changed = true;
         }
     }
-    // Rex picks the fallback composer. Tab can give Rune focus in another pane
-    // without changing the focused Rex block, so never override an existing focus.
     let chat = if s.only.is_some() {
         s.shards.first().and_then(|sh| sh.chat.clone())
     } else {
         s.rex.focused().map(|b| s.rex.agent_id(&b)).filter(|b| s.agents.contains_key(b))
     };
-    if let Some(block) = chat && tx.focused().is_none()
-        && !agent::get(&block).is_some_and(|chat| chat.fullscreen())
+    // Tab crosses panes without changing Rex focus. Only hand off on a Rex switch,
+    // and not if a click already focused something in the destination pane.
+    let handoff = chat != s.last_focused_chat && tx.focus_within("rex-area")
+        && chat.as_ref().and_then(|id| s.agents.get(id)).is_some_and(|p| !tx.focus_within(&format!("pane:{}", p.block)));
+    if let Some(block) = &chat && (tx.focused().is_none() || handoff)
+        && !agent::get(block).is_some_and(|chat| chat.fullscreen())
         && s.rex.input_focus.is_none() && s.rex.dialog.is_none() && tx.text_selection().is_none() {
-        tx.focus_when_shown(agent::composer_key(&block), false);
+        tx.focus_when_shown(agent::composer_key(block), false);
     }
+    s.last_focused_chat = chat;
     changed
 }
 
