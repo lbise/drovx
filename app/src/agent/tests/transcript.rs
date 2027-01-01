@@ -237,6 +237,13 @@ fn widening_a_split_keeps_the_shortened_turn_on_screen() {
         rt.update(|_, tx| tx.scroll_to_instant("transcript:check", 0., height - 100.));
         settle(rt);
         show(rt, "away");
+        // On return the saved turn is outside the list's initial window.
+        receive(c, action(9, json!({"type":"chat/turnComplete","turnId":"t2","duration":5}), None));
+        for i in 3..=73 {
+            let id = format!("t{i}");
+            receive(c, action(2 * i + 4, started(&id, "later"), None));
+            receive(c, action(2 * i + 5, json!({"type":"chat/turnComplete","turnId":id,"duration":5}), None));
+        }
         rt.set_viewport((850., 900.), 1.);
         settle(rt);
         show(rt, "session");
