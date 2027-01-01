@@ -46,7 +46,10 @@ impl Status {
     /// The status of the conversation the host serves. `agent` is the host's report on its agent
     /// (`starting`, `running`, `exited`, `failed`) and its message; turns past `loaded` finished in
     /// this run of the host (a resumed conversation's last turn is no news: idle, not done).
-    pub fn of(chat: &ChatState, agent: (&str, &str), loaded: usize) -> Option<Status> {
+    pub fn of(chat: &ChatState, agent: (&str, &str), loaded: usize, login: bool) -> Option<Status> {
+        if login {
+            return Some(Status { state: "blocked", kind: Some("auth"), msg: agent.1.into() });
+        }
         let s = |state, msg: &str| Some(Status { state, kind: None, msg: msg.to_owned() });
         match agent.0 {
             "starting" => return None,

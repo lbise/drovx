@@ -67,6 +67,23 @@ export default function (pi) {
     },
   });
 
+  // Pi owns the credentials. Refresh its model snapshot without replacing an unsaved session.
+  pi.registerCommand("drovx-login", {
+    description: "drovx: refresh Pi after signing in",
+    handler: async (args, ctx) => {
+      let ready = false;
+      try {
+        const provider = JSON.parse(args) ?? ctx.model?.provider;
+        await ctx.modelRegistry.refresh({ allowNetwork: false });
+        const candidate = ctx.modelRegistry.getAvailable().find((m) => !provider || m.provider === provider);
+        // Keep a virtual selection; the login belongs to its physical provider.
+        if (candidate) ready = !!ctx.model || await pi.setModel(candidate);
+      } finally {
+        ctx.ui.setStatus("drovx-login", JSON.stringify({ ready }));
+      }
+    },
+  });
+
   pi.registerCommand("drovx-reload", {
     description: "drovx: reload Pi's extensions, skills and prompt templates (drovx's chat runs it)",
     handler: async (_args, ctx) => {

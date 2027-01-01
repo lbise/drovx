@@ -49,7 +49,11 @@ pub fn apply_drovx(chat: &mut ChatState, raw: &Value) {
     match raw["type"].as_str().unwrap_or("") {
         AGENT_META => {
             let meta = chat.meta.get_or_insert_with(Default::default);
-            meta.insert(AGENT_META.into(), json!({ "state": raw["state"], "message": raw["message"] }));
+            let mut agent = json!({ "state": raw["state"], "message": raw["message"] });
+            if let Some(login) = raw.get("login") {
+                agent["login"] = login.clone();
+            }
+            meta.insert(AGENT_META.into(), agent);
         }
         CONTEXT => {
             chat.meta.get_or_insert_with(Default::default).insert(CONTEXT.into(), raw["usage"].clone());
@@ -187,14 +191,52 @@ impl Hub {
     pub fn report_status(&self) {
         let agent = self.chat.meta.as_ref().and_then(|m| m.get(AGENT_META)).cloned().unwrap_or_default();
         let agent = (agent["state"].as_str().unwrap_or("starting"), agent["message"].as_str().unwrap_or(""));
-        crate::term::status(crate::term::Status::of(&self.chat, agent, self.loaded));
+        crate::term::status(crate::term::Status::of(&self.chat, agent, self.loaded, self.login().is_some()));
+    }
+
+    pub fn login(&self) -> Option<&Value> {
+        self.chat.meta.as_ref()?.get(AGENT_META)?.get("login")
+    }
+
+    fn offer(&self, provider: Option<&str>) -> Value {
+        json!({ "id": format!("{}-{}", self.instance, self.seq + 1), "provider": provider })
+    }
+
+    pub fn require_login(&mut self, provider: Option<&str>) {
+        self.report_agent("running", crate::login::REQUIRED, Some(self.offer(provider)));
+    }
+
+    /// Preserve an in-flight helper's offer and the lifecycle that older clients understand.
+    pub fn exited_login(&mut self) {
+        let login = self.login().cloned().unwrap_or_else(|| self.offer(None));
+        self.report_agent("exited", crate::login::REQUIRED, Some(login));
+    }
+
+    pub fn login_refresh_failed(&mut self) {
+        if let Some(login) = self.login() {
+            let message = "Pi couldn't load the login. Check the provider and try again.";
+            self.report_agent("running", message, Some(login.clone()));
+        }
+    }
+
+    pub fn clear_login(&mut self) {
+        if self.login().is_some() {
+            self.loaded = self.chat.turns.len();
+            self.agent("running", "");
+        }
     }
 
     /// The agent's state for drovx (`starting`, `running`, `exited`, `failed`) and a message.
     pub fn agent(&mut self, state: &str, message: &str) {
-        let chat = self.chat_uri.clone();
-        let action = StateAction::Unknown(json!({ "type": AGENT_META, "state": state, "message": message }));
-        self.emit(&chat, action, None);
+        self.report_agent(state, message, None);
+    }
+
+    fn report_agent(&mut self, state: &str, message: &str, login: Option<Value>) {
+        let mut action = json!({ "type": AGENT_META, "state": state, "message": message });
+        if let Some(login) = login {
+            action["login"] = login;
+        }
+        self.emit(&self.chat_uri.clone(), StateAction::Unknown(action), None);
     }
 
     /// The conversation the pane is on (`id`, once saved) and its folder.
